@@ -475,27 +475,7 @@ impl SqlEscalation {
                 });
             }
             let extra = next - steady;
-            let reservation = match &self.controller {
-                Some(controller) => {
-                    let Ok(reservation) =
-                        controller.reserve(usize::try_from(extra).unwrap_or(usize::MAX))
-                    else {
-                        self.refused.fetch_add(1, Ordering::Relaxed);
-                        return Err(AppendFailure {
-                            limit: Some(limit),
-                            error: view::ViewError::Busy(format!(
-                                "the append needs more memory than the {} MiB limit it ran \
-                                 under, and the residency host cannot reserve the {} MiB \
-                                 more it would escalate to now; transient — retry",
-                                limit >> 20,
-                                extra >> 20
-                            )),
-                        });
-                    };
-                    Some(reservation)
-                }
-                None => None,
-            };
+            let reservation = self.reserve_escalation(limit, extra)?;
             self.note_step(extra);
             limit = next;
             let attempt = store
@@ -516,6 +496,32 @@ impl SqlEscalation {
                 }
             };
         }
+    }
+
+    fn reserve_escalation(
+        &self,
+        limit: u64,
+        extra: u64,
+    ) -> Result<Option<controller::Reservation>, AppendFailure> {
+        let Some(controller) = &self.controller else {
+            return Ok(None);
+        };
+        controller
+            .reserve(usize::try_from(extra).unwrap_or(usize::MAX))
+            .map(Some)
+            .map_err(|_| {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                AppendFailure {
+                    limit: Some(limit),
+                    error: view::ViewError::Busy(format!(
+                        "the append needs more memory than the {} MiB limit it ran \
+                         under, and the residency host cannot reserve the {} MiB \
+                         more it would escalate to now; transient — retry",
+                        limit >> 20,
+                        extra >> 20
+                    )),
+                }
+            })
     }
 
     fn note_step(&self, extra: u64) {

@@ -1608,6 +1608,48 @@ mod tests {
         (canonical, cache_file)
     }
 
+    fn assert_sql_doc_count(resp: &wire::ResponseBody, expected: u64, context: &str) {
+        match resp {
+            wire::ResponseBody::Sql {
+                error: None, rows, ..
+            } => assert_eq!(rows[0][0], serde_json::json!(expected), "{context}"),
+            other => panic!("unexpected {context} sql response: {other:?}"),
+        }
+    }
+
+    fn run_grant_roundtrip(
+        succession: &Arc<Succession>,
+        registry: &Registry,
+        canonical: &Path,
+    ) -> Granted {
+        let (resident, successor) = UnixStream::pair().unwrap();
+        let req = serde_json::json!({
+            "op": "handover",
+            "warm": [canonical.display().to_string()],
+        })
+        .to_string();
+        std::thread::scope(|scope| {
+            let adopt = scope.spawn(|| {
+                let mut fds = Vec::new();
+                let mut buf = [0u8; 4096];
+                let n = recv_with_fds(&successor, &mut buf, &mut fds).unwrap();
+                let line = std::str::from_utf8(&buf[..n]).unwrap();
+                assert!(
+                    line.contains("\"grant\":true"),
+                    "handover must be granted after failed checkpoint, got: {line}"
+                );
+                (&successor).write_all(b"{\"adopted\":true}\n").unwrap();
+                let mut released = String::new();
+                BufReader::new(&successor).read_line(&mut released).unwrap();
+                assert!(released.contains("\"released\":true"), "{released}");
+                drop(fds);
+            });
+            let res = grant(succession, registry, &resident, &req, &|_| {}).unwrap();
+            adopt.join().unwrap();
+            res
+        })
+    }
+
     #[test]
     fn failed_pre_handover_checkpoint_reopens_cache_for_sql_and_allows_handover() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1630,10 +1672,7 @@ mod tests {
         // read so it sits open and dirty in `sql_stores`.
         let initial = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
             .expect("initial sql serve under tight limit");
-        assert!(matches!(
-            initial,
-            wire::ResponseBody::Sql { error: None, .. }
-        ));
+        assert_sql_doc_count(&initial, doc_count, "initial");
         assert_eq!(registry.open_sql_workspaces().len(), 1);
 
         // Pre-handover checkpoint hits OOM on CHECKPOINT; it must reopen the
@@ -1649,12 +1688,7 @@ mod tests {
         let after_entry =
             crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
                 .expect("entry-fresh sql must still succeed after failed checkpoint");
-        match after_entry {
-            wire::ResponseBody::Sql {
-                error: None, rows, ..
-            } => assert_eq!(rows[0][0], serde_json::json!(doc_count)),
-            other => panic!("unexpected entry-fresh sql response: {other:?}"),
-        }
+        assert_sql_doc_count(&after_entry, doc_count, "entry-fresh");
         let after_snap = crate::sql_op::serve(
             &registry,
             &canonical,
@@ -1664,12 +1698,7 @@ mod tests {
             None,
         )
         .expect("snapshot sql must still succeed after failed checkpoint");
-        match after_snap {
-            wire::ResponseBody::Sql {
-                error: None, rows, ..
-            } => assert_eq!(rows[0][0], serde_json::json!(doc_count)),
-            other => panic!("unexpected snapshot sql response: {other:?}"),
-        }
+        assert_sql_doc_count(&after_snap, doc_count, "snapshot");
 
         // Directly exercise the quiesced `close_clean_sql_stores` branch for a
         // `checkpoint_failed` store (as happens when a reader kept the store
@@ -1687,41 +1716,11 @@ mod tests {
         // -> `Granted::Handed` end-to-end.
         let reopened = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
             .expect("reopen after quiesced checkpoint-failed close must replay WAL");
-        match reopened {
-            wire::ResponseBody::Sql {
-                error: None, rows, ..
-            } => assert_eq!(rows[0][0], serde_json::json!(doc_count)),
-            other => panic!("unexpected reopened sql response: {other:?}"),
-        }
+        assert_sql_doc_count(&reopened, doc_count, "reopened");
 
         // Full handover grant must succeed instead of refusing across all
         // retries, closing the cache without running a blocking checkpoint.
-        let (resident, successor) = UnixStream::pair().unwrap();
-        let req = serde_json::json!({
-            "op": "handover",
-            "warm": [canonical.display().to_string()],
-        })
-        .to_string();
-        let granted = std::thread::scope(|scope| {
-            let adopt = scope.spawn(|| {
-                let mut fds = Vec::new();
-                let mut buf = [0u8; 4096];
-                let n = recv_with_fds(&successor, &mut buf, &mut fds).unwrap();
-                let line = std::str::from_utf8(&buf[..n]).unwrap();
-                assert!(
-                    line.contains("\"grant\":true"),
-                    "handover must be granted after failed checkpoint, got: {line}"
-                );
-                (&successor).write_all(b"{\"adopted\":true}\n").unwrap();
-                let mut released = String::new();
-                BufReader::new(&successor).read_line(&mut released).unwrap();
-                assert!(released.contains("\"released\":true"), "{released}");
-                drop(fds);
-            });
-            let res = grant(&succession, &registry, &resident, &req, &|_| {}).unwrap();
-            adopt.join().unwrap();
-            res
-        });
+        let granted = run_grant_roundtrip(&succession, &registry, &canonical);
         assert!(
             matches!(granted, Granted::Handed),
             "handover must succeed when pre-handover checkpoint fails"
