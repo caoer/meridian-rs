@@ -44,7 +44,7 @@ pub trait SeqSink: std::fmt::Debug {
     /// the gap re-tells the same change as an actor-absent external frame.
     fn committed(&self, frame: &DeltaFrame);
 
-    /// Capture any overlay evidence needed for publication while the splice
+    /// Capture any overlay evidence needed for publication while the door
     /// owns the memo. The returned publisher runs after the guard drops.
     fn prepare_commit(&self, _memo: &mut fs::DomainCache) -> Publish<'_> {
         Box::new(|frame| self.committed(frame))
@@ -66,14 +66,14 @@ pub(crate) fn allocate(
     sink.map_or(0, |s| s.allocate(root_before, root_after, files))
 }
 
-/// The committed-frame offer, with the in-process default folded in (`None` ⇒
-/// nothing to record).
+/// The committed-frame offer ([`SeqSink::prepare_commit`]'s publisher), with
+/// the in-process default folded in (`None` ⇒ nothing to record).
 ///
 /// `_flock` is never read: it witnesses that the caller still holds the write
 /// flock, so the offer drifting outside the critical section is a compile
 /// error — that drift IS the detector window.
-pub(crate) fn committed(sink: Option<&dyn SeqSink>, _flock: &fs::WriteLock, frame: &DeltaFrame) {
-    if let Some(s) = sink {
-        s.committed(frame);
+pub(crate) fn publish(prepared: Option<Publish<'_>>, _flock: &fs::WriteLock, frame: &DeltaFrame) {
+    if let Some(publish) = prepared {
+        publish(frame);
     }
 }

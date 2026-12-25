@@ -138,6 +138,7 @@ impl World {
             cache: &cache,
             observe: &observe,
             sql_world: None,
+            feed: None,
         };
         call(&plane, supplied).map(|_| ()).map_err(|e| e.code)
     }

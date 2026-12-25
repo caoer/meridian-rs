@@ -607,6 +607,7 @@ def middleware(ctx):
                 cache: &cache,
                 observe: &observe,
                 sql_world: Some(&sql_world),
+                feed: None,
             }),
         )
         .expect("resident-sql splice commits");
@@ -674,6 +675,7 @@ def middleware(ctx):
                 cache: &cache,
                 observe: &observe,
                 sql_world: Some(&sql_world),
+                feed: None,
             }),
         )
         .expect("resident-sql create commits");

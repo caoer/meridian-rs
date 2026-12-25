@@ -1,0 +1,412 @@
+//! A tree guard is judged on what the rename lands on: the live bytes of the
+//! write's own targets, and the memo as it stands when the rename happens.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use wire::{Edit, EditShape, ErrorCode, HpathSeg, Path, PutAt, Root, SecRef, SpliceFile};
+
+use super::{
+    CreateArgs, GUARDED_READS_IN_HOLD, LockWriteArgs, RemoveArgs, ResidentDoor, SpliceArgs,
+    SpliceSetArgs, WriteCache, before_memo_hold, create_with_cache, lock_write_with_cache,
+    remove_with_guard, splice, splice_set_with_cache,
+};
+use crate::guard::{Origin, Premise, PremiseValue};
+
+const READ: &str = "# Target\n\nwhat the caller read.\n";
+const THEIRS: &str = "# Target\n\nanother writer's line.\n";
+const SIBLING: &str = "# Sibling\n\nmoved by another writer.\n";
+
+/// `area/target.md`, `area/second.md` and `area/sibling.md`, and a memo that
+/// has seen them. Nothing tells the memo about a later edit: a dead feed, or
+/// an event not yet delivered.
+fn ws() -> (tempfile::TempDir, fs::WorkspaceRoot, WriteCache) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("area")).expect("mkdir");
+    for (rel, text) in [
+        ("area/target.md", READ),
+        ("area/second.md", READ),
+        ("area/sibling.md", "# Sibling\n"),
+    ] {
+        std::fs::write(dir.path().join(rel), text).expect("seed");
+    }
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    let mut memo = fs::DomainCache::new();
+    memo.root(&root).expect("baseline");
+    (dir, root, Arc::new(Mutex::new(memo)))
+}
+
+/// A whole-content write planned on [`READ`], with no rev of its own.
+fn edits() -> Vec<Edit> {
+    vec![Edit {
+        target: SecRef::Hpath {
+            hpath: vec![HpathSeg {
+                h: "Target".into(),
+                n: None,
+            }],
+        },
+        edit: EditShape::Put {
+            at: PutAt::Content,
+            text: "\nplanned on the old read.\n".into(),
+        },
+        if_node_rev: None,
+    }]
+}
+
+/// The guard a caller took with its read: the workspace, or the folder.
+fn guard(cache: &WriteCache, folder: bool) -> Premise {
+    let mut memo = cache.lock().unwrap();
+    if folder {
+        let scope = PathBuf::from("area");
+        let fs::ScopeToken::Token(token) = memo.scope_token(&scope).expect("mint") else {
+            panic!("the folder holds files");
+        };
+        return Premise {
+            scope: Some(scope),
+            value: PremiseValue::Token(token.0),
+        };
+    }
+    Premise {
+        scope: None,
+        value: PremiseValue::Token(memo.overlay_root().expect("root").0),
+    }
+}
+
+fn args(premise: Premise) -> SpliceArgs {
+    SpliceArgs {
+        id: None,
+        origin: Origin::Wire,
+        path: Path("area/target.md".into()),
+        actor: Some("agent:test".into()),
+        now: Some("2026-12-25T10:00:00Z".into()),
+        receipt: None,
+        if_root: None,
+        premises: vec![premise],
+        dry: false,
+        force: false,
+        edits: edits(),
+        plan_edits: Vec::new(),
+        pin: None,
+        fields: BTreeMap::default(),
+    }
+}
+
+fn text(root: &fs::WorkspaceRoot, rel: &str) -> String {
+    std::fs::read_to_string(root.0.join(rel)).expect("read back")
+}
+
+#[test]
+fn a_tree_guard_sees_an_unreported_edit_of_the_splice_target() {
+    for folder in [false, true] {
+        let (_dir, root, cache) = ws();
+        let premise = guard(&cache, folder);
+        std::fs::write(root.0.join("area/target.md"), THEIRS).expect("their edit");
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let result = splice(&root, None, &args(premise), &[], Some(door));
+        assert_eq!(text(&root, "area/target.md"), THEIRS, "folder: {folder}");
+        let err = result.expect_err("the guard is stale");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "folder: {folder}");
+    }
+}
+
+#[test]
+fn a_tree_guard_sees_an_unreported_edit_of_a_set_member() {
+    for folder in [false, true] {
+        let (_dir, root, cache) = ws();
+        let premise = guard(&cache, folder);
+        std::fs::write(root.0.join("area/second.md"), THEIRS).expect("their edit");
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let file = |rel: &str| SpliceFile {
+            path: Path(rel.into()),
+            edits: edits(),
+            plan_edits: Vec::new(),
+        };
+        let set = SpliceSetArgs {
+            id: None,
+            files: vec![file("area/target.md"), file("area/second.md")],
+            origin: Origin::Wire,
+            actor: Some("agent:test".into()),
+            now: Some("2026-12-25T10:00:00Z".into()),
+            receipt: None,
+            if_root: None,
+            premises: vec![premise],
+            dry: false,
+            force: false,
+        };
+        let result = splice_set_with_cache(&root, None, &set, &[], Some(door));
+        assert_eq!(text(&root, "area/second.md"), THEIRS, "folder: {folder}");
+        assert_eq!(text(&root, "area/target.md"), READ, "folder: {folder}");
+        let err = result.expect_err("the guard is stale");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "folder: {folder}");
+    }
+}
+
+/// A reader holds the memo while the door waits for it, and absorbs a
+/// sibling's edit. The memo the door then gets refutes the guard.
+#[test]
+fn a_tree_guard_is_judged_on_the_memo_the_rename_holds() {
+    for folder in [false, true] {
+        let (_dir, root, cache) = ws();
+        let premise = guard(&cache, folder);
+        let reader = Arc::clone(&cache);
+        let sibling = root.0.join("area/sibling.md");
+        before_memo_hold(move || {
+            std::fs::write(&sibling, SIBLING).expect("sibling edit");
+            reader
+                .lock()
+                .unwrap()
+                .absorb_leaf(
+                    std::path::Path::new("area/sibling.md"),
+                    model::leaf_digest(SIBLING.as_bytes()),
+                )
+                .expect("absorb");
+        });
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let result = splice(&root, None, &args(premise), &[], Some(door));
+        assert_eq!(text(&root, "area/target.md"), READ, "folder: {folder}");
+        let err = result.expect_err("the guard is stale");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "folder: {folder}");
+    }
+}
+
+/// The same edits with a guard that still holds: the write lands.
+#[test]
+fn a_tree_guard_that_holds_admits_the_write() {
+    for folder in [false, true] {
+        let (_dir, root, cache) = ws();
+        let premise = guard(&cache, folder);
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let out = splice(&root, None, &args(premise), &[], Some(door)).expect("holds");
+        let landed: Root = out.committed.expect("frame").delta.root_after;
+        assert_eq!(landed.0, cache.lock().unwrap().overlay_root().unwrap().0);
+        assert!(text(&root, "area/target.md").contains("planned on the old read."));
+    }
+}
+
+/// An editor saves the page while a remove waits for the memo. The remove was
+/// planned on the bytes before that save, so the page stays.
+#[test]
+fn a_remove_keeps_an_edit_saved_while_it_waits_for_the_memo() {
+    let (_dir, root, cache) = ws();
+    let path = Path("area/target.md".into());
+    let read = crate::load_doc(&root, &path).expect("load");
+    let page = root.0.join("area/target.md");
+    // The first hold a remove without a tree guard takes is the unlink's.
+    before_memo_hold(move || std::fs::write(&page, THEIRS).expect("their save"));
+    let observe = || cache.lock().unwrap().overlay_root();
+    let door = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let death = RemoveArgs {
+        id: None,
+        path,
+        if_file_rev: Some(wire::NodeRev(read.root.node_rev.0.clone())),
+        actor: None,
+        now: None,
+        if_root: None,
+        dry: false,
+    };
+    let result = remove_with_guard(&root, None, &death, &[], Some(door), None);
+    assert_eq!(text(&root, "area/target.md"), THEIRS);
+    let err = result.expect_err("the page moved since the read");
+    assert_eq!(err.code, ErrorCode::CasMismatch);
+}
+
+/// A script names every file it read as a guard. They are read before the
+/// memo is taken, so readers do not wait for them; one that another writer
+/// changes after that is read again in the hold, and refuses the write.
+#[test]
+fn guarded_files_are_read_before_the_hold_and_again_only_when_they_moved() {
+    for moved in [false, true] {
+        let (_dir, root, cache) = ws();
+        let file = |rel: &str| {
+            let scope = PathBuf::from(rel);
+            let fs::ScopeToken::Token(token) =
+                cache.lock().unwrap().scope_token(&scope).expect("mint")
+            else {
+                panic!("the file is there");
+            };
+            Premise {
+                scope: Some(scope),
+                value: PremiseValue::Token(token.0),
+            }
+        };
+        let mut splice_args = args(file("area/target.md"));
+        splice_args.premises.push(file("area/second.md"));
+        splice_args.premises.push(file("area/sibling.md"));
+        if moved {
+            let sibling = root.0.join("area/sibling.md");
+            before_memo_hold(move || std::fs::write(&sibling, SIBLING).expect("sibling edit"));
+        }
+        GUARDED_READS_IN_HOLD.with(|n| n.set(0));
+        let observe = || cache.lock().unwrap().overlay_root();
+        let door = ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        };
+        let result = splice(&root, None, &splice_args, &[], Some(door));
+        assert_eq!(
+            GUARDED_READS_IN_HOLD.with(std::cell::Cell::get),
+            usize::from(moved),
+            "moved: {moved}"
+        );
+        if moved {
+            assert_eq!(text(&root, "area/target.md"), READ);
+            let err = result.expect_err("the guard is stale");
+            assert_eq!(err.code, ErrorCode::RootMismatch);
+        } else {
+            result.expect("every guard holds");
+        }
+    }
+}
+
+/// Somebody else keeps the memo: every door gives up within its budget and
+/// has written nothing, so a client never outlives a write it cannot place.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn no_door_waits_past_its_budget_for_the_memo() {
+    for door in ["splice", "set", "create", "remove", "lock"] {
+        let (_dir, root, cache) = ws();
+        let mut memo = cache.lock().unwrap();
+        let head = memo.overlay_root().expect("root");
+        let observe = || Ok(head.clone());
+        let resident = Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        });
+        let path = Path("area/target.md".into());
+        let rev = wire::NodeRev(
+            crate::load_doc(&root, &path)
+                .expect("load")
+                .root
+                .node_rev
+                .0
+                .clone(),
+        );
+        let forced = |rel: &str| SpliceFile {
+            path: Path(rel.into()),
+            edits: edits(),
+            plan_edits: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let refusal = match door {
+            "splice" => {
+                let mut args = args(Premise {
+                    scope: None,
+                    value: PremiseValue::Absent,
+                });
+                args.premises.clear();
+                args.force = true;
+                splice(&root, None, &args, &[], resident).err()
+            }
+            "set" => {
+                let set = SpliceSetArgs {
+                    id: None,
+                    files: vec![forced("area/target.md"), forced("area/second.md")],
+                    origin: Origin::Wire,
+                    actor: None,
+                    now: None,
+                    receipt: None,
+                    if_root: None,
+                    premises: Vec::new(),
+                    dry: false,
+                    force: true,
+                };
+                splice_set_with_cache(&root, None, &set, &[], resident).err()
+            }
+            "create" => {
+                let birth = CreateArgs {
+                    id: None,
+                    path: Path("area/born.md".into()),
+                    body: "# Born\n".into(),
+                    actor: None,
+                    now: None,
+                    if_root: None,
+                    dry: false,
+                    fields: BTreeMap::default(),
+                    props: BTreeMap::default(),
+                };
+                create_with_cache(&root, None, &birth, &[], resident).err()
+            }
+            "remove" => {
+                let death = RemoveArgs {
+                    id: None,
+                    path,
+                    if_file_rev: Some(rev),
+                    actor: None,
+                    now: None,
+                    if_root: None,
+                    dry: false,
+                };
+                remove_with_guard(&root, None, &death, &[], resident, None).err()
+            }
+            _ => {
+                let pins = LockWriteArgs {
+                    id: None,
+                    path,
+                    lock: lock::Lock::new(),
+                    actor: None,
+                    now: None,
+                    if_root: None,
+                    if_file_rev: rev,
+                    dry: false,
+                };
+                lock_write_with_cache(&root, None, &pins, resident).err()
+            }
+        };
+        let waited = started.elapsed();
+        assert_eq!(
+            refusal.map(|e| e.code),
+            Some(ErrorCode::WorkspaceBusy),
+            "{door}"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(8),
+            "{door}: {waited:?}"
+        );
+        drop(memo);
+        assert_eq!(text(&root, "area/target.md"), READ, "{door}");
+        assert_eq!(text(&root, "area/second.md"), READ, "{door}");
+        assert!(!root.0.join("area/born.md").exists(), "{door}");
+        let litter = std::fs::read_dir(root.0.join("area"))
+            .expect("list")
+            .filter(|entry| {
+                let name = entry.as_ref().expect("entry").file_name();
+                name.to_string_lossy().ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(litter, 0, "{door}: a refused write leaves no temp");
+    }
+}

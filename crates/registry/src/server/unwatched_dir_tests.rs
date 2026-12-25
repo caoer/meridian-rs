@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{Config, RunningServer};
+use super::{Config, ErrorCode, Rev, RunningServer, dispatch_read, during_preparation};
 use crate::feed::{PlanePlan, WorkspaceFeed};
 
 #[allow(clippy::duration_suboptimal_units)]
@@ -389,6 +389,64 @@ fn a_world_token_older_than_an_unseen_edit_is_refused() {
     let disk = std::fs::read_to_string(b.ws.join("late/x.md")).unwrap();
     assert!(!disk.contains("MY LINE"), "nothing landed: {disk}");
     b.server.shutdown();
+}
+
+/// The same edit made while the door prepares: the look at the directory is
+/// taken, no event follows it, and the guard it was taken for is stale.
+#[test]
+fn a_tree_guard_sees_an_unwatched_edit_made_during_preparation() {
+    for scope in [None, Some("late")] {
+        let mut b = bench();
+        write(&b.ws, "late/target.md", "# T\n\ntarget\n");
+        write(&b.ws, "late/sibling.md", "# T\n\nv1\n");
+        let world = b.conn.world();
+        let mut request = json!({
+            "op": "splice", "path": "late/target.md",
+            "edits": [{
+                "target": {"hpath": [{"h": "T"}]},
+                "edit": {"put": {"at": "content", "text": "\nMY LINE\n"}},
+            }],
+        });
+        if let Some(folder) = scope {
+            let cache = b.server.registry().domain_cache(&b.ws);
+            let token = cache.lock().unwrap().scope_token(Path::new(folder));
+            let Ok(fs::ScopeToken::Token(token)) = token else {
+                panic!("expected a folder token");
+            };
+            request["guards"] = json!([{"scope": folder, "fingerprint": token.0}]);
+        } else {
+            request["if_root"] = json!(world);
+        }
+        let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+        let ws = b.ws.clone();
+        during_preparation(move || {
+            write(
+                &ws,
+                "late/sibling.md",
+                "# T\n\nchanged during preparation\n",
+            );
+        });
+        let refusal = dispatch_read(
+            b.server.registry(),
+            Some(&b.ws),
+            &mut None,
+            Some(1),
+            op,
+            true,
+            None,
+        )
+        .expect_err("the guard is stale");
+        assert!(
+            matches!(
+                refusal.code,
+                ErrorCode::RootMismatch | ErrorCode::WorkspaceBusy
+            ),
+            "{refusal:?}"
+        );
+        let target = std::fs::read_to_string(b.ws.join("late/target.md")).unwrap();
+        assert_eq!(target, "# T\n\ntarget\n");
+        b.server.shutdown();
+    }
 }
 
 /// The limit met before the daemon started: no watcher at all. Every answer

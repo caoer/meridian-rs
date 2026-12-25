@@ -473,9 +473,8 @@ fn a_memo_from_before_an_eviction_takes_no_event_and_guards_no_tree() {
     assert_eq!(walked.unwrap().0, disk.0, "it walks instead");
     let ring = reg.ring(&ws);
     let guard = wire::Root(entered.0);
-    let refused = crate::ring::DoorPlane::new(&reg, &root, &ring, &private)
-        .prepare_guards(Some(&guard), &[], None)
-        .map(|_| ());
+    let plane = crate::ring::DoorPlane::new(&reg, &root, &ring, &private);
+    let refused = wire_serve::write::DoorFeed::refresh(&plane, Some(&guard), &[]);
     assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::WouldBlock);
     let (head, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
     assert_eq!(head.0, disk.0, "the published memo's root");

@@ -844,3 +844,54 @@ fn take_in_live_does_not_remove_an_unreadable_path_on_eacces() {
         "EACCES must leave the recorded leaf untouched"
     );
 }
+
+/// PR 558 forward-port: a folder-guarded put on an unrelated folder (`agents/b2`)
+/// whose own target (`CARD`) was edited outside with the feed silent must settle
+/// and tell `CARD`'s outside edit BEFORE `WriteCacheHandle::hold` / `absorb_live_leaf`.
+#[test]
+fn a_guarded_put_on_another_folder_tells_targets_outside_edit_first_before_hold() {
+    use wire_serve::guard::{Premise, PremiseValue};
+    let world = world();
+    let other_dir = std::path::PathBuf::from("agents/b2");
+    let token = wire_serve::write::scope_token(&world.root, None, Some(&other_dir))
+        .unwrap()
+        .expect("other folder token");
+    outside(&world, CARD, &card("done", "one"));
+
+    let args = SpliceArgs {
+        premises: vec![Premise {
+            scope: Some(other_dir),
+            value: PremiseValue::Token(token),
+        }],
+        id: None,
+        path: wire::Path(CARD.to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: None,
+        if_root: None,
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: note("two"),
+        pin: None,
+        fields: BTreeMap::default(),
+    };
+    let cache = world.registry.write_door_cache(&world.root.0);
+    let plane = DoorPlane::new(&world.registry, &world.root, &world.ring, &cache);
+    let observe = || plane.chain_head();
+    let supplied = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: Some(&plane),
+    };
+    wire_serve::write::splice(&world.root, Some(&plane), &args, &[], Some(supplied)).unwrap();
+    assert_eq!(
+        told(&world),
+        [
+            row(None, CARD, FileChange::Modified, &["exit"]),
+            row(Some(alice()), CARD, FileChange::Modified, &["note"]),
+        ]
+    );
+}

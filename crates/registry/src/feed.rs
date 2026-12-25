@@ -6152,9 +6152,8 @@ mod tests {
         let ring = crate::ring::WorkspaceRing::new(&ws);
         let (guard, _) = ring.prime(&ws, &reg).unwrap();
         let cache = reg.domain_cache(&ws.0);
-        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(Some(&guard), &[], None)
-            .unwrap();
+        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache);
+        wire_serve::write::DoorFeed::refresh(&plane, Some(&guard), &[]).unwrap();
         let sweeps_before = cache.lock().unwrap().sweeps();
 
         // The collapse lands after a take, before a sweep snapshots losses.
@@ -6201,9 +6200,8 @@ mod tests {
         let ring = crate::ring::WorkspaceRing::new(&ws);
         let (guard, _) = ring.prime(&ws, &reg).unwrap();
         let cache = reg.domain_cache(&ws.0);
-        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache)
-            .prepare_guards(Some(&guard), &[], None)
-            .unwrap();
+        let plane = crate::ring::DoorPlane::new(&reg, &ws, &ring, &cache);
+        wire_serve::write::DoorFeed::refresh(&plane, Some(&guard), &[]).unwrap();
 
         reg.live_feed(&ws.0).unwrap().rescan(RescanCause::Overflow);
         cache.lock().unwrap().root(&ws).unwrap();
