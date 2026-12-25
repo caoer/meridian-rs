@@ -631,8 +631,10 @@ engine-side.
   equal. For the memo, each member's leaf digest is compared under the memo
   lock before the take, and a member listed with other bytes, listed and not
   held, or held and not listed enters the dirty set, as an event would have
-  entered it. The planes verify what they hold under the directory at every
-  look, which also moves their count past a walk still running. The previous
+  entered it. A plane that stands at its latest count and holds under the
+  directory exactly what the look found is confirmed; any other verifies what
+  it holds there. Either way its count moves past a walk still running, whose
+  older answer is then refused. The previous
   look spares bytes only: a file is not read again when its stat is equal and
   its newest stamp was more than 2 s older than the sentinel's then. A directory that
   leaves the set gets one more look, for what changed before its watch armed.
