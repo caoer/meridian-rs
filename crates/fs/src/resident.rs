@@ -124,6 +124,11 @@ pub struct ResidentTree {
     dirty: BTreeSet<Vec<u8>>,
     /// §4.4 collision keys: paths holding BOTH a file and a directory.
     collisions: BTreeSet<Vec<u8>>,
+    /// Incrementally tracked heap bytes for `O(1)` [`Self::heap_bytes`].
+    nodes_path_bytes: usize,
+    maps_heap_bytes: usize,
+    dirty_path_bytes: usize,
+    collisions_path_bytes: usize,
 }
 
 impl Default for ResidentTree {
@@ -140,39 +145,34 @@ impl std::fmt::Debug for ResidentTree {
             .field("dir_nodes", &self.nodes.len())
             .field("dirty", &self.dirty.len())
             .field("collisions", &self.collisions.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl ResidentTree {
     /// Requested heap this tree owns: the node map and both path sets (node
     /// storage an upper bound, [`model::allocation::btree_bytes`]), each
-    /// path, and each node's child map.
+    /// path, and each node's child map. O(1).
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
         let Self {
             nodes,
             dirty,
             collisions,
+            nodes_path_bytes,
+            maps_heap_bytes,
+            dirty_path_bytes,
+            collisions_path_bytes,
         } = self;
-        let mut bytes = model::allocation::btree_bytes::<Vec<u8>, Node>(nodes.len());
-        for (path, node) in nodes {
-            let Node {
-                map,
-                fold: _,
-                last_seq: _,
-            } = node;
-            bytes = bytes
-                .saturating_add(path.capacity())
-                .saturating_add(map.heap_bytes());
-        }
-        for set in [dirty, collisions] {
-            bytes = set.iter().fold(
-                bytes.saturating_add(model::allocation::btree_bytes::<Vec<u8>, ()>(set.len())),
-                |bytes, path| bytes.saturating_add(path.capacity()),
-            );
-        }
-        bytes
+        model::allocation::btree_bytes::<Vec<u8>, Node>(nodes.len())
+            .saturating_add(*nodes_path_bytes)
+            .saturating_add(*maps_heap_bytes)
+            .saturating_add(model::allocation::btree_bytes::<Vec<u8>, ()>(dirty.len()))
+            .saturating_add(*dirty_path_bytes)
+            .saturating_add(model::allocation::btree_bytes::<Vec<u8>, ()>(
+                collisions.len(),
+            ))
+            .saturating_add(*collisions_path_bytes)
     }
 
     /// The empty workspace tree: a root node with `C = ∅`.
@@ -184,6 +184,80 @@ impl ResidentTree {
             nodes,
             dirty: BTreeSet::new(),
             collisions: BTreeSet::new(),
+            nodes_path_bytes: 0,
+            maps_heap_bytes: 0,
+            dirty_path_bytes: 0,
+            collisions_path_bytes: 0,
+        }
+    }
+
+    fn insert_node(&mut self, key: Vec<u8>, node: Node) {
+        let cap = key.capacity();
+        let map_bytes = node.map.heap_bytes();
+        if let Some((old_key, old_node)) = self.nodes.remove_entry(&key) {
+            self.nodes_path_bytes = self.nodes_path_bytes.saturating_sub(old_key.capacity());
+            self.maps_heap_bytes = self
+                .maps_heap_bytes
+                .saturating_sub(old_node.map.heap_bytes());
+        }
+        self.nodes.insert(key, node);
+        self.nodes_path_bytes = self.nodes_path_bytes.saturating_add(cap);
+        self.maps_heap_bytes = self.maps_heap_bytes.saturating_add(map_bytes);
+    }
+
+    fn remove_node(&mut self, key: &[u8]) {
+        if let Some((old_key, old_node)) = self.nodes.remove_entry(key) {
+            self.nodes_path_bytes = self.nodes_path_bytes.saturating_sub(old_key.capacity());
+            self.maps_heap_bytes = self
+                .maps_heap_bytes
+                .saturating_sub(old_node.map.heap_bytes());
+        }
+    }
+
+    fn mutate_node_map<R>(&mut self, key: &[u8], f: impl FnOnce(&mut RadixChildMap) -> R) -> R {
+        let node = self
+            .nodes
+            .get_mut(key)
+            .expect("caller walks existing chains");
+        let before = node.map.heap_bytes();
+        let out = f(&mut node.map);
+        let after = node.map.heap_bytes();
+        self.maps_heap_bytes = self
+            .maps_heap_bytes
+            .saturating_sub(before)
+            .saturating_add(after);
+        out
+    }
+
+    fn insert_dirty(&mut self, key: Vec<u8>) -> bool {
+        let cap = key.capacity();
+        if self.dirty.insert(key) {
+            self.dirty_path_bytes = self.dirty_path_bytes.saturating_add(cap);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_dirty(&mut self, key: &[u8]) {
+        if let Some(old) = self.dirty.take(key) {
+            self.dirty_path_bytes = self.dirty_path_bytes.saturating_sub(old.capacity());
+        }
+    }
+
+    fn insert_collision(&mut self, key: Vec<u8>) -> bool {
+        let cap = key.capacity();
+        if self.collisions.insert(key) {
+            self.collisions_path_bytes = self.collisions_path_bytes.saturating_add(cap);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_collision(&mut self, key: &[u8]) {
+        if let Some(old) = self.collisions.take(key) {
+            self.collisions_path_bytes = self.collisions_path_bytes.saturating_sub(old.capacity());
         }
     }
 
@@ -215,7 +289,7 @@ impl ResidentTree {
                 if collides {
                     self.lint_collision(&dir_key);
                 }
-                self.nodes.insert(dir_key.clone(), Node::new());
+                self.insert_node(dir_key.clone(), Node::new());
             }
         }
         if self.node(&dir_key).map.get(name, ChildKind::File) == Some(digest) {
@@ -228,9 +302,7 @@ impl ResidentTree {
             // still be pending refold — nodes, not the map, hold that fact).
             self.lint_collision(&file_key);
         }
-        self.node_mut(&dir_key)
-            .map
-            .set(name, ChildKind::File, digest);
+        self.mutate_node_map(&dir_key, |map| map.set(name, ChildKind::File, digest));
         self.mark_dirty(dir_key);
         true
     }
@@ -252,13 +324,13 @@ impl ResidentTree {
                 return false;
             }
         }
-        if !self.node_mut(&dir_key).map.remove(name, ChildKind::File) {
+        if !self.mutate_node_map(&dir_key, |map| map.remove(name, ChildKind::File)) {
             return false;
         }
         let mut file_key = dir_key.clone();
         push_segment(&mut file_key, name);
         // The file arm of a collision key is gone; the key stops colliding.
-        self.collisions.remove(&file_key);
+        self.remove_collision(&file_key);
         self.mark_dirty(dir_key.clone());
         // Prune emptied directories bottom-up; the root always survives.
         // Emptiness consults the child map AND the live child NODES: a
@@ -271,17 +343,17 @@ impl ResidentTree {
             && self.nodes.get(&key).is_some_and(|node| node.map.is_empty())
             && !self.has_child_nodes(&key)
         {
-            self.nodes.remove(&key);
-            self.dirty.remove(&key);
+            self.remove_node(&key);
+            self.remove_dirty(&key);
             // The dir arm of a collision key is gone with the node.
-            self.collisions.remove(&key);
+            self.remove_collision(&key);
             let (parent, name) = split_parent(&key);
             let parent_key = parent.to_vec();
             // `false` when the Dir entry never landed (created and emptied
             // between refolds) — nothing to un-publish then. Never a
             // published empty value: pruning REMOVES the entry (§4.2.3 —
             // only the workspace root may be empty).
-            self.node_mut(&parent_key).map.remove(name, ChildKind::Dir);
+            self.mutate_node_map(&parent_key, |map| map.remove(name, ChildKind::Dir));
             self.mark_dirty(parent_key.clone());
             key = parent_key;
         }
@@ -519,13 +591,6 @@ impl ResidentTree {
         self.nodes.get(key).expect("caller walks existing chains")
     }
 
-    /// [`Self::node`], mutable.
-    fn node_mut(&mut self, key: &[u8]) -> &mut Node {
-        self.nodes
-            .get_mut(key)
-            .expect("caller walks existing chains")
-    }
-
     /// Whether any node lives strictly below `key` — the subtree-liveness
     /// half of the prune test (the child map alone cannot answer it: dir
     /// entries publish lazily at refold).
@@ -560,7 +625,7 @@ impl ResidentTree {
     fn mark_dirty(&mut self, key: Vec<u8>) {
         let mut key = key;
         loop {
-            if !self.dirty.insert(key.clone()) || key.is_empty() {
+            if !self.insert_dirty(key.clone()) || key.is_empty() {
                 return;
             }
             key = split_parent(&key).0.to_vec();
@@ -597,14 +662,14 @@ impl ResidentTree {
             let value = node.map.dir_value();
             let changed = value != node.fold;
             node.fold = value;
-            self.dirty.remove(key);
+            self.remove_dirty(key);
             if changed && !key.is_empty() {
                 let split = split_parent(key);
-                let parent = self
-                    .nodes
-                    .get_mut(split.0)
-                    .expect("a live node's parent exists");
-                parent.map.set(split.1, ChildKind::Dir, value);
+                let parent_key = split.0.to_vec();
+                let child_name = split.1.to_vec();
+                self.mutate_node_map(&parent_key, |map| {
+                    map.set(&child_name, ChildKind::Dir, value);
+                });
             }
         }
     }
@@ -613,7 +678,7 @@ impl ResidentTree {
     /// (spec: a named diagnostic, never silence — and serving continues);
     /// the ledger stays queryable via [`Self::collision_paths`].
     fn lint_collision(&mut self, key: &[u8]) {
-        if self.collisions.insert(key.to_vec()) {
+        if self.insert_collision(key.to_vec()) {
             timing::say!(
                 "merkle: file/dir name collision at '{}' — both kinds stay in the fold; \
                  the path and every path through it refuse scope_unresolved at mint and \
