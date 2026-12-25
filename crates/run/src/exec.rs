@@ -248,6 +248,8 @@ where
     // `posix_spawn` itself: no `pre_exec` here, which would put std on `fork()`.
     cmd.process_group(0);
 
+    // What the child changes is its own: the step is finished from here on.
+    fs::caller::landed();
     let mut child = cmd.spawn()?;
 
     let pid = i32::try_from(child.id()).map_err(|_| io::Error::other("pid out of range"))?;

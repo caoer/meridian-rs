@@ -136,6 +136,13 @@ pub(crate) fn serve_line_with_peer(
     }
     let rows = serve(registry, ws, &request);
     let elapsed = started.elapsed();
+    crate::server::log_dropped(
+        "run",
+        Some(ws),
+        peer_pid,
+        elapsed,
+        Some((rows.len(), request.targets.len())),
+    );
     crate::server::log_slow_op_with_meta(
         "run",
         elapsed,
@@ -193,6 +200,10 @@ struct RunArgs {
 ///
 /// Never refuses: decode already answered the frame-shape family, and plane
 /// refusals ride the rows themselves (§ A.8).
+///
+/// Fewer rows than targets come back only when nobody waits for them any more
+/// (`docs/wire-contract.md` §8.1.1): no target starts then, and one that ended
+/// unfinished has no row.
 fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
     let root = fs::WorkspaceRoot(ws.to_path_buf());
     // Delta honesty (§ A.8): every committed batch of every target mints its
@@ -202,25 +213,17 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
     let sink = timed("run.sink", || {
         crate::delta_sink::RingSink::new(registry, ws)
     });
-    // Observation unification (engine-warm-cost design § 5): a LIVE task
-    // target's bash bracket observes through the workspace's resident domain
-    // memo — the same instrument every currency pass runs on. Borrowed for
-    // that target class alone (`RunHost::cache`): a mode row never observes
-    // through it, and the borrow parks unbounded behind any currency pass.
-    let live_task = request
-        .targets
-        .iter()
-        .any(|t| !modes::is_mode_target(t) && !t.dry.unwrap_or(false));
-    let cache = live_task.then(|| timed("run.memo", || registry.domain_cache(ws)));
+    // The borrow has no budget, so it ends early for one reason.
+    let Ok(cache) = live_task_memo(registry, ws, request) else {
+        return Vec::new();
+    };
     let host = RunHost {
         sink: &sink,
         fields: &request.fields,
         ambient: request.ambient.as_deref(),
         cache: cache.as_deref(),
     };
-    let world = timing::op::phase("run.world");
-    let pinned = pinned_world(registry, ws, request);
-    world.stop();
+    let pinned = timed("run.world", || pinned_world(registry, ws, request));
     let any_mode = request.targets.iter().any(modes::is_mode_target);
     // The § 2.2 module cache, resident per workspace: a block is evaluated
     // once per rev, so a warm fire is one function call. The CLI has no
@@ -228,7 +231,12 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
     // nowhere to keep one.
     let modules = any_mode.then(|| timed("run.modules", || registry.modules(ws)));
     let mut rows = Vec::with_capacity(request.targets.len());
+    let mut unfinished = false;
     for (index, target) in request.targets.iter().enumerate() {
+        unfinished = fs::caller::dropped().is_some();
+        if unfinished || fs::caller::next_part().is_err() {
+            break;
+        }
         let invocation = format!("{}-t{index}", request.invocation);
         let row = timing::op::phase("run.row");
         if modes::is_mode_target(target) {
@@ -308,10 +316,35 @@ fn serve(registry: &Registry, ws: &Path, request: &RunArgs) -> Vec<Value> {
         ));
         row.stop();
     }
+    let last_dropped = rows.len() == request.targets.len() && fs::caller::dropped().is_some();
+    if unfinished || last_dropped {
+        rows.pop();
+    }
     // The pins go here, in the ledger: the last pin on a generation a rebuild
     // replaced frees that whole corpus on this thread.
     timed("run.release", move || drop((modules, pinned, cache, sink)));
     rows
+}
+
+/// Observation unification (engine-warm-cost design § 5): a LIVE task target's
+/// bash bracket observes through the workspace's resident domain memo — the
+/// same instrument every currency pass runs on. Borrowed for that target class
+/// alone (`RunHost::cache`): a mode row never observes through it, and the
+/// borrow waits behind any currency pass for as long as the run's caller does.
+///
+/// # Errors
+/// The error of [`fs::caller::check`].
+fn live_task_memo(
+    registry: &Registry,
+    ws: &Path,
+    request: &RunArgs,
+) -> std::io::Result<Option<std::sync::Arc<std::sync::Mutex<fs::DomainCache>>>> {
+    request
+        .targets
+        .iter()
+        .any(|t| !modes::is_mode_target(t) && !t.dry.unwrap_or(false))
+        .then(|| timed("run.memo", || registry.domain_cache_for_caller(ws)))
+        .transpose()
 }
 
 /// `f`, charged to the slow-op ledger as `name`.

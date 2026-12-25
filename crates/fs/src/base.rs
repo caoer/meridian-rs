@@ -229,6 +229,12 @@ fn matches_prefix(path: &str, prefix: &str) -> bool {
     path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
+/// Whether a regular file at `rel` is a `.base` member under `domain`.
+#[must_use]
+pub fn is_member_path(domain: &Domain, rel: &Path) -> bool {
+    rel.extension().is_some_and(|e| e == "base") && crate::in_extension_domain(domain, rel)
+}
+
 fn probe_base_member(
     root: &WorkspaceRoot,
     domain: &Domain,
@@ -236,12 +242,7 @@ fn probe_base_member(
     path_cache: &mut PathVerifyCache,
 ) -> (Option<BaseMember>, bool) {
     let rel = Path::new(path_str);
-    let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
-        return (None, true);
-    };
-    if Path::new(name).extension().is_none_or(|e| e != "base")
-        || !crate::in_extension_domain(domain, rel)
-    {
+    if !is_member_path(domain, rel) {
         return (None, true);
     }
     match domain::verify_regular_file(root, rel, path_cache) {

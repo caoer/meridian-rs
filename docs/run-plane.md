@@ -2118,7 +2118,7 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 
 | Ledger phase | Emitted in | Covers |
 |---|---|---|
-| `memo.wait` | `fs::lock_within`, `fs::lock_memo` | waiting for the workspace's resident domain memo: the borrow in `Registry::domain_cache`, the currency pass, the warm rebuild, the run bracket's three observations |
+| `memo.wait` | `fs::lock_within`, `fs::lock_memo`, `fs::lock_memo_for_caller` | waiting for the workspace's resident domain memo: the borrow in `Registry::domain_cache`, the currency pass, the warm rebuild, the run bracket's three observations |
 | `memo.enter` | `Registry::patched_cache_within` | the workspace's cold entry (`node-rev-merkle-spec.md` §6.4): the watcher arm and the checkpoint restore when this op led it, the wait for them when another borrower did. Absent once the workspace has a memo |
 | `memo.apply` | `Registry::patched_cache_within` | the feed's pending dirty set applied under the memo lock: O(dirty), or a whole re-baseline on a doubt collapse |
 | `rings.wait` | `Registry::patched_cache_within` | waiting for the registry's workspace-rings map mutex during a memo borrow |
@@ -2175,6 +2175,17 @@ known only when it ends.
 **Only the serving thread is in the ledger.** Work the op hands to another
 thread (a cold workspace's background rebuild) is not in it; a wait for that
 work is, under the name of the wait.
+
+**The dropped line.** A request the engine ended because nobody waited for it
+any more (`wire-contract.md` §8.1.1) prints one line, however short it was:
+
+```text
+registry: dropped run on /ws peer_pid=4417 after_us=10050112: its caller closed the connection; 1 of 3 targets answered
+```
+
+The reason is `its caller closed the connection` or `the engine is stopping`;
+the target count is a `run`'s alone. A dropped op past the threshold prints its
+slow-op line as well.
 
 ## Seam map (for reviewers)
 
