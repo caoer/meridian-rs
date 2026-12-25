@@ -120,6 +120,14 @@ pub(crate) fn serve_line_with_peer(
         fields,
         ambient,
     };
+    // Some fires are notices nobody sends again: a fire runs whoever still
+    // waits for it, and a stop ends it before it begins
+    // (`docs/wire-contract.md` §8.1.1).
+    let _finish = request
+        .targets
+        .iter()
+        .any(|target| matches!(target.mode, Some(wire::RunMode::Fire)))
+        .then(|| fs::caller::while_wanted(|| true));
     // A mode-bearing target reads the PINNED corpus, so the submission takes
     // the same § 3.2 cold gate the script op takes: on a cold workspace the
     // drawer rebuilds in the background and the attempt never begins

@@ -10592,7 +10592,7 @@ mod stable_trust_tests {
         }
         let mut memo = DomainCache::default();
         memo.root(&root).unwrap();
-        let scope = domain::Scope::load(&root).unwrap();
+        let scope = crate::domain::Scope::load(&root).unwrap();
         let sweep = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
         memo.note_concurrent_prefix(Path::new("d"));
         memo.try_commit_root_sweep(sweep).unwrap();
