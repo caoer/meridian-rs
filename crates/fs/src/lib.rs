@@ -1630,10 +1630,26 @@ pub fn domain_leaves_cached(
             let mut memo = lock_memo(cache);
             memo.prepare_root_sweep(root, scope.clone())
         };
+        let base_leaves = prep.leaves.clone();
         let out = prep.run(root)?;
-        if !out.scope_held && attempt + 1 < MAX_ATTEMPTS {
-            continue;
+        if !out.scope_held {
+            if attempt + 1 < MAX_ATTEMPTS {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "domain config moved across all unlocked observation attempts",
+            ));
         }
+        let rows_fallback = if attempt + 1 == MAX_ATTEMPTS {
+            Some(rows_from_base_and_delta(
+                &base_leaves,
+                &out.vanished,
+                &out.moved,
+            ))
+        } else {
+            None
+        };
         let (snap, cleanup) = {
             let mut memo = lock_memo(cache);
             let (commit, cleanup) = memo.try_commit_root_sweep_deferred(out)?;
@@ -1647,8 +1663,14 @@ pub fn domain_leaves_cached(
                 domain: scope.domain,
             });
         }
+        if let Some(leaves) = rows_fallback {
+            return Ok(DomainLeaves {
+                leaves,
+                domain: scope.domain,
+            });
+        }
     }
-    lock_memo(cache).domain_leaves(root)
+    unreachable!("loop returns on final attempt")
 }
 
 impl Default for DomainCache {

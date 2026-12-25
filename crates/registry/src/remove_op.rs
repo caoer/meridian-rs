@@ -296,7 +296,7 @@ fn snapshot_drift_under_lock(
     if memo_root.0 != root_before.0 {
         return Ok(DriftSnapshot::Retry);
     }
-    let plan = memo.leaf_delta_plan(&engine.at_fingerprint, &engine.leaves);
+    let plan = memo.leaf_delta_plan(Some(&engine.at_fingerprint), &engine.leaves);
     drop(memo);
     Ok(DriftSnapshot::Moves(plan.into_moves(&engine.leaves)))
 }
