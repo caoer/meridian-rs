@@ -658,15 +658,13 @@ fn assert_dir_fsyncs_off_memo_under_flock(
     );
 }
 
-/// PR 558 review row 7: no write door may fsync parent directories while
-/// holding `Mutex<DomainCache>` (the shared resident memo). Deduplicated
-/// parent-dir fsyncs must still run after `close_hold` releases the memo,
-/// while `.meridian/write.lock` is still held, before the door returns.
+/// PR 558 review row 7: `splice_set` must deduplicate parent-dir fsyncs and
+/// run them AFTER `close_hold` releases `Mutex<DomainCache>`, while
+/// `.meridian/write.lock` is still held.
 #[test]
-fn write_doors_do_not_fsync_dirs_while_holding_memo() {
+fn splice_set_defers_and_deduplicates_dir_fsyncs_off_memo() {
     let (_dir, root, cache) = ws();
     std::fs::create_dir_all(root.0.join("area2")).expect("mkdir area2");
-    std::fs::write(root.0.join("area/third.md"), READ).expect("seed third");
     std::fs::write(root.0.join("area2/a.md"), READ).expect("seed a");
     std::fs::write(root.0.join("area2/b.md"), READ).expect("seed b");
     std::fs::write(root.0.join("area/receipt.md"), "# Receipts\n").expect("seed receipt");
@@ -676,16 +674,12 @@ fn write_doors_do_not_fsync_dirs_while_holding_memo() {
         memo.overlay_root().expect("root")
     };
     let observe = || Ok(head.clone());
-    let resident = || {
-        Some(ResidentDoor {
-            cache: &cache,
-            observe: &observe,
-            sql_world: None,
-            feed: None,
-        })
-    };
-
-    // 1. splice_set: 4 members across 2 dirs + receipt in dir 1 => 2 unique dir fsyncs.
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
     let forced = |rel: &str| SpliceFile {
         path: Path(rel.into()),
         edits: edits(),
@@ -712,22 +706,41 @@ fn write_doors_do_not_fsync_dirs_while_holding_memo() {
         force: true,
     };
     assert_dir_fsyncs_off_memo_under_flock("splice_set", &root, &cache, 2, || {
-        splice_set_with_cache(&root, None, &set, &[], resident()).expect("splice_set");
+        splice_set_with_cache(&root, None, &set, &[], resident).expect("splice_set");
     });
+}
 
-    // 2. splice (commit-only lock): 1 content file => 1 dir fsync.
+/// PR 558 review row 7: single-file write doors (`splice`, `create`,
+/// `lock_write`, `remove`) must also defer their parent-dir fsync until after
+/// `close_hold` releases `Mutex<DomainCache>`, still under `.meridian/write.lock`.
+#[test]
+fn single_file_doors_defer_dir_fsyncs_off_memo() {
+    let (_dir, root, cache) = ws();
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = || {
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        })
+    };
+
     let mut sp = args(Premise {
         scope: None,
         value: PremiseValue::Absent,
     });
     sp.premises.clear();
     sp.force = true;
-    sp.path = Path("area/third.md".into());
     assert_dir_fsyncs_off_memo_under_flock("splice", &root, &cache, 1, || {
         splice(&root, None, &sp, &[], resident()).expect("splice");
     });
 
-    // 3. create: 1 newborn file => 1 dir fsync.
     let birth = CreateArgs {
         id: None,
         path: Path("area/born.md".into()),
@@ -743,7 +756,6 @@ fn write_doors_do_not_fsync_dirs_while_holding_memo() {
         create_with_cache(&root, None, &birth, &[], resident()).expect("create");
     });
 
-    // 4. lock_write: 1 file => 1 dir fsync.
     let born_path = Path("area/born.md".into());
     let rev = wire::NodeRev(
         crate::load_doc(&root, &born_path)
@@ -767,7 +779,6 @@ fn write_doors_do_not_fsync_dirs_while_holding_memo() {
         lock_write_with_cache(&root, None, &pins, resident()).expect("lock_write");
     });
 
-    // 5. remove: 1 file => 1 dir fsync.
     let rev_after = wire::NodeRev(
         crate::load_doc(&root, &born_path)
             .expect("load born after lock")

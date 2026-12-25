@@ -1800,6 +1800,10 @@ fn splice_commit_only_lock(
             _ => Ok(None),
         };
 
+        // Declare before `memo` so even on an early error after rename, `memo`
+        // drops first (releasing `Mutex<DomainCache>`) and `pending_syncs`
+        // flushes parent dirs after it, still under `flock`.
+        let pending_syncs;
         // Every guard is judged in the hold the renames run in.
         let mut memo = door.hold(root, guards, &[&args.path])?;
         // Re-read live bytes of the target record under the commit lock.
@@ -1915,10 +1919,10 @@ fn splice_commit_only_lock(
                     .map_err(|e| commit_io_to_wire(&e, path))?,
             });
         }
-        guard
+        pending_syncs = guard
             .take()
             .expect("staged commit present")
-            .commit_with(staged_members, births)
+            .commit_with_defer_dir_sync(staged_members, births)
             .map_err(|e| {
                 let moved = fs::write_conflict_path(&e)
                     .and_then(|p| p.strip_prefix(&root.0).ok())
@@ -1949,6 +1953,7 @@ fn splice_commit_only_lock(
         }
         overlay_reserved(&mut memo, &written)?;
         let (root_after, publish) = close_hold(memo, seq)?;
+        pending_syncs.flush();
 
         let mut files: Vec<DeltaFile> = Vec::new();
         if let Some(fd) = model::delta::file_delta(Some(&doc), Some(after_doc.document())) {
@@ -3364,6 +3369,7 @@ fn commit_set<'s>(
         };
         staged.prepend_replace(staged_promo);
     }
+    let pending_syncs;
     let mut memo = match admission.hold(root) {
         Ok(memo) => memo,
         Err(refusal) => {
@@ -3371,7 +3377,7 @@ fn commit_set<'s>(
             return Err(CommitSetError::Env(refusal));
         }
     };
-    staged.commit().map_err(CommitSetError::Io)?;
+    pending_syncs = staged.commit_defer_dir_sync().map_err(CommitSetError::Io)?;
 
     // The set's own overlay (§6.1): runs only AFTER the commit succeeded, so a
     // refusal never mutates the shared resident memo.
@@ -3412,6 +3418,7 @@ fn commit_set<'s>(
     }
     overlay_reserved(&mut memo, &written).map_err(CommitSetError::Env)?;
     let (root_after, publish) = close_hold(memo, seq).map_err(CommitSetError::Env)?;
+    pending_syncs.flush();
     let mut files: Vec<DeltaFile> = Vec::new();
     for (idx, (entry, (before, (_, candidate)))) in req
         .entries
@@ -3845,6 +3852,7 @@ pub fn create_with_cache(
         let flock = acquire_write_lock(root)?;
         let root_before = observed_root(root, &door)?;
         world_guard(args.if_root.as_ref(), &root_before)?;
+        let pending_syncs;
         let mut memo = door.hold(root, guards, &[&args.path])?;
 
         let mut drift_path: Option<Path> = None;
@@ -3902,24 +3910,28 @@ pub fn create_with_cache(
         // actual:occupant-rev}` (row 13, recovery refresh).
         let land = timing::op::phase("write.land");
         let land_result = match staged {
-            Some(staged) => staged.commit(),
-            None => fs::create_file(root, fs_path, &after_doc),
+            Some(staged) => staged.commit_defer_dir_sync(),
+            None => fs::create_file_defer_dir_sync(root, fs_path, &after_doc),
         };
         land.stop();
-        if let Err(e) = land_result {
-            return Err(match e.kind() {
-                ErrorKind::AlreadyExists => cas_mismatch(
-                    &absent_rev(),
-                    &occupant_rev(root, &args.path)?.unwrap_or_else(absent_rev),
-                ),
-                _ => io_to_wire(&e),
-            });
-        }
+        pending_syncs = match land_result {
+            Ok(syncs) => syncs,
+            Err(e) => {
+                return Err(match e.kind() {
+                    ErrorKind::AlreadyExists => cas_mismatch(
+                        &absent_rev(),
+                        &occupant_rev(root, &args.path)?.unwrap_or_else(absent_rev),
+                    ),
+                    _ => io_to_wire(&e),
+                });
+            }
+        };
         // The birth is this commit's own write: overlay the born leaf, and if
         // it is a domain config, impose that membership on current leaves.
         let overlay = timing::op::phase("write.overlay");
         overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
         let (root_after, publish) = close_hold(memo, seq)?;
+        pending_syncs.flush();
         overlay.stop();
 
         let commit = timing::op::phase("write.commit");
@@ -4210,6 +4222,7 @@ pub fn remove_with_guard(
         })));
     }
 
+    let pending_syncs;
     let mut memo = door.hold(root, guards, &[&args.path])?;
     // The hold may have waited for the memo, and the flock stops no editor:
     // the unlink takes only the bytes the checks above were judged on.
@@ -4220,10 +4233,11 @@ pub fn remove_with_guard(
             &NodeRev(live.root.node_rev.0.clone()),
         ));
     }
-    fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
+    pending_syncs = fs::remove_file_defer_dir_sync(root, fs_path).map_err(|e| io_to_wire(&e))?;
     // Death lands through the overlay, never a second observe.
     overlay_unlinked(&mut memo, &args.path.0)?;
     let (root_after, publish) = close_hold(memo, seq)?;
+    pending_syncs.flush();
 
     let committed = birth_death_delta(
         seq,
@@ -4502,6 +4516,7 @@ pub fn lock_write_with_cache(
     let flock = acquire_write_lock(root)?;
     let root_before = observed_root(root, &door)?;
     world_guard(args.if_root.as_ref(), &root_before)?;
+    let pending_syncs;
     let mut memo = door.hold(root, guards, &[&args.path])?;
 
     if args.dry {
@@ -4521,15 +4536,16 @@ pub fn lock_write_with_cache(
         });
     }
 
-    if let Some(staged) = staged {
+    pending_syncs = if let Some(staged) = staged {
         staged
-            .commit()
-            .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+            .commit_defer_dir_sync()
+            .map_err(|e| commit_io_to_wire(&e, &args.path))?
     } else {
-        fs::replace_file(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?;
-    }
+        fs::replace_file_defer_dir_sync(root, fs_path, &after_doc).map_err(|e| io_to_wire(&e))?
+    };
     overlay_reserved(&mut memo, &[(&args.path.0, after_doc.raw())])?;
     let (root_after, publish) = close_hold(memo, seq)?;
+    pending_syncs.flush();
 
     let files = model::delta::file_delta(Some(&before_doc), Some(after_doc.document()))
         .map(|fd| vec![wire_map::project_file_delta(&args.path.0, &fd)])
@@ -9075,11 +9091,12 @@ fn commit_batch<'s>(
         Vec::new()
     };
 
+    let pending_syncs;
     let mut memo = admission.hold(root).map_err(CommitError::Env)?;
-    staged
+    pending_syncs = staged
         .take()
         .expect("staged commit present")
-        .commit_with_leading(replaces, Vec::new(), Vec::new())
+        .commit_with_leading_defer_dir_sync(replaces, Vec::new(), Vec::new())
         .map_err(CommitError::Io)?;
 
     // Overlay from the engine's own bytes — ONLY after the commit succeeded,
@@ -9116,6 +9133,7 @@ fn commit_batch<'s>(
     }
     overlay_reserved(&mut memo, &written).map_err(CommitError::Env)?;
     let (root_after, publish) = close_hold(memo, seq).map_err(CommitError::Env)?;
+    pending_syncs.flush();
     let after_receipt = receipt_state.map(|(rp, composed)| build_doc(&Path(rp.clone()), &composed));
 
     // Change facts → wire projection, in §7.1 print order: content file first,
