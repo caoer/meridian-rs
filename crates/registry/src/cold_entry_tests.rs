@@ -744,3 +744,73 @@ fn a_subscribe_overlapping_eviction_never_primes_from_dropped_memo() {
     );
     assert_eq!(all_frames[0].delta.root_after.0, disk.0);
 }
+
+/// A cold entry against a workspace removed in an `rm -rf`/`mkdir` gap must
+/// neither resurrect the deleted directory (via `cookie_dir_ready`'s
+/// `create_dir_all`) nor persist a sticky `FeedSlot::Failed`. Once the
+/// directory is recreated, the next cold entry arms a live watcher.
+#[test]
+fn enter_cold_does_not_resurrect_deleted_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "gone");
+    std::fs::remove_dir_all(&ws).unwrap();
+    assert!(!ws.exists());
+
+    let _ = reg.domain_cache(&ws);
+    assert!(
+        !ws.exists(),
+        "enter_cold must not resurrect a deleted workspace via cookie_dir_ready"
+    );
+    assert!(
+        reg.feeds.lock().unwrap().get(&ws).is_none(),
+        "enter_cold must not persist sticky FeedSlot::Failed on NotFound"
+    );
+
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A recreated\n").unwrap();
+    let _ = reg.domain_cache(&ws);
+    assert!(
+        matches!(reg.feeds.lock().unwrap().get(&ws), Some(FeedSlot::Live(_))),
+        "recreated workspace arms a live watcher after NotFound cold entry"
+    );
+}
+
+/// If `rm -rf` lands after `enter_cold`'s initial `NotFound` check and right
+/// before `FeedSlot::start`, `WorkspaceFeed::start` must not resurrect the
+/// directory via `cookie_dir_ready` and `enter_cold` must not persist sticky
+/// `FeedSlot::Failed(PathNotFound)`.
+#[test]
+fn enter_cold_racing_rm_rf_before_feed_start_does_not_resurrect_or_persist_failed() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "race-gone");
+    let (arrived, mut release) = arm(&reg.pause_in_feed_start, &ws);
+
+    std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let entry = s.spawn(move || reg_ref.domain_cache(ws_ref));
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+        std::fs::remove_dir_all(&ws).unwrap();
+        release.now();
+        let _ = entry.join().unwrap();
+    });
+
+    assert!(
+        !ws.exists(),
+        "WorkspaceFeed::start must not resurrect a workspace deleted mid-entry"
+    );
+    assert!(
+        reg.feeds.lock().unwrap().get(&ws).is_none(),
+        "FeedSlot::start PathNotFound must not persist sticky FeedSlot::Failed"
+    );
+
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A recreated after race\n").unwrap();
+    let _ = reg.domain_cache(&ws);
+    assert!(
+        matches!(reg.feeds.lock().unwrap().get(&ws), Some(FeedSlot::Live(_))),
+        "recreated workspace arms a live watcher after PathNotFound race"
+    );
+}

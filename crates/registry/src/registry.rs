@@ -1196,12 +1196,30 @@ enum FeedSlot {
     Failed(String),
 }
 
+enum ColdFeedStart {
+    Slot(FeedSlot),
+    AlreadyFailed,
+    NotFound,
+}
+
 impl FeedSlot {
+    fn is_not_found(err: &notify::Error) -> bool {
+        matches!(&err.kind, notify::ErrorKind::PathNotFound)
+            || matches!(
+                &err.kind,
+                notify::ErrorKind::Io(io_err) if io_err.kind() == io::ErrorKind::NotFound
+            )
+    }
+
     /// Start the workspace's kernel watcher; loud on failure, once.
-    fn start(workspace: &Path, feed: fs::stable::FeedGen) -> FeedSlot {
+    /// Returns `None` when the workspace path does not exist (`PathNotFound` /
+    /// `NotFound`), so a cold entry racing an outside `rm -rf`/`mkdir` gap
+    /// never persists a sticky `FeedSlot::Failed`.
+    fn start(workspace: &Path, feed: fs::stable::FeedGen) -> Option<FeedSlot> {
         match feed::WorkspaceFeed::start(workspace, feed) {
-            Ok(feed) => FeedSlot::Live(Arc::new(feed)),
-            Err(e) => Self::start_failed(workspace, e.to_string()),
+            Ok(feed) => Some(FeedSlot::Live(Arc::new(feed))),
+            Err(e) if Self::is_not_found(&e) => None,
+            Err(e) => Some(Self::start_failed(workspace, e.to_string())),
         }
     }
 
@@ -4173,12 +4191,19 @@ impl Registry {
             })
     }
 
-    /// True iff `workspace` currently has a published memo entry whose `Arc`
-    /// moved past `cache` or whose recorded Unix `(dev, ino)` no longer matches
-    /// `workspace` on disk (returns `false` when no memo is published, e.g. a
-    /// cold entry cancelled by `unregister` or eviction, so callers never
-    /// retry a cancelled entry).
-    fn memo_root_replaced(&self, workspace: &Path, cache: &Arc<Mutex<fs::DomainCache>>) -> bool {
+    /// True iff `cache` is STILL the workspace's published memo (`Arc::ptr_eq`
+    /// in `memo_root_ids`) AND its recorded Unix `(dev, ino)` no longer matches
+    /// `workspace` on disk (failing closed when either side is `None`).
+    ///
+    /// Returns `false` when `cache` is an evicted/private memo (another `Arc`
+    /// is now published, or none is published): callers holding an evicted
+    /// handle never retire the newly published memo and `door_observation_as`
+    /// walks live disk on the private handle.
+    fn published_memo_root_replaced(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> bool {
         #[cfg(unix)]
         {
             let recorded = {
@@ -4188,8 +4213,7 @@ impl Registry {
                     .unwrap_or_else(PoisonError::into_inner);
                 match root_ids.get(workspace) {
                     Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
-                    Some(_) => return true,
-                    None => return false,
+                    _ => return false,
                 }
             };
             let current = feed::dir_identity(workspace).ok();
@@ -4859,7 +4883,7 @@ impl Registry {
                     if attempt == 0 && workspace.is_dir() {
                         continue;
                     }
-                } else if feed.is_none() && self.memo_root_replaced(workspace, &cache) {
+                } else if feed.is_none() && self.published_memo_root_replaced(workspace, &cache) {
                     self.retire_replaced_memo(workspace, &cache);
                     if attempt == 0 && workspace.is_dir() {
                         continue;
@@ -4891,7 +4915,7 @@ impl Registry {
                 if !apply_feed && attempt == 0 && workspace.is_dir() {
                     continue;
                 }
-            } else if feed.is_none() && self.memo_root_replaced(workspace, &cache) {
+            } else if feed.is_none() && self.published_memo_root_replaced(workspace, &cache) {
                 self.retire_replaced_memo(workspace, &cache);
                 if attempt == 0 && workspace.is_dir() {
                     continue;
@@ -5367,8 +5391,19 @@ impl Registry {
     /// published back. The borrower then keeps a private memo with no feed,
     /// which dies with it (the in-flight holder of [`Self::domain_cache`]),
     /// and the watcher is released outside every lock.
-    fn enter_cold(&self, leading: Leading<'_>) -> Resident {
-        let workspace = leading.workspace;
+    fn path_not_found(path: &Path) -> bool {
+        matches!(
+            std::fs::metadata(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        )
+    }
+
+    /// Arm the workspace's watcher during [`Self::enter_cold`] unless it
+    /// already carries a sticky `FeedSlot::Failed`. Returns
+    /// [`ColdFeedStart::NotFound`] when `FeedSlot::start` hit
+    /// `PathNotFound`/`NotFound` so `enter_cold` neither persists a sticky
+    /// failure nor publishes an empty memo.
+    fn start_cold_feed(&self, workspace: &Path, cell: &fs::stable::FeedGen) -> ColdFeedStart {
         let failed = matches!(
             self.feeds
                 .lock()
@@ -5376,21 +5411,49 @@ impl Registry {
                 .get(workspace),
             Some(FeedSlot::Failed(_))
         );
+        if failed {
+            return ColdFeedStart::AlreadyFailed;
+        }
+        #[cfg(test)]
+        park_at(&self.pause_in_feed_start, workspace);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(cause) = self
+            .fail_feed_start
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace)
+        {
+            return ColdFeedStart::Slot(FeedSlot::start_failed(workspace, cause));
+        }
+        match FeedSlot::start(workspace, cell.clone()) {
+            Some(slot) => ColdFeedStart::Slot(slot),
+            None => ColdFeedStart::NotFound,
+        }
+    }
+
+    fn enter_cold(&self, leading: Leading<'_>) -> Resident {
+        let workspace = leading.workspace;
         let cell = fs::stable::FeedGen::default();
-        let mut slot = (!failed).then(|| {
-            #[cfg(test)]
-            park_at(&self.pause_in_feed_start, workspace);
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(cause) = self
-                .fail_feed_start
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(workspace)
-            {
-                return FeedSlot::start_failed(workspace, cause);
+        // Pre-check before `FeedSlot::start`: if the workspace directory is
+        // absent (`NotFound`, e.g. mid `rm -rf`/`mkdir` gap), skip arming the
+        // watcher (so `cookie_dir_ready` never resurrects it) and publish
+        // nothing. Genuine non-`NotFound` OS errors (`ENOTDIR`, `EACCES`)
+        // proceed to `FeedSlot::start` so sticky `FeedSlot::Failed` surfaces
+        // on the residency door.
+        if Self::path_not_found(workspace) {
+            let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
+            drop(leading);
+            return (cache, None);
+        }
+        let mut slot = match self.start_cold_feed(workspace, &cell) {
+            ColdFeedStart::Slot(slot) => Some(slot),
+            ColdFeedStart::AlreadyFailed => None,
+            ColdFeedStart::NotFound => {
+                let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
+                drop(leading);
+                return (cache, None);
             }
-            FeedSlot::start(workspace, cell.clone())
-        });
+        };
         // A restore that discards, or finds no file, yields the empty memo
         // the cold path always started from.
         //
@@ -5406,11 +5469,12 @@ impl Registry {
         };
         let mirror = memo.served_mirror();
         let cache = Arc::new(Mutex::new(memo));
-        // If the workspace directory is currently absent (e.g. mid `rm -rf`/`mkdir`
-        // gap), publish nothing — neither a sticky `FeedSlot::Failed` nor an empty
-        // memo with `root_id = None` — so the next borrow after `mkdir` arms a
-        // fresh live watcher (or fresh memo under already-sticky `Failed`).
-        let missing_dir = !workspace.is_dir();
+        // Publish genuine `FeedSlot::Failed` errors (e.g. ENOTDIR, EACCES,
+        // watch limit, injected failure) so residency surfaces the cause;
+        // otherwise skip publish if the workspace vanished (`NotFound`) during
+        // restore so we never publish a dead watcher or `root_id = None` memo.
+        let skip_publish_missing =
+            !matches!(slot, Some(FeedSlot::Failed(_))) && Self::path_not_found(workspace);
         let mut feed = None;
         let mut replaced = None;
         {
@@ -5418,7 +5482,7 @@ impl Registry {
                 .cold_entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !leading.entry.cancelled() && !missing_dir {
+            if !leading.entry.cancelled() && !skip_publish_missing {
                 let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut caches = self
                     .domain_caches
@@ -5648,7 +5712,7 @@ impl Registry {
         let retired = if let Some(feed) = cache_feed.filter(|feed| feed.detect_root_lost()) {
             self.retire_lost_feed(workspace, feed, &cache);
             true
-        } else if cache_feed.is_none() && self.memo_root_replaced(workspace, &cache) {
+        } else if cache_feed.is_none() && self.published_memo_root_replaced(workspace, &cache) {
             self.retire_replaced_memo(workspace, &cache);
             true
         } else {
@@ -6297,7 +6361,7 @@ impl Registry {
         let retired = if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
             self.retire_lost_feed(workspace, feed, cache);
             true
-        } else if feed.is_none() && self.memo_root_replaced(workspace, cache) {
+        } else if feed.is_none() && self.published_memo_root_replaced(workspace, cache) {
             self.retire_replaced_memo(workspace, cache);
             true
         } else {

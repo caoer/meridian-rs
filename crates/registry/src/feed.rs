@@ -1162,7 +1162,9 @@ impl WorkspaceFeed {
         // on a read-only root where `cookie_dir_ready` fails, barriers answer
         // `Unproven` and the caller keeps the extent-refresh floor.
         let cookie_dir = workspace.join(COOKIE_DIR);
-        let _ = cookie_dir_ready(&cookie_dir);
+        if workspace.is_dir() {
+            let _ = cookie_dir_ready(&cookie_dir);
+        }
         #[cfg(unix)]
         let root_id = dir_identity(workspace).ok();
         watcher.watch(workspace, RecursiveMode::Recursive)?;
