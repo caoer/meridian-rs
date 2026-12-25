@@ -1883,7 +1883,7 @@ impl WorkspaceFeed {
     #[allow(clippy::unused_self)]
     pub(crate) const fn diff_looked_against_memo(
         &self,
-        _memo: &fs::DomainCache,
+        _memo: &mut fs::DomainCache,
         _looked: &UnwatchedLooked,
     ) -> Vec<PathBuf> {
         Vec::new()

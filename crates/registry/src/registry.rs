@@ -1706,7 +1706,7 @@ fn apply_paths_unlocked_inner<'a>(
                         }
                         looked = feed::UnwatchedLooked::default();
                     } else {
-                        let extra = feed.diff_looked_against_memo(&memo, &looked);
+                        let extra = feed.diff_looked_against_memo(&mut memo, &looked);
                         if !extra.is_empty() {
                             let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
                             merged.extend(extra);

@@ -501,7 +501,7 @@ impl WorkspaceFeed {
     /// `memo.overlay_scope()`.
     fn diff_looked_map(
         &self,
-        memo: &fs::DomainCache,
+        memo: &mut fs::DomainCache,
         looked: &BTreeMap<PathBuf, Arc<Listing>>,
     ) -> Vec<PathBuf> {
         let mut differ: Vec<PathBuf> = Vec::new();
@@ -544,7 +544,7 @@ impl WorkspaceFeed {
     /// `apply_paths_unlocked_inner`'s off-lock reads).
     pub(crate) fn diff_looked_against_memo(
         &self,
-        memo: &fs::DomainCache,
+        memo: &mut fs::DomainCache,
         looked: &UnwatchedLooked,
     ) -> Vec<PathBuf> {
         self.diff_looked_map(memo, &looked.0)
