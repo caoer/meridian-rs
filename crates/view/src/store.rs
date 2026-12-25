@@ -2586,11 +2586,10 @@ impl SqlStore {
             {
                 Ok(OpenSchema::MigrateV17(pin))
             }
-            Ok(Some(_) | None) => Ok(OpenSchema::Recreate),
             Err(ViewError::Duckdb(e)) if !is_corrupt_or_schema_error(&e) => {
                 Err(ViewError::Duckdb(e))
             }
-            Err(_) => Ok(OpenSchema::Recreate),
+            Ok(Some(_) | None) | Err(_) => Ok(OpenSchema::Recreate),
         }
     }
 
@@ -2935,11 +2934,9 @@ impl SqlStore {
             &mut manifest,
         )?;
         self.body_text_rg = body_text_rg;
+        let doc_state = manifest.ensure_doc_state(&self.conn)?;
         Self::update_doc_manifest_after_append(
-            manifest
-                .doc_state
-                .as_mut()
-                .expect("ensure_doc_state ran before append_batched"),
+            doc_state,
             docs,
             &reproject,
             &removed,

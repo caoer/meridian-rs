@@ -848,9 +848,22 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
         "b.md".to_owned(),
         doc("---\ntype: note\nstatus: Live\n---\n# B1\n"),
     );
+    let lock_block = |fp: &str| {
+        let mut l = lock::Lock::new();
+        l.upsert_pin(lock::PinEntry::new(
+            "a",
+            "blob1",
+            lock::Selector::Path(Vec::new()),
+            fp,
+        ));
+        lock::render(&l)
+    };
     docs.insert(
         "c.md".to_owned(),
-        doc("---\ntype: task\nstatus: Active\nowner: \"[[a]]\"\ntags: [alpha]\n---\n# C1\nSee [[a]] [[missing-v1]] #inline\n- [ ] task one\n\n```meridian-lock\n- object: a\n  selector: [document]\n  fingerprint: \"0000000000000000\"\n  hash: \"1111111111111111\"\n```\nBody v1\n"),
+        doc(&format!(
+            "---\ntype: task\nstatus: Active\nowner: \"[[a]]\"\ntags: [alpha]\n---\n# C1\nSee [[a]] [[missing-v1]] #inline\n- [ ] task one\n\n{}\nBody v1\n",
+            lock_block("fp1.span2.b3.0000000000000000")
+        )),
     );
     docs.insert("f.md".to_owned(), doc("---\nfoo: [unclosed\n---\n# F1\n"));
     let b1 = vec![base_member(
@@ -873,7 +886,10 @@ fn superseded_ledger_tracks_edits_tombstones_readds_bases_and_pinned_overlay() {
     );
     docs.insert(
         "c.md".to_owned(),
-        doc("---\ntype: task\nstatus: Review\nowner: \"[[a]]\"\ntags: [beta]\n---\n# C2\nSee [[a]] [[missing-v2]] #inline2\n- [x] task two\n\n```meridian-lock\n- object: a\n  selector: [document]\n  fingerprint: \"2222222222222222\"\n  hash: \"3333333333333333\"\n```\nBody v2\n"),
+        doc(&format!(
+            "---\ntype: task\nstatus: Review\nowner: \"[[a]]\"\ntags: [beta]\n---\n# C2\nSee [[a]] [[missing-v2]] #inline2\n- [x] task two\n\n{}\nBody v2\n",
+            lock_block("fp1.span2.b3.2222222222222222")
+        )),
     );
     docs.insert(
         "f.md".to_owned(),
@@ -1209,9 +1225,10 @@ fn in_place_v17_migration_backfills_superseded_and_replaces_views_idempotently()
             |r| r.get(0),
         )
         .expect("record view sql");
+    let record_sql_unquoted = record_sql.replace('"', "");
     assert!(
-        record_sql.contains("where (key in ('type', 'status', 'owner', 'session'))")
-            || record_sql.contains("where key in ('type', 'status', 'owner', 'session')"),
+        record_sql_unquoted.contains("where (key in ('type', 'status', 'owner', 'session'))")
+            || record_sql_unquoted.contains("where key in ('type', 'status', 'owner', 'session')"),
         "migrated main.record must pre-filter frontmatter keys before joining: {record_sql}"
     );
     assert!(
