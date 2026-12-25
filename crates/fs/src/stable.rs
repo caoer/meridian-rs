@@ -177,7 +177,7 @@ impl FeedGen {
 }
 
 /// One filesystem stamp as `stat` reports it: `(seconds, nanoseconds)`.
-pub(crate) type FsStamp = (i64, i64);
+pub type FsStamp = (i64, i64);
 
 /// A stamp as one signed nanosecond count (i128: no epoch-range or
 /// subtraction overflow anywhere in the compare).
@@ -233,7 +233,8 @@ impl TrustCtx {
 /// stat equality alone. Strict boundary: `stamp == watermark - granule` is
 /// racy (a write at the watermark instant can truncate to exactly that
 /// stamp).
-pub(crate) fn racy(key: &StatKey, watermark: FsStamp, granule_ns: u64) -> bool {
+#[must_use]
+pub fn racy(key: &StatKey, watermark: FsStamp, granule_ns: u64) -> bool {
     let (_, _, _, mtime, ctime) = key.raw_parts();
     let floor = stamp_ns(watermark) - i128::from(granule_ns);
     stamp_ns(mtime) >= floor || stamp_ns(ctime) >= floor
@@ -324,24 +325,27 @@ fn touch(probe: &Path) -> io::Result<FsStamp> {
 /// its own mtime — "now" on the filesystem's stamp clock, truncated exactly
 /// as member stamps are. Captured BEFORE any member is statted or read, so
 /// the racy compare is conservative for the whole pass.
-pub(crate) fn watermark(meridian_dir: &Path) -> io::Result<FsStamp> {
+///
+/// # Errors
+/// I/O failure creating, writing, or statting the probe file.
+pub fn watermark(meridian_dir: &Path) -> io::Result<FsStamp> {
     touch(&meridian_dir.join(PROBE_FILE))
 }
 
 /// One settled byte read (spec §6.2 rows 3–5): opened without following
 /// links, fd identity fstatted before and after the bytes.
-pub(crate) struct SettledRead {
+pub struct SettledRead {
     /// The bytes of the last attempt.
-    pub(crate) bytes: Vec<u8>,
+    pub bytes: Vec<u8>,
     /// The fd-true identity the bytes were read under (the before-fstat of
     /// the last attempt) — the ONLY honest key to record for this digest;
     /// a path stat taken outside the read can be raced by the write that
     /// minted it.
-    pub(crate) key: StatKey,
+    pub key: StatKey,
     /// `false` ⇒ identity was still moving after the retry budget: a
     /// still-open in-place writer — the leaf is SUSPECT, its record must be
     /// spoiled.
-    pub(crate) settled: bool,
+    pub settled: bool,
 }
 
 /// Read `rel` under `root` under the stable-read law: `O_NOFOLLOW` open
@@ -352,7 +356,10 @@ pub(crate) struct SettledRead {
 ///
 /// # Errors
 /// Any open/read/fstat failure; the caller maps refusal shapes.
-pub(crate) fn read_settled(root: &Path, rel: &Path) -> io::Result<SettledRead> {
+///
+/// # Panics
+/// Never panics: the retry loop always runs at least one attempt.
+pub fn read_settled(root: &Path, rel: &Path) -> io::Result<SettledRead> {
     let mut last: Option<(Vec<u8>, StatKey)> = None;
     for _ in 0..=SETTLE_RETRIES {
         let mut f = crate::open_nofollow(root, rel)?;
@@ -378,7 +385,8 @@ pub(crate) fn read_settled(root: &Path, rel: &Path) -> io::Result<SettledRead> {
 }
 
 /// The `.meridian` directory of `root` — where the probe file lives.
-pub(crate) fn meridian_dir(root: &crate::WorkspaceRoot) -> PathBuf {
+#[must_use]
+pub fn meridian_dir(root: &crate::WorkspaceRoot) -> PathBuf {
     root.0.join(".meridian")
 }
 

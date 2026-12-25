@@ -404,7 +404,7 @@ fn serve_in(
         effects: Vec::new(),
     };
     let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
-    let mut eval = {
+    let (mut eval, unhashed_reads) = {
         let mut host = EntryWorldHost {
             entry: Entry::of(world),
             root: wire::Root(entry.clone()),
@@ -412,8 +412,10 @@ fn serve_in(
             deadline,
             actor: request.actor.clone().unwrap_or_default(),
             overlay: None,
+            unhashed_reads: std::cell::RefCell::new(std::collections::BTreeMap::new()),
         };
-        effects::eval_script(&request.source, &ctx, ScriptLimits::default(), &mut host)
+        let eval = effects::eval_script(&request.source, &ctx, ScriptLimits::default(), &mut host);
+        (eval, host.unhashed_reads.into_inner())
     };
     // The expansion rows are entry facts: every exit below carries them.
     eval.recording.expansions = expansions;
@@ -426,7 +428,13 @@ fn serve_in(
     // Entry-rev threading, license-free: the value is the entry world's
     // (run-plane § the entry-rev law, as amended by the CAS relaxation).
     let root = wire::Root(entry.clone());
-    match thread_entry(&eval.armed, Entry::of(world), &ws_root, &root) {
+    match thread_entry_with_unhashed(
+        &eval.armed,
+        Entry::of(world),
+        &ws_root,
+        &root,
+        &unhashed_reads,
+    ) {
         Ok(armed) => eval.armed = armed,
         Err(fault) => return ScriptTrace::assemble(entry, &eval, member_refusal(&fault)),
     }
@@ -917,10 +925,20 @@ fn token_count_dial(
 /// recording (only served faces are recorded), so foreign birth at a merely
 /// LOOKED-AT empty path cannot refuse; the touch-set floor — the armed
 /// writes — is always covered.
+#[cfg(test)]
 fn touch_premises(
     eval: &effects::ScriptEval,
     world: Entry<'_>,
     entry: &str,
+) -> Result<Vec<wire_serve::guard::Premise>, MemberFault> {
+    touch_premises_in(eval, world, entry, None)
+}
+
+fn touch_premises_in(
+    eval: &effects::ScriptEval,
+    world: Entry<'_>,
+    entry: &str,
+    ws: Option<&Path>,
 ) -> Result<Vec<wire_serve::guard::Premise>, MemberFault> {
     use wire_serve::guard::{Premise, PremiseValue};
     // The entry identity every premise token respells under: same hash law,
@@ -960,10 +978,22 @@ fn touch_premises(
                 scope: Some(std::path::PathBuf::from(path)),
                 value: PremiseValue::Token(identity.token(leaf).0),
             }),
-            None if armed.iter().any(|a| a == path) => premises.push(Premise {
-                scope: Some(std::path::PathBuf::from(path)),
-                value: PremiseValue::Absent,
-            }),
+            None if armed.iter().any(|a| a == path) => {
+                // Only omit the `absent` premise for an existing regular file
+                // genuinely OUTSIDE the hash domain (never for a concurrently
+                // born in-domain file or leaf symlink at an absent in-domain
+                // path, and failing closed on `Domain::load` error).
+                let exists_outside_domain = ws.is_some_and(|root| {
+                    let ws_root = fs::WorkspaceRoot(root.to_path_buf());
+                    is_out_of_domain_regular_file(&ws_root, Path::new(path))
+                });
+                if !exists_outside_domain {
+                    premises.push(Premise {
+                        scope: Some(std::path::PathBuf::from(path)),
+                        value: PremiseValue::Absent,
+                    });
+                }
+            }
             // A served read outside the entry hash domain: never covered by
             // the fingerprint law, so it holds no premise.
             None => {}
@@ -975,6 +1005,7 @@ fn touch_premises(
 /// Touch-set premises plus the caller's own sugar/list as widening.
 /// Pair faults that escaped decode refuse here, same teaching.
 fn commit_premises(
+    ws: &Path,
     request: &ScriptArgs,
     eval: &effects::ScriptEval,
     world: Entry<'_>,
@@ -995,7 +1026,7 @@ fn commit_premises(
         ))
     })?;
     let mut premises =
-        touch_premises(eval, world, entry).map_err(|fault| member_refusal(&fault))?;
+        touch_premises_in(eval, world, entry, Some(ws)).map_err(|fault| member_refusal(&fault))?;
     premises.extend(extra);
     Ok((if_root, premises))
 }
@@ -1048,7 +1079,7 @@ fn commit(
     entry: &str,
 ) -> CommitLeg {
     let paths = eval.content_paths();
-    let (if_root, premises) = match commit_premises(request, eval, world, entry) {
+    let (if_root, premises) = match commit_premises(ws, request, eval, world, entry) {
         Ok(pair) => pair,
         Err(leg) => return leg,
     };
@@ -1276,11 +1307,22 @@ fn refusal_of(error: &RawValue) -> Refusal {
 /// # Errors
 /// A member of the entry generation that cannot be leased: threading nothing
 /// for it would issue the row without the entry's token.
+#[cfg(test)]
 fn thread_entry(
     armed: &[ArmedEdit],
     world: Entry<'_>,
     ws: &fs::WorkspaceRoot,
     root: &wire::Root,
+) -> Result<Vec<ArmedEdit>, MemberFault> {
+    thread_entry_with_unhashed(armed, world, ws, root, &std::collections::BTreeMap::new())
+}
+
+fn thread_entry_with_unhashed(
+    armed: &[ArmedEdit],
+    world: Entry<'_>,
+    ws: &fs::WorkspaceRoot,
+    root: &wire::Root,
+    unhashed_reads: &std::collections::BTreeMap<String, model::Document>,
 ) -> Result<Vec<ArmedEdit>, MemberFault> {
     armed
         .iter()
@@ -1299,14 +1341,16 @@ fn thread_entry(
                     // The toc face's `rev` is the document root's rev
                     // (`wire_serve::read::toc`'s `file_rev`), read here
                     // without building the face.
-                    *rev = entry_doc(world, ws, &arm.path, |doc| doc.root.node_rev.0.clone())?;
+                    *rev = entry_doc_with_unhashed(world, ws, &arm.path, unhashed_reads, |doc| {
+                        doc.root.node_rev.0.clone()
+                    })?;
                 }
                 PlanEdit::Append {
                     hpath,
                     rev: rev @ None,
                     ..
                 } => {
-                    *rev = entry_doc(world, ws, &arm.path, |doc| {
+                    *rev = entry_doc_with_unhashed(world, ws, &arm.path, unhashed_reads, |doc| {
                         entry_row_rev(doc, &arm.path, root, hpath)
                     })?
                     .flatten();
@@ -1343,14 +1387,74 @@ fn entry_toc(
 ///
 /// # Errors
 /// `path` is a member of the entry generation and cannot be leased.
+#[cfg(test)]
 fn entry_doc<T>(
     world: Entry<'_>,
     ws: &fs::WorkspaceRoot,
     path: &str,
     read: impl Fn(&model::Document) -> T,
 ) -> Result<Option<T>, MemberFault> {
+    entry_doc_with_unhashed(world, ws, path, &std::collections::BTreeMap::new(), read)
+}
+
+/// Whether `rel` is a regular file on disk that sits OUTSIDE the workspace's
+/// hash domain (dot-dir, ignore-rule-pruned dir, symlinked ancestor, or
+/// non-`.md`). Fails closed (`false`) on missing/unreadable metadata, leaf
+/// symlinks (e.g. a concurrently created `born.md -> real.md`), confinement
+/// escapes, `Domain::load` errors, or any in-domain regular file.
+fn is_out_of_domain_regular_file(ws: &fs::WorkspaceRoot, rel: &Path) -> bool {
+    let Some(rel_str) = rel.to_str() else {
+        return false;
+    };
+    if !addr::confined(rel_str) {
+        return false;
+    }
+    let abs = ws.0.join(rel);
+    let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(dom) = fs::domain::Domain::load(ws) else {
+        return false;
+    };
+    !fs::tree_holds_file(ws, &dom, rel)
+}
+
+fn entry_doc_with_unhashed<T>(
+    world: Entry<'_>,
+    ws: &fs::WorkspaceRoot,
+    path: &str,
+    unhashed_reads: &std::collections::BTreeMap<String, model::Document>,
+    read: impl Fn(&model::Document) -> T,
+) -> Result<Option<T>, MemberFault> {
     if let Some(value) = model::catalog::read(world.catalog, path, &read)? {
         return Ok(Some(value));
+    }
+    if !addr::confined(path) {
+        return Ok(None);
+    }
+    let rel = Path::new(path);
+    // Fail closed on Domain::load error or any in-domain regular file / leaf
+    // symlink at an in-domain path: an absent in-domain path must NEVER thread
+    // a rev from `unhashed_reads` or a live `load_doc` fallback.
+    let Ok(dom) = fs::domain::Domain::load(ws) else {
+        return Ok(None);
+    };
+    if fs::tree_holds_file(ws, &dom, rel) {
+        return Ok(None);
+    }
+    if std::fs::symlink_metadata(ws.0.join(rel)).is_ok_and(|meta| meta.file_type().is_symlink())
+        && dom.contains(rel)
+    {
+        return Ok(None);
+    }
+    if let Some(doc) = unhashed_reads.get(path) {
+        return Ok(Some(read(doc)));
+    }
+    if !is_out_of_domain_regular_file(ws, rel) {
+        return Ok(None);
     }
     Ok(wire_serve::load_doc(ws, &wire::Path(path.to_owned()))
         .ok()
@@ -1444,6 +1548,10 @@ struct EntryWorldHost<'w> {
     /// The overlay document for the ONE armed content path, cached by armed
     /// count (the armed list is append-only and single-path by the arm law).
     overlay: Option<(String, usize, model::Document)>,
+    /// First live document loaded during this attempt for each out-of-domain
+    /// path, so `thread_entry_with_unhashed` threads the rev the program
+    /// actually saw instead of re-reading disk after eval.
+    unhashed_reads: std::cell::RefCell<std::collections::BTreeMap<String, model::Document>>,
 }
 
 impl EntryWorldHost<'_> {
@@ -1502,9 +1610,32 @@ impl EntryWorldHost<'_> {
                 "invalid_utf8: {path} is in the hash domain but serves no spans ({condition})"
             )));
         }
+        // Refuse any non-confined path (`./doc.md`, `sub/../born.md`, `/etc/hosts`)
+        // before touching disk: `load_doc` does not check confinement and
+        // `tree_holds_file` rejects `CurDir` segments. For confined paths absent
+        // from `entry.catalog`, only genuinely out-of-domain regular files serve
+        // live under §12.1.
+        if !addr::confined(path) {
+            return Err(fault(format!(
+                "file_not_found: path {path} is not confined to the workspace root"
+            )));
+        }
+        let rel = Path::new(path);
+        if std::fs::symlink_metadata(self.ws.0.join(rel)).is_ok()
+            && !is_out_of_domain_regular_file(&self.ws, rel)
+        {
+            return Err(fault(format!(
+                "file_not_found: no file at {path} under the workspace root"
+            )));
+        }
         let doc = wire_serve::load_doc(&self.ws, &wire::Path(path.to_owned()))
             .map_err(|e| fault(error_text(&e)))?;
-        read(&doc)
+        let out = read(&doc);
+        self.unhashed_reads
+            .borrow_mut()
+            .entry(path.to_owned())
+            .or_insert(doc);
+        out
     }
 
     /// Compute over the document a read of `path` serves: the entry doc (or
@@ -1696,6 +1827,7 @@ mod tests {
             deadline,
             actor: String::new(),
             overlay: None,
+            unhashed_reads: std::cell::RefCell::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -2806,6 +2938,567 @@ mod tests {
             moved.fm.get("status").map(String::as_str),
             Some("parked"),
             "out-of-domain reads are LIVE — the pin never covered this file"
+        );
+    }
+
+    #[test]
+    fn a_wide_expansion_does_not_read_the_corpus_under_the_flock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        let names: Vec<String> = (0..200).map(|i| format!("m{i}.md")).collect();
+        for n in &names {
+            write(ws.join(n), "# M\n").unwrap();
+        }
+        registry.register(&ws);
+        let (world, root) = pinned_world(&registry, &ws);
+        let mut rec = ScriptRecording::default();
+        rec.expansions.push(effects::ExpansionRecord {
+            pattern: "m*.md".into(),
+            matched: names,
+        });
+        let eval = eval_of(armed_on_doc(&world, &ws, &root), rec);
+        wire_serve::write::reset_premise_reads();
+        let leg = commit(
+            &registry,
+            &ws,
+            &request_of(None),
+            &eval,
+            Entry::of(&world),
+            &root.0,
+        );
+        assert!(matches!(leg, CommitLeg::Response(_)), "{leg:?}");
+        assert!(
+            wire_serve::write::premise_reads() <= 1,
+            "expected <= 1 premise read under flock, got {}",
+            wire_serve::write::premise_reads()
+        );
+    }
+
+    #[test]
+    fn a_wide_expansion_refuses_an_unreported_matched_file_edit_with_failed_watcher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        let names: Vec<String> = (0..200).map(|i| format!("m{i}.md")).collect();
+        for n in &names {
+            write(ws.join(n), "# M\n").unwrap();
+        }
+        registry.register(&ws);
+        let (world, root) = pinned_world(&registry, &ws);
+        let before_doc = std::fs::read_to_string(ws.join("doc.md")).unwrap();
+
+        // Fail the watcher so no event reports the outside edit below.
+        registry.fail_feed(&ws);
+        write(ws.join("m42.md"), "# M\n\nedited by another writer.\n").unwrap();
+
+        let mut rec = ScriptRecording::default();
+        rec.expansions.push(effects::ExpansionRecord {
+            pattern: "m*.md".into(),
+            matched: names,
+        });
+        let eval = eval_of(armed_on_doc(&world, &ws, &root), rec);
+        let leg = commit(
+            &registry,
+            &ws,
+            &request_of(None),
+            &eval,
+            Entry::of(&world),
+            &root.0,
+        );
+        let CommitLeg::Conflict(raw) = leg else {
+            panic!("expected conflict when matched file m42.md changed on failed watcher: {leg:?}");
+        };
+        let frame: Value = serde_json::from_str(raw.get()).unwrap();
+        assert_eq!(frame["code"], "fingerprint_mismatch", "{frame}");
+        assert_eq!(frame["scope"], "m42.md", "{frame}");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("doc.md")).unwrap(),
+            before_doc,
+            "target must stay untouched on refused commit"
+        );
+    }
+
+    #[test]
+    fn a_wide_expansion_with_failed_watcher_does_not_reread_settled_corpus_under_flock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        let names: Vec<String> = (0..200).map(|i| format!("m{i}.md")).collect();
+        for n in &names {
+            write(ws.join(n), "# M\n").unwrap();
+        }
+        registry.register(&ws);
+        let (world, root) = pinned_world(&registry, &ws);
+
+        // Wait past the calibrated timestamp granule so the seeded files are
+        // strictly settled relative to the pre-lock watermark.
+        let granule = {
+            let cache = registry.domain_cache(&ws);
+            let memo = cache.lock().unwrap();
+            match memo.calibration() {
+                Some(fs::stable::Calibration::Measured { granule_ns }) => *granule_ns,
+                _ => 20_000_000,
+            }
+        };
+        std::thread::sleep(Duration::from_nanos(
+            granule.saturating_mul(2).max(20_000_000),
+        ));
+
+        registry.fail_feed(&ws);
+        let mut rec = ScriptRecording::default();
+        rec.expansions.push(effects::ExpansionRecord {
+            pattern: "m*.md".into(),
+            matched: names,
+        });
+        let eval = eval_of(armed_on_doc(&world, &ws, &root), rec);
+        wire_serve::write::reset_premise_reads();
+        let leg = commit(
+            &registry,
+            &ws,
+            &request_of(None),
+            &eval,
+            Entry::of(&world),
+            &root.0,
+        );
+        assert!(matches!(leg, CommitLeg::Response(_)), "{leg:?}");
+        assert!(
+            wire_serve::write::premise_reads() <= 1,
+            "failed-watcher fallback must not re-read settled corpus under flock, got {}",
+            wire_serve::write::premise_reads()
+        );
+    }
+
+    #[test]
+    fn a_wide_expansion_set_commit_guards_edits_without_corpus_reads_under_flock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        write(ws.join("doc2.md"), DOC).unwrap();
+        let names: Vec<String> = (0..200).map(|i| format!("m{i}.md")).collect();
+        for n in &names {
+            write(ws.join(n), "# M\n").unwrap();
+        }
+        registry.register(&ws);
+        let (world, root) = pinned_world(&registry, &ws);
+        let mut armed = armed_on_doc(&world, &ws, &root);
+        let armed2 = vec![ArmedEdit {
+            path: "doc2.md".to_owned(),
+            edit: PlanEdit::Append {
+                hpath: vec![wire::HpathSeg {
+                    h: "Alpha".into(),
+                    n: None,
+                }],
+                body: "\nsecond armed\n".to_owned(),
+                rev: None,
+            },
+            line: 1,
+            depth: 0,
+        }];
+        armed.extend(thread_of(&armed2, &world, &ws_root_of(&ws), &root));
+
+        let mut rec = ScriptRecording::default();
+        rec.expansions.push(effects::ExpansionRecord {
+            pattern: "m*.md".into(),
+            matched: names.clone(),
+        });
+        let eval = eval_of(armed.clone(), rec);
+        wire_serve::write::reset_premise_reads();
+        let leg = commit(
+            &registry,
+            &ws,
+            &request_of(None),
+            &eval,
+            Entry::of(&world),
+            &root.0,
+        );
+        assert!(matches!(leg, CommitLeg::Response(_)), "{leg:?}");
+        assert!(
+            wire_serve::write::premise_reads() <= 2,
+            "set commit expected <= 2 premise reads under flock, got {}",
+            wire_serve::write::premise_reads()
+        );
+
+        // Now verify a matched file edited with a failed watcher refuses a set commit.
+        let (world2, root2) = pinned_world(&registry, &ws);
+        let mut armed_next = armed_on_doc(&world2, &ws, &root2);
+        armed_next.extend(thread_of(&armed2, &world2, &ws_root_of(&ws), &root2));
+        registry.fail_feed(&ws);
+        write(ws.join("m99.md"), "# M\n\nchanged on set commit.\n").unwrap();
+        let mut rec2 = ScriptRecording::default();
+        rec2.expansions.push(effects::ExpansionRecord {
+            pattern: "m*.md".into(),
+            matched: names,
+        });
+        let eval2 = eval_of(armed_next, rec2);
+        let leg2 = commit(
+            &registry,
+            &ws,
+            &request_of(None),
+            &eval2,
+            Entry::of(&world2),
+            &root2.0,
+        );
+        let CommitLeg::Conflict(raw) = leg2 else {
+            panic!("expected set commit conflict on m99.md: {leg2:?}");
+        };
+        let frame: Value = serde_json::from_str(raw.get()).unwrap();
+        assert_eq!(frame["code"], "fingerprint_mismatch", "{frame}");
+        assert_eq!(frame["scope"], "m99.md", "{frame}");
+    }
+
+    #[test]
+    fn an_unhashed_page_moved_after_the_scripts_read_refuses() {
+        for (source, label) in [
+            (
+                "doc = read(\".obsidian/hidden.md\")\nput(\".obsidian/hidden.md\", props={\"status\": \"done\"})\n",
+                "set_property",
+            ),
+            (
+                "doc = read(\".obsidian/hidden.md\")\nput(\".obsidian/hidden.md\", section=\"Hidden\", append=\"from script\")\n",
+                "append",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let registry = registry_in(tmp.path());
+            let ws = seeded_ws(tmp.path());
+            create_dir_all(ws.join(".obsidian")).unwrap();
+            let page = ws.join(".obsidian/hidden.md");
+            write(&page, "---\nstatus: open\n---\n# Hidden\n\ninitial\n").unwrap();
+            let (world, root) = pinned_world(&registry, &ws);
+            let ctx = ScriptCtx {
+                id: "script".into(),
+                args: std::collections::BTreeMap::default(),
+                files: Vec::new(),
+                effects: Vec::new(),
+            };
+            let mut host = host_of(&world, &root, &ws, Instant::now() + Duration::from_secs(7));
+            let mut eval = effects::eval_script(source, &ctx, ScriptLimits::default(), &mut host);
+            assert!(eval.outcome.is_ok(), "{label}: {:?}", eval.outcome);
+            let unhashed_reads = host.unhashed_reads.into_inner();
+            let theirs = "---\nstatus: parked\n---\n# Hidden\n\ntheirs\n";
+            write(&page, theirs).unwrap(); // after the read, before threading
+            eval.armed = thread_entry_with_unhashed(
+                &eval.armed,
+                Entry::of(&world),
+                &ws_root_of(&ws),
+                &root,
+                &unhashed_reads,
+            )
+            .expect("threading from recorded unhashed read succeeds");
+            let leg = commit(
+                &registry,
+                &ws,
+                &request_of(None),
+                &eval,
+                Entry::of(&world),
+                &root.0,
+            );
+            assert!(
+                matches!(leg, CommitLeg::Refused(_)),
+                "{label}: stale unhashed page must refuse commit: {leg:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&page).unwrap(),
+                theirs,
+                "{label}: their commit survives: {leg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_threaded_rev_of_an_unhashed_page_is_the_rev_the_program_read() {
+        // Covers all three out-of-domain classes (dot dir, slash-less rule
+        // pruning a directory, and symlinked directory; warm-named-read-r4
+        // reliability-reviewer.json + PR 583).
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Dot,
+            Pruned,
+            Symlink,
+        }
+        for (kind, rel) in [
+            (Kind::Dot, ".notes/x.md"),
+            (Kind::Pruned, "pruned/x.md"),
+            (Kind::Symlink, "linkdir/x.md"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let registry = registry_in(tmp.path());
+            let ws = seeded_ws(tmp.path());
+            let page = match kind {
+                Kind::Dot => {
+                    create_dir_all(ws.join(".notes")).unwrap();
+                    ws.join(".notes/x.md")
+                }
+                Kind::Pruned => {
+                    create_dir_all(ws.join("meridian")).unwrap();
+                    write(
+                        ws.join("meridian/domain.md"),
+                        "---\nversion: 1\nignore:\n  - pruned\n---\n# Domain\n",
+                    )
+                    .unwrap();
+                    create_dir_all(ws.join("pruned")).unwrap();
+                    ws.join("pruned/x.md")
+                }
+                Kind::Symlink => {
+                    let target_dir = ws.join("real-dir");
+                    create_dir_all(&target_dir).unwrap();
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&target_dir, ws.join("linkdir")).unwrap();
+                    ws.join("linkdir/x.md")
+                }
+            };
+            #[cfg(not(unix))]
+            if matches!(kind, Kind::Symlink) {
+                continue;
+            }
+            write(&page, "---\ncount: 1\n---\n# X\n").unwrap();
+            let (world, root) = pinned_world(&registry, &ws);
+            let mut host = host_of(&world, &root, &ws, Instant::now() + Duration::from_secs(7));
+            let read_rev = host.toc(rel, &[]).unwrap().rev;
+            let unhashed_reads = host.unhashed_reads.into_inner();
+            let theirs = "---\ncount: 5\n---\n# X\n";
+            write(&page, theirs).unwrap();
+            let armed = vec![ArmedEdit {
+                path: rel.into(),
+                line: 1,
+                depth: 0,
+                edit: PlanEdit::SetProperty {
+                    key: "count".into(),
+                    value: "2".into(),
+                    rev: None,
+                },
+            }];
+            let out = thread_entry_with_unhashed(
+                &armed,
+                Entry::of(&world),
+                &fs::WorkspaceRoot(ws.clone()),
+                &root,
+                &unhashed_reads,
+            )
+            .unwrap();
+            let PlanEdit::SetProperty { rev, .. } = &out[0].edit else {
+                panic!("expected SetProperty");
+            };
+            assert_eq!(
+                rev.as_deref(),
+                Some(read_rev.as_str()),
+                "{rel}: threaded rev must match the rev the program read"
+            );
+            let eval = eval_of(out, ScriptRecording::default());
+            let leg = commit(
+                &registry,
+                &ws,
+                &request_of(None),
+                &eval,
+                Entry::of(&world),
+                &root.0,
+            );
+            assert!(
+                matches!(leg, CommitLeg::Refused(_)),
+                "{rel}: stale commit must refuse: {leg:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&page).unwrap(),
+                theirs,
+                "{rel}: count: 5 must survive"
+            );
+        }
+    }
+
+    #[test]
+    fn a_concurrently_born_in_domain_file_is_never_overwritten_by_script_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        registry.register(&ws);
+        let (world, root) = pinned_world(&registry, &ws);
+
+        // `born.md` is in-domain and ABSENT at script entry.
+        let armed = vec![ArmedEdit {
+            path: "born.md".into(),
+            line: 1,
+            depth: 0,
+            edit: PlanEdit::SetProperty {
+                key: "status".into(),
+                value: "script".into(),
+                rev: None,
+            },
+        }];
+
+        // Another writer concurrently creates `born.md` before threading/commit.
+        let theirs = "---\nstatus: theirs\n---\n# Born\n";
+        write(ws.join("born.md"), theirs).unwrap();
+
+        let unhashed = std::collections::BTreeMap::new();
+        let threaded = thread_entry_with_unhashed(
+            &armed,
+            Entry::of(&world),
+            &ws_root_of(&ws),
+            &root,
+            &unhashed,
+        )
+        .expect("threading succeeds");
+        let PlanEdit::SetProperty { rev, .. } = &threaded[0].edit else {
+            panic!("expected SetProperty");
+        };
+        assert!(
+            rev.is_none(),
+            "must not thread rev from a concurrently born in-domain file: {rev:?}"
+        );
+
+        let eval = eval_of(threaded, ScriptRecording::default());
+        let leg = commit(
+            &registry,
+            &ws,
+            &request_of(None),
+            &eval,
+            Entry::of(&world),
+            &root.0,
+        );
+        assert!(
+            matches!(leg, CommitLeg::Conflict(_)),
+            "concurrently born in-domain file must conflict on Absent premise: {leg:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("born.md")).unwrap(),
+            theirs,
+            "their newly born in-domain file must survive"
+        );
+    }
+
+    /// PR #646 R3 P1 #1 regression: a symlink concurrently created at an absent
+    /// in-domain path (`born.md -> real.md`) must keep its `PremiseValue::Absent`
+    /// and never thread `real.md`'s rev or destroy the symlink on commit.
+    #[cfg(unix)]
+    #[test]
+    fn a_concurrently_created_symlink_at_absent_in_domain_path_is_never_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        registry.register(&ws);
+        let real = ws.join("real.md");
+        let real_body = "---\nstatus: real\n---\n# Real\n";
+        write(&real, real_body).unwrap();
+        let (world, root) = pinned_world(&registry, &ws);
+
+        // `born.md` is in-domain and absent at entry; concurrently create a
+        // leaf symlink `born.md -> real.md`.
+        let born = ws.join("born.md");
+        std::os::unix::fs::symlink(&real, &born).unwrap();
+
+        let armed = vec![ArmedEdit {
+            path: "born.md".into(),
+            line: 1,
+            depth: 0,
+            edit: PlanEdit::SetProperty {
+                key: "status".into(),
+                value: "script".into(),
+                rev: None,
+            },
+        }];
+        let unhashed = std::collections::BTreeMap::new();
+        let threaded = thread_entry_with_unhashed(
+            &armed,
+            Entry::of(&world),
+            &ws_root_of(&ws),
+            &root,
+            &unhashed,
+        )
+        .unwrap();
+        let PlanEdit::SetProperty { rev, .. } = &threaded[0].edit else {
+            panic!("expected SetProperty");
+        };
+        assert!(
+            rev.is_none(),
+            "concurrently created symlink at absent in-domain path must not thread target rev: {rev:?}"
+        );
+        let eval = eval_of(threaded, ScriptRecording::default());
+        let premises =
+            touch_premises_in(&eval, Entry::of(&world), &root.0, Some(ws.as_path())).unwrap();
+        assert!(
+            premises
+                .iter()
+                .any(|p| p.scope.as_deref() == Some(Path::new("born.md"))
+                    && matches!(p.value, wire_serve::guard::PremiseValue::Absent)),
+            "symlink at absent in-domain path must keep PremiseValue::Absent: {premises:?}"
+        );
+        let leg = commit(
+            &registry,
+            &ws,
+            &request_of(None),
+            &eval,
+            Entry::of(&world),
+            &root.0,
+        );
+        assert!(
+            matches!(leg, CommitLeg::Conflict(_) | CommitLeg::Refused(_)),
+            "script commit must not overwrite a concurrently created symlink: {leg:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&born)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink at born.md must survive untouched"
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), real_body);
+    }
+
+    /// PR #646 R3 P1 #2 regression: an in-domain file born concurrently after
+    /// script entry must refuse `file_not_found` in `EntryWorldHost::with_entry_doc`
+    /// and never enter `unhashed_reads`.
+    #[test]
+    fn a_concurrently_born_in_domain_file_refuses_file_not_found_on_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        registry.register(&ws);
+        let (world, root) = pinned_world(&registry, &ws);
+
+        // Birth `born.md` in-domain AFTER entry snapshot was pinned.
+        write(ws.join("born.md"), "---\nstatus: foreign\n---\n# Born\n").unwrap();
+
+        let mut host = host_of(&world, &root, &ws, Instant::now() + Duration::from_secs(7));
+        let err = host
+            .toc("born.md", &[])
+            .expect_err("concurrently born in-domain file must not serve live");
+        assert!(
+            err.reason.contains("file_not_found"),
+            "expected file_not_found, got: {err:?}"
+        );
+        assert!(
+            host.unhashed_reads.into_inner().is_empty(),
+            "concurrently born in-domain file must never enter unhashed_reads"
+        );
+    }
+
+    /// PR #646 R4 P1 #2 regression: `./doc.md` (`CurDir`), `./born.md`, and
+    /// `sub/../born.md` must be rejected by `addr::confined` in `with_entry_doc`
+    /// and never bypass domain membership or enter `unhashed_reads`.
+    #[test]
+    fn non_confined_paths_including_curdir_never_serve_live_or_enter_unhashed_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = registry_in(tmp.path());
+        let ws = seeded_ws(tmp.path());
+        create_dir_all(ws.join("sub")).unwrap();
+        registry.register(&ws);
+        let (world, root) = pinned_world(&registry, &ws);
+        write(ws.join("born.md"), "---\nstatus: foreign\n---\n# Born\n").unwrap();
+
+        let mut host = host_of(&world, &root, &ws, Instant::now() + Duration::from_secs(7));
+        for bad in ["./doc.md", "./born.md", "sub/../born.md", "/etc/hosts"] {
+            let err = host
+                .toc(bad, &[])
+                .expect_err("non-confined path must never serve live");
+            assert!(
+                err.reason.contains("file_not_found"),
+                "{bad}: expected file_not_found, got {err:?}"
+            );
+        }
+        assert!(
+            host.unhashed_reads.into_inner().is_empty(),
+            "non-confined paths must never enter unhashed_reads"
         );
     }
 }

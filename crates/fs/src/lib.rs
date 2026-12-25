@@ -724,6 +724,42 @@ impl BackstopSnapshot {
     pub fn scope(&self) -> &domain::Scope {
         &self.scope
     }
+
+    /// The §6.2 timestamp-granularity calibration captured with this snapshot.
+    #[must_use]
+    pub fn calibration(&self) -> Option<&stable::Calibration> {
+        self.calibration.as_ref()
+    }
+
+    /// The recorded §12.2 leaf digest for `rel`, if present in this snapshot.
+    #[must_use]
+    pub fn leaf_digest(&self, rel: &Path) -> Option<[u8; 32]> {
+        self.leaves.get(rel).map(|seen| seen.digest)
+    }
+
+    /// Return a settled [`GuardedLeafRead`] from this snapshot when `on_disk`
+    /// matches the memo's recorded [`StatKey`] and stands strictly outside the
+    /// §6.2 racy window. Returns `None` when absent, moved, uncalibrated, or
+    /// racy — the caller must read live bytes from disk.
+    #[must_use]
+    pub fn trusted_guarded_read(&self, rel: &Path, on_disk: &StatKey) -> Option<GuardedLeafRead> {
+        let seen = self.leaves.get(rel)?;
+        if seen.key != *on_disk {
+            return None;
+        }
+        match (&self.calibration, seen.seen) {
+            (Some(stable::Calibration::Measured { granule_ns }), Some(at))
+                if !stable::racy(on_disk, at, *granule_ns) =>
+            {
+                Some(GuardedLeafRead {
+                    key: seen.key,
+                    digest: seen.digest,
+                    seen: Some(at),
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The push plane's backstop pass (merkle-spec §6.7, detect row), run with NO
@@ -2290,6 +2326,7 @@ impl DomainCache {
     /// binding); what it captures is its owner's. A quiescent census: the
     /// caller holds the memo's lock.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn heap_bytes(&self) -> usize {
         let DomainCache {
             instance_id: _,
@@ -4389,11 +4426,48 @@ impl DomainCache {
         self.tree.fingerprint()
     }
 
+    /// Monotonic identity of this `DomainCache` instance.
+    #[must_use]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// Current monotonic leaf-change sequence number.
+    #[must_use]
+    pub fn leaf_seq(&self) -> u64 {
+        self.leaf_seq
+    }
+
+    /// Paths whose leaf digest was inserted, modified, or removed since
+    /// `since_seq`, or `None` if the leaf-change log was reset or evicted past
+    /// `since_seq`.
+    #[must_use]
+    pub fn changed_paths_since(&self, since_seq: u64) -> Option<Vec<PathBuf>> {
+        if since_seq < self.leaf_log_floor {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (seq, rel) in self.leaf_log.iter().rev() {
+            if *seq <= since_seq {
+                break;
+            }
+            out.push(rel.clone());
+        }
+        Some(out)
+    }
+
     /// Live §4.4 collision keys, display-spelled — the loud lint's
     /// queryable face.
     #[must_use]
     pub fn collision_paths(&self) -> Vec<String> {
         self.tree.collision_paths()
+    }
+
+    /// Whether `dir` (empty path for the workspace root) is currently a
+    /// directory node in the resident tree.
+    #[must_use]
+    pub fn has_dir_node(&self, dir: &Path) -> bool {
+        self.tree.has_dir_node(dir)
     }
 
     /// Resident-tree instrument totals (probe surface).
@@ -5322,6 +5396,18 @@ impl GuardedLeafRead {
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         self.digest
+    }
+
+    /// The fd-true [`StatKey`] observed when the leaf was read.
+    #[must_use]
+    pub fn key(&self) -> StatKey {
+        self.key
+    }
+
+    /// Whether the read settled with a valid observation watermark.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.seen.is_some()
     }
 }
 
@@ -9373,6 +9459,7 @@ impl Watcher {
     /// here; a retained body's handle allocation is, its bytes are its
     /// provider's. The provider itself is shared and not counted.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn heap_bytes(&self) -> usize {
         let Watcher {
             _root: root,
