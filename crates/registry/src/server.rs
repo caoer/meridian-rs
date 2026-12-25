@@ -9565,6 +9565,16 @@ mod read_during_batch_apply_tests {
             Some(new_root_id),
             "identical-content rewrite under FeedSlot::Failed must stamp the new root_id, not adopt the stale engine"
         );
+        // R2 P1 (1): the rebuilt workspace must ALSO refresh `memo_root_ids`
+        // so the very next named read hits the fast path rather than looping
+        // permanently in `FullPass`.
+        assert!(
+            !matches!(
+                reg.resolve_named_read_fast_path(&ws, Path::new("a.md"), NamedReadPins::Skip),
+                crate::registry::NamedReadFastPath::FullPass
+            ),
+            "subsequent named read after FeedSlot::Failed rewrite must return to the fast path, not loop in FullPass"
+        );
         drop(old_dir_pin);
         server.shutdown();
     }

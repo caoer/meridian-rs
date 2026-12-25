@@ -1251,7 +1251,7 @@ impl WorkspaceFeed {
 
     /// Whether this feed lost its root ([`FeedSync::root_lost`]): the
     /// registry retires such a feed so the next borrow arms a fresh watch on
-    /// whatever root stands at the path now. Always `false` off inotify.
+    /// whatever root stands at the path now. Always `false` off Unix.
     #[cfg(unix)]
     pub(crate) fn root_lost(&self) -> bool {
         self.sync.root_lost.load(Ordering::Acquire)
@@ -1851,18 +1851,18 @@ impl WorkspaceFeed {
             if s.doubt.is_some() {
                 return BarrierAttempt::Unproven;
             }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(unix)]
             if self.sync.root_lost.load(Ordering::Acquire) {
+                return BarrierAttempt::Unproven;
+            }
+            // Another caller took the doubt before this barrier got the lock.
+            if s.losses != losses {
                 return BarrierAttempt::Unproven;
             }
             if s.cookie_seen >= serial {
                 // The stream is live — a standing holdoff was transient.
                 s.cookie_timeout_at = None;
                 return BarrierAttempt::Seen;
-            }
-            // Another caller took the doubt before this barrier got the lock.
-            if s.losses != losses {
-                return BarrierAttempt::Unproven;
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 if collapse_on_timeout {

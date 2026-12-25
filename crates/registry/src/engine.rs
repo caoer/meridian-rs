@@ -467,13 +467,13 @@ impl WorkspaceEngine {
     }
 
     /// Whether this generation's recorded root identity matches `root_id`.
+    /// Fails closed when either side is `None` (e.g. a transient `ENOENT`
+    /// during an `rm -rf`/`mkdir` gap) so an unverified generation never
+    /// vouches for a later directory inode.
     #[cfg(unix)]
     #[must_use]
     pub(crate) fn root_id_matches(&self, root_id: Option<(u64, u64)>) -> bool {
-        match (self.root_id, root_id) {
-            (Some(have), Some(want)) => have == want,
-            _ => true,
-        }
+        matches!((self.root_id, root_id), (Some(have), Some(want)) if have == want)
     }
 
     /// Monotonic publication sequence (`0` when not installed in a registry).
