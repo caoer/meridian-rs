@@ -862,7 +862,7 @@ mod tests {
         .unwrap();
         assert_eq!(read(&root, "b/ref.md"), "no link now\n");
         assert!(!root.0.join("b/gone.md").exists());
-        assert!(out.plan.rewrites.is_empty());
+        assert_eq!(out.plan.rewrites, [] as [query::relocate::FileRewrite; 0]);
         assert_eq!(out.read_back, Some(out.plan.after));
         assert_eq!(staged_temps(&root), 0);
     }
