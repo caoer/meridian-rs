@@ -226,7 +226,7 @@ Field-only amendments are dotted `op.field` strings: `mounts.primary`/`mounts.al
 - Drawer lands inside the wait: serves on first contact; an ordinary workspace never changes shape.
 - Still rebuilding when the wait expires: `corpus_warming` (§8, retry); further corpus reads during the rebuild refuse the same in milliseconds; the first read after it lands serves.
 - Rebuild fails: `io_error{cause}` (env) to the read that started it if the failure lands inside the wait, else to the next corpus read; a later read starts a fresh rebuild, so warming never masks a broken corpus.
-- Warm workspace: whole-tree reads (`links`, `walk`, `sql`, `diff`, `root`, folder-scope/bare `fingerprint`) run the currency pass inline at the vouched grade — O(dirty) via the event feed's cookie proof, with an extent-refresh floor of O(domain) `stat`s and O(delta) parses on a named miss (`node-rev-merkle-spec.md` §6.7; `run-plane.md` § What an entry costs). Named-document reads (`toc`, `cat`, `extract`, `read`) depend on the named record: while `meridian/domain.md` still matches the resident generation (and no legacy `mdfs_config.yaml` is present), they serve from the resident generation when the record matches on disk, or directly from that one file on disk when it moved, appeared, or vanished — never entering `warm_or_build` or waiting in `warm.flight.wait`. Only the cold whole-corpus build leaves the read door.
+- Warm workspace: whole-tree reads (`links`, `walk`, `sql`, `diff`, `root`, folder-scope/bare `fingerprint`) run the currency pass inline at the vouched grade — O(dirty) via the event feed's cookie proof, plus one `stat` per file in any directory the kernel refused a watch for, with an extent-refresh floor of O(domain) `stat`s and O(delta) parses on a named miss (`node-rev-merkle-spec.md` §6.7; `run-plane.md` § What an entry costs). Named-document reads (`toc`, `cat`, `extract`, `read`) depend on the named record: while `meridian/domain.md` still matches the resident generation (and no legacy `mdfs_config.yaml` is present), they serve from the resident generation when the record matches on disk, or directly from that one file on disk when it moved, appeared, or vanished — never entering `warm_or_build` or waiting in `warm.flight.wait`. Only the cold whole-corpus build leaves the read door.
 - In-process registries (CLI direct lane, test fixtures): inline build; no daemon, no deadline, blocking is honest.
 
 **Rev-presence law:** `node_rev` is MUST on every `toc`/`cat`/`extract` node whenever `splice ∈ caps`.
@@ -1506,6 +1506,11 @@ it is `mrd daemon`.
     blocking the whole succession. Any change landing after the commit and
     before subscriber redial therefore emits a frame (with intents) chaining
     directly from the pre-handover fingerprint.
+- **Watchers first.** Before every ask the successor holds a running file
+  watcher for each workspace it warmed whose directory exists. When one did not
+  start (both daemons hold their watches until the commit, so the kernel's
+  watch limit can refuse the second), it exits naming the workspace and the
+  resident keeps serving.
 - **Currency.** The successor's own event feed observes every write the
   resident answered, and its first currency pass per workspace proves it by
   cookie (merkle-spec §6.4). At every instant exactly one daemon reads
@@ -3466,12 +3471,15 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   Without that cap the CLI uses the entry path. The CLI rejects combining
   `--fresh` and `--snapshot`.
   This permits the daemon to skip warming and appending when another caller
-  is rebuilding the workspace or holds its store. The read takes the latest
+  is rebuilding the workspace or holds its store. Any rebuild of the
+  workspace counts, also one that started before the latest write. With no
+  rebuild running the caller may run it. The read takes the latest
   committed positive generation and its fingerprint together from `hist.pin`
   inside the transaction that supplies the rows. It still samples the ambient
   corpus after the query. That comparison covers only the ambient fingerprint,
   so changes to mounts and the base plane can lag even when fingerprints agree.
-  A first caller builds an empty projection inline. A competing snapshot caller
+  With no open store the caller waits for entry currency, opening or
+  building the projection inline. A caller meeting a busy open store
   with no committed generation gets retryable `workspace_busy`.
   Requests omitting the field or sending false and all middleware reads
   require entry currency. Middleware overlays its own pending changes.
@@ -3493,6 +3501,14 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   registry's current one — a call may already have appended a newer one, and
   an older append would move the pin back. Latency only — the per-call pin
   check stays the correctness path.
+- **Middleware currency**. To reuse a pin for `ctx.sql`, the daemon checks
+  the ambient head and the complete base fold after a feed barrier. If the
+  corpus links into other roots, it checks their current destinations through
+  the same catalog sync as an entry read.
+- **Concurrent walks**. A request with `snapshot:true` can use the committed
+  generation instead of waiting for another caller's base or exclusion walk.
+  That answer carries `base_complete:false`. An entry read waits for the
+  witnesses it needs.
 - **Projection concurrency**: caller read snapshots can overlap an append.
   The writer checks its required configuration before BEGIN and refuses a
   retired instance; temporary caller setting changes during overlap are the

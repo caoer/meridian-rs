@@ -213,6 +213,25 @@ impl TestServer {
     }
 }
 
+/// Run a resident middleware query without any pending overlay edits.
+///
+/// # Errors
+/// Returns the middleware's snapshot, projection or query error.
+pub fn resident_query(
+    registry: &crate::Registry,
+    ws: &Path,
+    query: &str,
+) -> Result<Vec<policy::SqlRow>, String> {
+    use wire_serve::middleware::ResidentSqlWorld as _;
+
+    let cache = registry.domain_cache(ws);
+    let world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
+    let snapshot = world.open_snapshot()?.ok_or("no resident snapshot")?;
+    snapshot
+        .overlay(&std::collections::BTreeMap::new())?
+        .query(query)
+}
+
 impl Drop for TestServer {
     /// Stop the daemon BEFORE the temporary tree is removed.
     ///

@@ -238,6 +238,13 @@ pulldown-cmark = { git = "https://github.com/caoer/pulldown-cmark", rev = "164b2
 #    directories without blocking on the event loop thread (merkle-spec §6.4,
 #    the report's door). Behind `test-hooks`, `set_fail_adds_max_watches` lets
 #    tests simulate post-start `MaxFilesWatch` deterministically.
+# 10. It tells the topmost directories without a watch, as one `Other` event
+#    tagged `INOTIFY_UNWATCHED_INFO`, whenever that set changed and ahead of
+#    the step's own events (`tell_unwatched`); arms them again on
+#    `InotifyRearmHandle::rearm_unwatched`; and, once a recursive walk meets
+#    the watch limit, walks on to record each topmost directory left without
+#    a watch instead of the walk's root (merkle-spec §6.4, the unwatched
+#    subtree).
 # `diff -r` against the crates.io source shows these hunks alone.
 notify = { path = "vendor/notify" }
 # Tag `meridian-v1.20000.1-1`: duckdb-rs v1.20000.1 (upstream db918f65) plus one

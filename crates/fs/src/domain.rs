@@ -752,6 +752,19 @@ impl Domain {
         self.version
     }
 
+    /// Whether two domains carry identical custom ignore rules (ignoring `version`).
+    #[must_use]
+    pub fn same_rules(&self, other: &Self) -> bool {
+        self.rules == other.rules
+    }
+
+    /// Whether this domain declares any custom ignore rules beyond the
+    /// structural floor (`*.md`, dot-segment).
+    #[must_use]
+    pub fn has_rules(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
     /// Is `rel` — a workspace-relative path — in the HASH domain?
     ///
     /// `false` for any non-md file, any dot-segment path, or a path the custom

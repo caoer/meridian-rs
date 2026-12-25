@@ -1,0 +1,343 @@
+//! A directory nobody watches, over a real daemon socket (merkle-spec §6.4,
+//! the unwatched subtree): the kernel refuses its watch after the daemon
+//! started, no event names what happens inside it, and every answer still
+//! sees the disk.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::{Config, RunningServer};
+use crate::feed::WorkspaceFeed;
+
+#[allow(clippy::duration_suboptimal_units)]
+fn test_config(tmp: &TempDir) -> Config {
+    let forever = Duration::from_secs(365 * 24 * 60 * 60);
+    let dir = tmp.path().join("registry");
+    let mut config = Config::for_cache_root(tmp.path().join("cache"));
+    config.socket_path = dir.join("daemon.sock");
+    config.state_path = dir.join("state.json");
+    config.idle_threshold = forever;
+    config.reap_interval = forever;
+    config.prewarm_interval = forever;
+    config.prewarm_quiet_max = forever;
+    config.idle_exit = None;
+    config.drain_cold_builds = Duration::from_secs(30);
+    config
+}
+
+struct Conn {
+    writer: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl Conn {
+    fn call(&mut self, request: &Value) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut line = serde_json::to_string(request).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).unwrap();
+            let mut line = String::new();
+            self.reader.read_line(&mut line).unwrap();
+            let answer: Value = serde_json::from_str(&line).unwrap();
+            if answer["error"]["code"] != "corpus_warming" {
+                return answer;
+            }
+            assert!(Instant::now() < deadline, "still warming: {answer}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn read(&mut self, rel: &str) -> String {
+        let answer = self.call(&json!({"op": "cat", "path": rel}));
+        assert_eq!(answer["ok"], true, "cat {rel}: {answer}");
+        answer.to_string()
+    }
+
+    fn world(&mut self) -> String {
+        let answer = self.call(&json!({"op": "fingerprint"}));
+        answer["body"]["fingerprint"].as_str().unwrap().to_owned()
+    }
+
+    fn docs(&mut self) -> Value {
+        let answer = self.call(&json!({
+            "id": 1, "op": "sql", "query": "SELECT path FROM doc ORDER BY path"
+        }));
+        assert_eq!(answer["body"]["state"], "FRESH_AT_SAMPLE", "{answer}");
+        answer["body"]["rows"].clone()
+    }
+
+    fn append(&mut self, rel: &str, world: &str) -> Value {
+        self.call(&json!({
+            "op": "splice", "path": rel, "if_fingerprint": world,
+            "edits": [{
+                "target": {"hpath": [{"h": "T"}]},
+                "edit": {"put": {"at": "end", "text": "MY LINE\n"}},
+            }],
+        }))
+    }
+}
+
+/// A warm daemon on `ws` whose kernel has run out of watches, and the
+/// directory `late` created after that: its watch is refused, and one read
+/// has already absorbed whatever its creation told the feed.
+struct Bench {
+    server: RunningServer,
+    conn: Conn,
+    feed: Arc<WorkspaceFeed>,
+    ws: PathBuf,
+    _tmp: TempDir,
+}
+
+/// A daemon and a connection bound to a workspace of one document.
+fn daemon(prepare: impl FnOnce(&RunningServer, &Path)) -> (TempDir, PathBuf, RunningServer, Conn) {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("a")).unwrap();
+    std::fs::write(ws.join("a/one.md"), "# T\n\none\n").unwrap();
+    let ws = workspace::canonicalize(&ws).unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    prepare(&server, &ws);
+    let stream = UnixStream::connect(server.socket_path()).unwrap();
+    let mut conn = Conn {
+        writer: stream.try_clone().unwrap(),
+        reader: BufReader::new(stream),
+    };
+    let hello = conn.call(&json!({
+        "op": "hello", "proto": 1, "contract": "v3", "workspace": ws.to_str().unwrap(),
+    }));
+    assert_eq!(hello["ok"], true, "{hello}");
+    conn.read("a/one.md");
+    (tmp, ws, server, conn)
+}
+
+fn bench() -> Bench {
+    let (tmp, ws, server, mut conn) = daemon(|_, _| ());
+    let feed = server.registry.live_feed(&ws).expect("a live feed");
+
+    feed.set_fail_adds_max_watches(true);
+    std::fs::create_dir(ws.join("late")).unwrap();
+    std::fs::write(ws.join("late/x.md"), "# T\n\nversion one\n").unwrap();
+    until("the watch to be refused", || {
+        feed.incomplete_watch_count() == 1
+    });
+    assert!(conn.read("late/x.md").contains("version one"));
+    conn.world();
+    Bench {
+        server,
+        conn,
+        feed,
+        ws,
+        _tmp: tmp,
+    }
+}
+
+fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !holds() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn write(ws: &Path, rel: &str, body: &str) {
+    std::fs::write(ws.join(rel), body).unwrap();
+}
+
+#[test]
+fn a_read_in_an_unwatched_directory_serves_the_disk() {
+    let mut b = bench();
+    for body in ["version two", "version three, longer"] {
+        write(&b.ws, "late/x.md", &format!("# T\n\n{body}\n"));
+        assert!(b.conn.read("late/x.md").contains(body), "{body}");
+    }
+    // A subdirectory of the unwatched one raises nothing either.
+    std::fs::create_dir(b.ws.join("late/deep")).unwrap();
+    write(&b.ws, "late/deep/y.md", "# T\n\ndeep one\n");
+    assert!(b.conn.read("late/deep/y.md").contains("deep one"));
+    write(&b.ws, "late/deep/y.md", "# T\n\ndeep two\n");
+    assert!(b.conn.read("late/deep/y.md").contains("deep two"));
+    b.server.shutdown();
+}
+
+#[test]
+fn sql_lists_what_an_unwatched_directory_holds_now() {
+    let mut b = bench();
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+    write(&b.ws, "late/new.md", "# T\n");
+    assert_eq!(
+        b.conn.docs(),
+        json!([["a/one.md"], ["late/new.md"], ["late/x.md"]])
+    );
+    std::fs::remove_file(b.ws.join("late/x.md")).unwrap();
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/new.md"]]));
+    b.server.shutdown();
+}
+
+/// The lost write: a world token taken before an edit nobody saw, spent on
+/// the edited file after a read in between.
+#[test]
+fn a_world_token_older_than_an_unseen_edit_is_refused() {
+    let mut b = bench();
+    let before = b.conn.world();
+    write(&b.ws, "late/x.md", "# T\n\nversion one\nOTHER WRITER\n");
+    assert!(b.conn.read("late/x.md").contains("OTHER WRITER"));
+    assert_ne!(b.conn.world(), before, "the edit moves the world");
+    let refused = b.conn.append("late/x.md", &before);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "fingerprint_mismatch",
+        "{refused}"
+    );
+    let disk = std::fs::read_to_string(b.ws.join("late/x.md")).unwrap();
+    assert!(!disk.contains("MY LINE"), "nothing landed: {disk}");
+    b.server.shutdown();
+}
+
+/// The limit met before the daemon started: no watcher at all. Every answer
+/// takes the floor, which reads the disk.
+#[test]
+fn a_daemon_whose_watcher_never_started_serves_the_disk() {
+    let (_tmp, ws, server, mut conn) = daemon(|server, ws| {
+        server.fail_next_watcher_start(ws, "OS file watch limit reached.");
+    });
+    assert!(server.registry.live_feed(&ws).is_none(), "no feed");
+    let observe = || {
+        let cache = server.registry.domain_cache(&ws);
+        server
+            .registry
+            .door_observation(&ws, &cache, Duration::from_secs(5))
+            .unwrap()
+    };
+    let (world, door) = (conn.world(), observe());
+    write(&ws, "a/one.md", "# T\n\ntwo\nOTHER WRITER\n");
+    assert_ne!(observe(), door);
+    assert!(conn.read("a/one.md").contains("OTHER WRITER"));
+    assert_ne!(conn.world(), world);
+    let refused = conn.append("a/one.md", &world);
+    assert_eq!(
+        refused["error"]["code"], "fingerprint_mismatch",
+        "{refused}"
+    );
+    write(&ws, "a/new.md", "# T\n");
+    assert_eq!(conn.docs(), json!([["a/new.md"], ["a/one.md"]]));
+    write(&ws, "a/one.md", "# T\n\nthree\n");
+    assert!(conn.read("a/one.md").contains("three"));
+    server.shutdown();
+}
+
+/// The observation a wide guard is decided on sees the edit with no read in
+/// between.
+#[test]
+fn the_door_observation_sees_an_unwatched_edit() {
+    let b = bench();
+    let cache = b.server.registry.domain_cache(&b.ws);
+    let observe = || {
+        b.server
+            .registry
+            .door_observation(&b.ws, &cache, Duration::from_secs(5))
+            .unwrap()
+    };
+    let before = observe();
+    write(&b.ws, "late/x.md", "# T\n\nversion two\n");
+    assert_ne!(observe(), before);
+    b.server.shutdown();
+}
+
+/// One refused watch costs the unwatched directory, never the workspace: no
+/// answer after it takes the full sweep.
+#[test]
+fn an_unwatched_directory_does_not_send_answers_to_the_floor() {
+    let mut b = bench();
+    let rescans = b.feed.stats().rescans;
+    for n in 0..5 {
+        write(&b.ws, "late/x.md", &format!("# T\n\nedit {n}\n"));
+        assert!(b.conn.read("late/x.md").contains(&format!("edit {n}")));
+        std::fs::create_dir(b.ws.join(format!("late-{n}"))).unwrap();
+        write(&b.ws, &format!("late-{n}/z.md"), "# T\n\nz\n");
+        b.conn.read(&format!("late-{n}/z.md"));
+        assert!(
+            b.server
+                .registry
+                .currency_refresh(&b.ws, Duration::from_secs(5))
+                .unwrap()
+                .1,
+            "vouched, not floored"
+        );
+    }
+    assert_eq!(b.feed.stats().rescans, rescans, "no sweep was marked");
+    b.server.shutdown();
+}
+
+/// A create lost to a full kernel queue: the directory was never armed and no
+/// error says so.
+#[test]
+fn a_directory_whose_create_overflowed_the_queue_serves_the_disk() {
+    let mut b = bench();
+    b.feed.set_fail_adds_max_watches(false);
+    b.feed.set_rearm_every(Duration::ZERO);
+    let slots: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let overflows = |b: &Bench| {
+        let marked = b.feed.rescan_record();
+        marked.contains(&crate::feed::RescanCause::Overflow)
+    };
+    // Hold the watcher on one sighting while the queue fills behind it.
+    let (sighted, resume) = b.feed.park_after_sightings();
+    let feed = Arc::clone(&b.feed);
+    let ws = b.ws.clone();
+    let parked = std::thread::spawn(move || feed.cookie_barrier(&ws, Duration::from_secs(60)));
+    sighted.recv().unwrap();
+    // Two files in turn, so the kernel merges no two events.
+    let mut files =
+        ["a/f.txt", "a/g.txt"].map(|rel| std::fs::File::create(b.ws.join(rel)).unwrap());
+    for n in 0..=slots {
+        files[n % 2].write_all(b"x").unwrap();
+    }
+    std::fs::create_dir(b.ws.join("lost")).unwrap();
+    write(&b.ws, "lost/x.md", "# T\n\nversion one\n");
+    drop(resume);
+    drop(sighted);
+    parked.join().unwrap();
+    until("the overflow", || overflows(&b));
+    for body in ["version one", "version two", "version three"] {
+        write(&b.ws, "lost/x.md", &format!("# T\n\n{body}\n"));
+        assert!(b.conn.read("lost/x.md").contains(body), "{body}");
+    }
+    until("the tree to be armed again", || {
+        b.conn.world();
+        b.feed.incomplete_watch_count() == 0
+    });
+    write(&b.ws, "lost/x.md", "# T\n\nversion four\n");
+    assert!(b.conn.read("lost/x.md").contains("version four"));
+    b.server.shutdown();
+}
+
+/// The watch comes back on its own once the kernel admits one, and what
+/// changed up to that moment is not lost.
+#[test]
+fn the_watch_is_armed_again_when_the_kernel_has_room() {
+    let mut b = bench();
+    b.feed.set_rearm_every(Duration::ZERO);
+    write(&b.ws, "late/x.md", "# T\n\nversion two\n");
+    b.feed.set_fail_adds_max_watches(false);
+    until("the watch to be armed", || {
+        b.conn.world();
+        b.feed.incomplete_watch_count() == 0
+    });
+    assert!(b.conn.read("late/x.md").contains("version two"));
+    write(&b.ws, "late/x.md", "# T\n\nversion three\n");
+    assert!(b.conn.read("late/x.md").contains("version three"));
+    std::fs::remove_file(b.ws.join("late/x.md")).unwrap();
+    assert_eq!(b.conn.docs(), json!([["a/one.md"]]));
+    b.server.shutdown();
+}

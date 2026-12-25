@@ -41,6 +41,14 @@ pub const INOTIFY_REARMED_INFO: &str = "inotify-rearmed";
 // rename (such as atomic `.tmp -> .md` writes).
 pub const INOTIFY_DIR_INFO: &str = "inotify-dir";
 
+/// `Event::info()` tag of an `EventKind::Other` event whose paths are the
+/// whole current set of unwatched subtrees, topmost directories only: a
+/// change inside one raises nothing. Delivered whenever that set changed,
+/// ahead of the other events and errors of the same step.
+// meridian-rs patch: the set travels in the event stream, so a handler that
+// has seen an event has also seen every coverage gap older than it.
+pub const INOTIFY_UNWATCHED_INFO: &str = "inotify-unwatched";
+
 // The EventLoop will set up a mio::Poll and use it to wait for the following:
 //
 // -  messages telling it what to do
@@ -71,6 +79,10 @@ struct EventLoop {
     // meridian-rs patch: O(1) lock-free mirror of `incomplete_watches.len()`
     // so daemon status/probes detect post-start watch failures (e.g. ENOSPC).
     incomplete_watch_count: Arc<AtomicUsize>,
+    // meridian-rs patch: the unwatched subtrees last told to the handler
+    // (`tell_unwatched`), and whether `incomplete_watches` changed since.
+    told_unwatched: Vec<PathBuf>,
+    unwatched_changed: bool,
     #[cfg(feature = "test-hooks")]
     fail_adds_with_max_watches: Arc<AtomicBool>,
     rename_event: Option<Event>,
@@ -103,6 +115,7 @@ enum EventLoopMsg {
         Sender<Result<()>>,
     ),
     RearmNonRecursive(PathBuf, Sender<Result<()>>),
+    RearmUnwatched,
     StillWatched(PathBuf, Sender<Result<bool>>),
     RemoveWatch(PathBuf, Sender<Result<()>>),
     Shutdown,
@@ -157,6 +170,16 @@ impl InotifyRearmHandle {
                     "inotify event loop stopped",
                 )))
             }
+        }
+    }
+
+    /// Ask the event loop to arm the unwatched subtrees again
+    /// ([`INOTIFY_UNWATCHED_INFO`]). Returns at once; what it armed shows as
+    /// the next set told to the handler.
+    // meridian-rs patch: the way back once the watch limit has room.
+    pub fn rearm_unwatched(&self) {
+        if self.channel.send(EventLoopMsg::RearmUnwatched).is_ok() {
+            let _ = self.waker.wake();
         }
     }
 
@@ -330,6 +353,8 @@ impl EventLoop {
             watch_count: Arc::new(AtomicUsize::new(0)),
             incomplete_watches: BTreeSet::new(),
             incomplete_watch_count: Arc::new(AtomicUsize::new(0)),
+            told_unwatched: Vec::new(),
+            unwatched_changed: false,
             #[cfg(feature = "test-hooks")]
             fail_adds_with_max_watches: Arc::new(AtomicBool::new(false)),
             rename_event: None,
@@ -390,7 +415,9 @@ impl EventLoop {
         while let Ok(msg) = self.event_loop_rx.try_recv() {
             match msg {
                 EventLoopMsg::AddWatch(path, recursive_mode, tx) => {
-                    let _ = tx.send(self.add_watch(path, recursive_mode.is_recursive(), true));
+                    let res = self.add_watch(path, recursive_mode.is_recursive(), true);
+                    self.tell_unwatched();
+                    let _ = tx.send(res);
                 }
                 #[cfg(feature = "test-hooks")]
                 EventLoopMsg::AddWatchWithHook(path, recursive_mode, mut hook, tx) => {
@@ -405,11 +432,14 @@ impl EventLoop {
                 EventLoopMsg::RearmNonRecursive(path, tx) => {
                     let _ = tx.send(self.rearm_nonrecursive(path));
                 }
+                EventLoopMsg::RearmUnwatched => self.rearm_unwatched(),
                 EventLoopMsg::StillWatched(path, tx) => {
                     let _ = tx.send(self.still_watched(&path));
                 }
                 EventLoopMsg::RemoveWatch(path, tx) => {
-                    let _ = tx.send(self.remove_watch(path, false));
+                    let res = self.remove_watch(path, false);
+                    self.tell_unwatched();
+                    let _ = tx.send(res);
                 }
                 EventLoopMsg::Shutdown => {
                     let _ = self.remove_all_watches();
@@ -457,6 +487,15 @@ impl EventLoop {
                         if event.mask.contains(EventMask::Q_OVERFLOW) {
                             let ev = Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan));
                             deliver.push(ev);
+                            // meridian-rs patch: a lost create left its
+                            // directory without a watch and without a record,
+                            // so no part of the tree counts as watched until
+                            // it is walked again (`rearm_unwatched`).
+                            let root = self.watches.iter().find(|(_, w)| w.2);
+                            if let Some(root) = root.map(|(p, _)| p.clone()) {
+                                self.incomplete_watches.insert(root);
+                                self.sync_incomplete_watch_count();
+                            }
                         }
 
                         let path = match event.name {
@@ -683,6 +722,7 @@ impl EventLoop {
                     // vouch Seen ahead of a watch-arm failure.
                     let mut rewatch_errs = Vec::new();
                     self.rewatch(remove_watches, add_watches, &mut rewatch_errs);
+                    self.tell_unwatched();
                     for ev in rewatch_errs.into_iter().chain(deliver) {
                         self.event_handler.handle_event(ev);
                     }
@@ -727,12 +767,11 @@ impl EventLoop {
                 if limit || exists {
                     // meridian-rs patch: `add_watch_entries` already records
                     // failing child paths in `incomplete_watches`; only insert
-                    // the top-level `path` here if `MaxFilesWatch` aborted the
-                    // walk early or `path` itself failed to arm (never
-                    // poisoning an already-watched healthy parent). Also mark
+                    // the top-level `path` here if it failed to arm itself
+                    // (never poisoning an already-watched healthy parent). Also mark
                     // any unwalkable watched ancestor so restoring `+x` on a
                     // locked parent re-arms the subtree.
-                    if exists && (limit || !self.watches.contains_key(&path)) {
+                    if exists && !self.watches.contains_key(&path) {
                         self.incomplete_watches.insert(path.clone());
                         self.sync_incomplete_watch_count();
                     }
@@ -756,6 +795,55 @@ impl EventLoop {
                 }
             }
         }
+    }
+
+    // meridian-rs patch: tell the handler the unwatched set when it changed
+    // (`INOTIFY_UNWATCHED_INFO`). Runs once per step, after the step's arms
+    // and before its events, so a path that is dropped and recorded again
+    // inside one step never reads as watched.
+    fn tell_unwatched(&mut self) {
+        if !std::mem::take(&mut self.unwatched_changed) {
+            return;
+        }
+        let topmost = self.unwatched_topmost();
+        if topmost == self.told_unwatched {
+            return;
+        }
+        let mut ev = Event::new(EventKind::Other).set_info(INOTIFY_UNWATCHED_INFO);
+        ev.paths = topmost.clone();
+        self.told_unwatched = topmost;
+        self.event_handler.handle_event(Ok(ev));
+    }
+
+    fn unwatched_topmost(&self) -> Vec<PathBuf> {
+        let mut topmost: Vec<PathBuf> = Vec::new();
+        for path in &self.incomplete_watches {
+            if !topmost.last().is_some_and(|top| path.starts_with(top)) {
+                topmost.push(path.clone());
+            }
+        }
+        topmost
+    }
+
+    // meridian-rs patch: arm each unwatched subtree again, one at a time, so
+    // the rest stay recorded when the limit still refuses.
+    fn rearm_unwatched(&mut self) {
+        for path in self.unwatched_topmost() {
+            let recursive = |p: &Path| self.watches.get(p).is_some_and(|&(_, _, rec, _)| rec);
+            if !recursive(&path) && !path.parent().is_some_and(recursive) {
+                continue;
+            }
+            if !is_vanished(&path) && !is_walkable_dir(&path) {
+                continue;
+            }
+            self.clear_incomplete_prefix(&path);
+            match self.add_watch(path, true, false) {
+                Err(e) if matches!(e.kind, ErrorKind::MaxFilesWatch) => break,
+                Err(e) => log::debug!("an unwatched directory stays unwatched: {e:?}"),
+                Ok(()) => {}
+            }
+        }
+        self.tell_unwatched();
     }
 
     fn add_watch(&mut self, path: PathBuf, is_recursive: bool, watch_self: bool) -> Result<()> {
@@ -837,19 +925,22 @@ impl EventLoop {
         // - continue walking healthy sibling subtrees on per-subdirectory
         //   errors (`depth > 0`, other than `MaxFilesWatch`), recording only
         //   failing/unwalkable directories in `incomplete_watches` and returning
-        //   the first error at the end so `rewatch` still collapses.
+        //   the first error at the end so `rewatch` still collapses;
+        // - past `MaxFilesWatch`, walk on without arming, recording the topmost
+        //   directories that have no watch.
         let skip_dot_dirs = self.skip_dot_dirs;
-        let root_path = path.clone();
         let mut first_err: Option<Error> = None;
-        for entry_res in WalkDir::new(path)
+        let mut limit_err: Option<Error> = None;
+        let first_arm = watch_self;
+        let mut walk = WalkDir::new(path)
             .follow_links(self.follow_links)
             .into_iter()
             .filter_entry(move |e| {
                 !skip_dot_dirs
                     || e.depth() == 0
                     || !(e.file_type().is_dir() && is_dot_name(e.file_name()))
-            })
-        {
+            });
+        while let Some(entry_res) = walk.next() {
             let entry = match entry_res {
                 Ok(e) => {
                     if !e.file_type().is_dir() {
@@ -881,6 +972,16 @@ impl EventLoop {
             };
             let depth = entry.depth();
             let entry_path = entry.into_path();
+            // Past the limit no new watch is admitted: record each topmost
+            // directory that has none and leave its subtree unvisited.
+            if limit_err.is_some() {
+                if !self.watches.contains_key(&entry_path) {
+                    self.incomplete_watches.insert(entry_path);
+                    self.sync_incomplete_watch_count();
+                    walk.skip_current_dir();
+                }
+                continue;
+            }
             before_add(&entry_path, depth);
             match self.add_single_watch(entry_path.clone(), is_recursive, watch_self, true) {
                 Ok(()) => {
@@ -905,9 +1006,14 @@ impl EventLoop {
                 Err(e) => {
                     self.mark_incomplete(&entry_path, depth);
                     if matches!(e.kind, ErrorKind::MaxFilesWatch) {
-                        self.incomplete_watches.insert(root_path);
-                        self.sync_incomplete_watch_count();
-                        return Err(e);
+                        // `watch()` itself fails whole; its caller holds no
+                        // watcher the record could serve.
+                        if first_arm {
+                            return Err(e);
+                        }
+                        walk.skip_current_dir();
+                        limit_err = Some(e);
+                        continue;
                     }
                     if depth == 0 {
                         return Err(e);
@@ -920,7 +1026,7 @@ impl EventLoop {
             watch_self = false;
         }
 
-        if let Some(err) = first_err {
+        if let Some(err) = limit_err.or(first_err) {
             return Err(err);
         }
 
@@ -989,7 +1095,8 @@ impl EventLoop {
     // meridian-rs patch: mirror `incomplete_watches.len()` into the lock-free
     // atomic read by `INotifyWatcher::incomplete_watch_count`.
     #[inline]
-    fn sync_incomplete_watch_count(&self) {
+    fn sync_incomplete_watch_count(&mut self) {
+        self.unwatched_changed = true;
         self.incomplete_watch_count
             .store(self.incomplete_watches.len(), Ordering::Relaxed);
     }

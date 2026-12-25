@@ -274,6 +274,9 @@ pub struct Registry {
     /// under its memo's lock, so for one workspace a higher number saw the
     /// same or a later disk state.
     observations: AtomicU64,
+    /// Off-lock `leaf_delta` audit mismatches detected on the backstop cadence
+    /// (incremented and logged loudly before evicting the drifted engine).
+    leaf_delta_audit_mismatches: AtomicU64,
     /// Per workspace, the newest observation the resident engine was built
     /// at or found current by. Taken only under `engines`: a rebuild whose
     /// pass is older never installs over it, so a corpus that returns to an
@@ -761,15 +764,19 @@ impl<T> Drop for PlaneFlightGuard<'_, T> {
 }
 
 impl<T> PlaneFlights<T> {
-    fn enter_or_wait(
+    fn enter(
         &self,
         workspace: &Path,
         domain: &fs::domain::Domain,
         wait_phase: &'static str,
-    ) -> PlaneFlightEntry<'_, T> {
+        snapshot: bool,
+    ) -> Option<PlaneFlightEntry<'_, T>> {
         let existing = {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = live.get(workspace).cloned() {
+                if snapshot {
+                    return None;
+                }
                 Some(existing)
             } else {
                 let slot = Arc::new(PlaneInFlight {
@@ -778,12 +785,12 @@ impl<T> PlaneFlights<T> {
                     done: Condvar::new(),
                 });
                 live.insert(workspace.to_path_buf(), Arc::clone(&slot));
-                return PlaneFlightEntry::Lead(PlaneFlightGuard {
+                return Some(PlaneFlightEntry::Lead(PlaneFlightGuard {
                     flights: self,
                     workspace: workspace.to_path_buf(),
                     slot,
                     finished: false,
-                });
+                }));
             }
         };
         let existing = existing.expect("checked Some above");
@@ -805,10 +812,10 @@ impl<T> PlaneFlights<T> {
             }
         };
         waiting.stop();
-        PlaneFlightEntry::Waited {
+        Some(PlaneFlightEntry::Waited {
             domain: existing.domain.clone(),
             result,
-        }
+        })
     }
 }
 
@@ -996,8 +1003,24 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
     }
 
     fn enter_or_wait(&self, workspace: &Path, key: K, wait_phase: &'static str) -> WaveEntry<K, V> {
+        self.enter(workspace, key, wait_phase, false)
+            .expect("a waiting caller always enters")
+    }
+
+    fn enter(
+        &self,
+        workspace: &Path,
+        key: K,
+        wait_phase: &'static str,
+        snapshot: bool,
+    ) -> Option<WaveEntry<K, V>> {
         let coord = self.coord_for(workspace);
         let mut s = coord.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Decide under the ticket lock. A caller declining a wait never
+        // joins a wave or contributes to its waiter count.
+        if snapshot && s.running.is_some() {
+            return None;
+        }
         s.next_ticket = s.next_ticket.wrapping_add(1);
         let my_ticket = s.next_ticket;
         s.waiters += 1;
@@ -1009,7 +1032,7 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
                 && let Some(Some(value)) = done.outcome.get()
             {
                 let value = value.clone();
-                return Self::finish_waiter(s, WaveEntry::Adopted(value));
+                return Some(Self::finish_waiter(s, WaveEntry::Adopted(value)));
             }
             if let Some(running) = s.running.clone() {
                 let covers_me = running.start_ticket >= my_ticket && running.key == key;
@@ -1030,11 +1053,11 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
                         Some(value) => WaveEntry::Adopted(value.clone()),
                         None => WaveEntry::RunDirect,
                     };
-                    return Self::finish_waiter(s, entry);
+                    return Some(Self::finish_waiter(s, entry));
                 }
                 if running.key != key {
                     if waited_for_mismatch {
-                        return Self::finish_waiter(s, WaveEntry::RunDirect);
+                        return Some(Self::finish_waiter(s, WaveEntry::RunDirect));
                     }
                     waited_for_mismatch = true;
                 }
@@ -1046,14 +1069,14 @@ impl<K: PartialEq + Clone, V: Clone> WaveFlights<K, V> {
                 outcome: std::sync::OnceLock::new(),
             });
             s.running = Some(Arc::clone(&slot));
-            return Self::finish_waiter(
+            return Some(Self::finish_waiter(
                 s,
                 WaveEntry::Lead(WaveGuard {
                     coord: Arc::clone(&coord),
                     slot,
                     finished: false,
                 }),
-            );
+            ));
         }
     }
 
@@ -1860,11 +1883,13 @@ fn resident_update(
             leaves: &leaves,
             index: Some(&index),
         });
-    let (moves, fresh_root) = {
+    let (delta_plan, fresh_root) = {
         let mut memo = fs::lock_memo(cache);
         let minted = memo.overlay_root().ok();
-        (memo.leaf_delta(previous.leaves), minted)
+        let since_root = prior.map(|p| &p.at_fingerprint);
+        (memo.leaf_delta_plan(since_root, previous.leaves), minted)
     };
+    let moves = delta_plan.into_moves(previous.leaves);
     // A generation with no resident prior is the cold build, the host's
     // `corpus.build` (`docs/status.md` § The timing mode).
     let building = prior.is_none().then(|| timing::phase("corpus.build"));
@@ -1900,6 +1925,7 @@ impl Registry {
             // Cold: no engines; first `warm_or_build` rebuilds from disk.
             engines: RwLock::new(HashMap::new()),
             observations: AtomicU64::new(0),
+            leaf_delta_audit_mismatches: AtomicU64::new(0),
             validated: Mutex::new(HashMap::new()),
             // Cold: no rings; a pre-restart cursor dies on its instance ⇒
             // `root_unknown` (§7.1, B-01).
@@ -2671,10 +2697,11 @@ impl Registry {
         workspace: &Path,
         cache: &Mutex<fs::DomainCache>,
     ) -> Option<parse_cache::snapshot::Restored> {
-        let fresh = cache
+        let snap = cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .leaf_digests();
+            .leaves_snapshot();
+        let fresh = snap.leaf_digests();
         let prior = crate::parsed_cache::restore(&self.cache_root, workspace, &fresh);
         self.note_restored(
             workspace,
@@ -2694,10 +2721,11 @@ impl Registry {
         cache: &Mutex<fs::DomainCache>,
         host: &crate::residency::Host,
     ) -> Option<crate::parsed_cache::Adopted> {
-        let fresh = cache
+        let snap = cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .leaf_digests();
+            .leaves_snapshot();
+        let fresh = snap.leaf_digests();
         let prior = crate::parsed_cache::adopt(&self.cache_root, workspace, &fresh, host);
         self.note_restored(
             workspace,
@@ -2992,11 +3020,13 @@ impl Registry {
                 // minted for the memo's set under ONE lock hold (merkle-spec
                 // §6.8): when the incremental pass builds the very set, its
                 // stamp is this root and no tree is rebuilt.
-                let (moves, fresh_root) = {
+                let (delta_plan, fresh_root) = {
                     let mut memo = fs::lock_memo(&cache);
                     let minted = memo.overlay_root().ok();
-                    (memo.leaf_delta(previous.leaves), minted)
+                    let since_root = prior.as_deref().map(|p| &p.at_fingerprint);
+                    (memo.leaf_delta_plan(since_root, previous.leaves), minted)
                 };
+                let moves = delta_plan.into_moves(previous.leaves);
                 let update = fs::update_corpus(&root, &previous, &moves, fresh_root.as_ref())?;
                 parsed = Some(update.parsed);
                 // A resident prior's link roots carry over; a restored one
@@ -3111,6 +3141,11 @@ impl Registry {
     /// `fingerprint`: the warm-hit condition of [`Self::warm_generation`],
     /// read once more. A caller that took the rebuild and finds that engine
     /// gives the rebuild back.
+    ///
+    /// With `allow_snapshot`, a rebuild of `canonical` at any fingerprint
+    /// answers [`WarmFlight::Busy`]. Under steady writes the caller's own fold
+    /// is usually newer than the running rebuild's, and keying on it would
+    /// make the caller run a second rebuild beside the first.
     fn enter_warm_flight(
         &self,
         canonical: &Path,
@@ -3122,11 +3157,11 @@ impl Registry {
             .warm_flights
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if allow_snapshot && flights.live.keys().any(|(ws, _)| ws == canonical) {
+            return WarmFlight::Busy;
+        }
         let held = flights.live.get(&key).copied();
         let lead = if let Some(held) = held {
-            if allow_snapshot {
-                return WarmFlight::Busy;
-            }
             #[cfg(test)]
             self.warm_flight_waits.fetch_add(1, Ordering::SeqCst);
             let waiting = timing::op::phase("warm.flight.wait");
@@ -4172,21 +4207,25 @@ impl Registry {
         // `memo.root(ws_root)` walk, which stalls concurrent readers, write
         // doors, and seat lookups behind `memo.wait`.
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+            let scope = fs::domain::Scope::load(ws_root)?;
             let prep = {
                 let mut memo = fs::lock_memo(cache);
-                let scope = fs::domain::Scope::load(ws_root)?;
                 memo.prepare_root_sweep(ws_root, scope)
             };
             let output = prep.run(ws_root)?;
             #[cfg(test)]
             park_at(&self.pause_in_floor_sweep, &ws_root.0);
             let mut memo = fs::lock_memo(cache);
-            if let fs::SweepCommit::Committed(root) = memo.try_commit_root_sweep(output)? {
+            let (commit, cleanup) = memo.try_commit_root_sweep_deferred(output)?;
+            if let fs::SweepCommit::Committed(root) = commit {
                 let answer = then(&mut memo);
                 let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
                 drop(memo);
+                drop(cleanup);
                 return Ok((root, answer, observation));
             }
+            drop(memo);
+            drop(cleanup);
         }
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -4339,6 +4378,21 @@ impl Registry {
         }
     }
 
+    /// A workspace on disk whose kernel watcher did not start here, and why.
+    /// Every read of it walks the tree, and its memo is not kept across idle
+    /// reaps. A live watcher that is `Degraded` is not one: a directory nobody
+    /// may read is unwatched in any daemon, and a replaced root is armed again
+    /// at the next borrow.
+    pub(crate) fn unwatched(&self) -> Option<(PathBuf, String)> {
+        let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+        feeds.iter().find_map(|(workspace, slot)| match slot {
+            FeedSlot::Failed(cause) if workspace.is_dir() => {
+                Some((workspace.clone(), cause.clone()))
+            }
+            _ => None,
+        })
+    }
+
     /// Snapshot of every workspace's kernel file watcher state, sorted by
     /// canonical workspace path. Reads only `self.feeds` (O(workspaces) atomic
     /// watch-count loads, never watcher IPC, registry map, engines, or domain
@@ -4434,6 +4488,13 @@ impl Registry {
     ///
     /// # Errors
     /// I/O failure on the unlocked walk.
+    /// Number of off-lock `leaf_delta` audit mismatches detected on the
+    /// backstop cadence.
+    #[must_use]
+    pub fn leaf_delta_audit_mismatches(&self) -> u64 {
+        self.leaf_delta_audit_mismatches.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn backstop(
         &self,
         workspace: &Path,
@@ -4450,10 +4511,43 @@ impl Registry {
         let Some(feed) = feed else {
             return Ok(0);
         };
-        let snapshot = cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .backstop_snapshot(&root);
+        let (snapshot, audit) = {
+            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let snap = memo.backstop_snapshot(&root);
+            let audit = snap.as_ref().and_then(|_| {
+                let audit_root = memo.overlay_root().ok()?;
+                Some((audit_root, memo.leaves_snapshot()))
+            });
+            (snap, audit)
+        };
+        // Off-lock full leaf_delta audit against the resident engine on the
+        // backstop cadence: catches any mismatch between the O(moved) journal
+        // and the resident engine's leaf set without holding `Mutex<DomainCache>`.
+        if let Some((audit_root, audit_leaves)) = audit
+            && let Some(engine) = self.engine_snapshot(workspace)
+            && engine.at_fingerprint == audit_root
+        {
+            let drift = audit_leaves.leaf_delta(&engine.leaves);
+            if !drift.is_empty() {
+                self.leaf_delta_audit_mismatches
+                    .fetch_add(1, Ordering::Relaxed);
+                timing::say!(
+                    "audit: leaf_delta mismatch for {} at {} ({} path(s), first={:?}) — \
+                     evicting resident engine for rebuild",
+                    workspace.display(),
+                    audit_root.0,
+                    drift.len(),
+                    drift.first().map(|(p, _)| p)
+                );
+                let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
+                if engines
+                    .get(workspace)
+                    .is_some_and(|e| e.at_fingerprint == audit_root)
+                {
+                    engines.remove(workspace);
+                }
+            }
+        }
         // No baseline yet: the caller's observation is the floor anyway.
         let Some(snapshot) = snapshot else {
             return Ok(0);
@@ -4724,7 +4818,7 @@ impl Registry {
     fn door_floor_sweep<'a>(
         workspace: &Path,
         cache: &'a Arc<Mutex<fs::DomainCache>>,
-        mut memo: std::sync::MutexGuard<'a, fs::DomainCache>,
+        memo: std::sync::MutexGuard<'a, fs::DomainCache>,
         commit_budget: Duration,
         trigger: FloorTrigger,
         floor_span: timing::Phase,
@@ -4732,15 +4826,25 @@ impl Registry {
         let (completed, refused) = trigger.door();
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
         let mut remaining = commit_budget;
+        let mut held = Some(memo);
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+            drop(held.take());
             let scope = match fs::domain::Scope::load(&ws_root) {
                 Ok(scope) => scope,
                 Err(e) => {
-                    drop(memo);
                     floor_span.stop_as(refused);
                     return Err(e);
                 }
             };
+            let wait_started = Instant::now();
+            let mut memo = match fs::lock_within(cache, Some(remaining)) {
+                Ok(memo) => memo,
+                Err(e) => {
+                    floor_span.stop_as(refused);
+                    return Err(e);
+                }
+            };
+            remaining = remaining.saturating_sub(wait_started.elapsed());
             let prep = memo.prepare_root_sweep(&ws_root, scope);
             drop(memo);
             let output = match prep.run(&ws_root) {
@@ -4751,7 +4855,7 @@ impl Registry {
                 }
             };
             let wait_started = Instant::now();
-            memo = match fs::lock_within(cache, Some(remaining)) {
+            let mut memo = match fs::lock_within(cache, Some(remaining)) {
                 Ok(memo) => memo,
                 Err(e) => {
                     floor_span.stop_as(refused);
@@ -4759,20 +4863,28 @@ impl Registry {
                 }
             };
             remaining = remaining.saturating_sub(wait_started.elapsed());
-            match memo.try_commit_root_sweep(output) {
-                Ok(fs::SweepCommit::Committed(root)) => {
+            let committed = memo.try_commit_root_sweep_deferred(output);
+            drop(memo);
+            match committed {
+                Ok((fs::SweepCommit::Committed(root), cleanup)) => {
+                    drop(cleanup);
                     floor_span.stop_as(completed);
                     return Ok(root);
                 }
-                Ok(fs::SweepCommit::Retry) if !remaining.is_zero() => {}
-                Ok(fs::SweepCommit::Retry) => break,
+                Ok((fs::SweepCommit::Retry, cleanup)) if !remaining.is_zero() => {
+                    drop(cleanup);
+                }
+                Ok((fs::SweepCommit::Retry, cleanup)) => {
+                    drop(cleanup);
+                    break;
+                }
                 Err(e) => {
                     floor_span.stop_as(refused);
                     return Err(e);
                 }
             }
         }
-        drop(memo);
+        drop(held);
         floor_span.stop_as(refused);
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -5112,7 +5224,8 @@ impl Registry {
         timeout: Duration,
     ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
         let barrier = self.cookie_barrier(workspace, timeout);
-        self.base_walk_with_barrier(workspace, domain, barrier)
+        self.base_walk_with_barrier(workspace, domain, barrier, false)
+            .map(|walk| walk.expect("waiting base walk"))
     }
 
     /// [`Self::base_walk`] against a pre-taken [`Self::cookie_barrier`]
@@ -5126,13 +5239,18 @@ impl Registry {
         root: &fs::WorkspaceRoot,
         domain: &fs::domain::Domain,
         feed: Option<&Arc<feed::WorkspaceFeed>>,
-    ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
-        match self.base_unproven_flights.enter_or_wait(
+        snapshot: bool,
+    ) -> io::Result<Option<Arc<fs::base::BaseSnapshot>>> {
+        let Some(entry) = self.base_unproven_flights.enter(
             workspace,
             domain.clone(),
             "base.flight.wait",
-        ) {
-            WaveEntry::Adopted(walk) => Ok(walk),
+            snapshot,
+        ) else {
+            return Ok(None);
+        };
+        match entry {
+            WaveEntry::Adopted(walk) => Ok(Some(walk)),
             WaveEntry::Lead(guard) => {
                 #[cfg(test)]
                 park_at(&self.pause_in_base_walk, workspace);
@@ -5142,7 +5260,7 @@ impl Registry {
                     feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
                 }
                 guard.finish(Arc::clone(&walk));
-                Ok(walk)
+                Ok(Some(walk))
             }
             WaveEntry::RunDirect => {
                 let epoch = feed.map(|f| f.base_epoch());
@@ -5150,7 +5268,7 @@ impl Registry {
                 if let (Some(feed), Some(epoch)) = (feed, epoch) {
                     feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
                 }
-                Ok(walk)
+                Ok(Some(walk))
             }
         }
     }
@@ -5160,28 +5278,32 @@ impl Registry {
         workspace: &Path,
         domain: &fs::domain::Domain,
         barrier: Option<feed::CookieOutcome>,
-    ) -> io::Result<Arc<fs::base::BaseSnapshot>> {
+        snapshot: bool,
+    ) -> io::Result<Option<Arc<fs::base::BaseSnapshot>>> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
         let feed = self.live_feed(workspace);
         if feed.is_none() || barrier != Some(feed::CookieOutcome::Seen) {
-            return self.base_walk_unproven(workspace, &root, domain, feed.as_ref());
+            return self.base_walk_unproven(workspace, &root, domain, feed.as_ref(), snapshot);
         }
         let feed = feed.expect("checked Some above");
 
         let min_epoch = feed.base_epoch();
         for _ in 0..2 {
             if let feed::PlanePlan::Reuse { value: walk, .. } = feed.plan_base_walk(domain) {
-                return Ok(walk);
+                return Ok(Some(walk));
             }
-            match self
-                .base_flights
-                .enter_or_wait(workspace, domain, "base.flight.wait")
-            {
+            let Some(entry) =
+                self.base_flights
+                    .enter(workspace, domain, "base.flight.wait", snapshot)
+            else {
+                return Ok(None);
+            };
+            match entry {
                 PlaneFlightEntry::Lead(guard) => {
                     return match feed.plan_base_walk(domain) {
                         feed::PlanePlan::Reuse { epoch, value: walk } => {
                             guard.finish(epoch, Arc::clone(&walk));
-                            Ok(walk)
+                            Ok(Some(walk))
                         }
                         feed::PlanePlan::Patch {
                             epoch,
@@ -5204,7 +5326,7 @@ impl Registry {
                             let result = patched.clone().unwrap_or(base);
                             feed.commit_base_patch(epoch, domain.clone(), patched);
                             guard.finish(epoch, Arc::clone(&result));
-                            Ok(result)
+                            Ok(Some(result))
                         }
                         feed::PlanePlan::FullWalk { epoch } => {
                             #[cfg(test)]
@@ -5212,7 +5334,7 @@ impl Registry {
                             let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
                             feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
                             guard.finish(epoch, Arc::clone(&walk));
-                            Ok(walk)
+                            Ok(Some(walk))
                         }
                     };
                 }
@@ -5220,13 +5342,13 @@ impl Registry {
                     domain: f_domain,
                     result: Some((f_epoch, walk)),
                 } if f_domain == *domain && f_epoch >= min_epoch => {
-                    return Ok(walk);
+                    return Ok(Some(walk));
                 }
                 PlaneFlightEntry::Waited { .. } => {}
             }
         }
         match feed.plan_base_walk(domain) {
-            feed::PlanePlan::Reuse { value: walk, .. } => Ok(walk),
+            feed::PlanePlan::Reuse { value: walk, .. } => Ok(Some(walk)),
             feed::PlanePlan::Patch {
                 epoch,
                 base,
@@ -5240,12 +5362,12 @@ impl Registry {
                 patch.stop();
                 let result = patched.clone().unwrap_or(base);
                 feed.commit_base_patch(epoch, domain.clone(), patched);
-                Ok(result)
+                Ok(Some(result))
             }
             feed::PlanePlan::FullWalk { epoch } => {
                 let walk = Arc::new(fs::base::base_snapshot_under(&root, domain)?);
                 feed.commit_base_full(epoch, domain.clone(), Arc::clone(&walk));
-                Ok(walk)
+                Ok(Some(walk))
             }
         }
     }
@@ -5261,33 +5383,37 @@ impl Registry {
         root: &fs::WorkspaceRoot,
         domain: &fs::domain::Domain,
         feed: Option<&Arc<feed::WorkspaceFeed>>,
-    ) -> Arc<fs::domain::FallbackIndex> {
-        match self.exclusion_unproven_flights.enter_or_wait(
-            workspace,
-            domain.clone(),
-            "exclusion.flight.wait",
-        ) {
-            WaveEntry::Adopted(index) => index,
-            WaveEntry::Lead(guard) => {
-                #[cfg(test)]
-                park_at(&self.pause_in_exclusion_walk, workspace);
-                let epoch = feed.map(|f| f.exclusion_epoch());
-                let index = Arc::new(fs::domain::build_fallback_index(root, domain));
-                if let (Some(feed), Some(epoch)) = (feed, epoch) {
-                    feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+        snapshot: bool,
+    ) -> Option<Arc<fs::domain::FallbackIndex>> {
+        Some(
+            match self.exclusion_unproven_flights.enter(
+                workspace,
+                domain.clone(),
+                "exclusion.flight.wait",
+                snapshot,
+            )? {
+                WaveEntry::Adopted(index) => index,
+                WaveEntry::Lead(guard) => {
+                    #[cfg(test)]
+                    park_at(&self.pause_in_exclusion_walk, workspace);
+                    let epoch = feed.map(|f| f.exclusion_epoch());
+                    let index = Arc::new(fs::domain::build_fallback_index(root, domain));
+                    if let (Some(feed), Some(epoch)) = (feed, epoch) {
+                        feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                    }
+                    guard.finish(Arc::clone(&index));
+                    index
                 }
-                guard.finish(Arc::clone(&index));
-                index
-            }
-            WaveEntry::RunDirect => {
-                let epoch = feed.map(|f| f.exclusion_epoch());
-                let index = Arc::new(fs::domain::build_fallback_index(root, domain));
-                if let (Some(feed), Some(epoch)) = (feed, epoch) {
-                    feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                WaveEntry::RunDirect => {
+                    let epoch = feed.map(|f| f.exclusion_epoch());
+                    let index = Arc::new(fs::domain::build_fallback_index(root, domain));
+                    if let (Some(feed), Some(epoch)) = (feed, epoch) {
+                        feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
+                    }
+                    index
                 }
-                index
-            }
-        }
+            },
+        )
     }
 
     pub(crate) fn exclusion_index_with_barrier(
@@ -5295,25 +5421,34 @@ impl Registry {
         workspace: &Path,
         domain: &fs::domain::Domain,
         barrier: Option<feed::CookieOutcome>,
-    ) -> Arc<fs::domain::FallbackIndex> {
+        snapshot: bool,
+    ) -> Option<Arc<fs::domain::FallbackIndex>> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
         let feed = self.live_feed(workspace);
         if feed.is_none() || barrier != Some(feed::CookieOutcome::Seen) {
-            return self.exclusion_index_unproven(workspace, &root, domain, feed.as_ref());
+            return self.exclusion_index_unproven(
+                workspace,
+                &root,
+                domain,
+                feed.as_ref(),
+                snapshot,
+            );
         }
         let feed = feed.expect("checked Some above");
 
         let min_epoch = feed.exclusion_epoch();
         for _ in 0..2 {
             if let feed::PlanePlan::Reuse { value: index, .. } = feed.plan_exclusion_index(domain) {
-                return index;
+                return Some(index);
             }
-            match self
-                .exclusion_flights
-                .enter_or_wait(workspace, domain, "exclusion.flight.wait")
-            {
+            match self.exclusion_flights.enter(
+                workspace,
+                domain,
+                "exclusion.flight.wait",
+                snapshot,
+            )? {
                 PlaneFlightEntry::Lead(guard) => {
-                    return match feed.plan_exclusion_index(domain) {
+                    return Some(match feed.plan_exclusion_index(domain) {
                         feed::PlanePlan::Reuse {
                             epoch,
                             value: index,
@@ -5347,18 +5482,18 @@ impl Registry {
                             guard.finish(epoch, Arc::clone(&index));
                             index
                         }
-                    };
+                    });
                 }
                 PlaneFlightEntry::Waited {
                     domain: f_domain,
                     result: Some((f_epoch, index)),
                 } if f_domain == *domain && f_epoch >= min_epoch => {
-                    return index;
+                    return Some(index);
                 }
                 PlaneFlightEntry::Waited { .. } => {}
             }
         }
-        match feed.plan_exclusion_index(domain) {
+        Some(match feed.plan_exclusion_index(domain) {
             feed::PlanePlan::Reuse { value: index, .. } => index,
             feed::PlanePlan::Patch {
                 epoch,
@@ -5380,7 +5515,7 @@ impl Registry {
                 feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index));
                 index
             }
-        }
+        })
     }
 
     #[cfg(test)]
@@ -6799,6 +6934,115 @@ mod engine_tests {
     }
 
     #[test]
+    fn middleware_observes_a_base_created_at_the_same_head() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let query = "SELECT path FROM base";
+        crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+        fs::write(ws.join("new.base"), "views: []\n").unwrap();
+        let rows = crate::test_support::resident_query(&reg, &ws, query).unwrap();
+        assert_eq!(rows[0][0].1, policy::SqlValue::Text("new.base".into()));
+    }
+
+    #[test]
+    fn snapshot_waits_for_a_rebuild_when_the_store_is_closed() {
+        for on_disk in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let reg = Arc::new(registry_in(home.path()));
+            let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+            let ws = workspace::canonicalize(&ws).unwrap();
+            let query = "SELECT path FROM doc ORDER BY path";
+            if on_disk {
+                crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+                assert!(reg.close_sql_stores());
+            } else {
+                reg.warm_or_build(&ws).unwrap();
+            }
+            fs::write(ws.join("b.md"), "# B\n").unwrap();
+            let (release, leader) = a_rebuild_parked_before_its_insert(&reg, &ws);
+            let reader = Arc::clone(&reg);
+            let waiter = std::thread::spawn(move || {
+                crate::sql_op::serve(&reader, &ws, query, true, &|| false, None)
+            });
+            until_flight_waits(&reg, 1);
+            release.send(()).unwrap();
+            leader.recv_timeout(ANSWERS).unwrap().unwrap();
+            let wire::ResponseBody::Sql { rows, .. } = waiter.join().unwrap().unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                rows,
+                vec![
+                    vec![serde_json::json!("a.md")],
+                    vec![serde_json::json!("b.md")]
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_serves_the_committed_pin_during_either_sql_walk() {
+        for base in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let reg = registry_in(home.path());
+            let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+            let ws = workspace::canonicalize(&ws).unwrap();
+            let query = "SELECT path FROM base";
+            crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+            // Creating a .base file dirties both planes without moving the md head.
+            fs::write(ws.join("new.base"), "views: []\n").unwrap();
+            let (arrived, parked) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let gate = if base {
+                &reg.pause_in_base_walk
+            } else {
+                &reg.pause_in_exclusion_walk
+            };
+            *gate.lock().unwrap() = Some((ws.clone(), arrived, resume));
+
+            let (send, recv) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let leader = scope.spawn(|| crate::sql_op::serve_warm(&reg, &ws, query));
+                parked.recv_timeout(ANSWERS).expect("walk parked");
+                scope.spawn(|| {
+                    let _ = send.send(crate::sql_op::serve(
+                        &reg,
+                        &ws,
+                        query,
+                        true,
+                        &|| false,
+                        None,
+                    ));
+                });
+                let result = recv.recv_timeout(ANSWERS);
+                release.send(()).unwrap();
+                let wire::ResponseBody::Sql {
+                    rows,
+                    base_complete,
+                    ..
+                } = result.unwrap().unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(rows, [] as [Vec<serde_json::Value>; 0]);
+                assert!(!base_complete);
+                let wire::ResponseBody::Sql {
+                    rows,
+                    base_complete,
+                    ..
+                } = leader.join().unwrap().unwrap()
+                else {
+                    panic!()
+                };
+                assert!(base_complete);
+                assert_eq!(rows, vec![vec![serde_json::json!("new.base")]]);
+            });
+        }
+    }
+
+    #[test]
     fn snapshot_skips_a_parked_rebuild_and_middleware_reads_the_new_generation() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
@@ -6839,6 +7083,44 @@ mod engine_tests {
                 vec![serde_json::json!("b.md")]
             ]
         );
+    }
+
+    /// A write that lands while a rebuild runs moves the fold past that
+    /// rebuild's key. The snapshot caller still reads the committed
+    /// generation and leaves the rebuild to its owner. A plain caller builds
+    /// its own entry generation.
+    #[test]
+    fn snapshot_leads_no_rebuild_beside_one_at_an_older_fingerprint() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+        let ws = workspace::canonicalize(&ws).unwrap();
+        let query = "SELECT path FROM doc ORDER BY path";
+        crate::sql_op::serve_warm(&reg, &ws, query).unwrap();
+        let committed = reg.engine_snapshot(&ws).unwrap();
+        fs::write(ws.join("b.md"), "# B\n").unwrap();
+        let (release, leader) = a_rebuild_parked_before_its_insert(&reg, &ws);
+        fs::write(ws.join("c.md"), "# C\n").unwrap();
+
+        let snapshot = crate::sql_op::serve(&reg, &ws, query, true, &|| false, None);
+        let resident = reg.engine_snapshot(&ws).unwrap();
+        let plain = crate::sql_op::serve(&reg, &ws, query, false, &|| false, None);
+        release.send(()).unwrap();
+        leader.recv_timeout(ANSWERS).unwrap().unwrap();
+
+        let wire::ResponseBody::Sql { rows, state, .. } = snapshot.unwrap() else {
+            panic!()
+        };
+        assert_eq!(rows, vec![vec![serde_json::json!("a.md")]]);
+        assert_eq!(state, "STALE");
+        assert!(
+            Arc::ptr_eq(&committed, &resident),
+            "the snapshot call published a rebuild of its own"
+        );
+        let wire::ResponseBody::Sql { rows, .. } = plain.unwrap() else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 3, "a plain call answers at entry: {rows:?}");
     }
 
     #[test]
@@ -11644,11 +11926,19 @@ mod engine_tests {
         let r1 = Arc::clone(&reg);
         let c1 = canonical.clone();
         let d1 = domain.clone();
-        let base_leader =
-            std::thread::spawn(move || r1.base_walk_with_barrier(&c1, &d1, unproven).unwrap());
+        let base_leader = std::thread::spawn(move || {
+            r1.base_walk_with_barrier(&c1, &d1, unproven, false)
+                .unwrap()
+                .unwrap()
+        });
         arrived_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("base leader paused");
+        assert!(
+            reg.base_walk_with_barrier(&canonical, &domain, unproven, true)
+                .unwrap()
+                .is_none()
+        );
 
         fs::write(canonical.join("bases/x.base"), "views: [v2]\n").unwrap();
         let base_waiters: Vec<_> = (0..4)
@@ -11656,7 +11946,11 @@ mod engine_tests {
                 let r = Arc::clone(&reg);
                 let c = canonical.clone();
                 let d = domain.clone();
-                std::thread::spawn(move || r.base_walk_with_barrier(&c, &d, unproven).unwrap())
+                std::thread::spawn(move || {
+                    r.base_walk_with_barrier(&c, &d, unproven, false)
+                        .unwrap()
+                        .unwrap()
+                })
             })
             .collect();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -11721,11 +12015,17 @@ mod engine_tests {
         let r1 = Arc::clone(&reg);
         let c1 = canonical.clone();
         let d1 = domain.clone();
-        let excl_leader =
-            std::thread::spawn(move || r1.exclusion_index_with_barrier(&c1, &d1, unproven));
+        let excl_leader = std::thread::spawn(move || {
+            r1.exclusion_index_with_barrier(&c1, &d1, unproven, false)
+                .unwrap()
+        });
         arrived_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("exclusion leader paused");
+        assert!(
+            reg.exclusion_index_with_barrier(&canonical, &domain, unproven, true)
+                .is_none()
+        );
 
         fs::write(canonical.join("archive/new.md"), "# New\n").unwrap();
         let excl_waiters: Vec<_> = (0..4)
@@ -11733,7 +12033,10 @@ mod engine_tests {
                 let r = Arc::clone(&reg);
                 let c = canonical.clone();
                 let d = domain.clone();
-                std::thread::spawn(move || r.exclusion_index_with_barrier(&c, &d, unproven))
+                std::thread::spawn(move || {
+                    r.exclusion_index_with_barrier(&c, &d, unproven, false)
+                        .unwrap()
+                })
             })
             .collect();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -11926,5 +12229,104 @@ mod engine_tests {
             .expect_err("exhausting unlocked attempts must return WouldBlock");
         handle.join().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn backstop_off_lock_audit_detects_and_evicts_drifted_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A v1\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        );
+        reg.register(&canonical);
+        let (_, engine) = reg.warm_generation(&canonical).unwrap();
+        let cache = reg.domain_cache(&canonical);
+        assert_eq!(reg.leaf_delta_audit_mismatches(), 0);
+        // Clean pass: zero mismatches, resident engine stays installed.
+        let _ = reg.backstop(&canonical, &cache).unwrap();
+        assert_eq!(reg.leaf_delta_audit_mismatches(), 0);
+        assert!(reg.engine_snapshot(&canonical).is_some());
+
+        // Inject a drifted resident engine carrying the current root over a
+        // wrong leaf digest: the off-lock audit must detect it, increment the
+        // mismatch counter, and evict the engine.
+        let mut drifted_leaves = engine.leaves.clone();
+        drifted_leaves.insert(PathBuf::from("a.md"), [0xEE; 32]);
+        let drifted = Arc::new(WorkspaceEngine::eager(
+            Arc::clone(&engine.index),
+            model::Docs::new(),
+            std::collections::BTreeMap::new(),
+            engine.at_fingerprint.clone(),
+            drifted_leaves,
+        ));
+        reg.engines
+            .write()
+            .unwrap()
+            .insert(canonical.clone(), drifted);
+        let _ = reg.backstop(&canonical, &cache).unwrap();
+        assert_eq!(reg.leaf_delta_audit_mismatches(), 1);
+        assert!(
+            reg.engine_snapshot(&canonical).is_none(),
+            "audit mismatch must evict the drifted resident engine"
+        );
+    }
+
+    #[test]
+    fn diverged_build_plus_revert_reloads_cleanly_via_exact_root_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("x.md"), "# X D1\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Registry::new(
+            StateStore::new(dir.path().join("state.json")),
+            dir.path().join("cache"),
+            Vec::new(),
+        );
+        reg.register(&canonical);
+        let (_, initial) = reg.warm_generation(&canonical).unwrap();
+        let first_digest = model::leaf_digest(b"# X D1\n");
+        assert_eq!(initial.leaves.get(Path::new("x.md")), Some(&first_digest));
+
+        // Simulate S2/F2: a build diverged and loaded D2 under its own folded
+        // root while disk reverted back to D1 (so the memo still holds D1 and
+        // its journal has no move for x.md).
+        let alt_bytes = b"# X D2\n";
+        let alt_digest = model::leaf_digest(alt_bytes);
+        let mut alt_leaves = initial.leaves.clone();
+        alt_leaves.insert(PathBuf::from("x.md"), alt_digest);
+        let alt_root = ::fs::served_root(&[(::fs::hash_name(Path::new("x.md")), alt_digest)], 0);
+        let alt_doc = Arc::new(model::build(
+            String::from_utf8(alt_bytes.to_vec()).unwrap(),
+            syntax::parse("# X D2\n"),
+        ));
+        let mut alt_docs = model::Docs::new();
+        alt_docs.insert("x.md".to_owned(), alt_doc);
+        let diverged = Arc::new(WorkspaceEngine::eager(
+            Arc::clone(&initial.index),
+            alt_docs,
+            std::collections::BTreeMap::new(),
+            alt_root,
+            alt_leaves,
+        ));
+        reg.engines
+            .write()
+            .unwrap()
+            .insert(canonical.clone(), diverged);
+
+        // Next warm build sees memo root != diverged.at_fingerprint, misses
+        // the exact-root journal, runs off-lock full leaf_delta, and reloads D1.
+        let (_, rebuilt) = reg.warm_generation(&canonical).unwrap();
+        assert_eq!(rebuilt.at_fingerprint, initial.at_fingerprint);
+        assert_eq!(rebuilt.leaves.get(Path::new("x.md")), Some(&first_digest));
+        let lease = model::catalog::DocumentCatalog::pin(&*rebuilt, "x.md")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.document().unwrap().raw.as_str(), "# X D1\n");
     }
 }

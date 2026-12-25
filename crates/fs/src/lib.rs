@@ -33,6 +33,7 @@ pub mod base;
 mod bulkstat;
 pub mod canvas;
 pub mod checkpoint;
+mod cow_map;
 pub mod digestmemo;
 pub mod domain;
 pub mod fence;
@@ -506,13 +507,14 @@ pub fn hash_domain(root: &WorkspaceRoot, domain: &domain::Domain) -> io::Result<
     Ok(out)
 }
 
-/// [`DomainCache::backstop_snapshot`]'s answer: the observed scope and, per
-/// member, `(recorded key, recorded digest, reread)` — `reread` is true where
-/// the floor would not trust a key match.
+/// [`DomainCache::backstop_snapshot`]'s answer: the observed scope, an `O(1)`
+/// persistent snapshot of every recorded leaf, and the calibration used by
+/// [`backstop_movers`] to evaluate trust unlocked.
 #[derive(Debug, Clone)]
 pub struct BackstopSnapshot {
     scope: domain::Scope,
-    rows: BTreeMap<PathBuf, (StatKey, [u8; 32], bool)>,
+    leaves: cow_map::CowMap<PathBuf, LeafSeen>,
+    calibration: Option<stable::Calibration>,
 }
 
 impl BackstopSnapshot {
@@ -542,6 +544,8 @@ pub fn backstop_movers(
     root: &WorkspaceRoot,
     snapshot: &BackstopSnapshot,
 ) -> io::Result<Vec<PathBuf>> {
+    let mut cal = snapshot.calibration.clone();
+    let trust = trust_context_with(root, &mut cal);
     let on_disk = hash_domain(root, &snapshot.scope.domain)?;
     let mut movers = Vec::new();
     for rel in &on_disk {
@@ -549,21 +553,22 @@ pub fn backstop_movers(
             movers.push(rel.clone());
             continue;
         };
-        let Some((recorded, digest, reread)) = snapshot.rows.get(rel) else {
+        let Some(seen) = snapshot.leaves.get(rel) else {
             movers.push(rel.clone());
             continue;
         };
-        if *recorded == key && !reread {
+        let reread = !trust.trusts(&seen.key, seen.seen);
+        if seen.key == key && !reread {
             continue;
         }
         match fs::read(root.0.join(rel)) {
-            Ok(bytes) if model::leaf_digest(&bytes) == *digest => {}
+            Ok(bytes) if model::leaf_digest(&bytes) == seen.digest => {}
             _ => movers.push(rel.clone()),
         }
     }
     // Both sides are sorted: the members recorded but no longer walked.
     let mut walked = on_disk.iter().peekable();
-    for rel in snapshot.rows.keys() {
+    for rel in snapshot.leaves.keys() {
         while walked.next_if(|w| *w < rel).is_some() {}
         if walked.peek() != Some(&rel) {
             movers.push(rel.clone());
@@ -976,6 +981,14 @@ pub fn lock_memo<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T>
 /// immediately once no unlocked sweep is active.
 const RECENT_OVERLAY_CAP: usize = 65_536;
 
+/// Maximum leaf-change entries retained in [`DomainCache`]'s monotonic leaf
+/// change log for `O(moved)` warm-build deltas (`leaf_delta_plan`).
+const LEAF_LOG_CAP: usize = 65_536;
+
+/// Maximum served `MerkleRoot` → `leaf_seq` mappings retained for exact-root
+/// delta lookup.
+const ROOT_HISTORY_CAP: usize = 128;
+
 /// Monotonic identity assigned to each `DomainCache` instance so an unlocked
 /// floor sweep detects a whole-memo swap (`Applied::Rebaselined`).
 static NEXT_DOMAIN_CACHE_ID: AtomicU64 = AtomicU64::new(1);
@@ -988,6 +1001,80 @@ impl Drop for SweepGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// An `O(1)` persistent snapshot of [`DomainCache`]'s leaf set, safe to walk
+/// or diff completely outside `Mutex<DomainCache>`.
+#[derive(Debug, Clone)]
+pub struct LeafSnapshot {
+    leaves: cow_map::CowMap<PathBuf, LeafSeen>,
+}
+
+impl LeafSnapshot {
+    /// Number of members in the snapshot.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.leaves.len()
+    }
+
+    /// Whether the snapshot holds no members.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.leaves.is_empty()
+    }
+
+    /// Ordered iterator over `(&PathBuf, [u8; 32])` leaf digests.
+    pub fn iter_digests(&self) -> impl Iterator<Item = (&PathBuf, [u8; 32])> {
+        self.leaves.iter().map(|(rel, entry)| (rel, entry.digest))
+    }
+
+    /// Materialize the leaf map outside the memo lock.
+    #[must_use]
+    pub fn leaf_digests(&self) -> model::Leaves {
+        self.leaves
+            .iter()
+            .map(|(rel, entry)| (rel.clone(), entry.digest))
+            .collect()
+    }
+
+    /// Full ordered merge against `prior`, run completely off the memo lock.
+    #[must_use]
+    pub fn leaf_delta(&self, prior: &model::Leaves) -> Vec<LeafMove> {
+        leaf_delta(prior, self.iter_digests())
+    }
+}
+
+/// Result of [`DomainCache::leaf_delta_plan`]: either the exact `O(moved)`
+/// movers computed under the memo lock from the leaf-change journal, or an
+/// `O(1)` persistent snapshot so the caller drops `Mutex<DomainCache>` before
+/// running the full `O(corpus)` [`LeafSnapshot::leaf_delta`] unlocked.
+#[derive(Debug)]
+pub enum LeafDeltaPlan {
+    /// Computed in `O(moved log corpus)` directly from the leaf-change log.
+    Ready(Vec<LeafMove>),
+    /// Prior root absent from the journal (cold start, diverged build,
+    /// restored parse cache, re-baseline, or evicted history): release the
+    /// mutex and call [`LeafDeltaPlan::into_moves`] off-lock.
+    Fallback(LeafSnapshot),
+}
+
+impl LeafDeltaPlan {
+    /// Resolve the plan into sorted `Vec<LeafMove>`, running any fallback
+    /// merge off the caller's mutex.
+    #[must_use]
+    pub fn into_moves(self, prior: &model::Leaves) -> Vec<LeafMove> {
+        match self {
+            Self::Ready(moves) => moves,
+            Self::Fallback(snap) => snap.leaf_delta(prior),
+        }
+    }
+}
+
+/// Deferred drop handle returned by [`DomainCache::try_commit_root_sweep_deferred`]
+/// so tearing down a superseded [`DirMemo`] runs after releasing `Mutex<DomainCache>`.
+#[derive(Debug, Default)]
+pub struct SweepCleanup {
+    _old_dirs: Option<DirMemo>,
 }
 
 #[derive(Debug)]
@@ -1004,8 +1091,27 @@ pub struct DomainCache {
     evicted_mut_seq: u64,
     active_sweeps: Arc<AtomicUsize>,
     recent_overlay_paths: std::collections::HashMap<PathBuf, u64>,
-    leaves: BTreeMap<PathBuf, LeafSeen>,
+    leaves: cow_map::CowMap<PathBuf, LeafSeen>,
     dirs: DirMemo,
+    /// Number of leaf paths containing `\n` (`O(1)` gate for `checkpoint::prepare`).
+    newline_paths: usize,
+    /// Monotonic leaf-mutation sequence, strictly separate from `mut_seq` and
+    /// scoped to this `DomainCache` instance.
+    leaf_seq: u64,
+    /// Highest `leaf_seq` evicted from `leaf_log` (or reset by a bulk update).
+    /// Any `since_seq >= leaf_log_floor` has every later leaf mutation present
+    /// in `leaf_log`.
+    leaf_log_floor: u64,
+    /// Bounded monotonic log of leaf-digest mutations `(seq, path)`. Never
+    /// drained on read.
+    leaf_log: VecDeque<(u64, PathBuf)>,
+    /// Incrementally tracked sum of `path.capacity()` across `leaf_log` for
+    /// `O(1)` [`Self::heap_bytes`].
+    leaf_log_path_bytes: usize,
+    /// Exact served `MerkleRoot` string → `leaf_seq` at the moment that root folded.
+    root_to_leaf_seq: std::collections::HashMap<String, u64>,
+    /// FIFO eviction queue for `root_to_leaf_seq`.
+    root_history_order: VecDeque<String>,
     /// The resident tree (merkle-spec §6.1): the interior folds, kept.
     /// Updated by every successful observation's generation delta and by the
     /// own-write overlay; law-2 from birth, serving nothing before the
@@ -1212,11 +1318,17 @@ struct LeafSeen {
     seen: Option<stable::FsStamp>,
 }
 
+impl cow_map::HeapCost for LeafSeen {
+    fn heap_cost(&self) -> usize {
+        0
+    }
+}
+
 /// The remembered listings: each directory's [`StatKey`] at enumeration
 /// time, the observation watermark of that record (`None` = spoiled — a
 /// same-quantum entry change would be invisible to the key compare, exactly
 /// the leaf memo's racy window), and the entry set it held then.
-type DirMemo = BTreeMap<PathBuf, DirSeen>;
+type DirMemo = cow_map::CowMap<PathBuf, DirSeen>;
 
 /// One remembered directory listing with its trust record (see [`DirMemo`]).
 #[derive(Debug, Clone)]
@@ -1225,6 +1337,28 @@ struct DirSeen {
     seen: Option<stable::FsStamp>,
     /// Shared with every scan that reuses this listing ([`scan_dir`]).
     entries: Arc<[DirEntryKind]>,
+}
+
+impl cow_map::HeapCost for DirSeen {
+    fn heap_cost(&self) -> usize {
+        let DirSeen {
+            key: _,
+            seen: _,
+            entries,
+        } = self;
+        entries.iter().fold(
+            model::allocation::arc_dyn_bytes(&**entries),
+            |bytes, entry| {
+                let DirEntryKind {
+                    name,
+                    is_dir: _,
+                    is_file: _,
+                    is_symlink: _,
+                } = entry;
+                bytes.saturating_add(name.capacity())
+            },
+        )
+    }
 }
 
 /// One remembered directory entry: its name and its `read_dir` file type — the
@@ -1256,7 +1390,36 @@ fn scope_on_disk(root: &WorkspaceRoot, scope: &domain::Scope) -> bool {
     domain::Scope::load(root).is_ok_and(|on_disk| on_disk == *scope)
 }
 
-/// Snapshot taken under `Mutex<DomainCache>` before an unlocked floor sweep.
+/// Build a [`stable::TrustCtx`] from a cached (or lazily probed) calibration
+/// plus a fresh watermark probe on disk. Safe to call completely outside
+/// `Mutex<DomainCache>`.
+fn trust_context_with(
+    root: &WorkspaceRoot,
+    calibration: &mut Option<stable::Calibration>,
+) -> stable::TrustCtx {
+    let dir = stable::meridian_dir(root);
+    let cal = calibration.get_or_insert_with(|| stable::calibrate(&dir));
+    let granule_ns = match cal {
+        stable::Calibration::Measured { granule_ns } => *granule_ns,
+        stable::Calibration::Unavailable { .. } => return stable::TrustCtx::untrusted(),
+    };
+    match stable::watermark(&dir) {
+        Ok(w) => stable::TrustCtx {
+            granule_ns: Some(granule_ns),
+            watermark: Some(w),
+        },
+        Err(e) => {
+            timing::say!(
+                "merkle: observation watermark capture failed ({e}) — this pass trusts \
+                 no stat identity and spoils its records (merkle-spec 6.2)"
+            );
+            stable::TrustCtx::untrusted()
+        }
+    }
+}
+
+/// Snapshot taken under `Mutex<DomainCache>` in `O(1)` before an unlocked
+/// floor sweep (zero disk I/O, zero map cloning under the mutex).
 #[derive(Debug)]
 pub struct RootSweepPrep {
     instance_id: u64,
@@ -1266,10 +1429,10 @@ pub struct RootSweepPrep {
     mut_seq: u64,
     losses_at_start: u64,
     scope: domain::Scope,
-    trust: stable::TrustCtx,
+    calibration: Option<stable::Calibration>,
     feed: stable::FeedGen,
     dirs: DirMemo,
-    leaves: Vec<(PathBuf, StatKey, Option<stable::FsStamp>)>,
+    leaves: cow_map::CowMap<PathBuf, LeafSeen>,
     guard: SweepGuard,
 }
 
@@ -1284,6 +1447,7 @@ pub struct RootSweepOutput {
     mut_seq: u64,
     losses_at_start: u64,
     scope: domain::Scope,
+    calibration: Option<stable::Calibration>,
     fresh_dirs: DirMemo,
     listings: u64,
     member_stats: u64,
@@ -1300,7 +1464,7 @@ pub struct RootSweepOutput {
 
 impl RootSweepPrep {
     fn diff_identities(
-        leaves: &[(PathBuf, StatKey, Option<stable::FsStamp>)],
+        leaves: &cow_map::CowMap<PathBuf, LeafSeen>,
         identities: Vec<(PathBuf, StatKey)>,
         trust: stable::TrustCtx,
     ) -> (Vec<Mover>, Vec<PathBuf>) {
@@ -1308,19 +1472,19 @@ impl RootSweepPrep {
         let mut vanished: Vec<PathBuf> = Vec::new();
         let mut remembered = leaves.iter().peekable();
         for (rel, key) in identities {
-            while let Some((prior, _, _)) = remembered.peek() {
-                if *prior == rel || prior.as_path() > rel.as_path() {
+            while let Some((prior, _)) = remembered.peek() {
+                if **prior == rel || prior.as_path() > rel.as_path() {
                     break;
                 }
-                vanished.push(prior.clone());
+                vanished.push((*prior).clone());
                 remembered.next();
             }
             match remembered.peek() {
-                Some((prior, seen_key, seen_at)) if *prior == rel => {
-                    if !(*seen_key == key && trust.trusts(&key, *seen_at)) {
+                Some((prior, seen)) if **prior == rel => {
+                    if !(seen.key == key && trust.trusts(&key, seen.seen)) {
                         movers.push(Mover {
                             rel,
-                            key_matched: *seen_key == key,
+                            key_matched: seen.key == key,
                         });
                     }
                     remembered.next();
@@ -1331,7 +1495,7 @@ impl RootSweepPrep {
                 }),
             }
         }
-        vanished.extend(remembered.map(|(prior, _, _)| prior.clone()));
+        vanished.extend(remembered.map(|(prior, _)| prior.clone()));
         (movers, vanished)
     }
 
@@ -1341,18 +1505,19 @@ impl RootSweepPrep {
     /// # Errors
     /// I/O failure traversing `root`, statting a member, or reading a moved
     /// member.
-    pub fn run(self, root: &WorkspaceRoot) -> io::Result<RootSweepOutput> {
+    pub fn run(mut self, root: &WorkspaceRoot) -> io::Result<RootSweepOutput> {
+        let trust = trust_context_with(root, &mut self.calibration);
         let (mut rels, _offenders, fresh_dirs, listings) = DomainCache::walk_tree(
             &self.dirs,
             &root.0,
             &self.scope.domain,
             ObserveLaw::Plain,
-            self.trust,
+            trust,
         )?;
         rels.sort();
         let identities = member_identities(&root.0, &rels, PARALLEL_STAT_FLOOR)?;
         let member_stats = identities.len() as u64;
-        let (movers, vanished) = Self::diff_identities(&self.leaves, identities, self.trust);
+        let (movers, vanished) = Self::diff_identities(&self.leaves, identities, trust);
 
         let (reads_done, refusal) = read_movers(
             root,
@@ -1381,7 +1546,7 @@ impl RootSweepPrep {
                 fenced_reads += 1;
             }
             let seen = if read.settled && read.fence_clean {
-                self.trust.record_seen()
+                trust.record_seen()
             } else {
                 None
             };
@@ -1406,6 +1571,7 @@ impl RootSweepPrep {
             mut_seq: self.mut_seq,
             losses_at_start: self.losses_at_start,
             scope: self.scope,
+            calibration: self.calibration,
             fresh_dirs,
             listings,
             member_stats,
@@ -1434,8 +1600,15 @@ impl Default for DomainCache {
             evicted_mut_seq: 0,
             active_sweeps: Arc::new(AtomicUsize::new(0)),
             recent_overlay_paths: std::collections::HashMap::new(),
-            leaves: BTreeMap::new(),
-            dirs: BTreeMap::new(),
+            leaves: cow_map::CowMap::new(),
+            dirs: DirMemo::new(),
+            newline_paths: 0,
+            leaf_seq: 0,
+            leaf_log_floor: 0,
+            leaf_log: VecDeque::new(),
+            leaf_log_path_bytes: 0,
+            root_to_leaf_seq: std::collections::HashMap::new(),
+            root_history_order: VecDeque::new(),
             tree: resident::ResidentTree::default(),
             stamps: None,
             served: None,
@@ -1494,6 +1667,13 @@ impl DomainCache {
             recent_overlay_paths,
             leaves,
             dirs,
+            newline_paths: _,
+            leaf_seq: _,
+            leaf_log_floor: _,
+            leaf_log,
+            leaf_log_path_bytes,
+            root_to_leaf_seq,
+            root_history_order,
             tree,
             stamps,
             served,
@@ -1513,35 +1693,10 @@ impl DomainCache {
             sweeps: _,
             member_stats: _,
         } = self;
-        let mut bytes = model::allocation::btree_bytes::<PathBuf, LeafSeen>(leaves.len());
-        for path in leaves.keys() {
-            bytes = bytes.saturating_add(path.capacity());
-        }
-        bytes = bytes.saturating_add(model::allocation::btree_bytes::<PathBuf, DirSeen>(
-            dirs.len(),
-        ));
-        for (path, seen) in dirs {
-            let DirSeen {
-                key: _,
-                seen: _,
-                entries,
-            } = seen;
-            bytes = entries.iter().fold(
-                bytes
-                    .saturating_add(path.capacity())
-                    .saturating_add(model::allocation::arc_dyn_bytes(&**entries)),
-                |bytes, entry| {
-                    let DirEntryKind {
-                        name,
-                        is_dir: _,
-                        is_file: _,
-                        is_symlink: _,
-                    } = entry;
-                    bytes.saturating_add(name.capacity())
-                },
-            );
-        }
-        bytes = bytes.saturating_add(tree.heap_bytes());
+        let mut bytes = leaves
+            .heap_bytes()
+            .saturating_add(dirs.heap_bytes())
+            .saturating_add(tree.heap_bytes());
         if let Some(StampSource { instance, clock }) = stamps {
             bytes = bytes
                 .saturating_add(instance.capacity())
@@ -1568,6 +1723,32 @@ impl DomainCache {
         }
         if let Some(journal) = overlay_journal {
             bytes = bytes.saturating_add(journal.heap_bytes());
+        }
+        if leaf_log.capacity() > 0 {
+            bytes = bytes
+                .saturating_add(
+                    leaf_log
+                        .capacity()
+                        .saturating_mul(size_of::<(u64, PathBuf)>()),
+                )
+                .saturating_add(*leaf_log_path_bytes);
+        }
+        if root_to_leaf_seq.capacity() > 0 {
+            let entry_size = size_of::<(String, u64)>();
+            bytes = bytes.saturating_add(root_to_leaf_seq.capacity().saturating_mul(entry_size));
+            for root in root_to_leaf_seq.keys() {
+                bytes = bytes.saturating_add(root.capacity());
+            }
+        }
+        if root_history_order.capacity() > 0 {
+            bytes = bytes.saturating_add(
+                root_history_order
+                    .capacity()
+                    .saturating_mul(size_of::<String>()),
+            );
+            for root in root_history_order {
+                bytes = bytes.saturating_add(root.capacity());
+            }
         }
         bytes = bytes
             .saturating_add(model::allocation::arc_bytes::<AtomicUsize>())
@@ -1653,15 +1834,83 @@ impl DomainCache {
         Err(plain_refusal(ObserveRefusal::ScopeMoved))
     }
 
-    /// Snapshot this memo under its mutex so the filesystem walk, member
-    /// `lstat`s, and mover reads can run unlocked via [`RootSweepPrep::run`]
-    /// and land via [`Self::commit_root_sweep`].
+    pub(crate) fn insert_leaf_entry(&mut self, rel: PathBuf, entry: LeafSeen, record_log: bool) {
+        let digest = entry.digest;
+        let has_nl = rel.as_os_str().as_bytes().contains(&b'\n');
+        let prev = self.leaves.insert(rel.clone(), entry);
+        if prev.is_none() && has_nl {
+            self.newline_paths += 1;
+        }
+        let digest_moved = prev.is_none_or(|old| old.digest != digest);
+        if record_log && digest_moved {
+            self.push_leaf_log(rel);
+        }
+    }
+
+    fn remove_leaf_entry(&mut self, rel: &Path, record_log: bool) {
+        if self.leaves.remove(rel).is_some() {
+            if rel.as_os_str().as_bytes().contains(&b'\n') {
+                self.newline_paths = self.newline_paths.saturating_sub(1);
+            }
+            if record_log {
+                self.push_leaf_log(rel.to_path_buf());
+            }
+        }
+    }
+
+    fn push_leaf_log(&mut self, rel: PathBuf) {
+        self.leaf_seq += 1;
+        if let Some((last_seq, last_path)) = self.leaf_log.back_mut()
+            && *last_path == rel
+        {
+            *last_seq = self.leaf_seq;
+            return;
+        }
+        if self.leaf_log.len() >= LEAF_LOG_CAP
+            && let Some((evicted_seq, evicted_path)) = self.leaf_log.pop_front()
+        {
+            self.leaf_log_path_bytes = self
+                .leaf_log_path_bytes
+                .saturating_sub(evicted_path.capacity());
+            self.leaf_log_floor = self.leaf_log_floor.max(evicted_seq);
+        }
+        self.leaf_log_path_bytes = self.leaf_log_path_bytes.saturating_add(rel.capacity());
+        self.leaf_log.push_back((self.leaf_seq, rel));
+    }
+
+    fn reset_leaf_log(&mut self) {
+        self.leaf_seq += 1;
+        self.leaf_log.clear();
+        self.leaf_log.shrink_to_fit();
+        self.leaf_log_path_bytes = 0;
+        self.leaf_log_floor = self.leaf_seq;
+    }
+
+    fn record_served_root(&mut self, root: &model::MerkleRoot) {
+        let seq = self.leaf_seq;
+        if let Some(existing) = self.root_to_leaf_seq.get_mut(&root.0) {
+            *existing = seq;
+            return;
+        }
+        if self.root_to_leaf_seq.len() >= ROOT_HISTORY_CAP
+            && let Some(oldest) = self.root_history_order.pop_front()
+        {
+            self.root_to_leaf_seq.remove(&oldest);
+        }
+        self.root_history_order.push_back(root.0.clone());
+        self.root_to_leaf_seq.insert(root.0.clone(), seq);
+    }
+
+    /// Snapshot this memo under its mutex in `O(1)` (zero disk I/O, zero
+    /// map cloning) so the filesystem walk, member `lstat`s, watermark
+    /// capture, and mover reads run unlocked via [`RootSweepPrep::run`] and
+    /// land via [`Self::try_commit_root_sweep_deferred`].
     ///
     /// Increments the §7(d) sweep counter at entry so an aborted sweep still
     /// counts, matching [`Self::root`].
     pub fn prepare_root_sweep(
         &mut self,
-        root: &WorkspaceRoot,
+        _root: &WorkspaceRoot,
         scope: domain::Scope,
     ) -> RootSweepPrep {
         self.sweeps += 1;
@@ -1676,13 +1925,9 @@ impl DomainCache {
         self.active_sweeps.fetch_add(1, Ordering::AcqRel);
         let guard = SweepGuard(Arc::clone(&self.active_sweeps));
         let losses_at_start = self.feed.losses();
-        let trust = self.trust_context(root);
+        let calibration = self.calibration.clone();
         let dirs = self.dirs.clone();
-        let leaves = self
-            .leaves
-            .iter()
-            .map(|(rel, seen)| (rel.clone(), seen.key, seen.seen))
-            .collect();
+        let leaves = self.leaves.clone();
         RootSweepPrep {
             instance_id: self.instance_id,
             sweep_start_seq,
@@ -1691,7 +1936,7 @@ impl DomainCache {
             mut_seq: self.mut_seq,
             losses_at_start,
             scope,
-            trust,
+            calibration,
             feed: self.feed.clone(),
             dirs,
             leaves,
@@ -1710,23 +1955,26 @@ impl DomainCache {
     }
 
     /// Attempt to commit an unlocked [`RootSweepOutput`] back into this memo
-    /// under its mutex without performing a locked fallback walk.
-    ///
-    /// Returns [`SweepCommit::Retry`] when an older sweep, reset, membership
-    /// change, or >`RECENT_OVERLAY_CAP` overlays invalidated this sweep's diff
-    /// baseline, or the domain config moved while it read, allowing the caller
-    /// to drop `Mutex<DomainCache>` and retry unlocked instead of holding the
-    /// mutex across a full stat sweep.
+    /// under its mutex, returning any replaced [`DirMemo`] inside
+    /// [`SweepCleanup`] so the caller drops it after releasing the mutex.
     ///
     /// # Errors
     /// I/O failure only if `overlay_root` unexpectedly lacks a baseline.
-    pub fn try_commit_root_sweep(&mut self, mut out: RootSweepOutput) -> io::Result<SweepCommit> {
+    pub fn try_commit_root_sweep_deferred(
+        &mut self,
+        mut out: RootSweepOutput,
+    ) -> io::Result<(SweepCommit, SweepCleanup)> {
         self.listings += out.listings;
         self.member_stats += out.member_stats;
         self.reads += out.reads;
         self.watermark_rereads += out.watermark_rereads;
         self.suspect_reads += out.suspect_reads;
         self.fenced_reads += out.fenced_reads;
+        if self.calibration.is_none()
+            && let Some(cal) = out.calibration.take()
+        {
+            self.calibration = Some(cal);
+        }
 
         // Yield only when a full observation that STARTED strictly after this
         // sweep started has already committed (guaranteeing strictly fresher
@@ -1742,8 +1990,13 @@ impl DomainCache {
                 && !self.restored_unobserved)
             && self.scope_seen.is_some()
         {
+            let cleanup = SweepCleanup {
+                _old_dirs: Some(out.fresh_dirs),
+            };
             self.release_sweep_guard(out.guard);
-            return self.overlay_root().map(SweepCommit::Committed);
+            return self
+                .overlay_root()
+                .map(|root| (SweepCommit::Committed(root), cleanup));
         }
 
         // If an OLDER sweep committed while we were unlocked (mutating
@@ -1755,8 +2008,11 @@ impl DomainCache {
             || self.observe_seq != out.observe_seq
             || self.membership_seq != out.membership_seq
         {
+            let cleanup = SweepCleanup {
+                _old_dirs: Some(out.fresh_dirs),
+            };
             self.release_sweep_guard(out.guard);
-            return Ok(SweepCommit::Retry);
+            return Ok((SweepCommit::Retry, cleanup));
         }
 
         let skip: Option<std::collections::BTreeSet<PathBuf>> = if self.mut_seq == out.mut_seq {
@@ -1765,48 +2021,29 @@ impl DomainCache {
             if let Some(paths) = self.recent_overlays_since(out.mut_seq) {
                 Some(paths)
             } else {
+                let cleanup = SweepCleanup {
+                    _old_dirs: Some(out.fresh_dirs),
+                };
                 self.release_sweep_guard(out.guard);
-                return Ok(SweepCommit::Retry);
+                return Ok((SweepCommit::Retry, cleanup));
             }
         } else {
+            let cleanup = SweepCleanup {
+                _old_dirs: Some(out.fresh_dirs),
+            };
             self.release_sweep_guard(out.guard);
-            return Ok(SweepCommit::Retry);
+            return Ok((SweepCommit::Retry, cleanup));
         };
 
         if let Some(skip) = &skip {
             Self::strip_overlay_dir_ancestors(&mut out.fresh_dirs, skip);
         }
 
-        let mut advanced = false;
-        let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
-        for rel in &out.vanished {
-            if skip.as_ref().is_some_and(|s| s.contains(rel)) {
-                continue;
-            }
-            self.journal_foreign_move(rel, None);
-            let removed = self.tree.remove_leaf(rel);
-            if removed && let Some(seq) = stamp_seq {
-                self.tree.stamp_chain(rel, seq);
-            }
-            advanced |= removed;
-            self.leaves.remove(rel);
-        }
-        for (rel, entry) in out.moved {
-            if skip.as_ref().is_some_and(|s| s.contains(&rel)) {
-                continue;
-            }
-            self.journal_foreign_move(&rel, Some(entry.digest));
-            let set = self.tree.set_leaf(&rel, entry.digest);
-            if set && let Some(seq) = stamp_seq {
-                self.tree.stamp_chain(&rel, seq);
-            }
-            advanced |= set;
-            self.leaves.insert(rel, entry);
-        }
+        let advanced = self.apply_sweep_leaves(&out.vanished, out.moved, skip.as_ref());
         if advanced {
             self.served = None;
         }
-        self.dirs = out.fresh_dirs;
+        let old_dirs = std::mem::replace(&mut self.dirs, out.fresh_dirs);
         let version = out.scope.domain.version();
         if self.scope_seen.as_ref() != Some(&out.scope) {
             self.served = None;
@@ -1819,7 +2056,63 @@ impl DomainCache {
         self.observed_membership_seq = self.membership_seq;
         self.mut_seq += 1;
         self.release_sweep_guard(out.guard);
-        Ok(SweepCommit::Committed(self.served_fold(version)))
+        let root = self.served_fold(version);
+        Ok((
+            SweepCommit::Committed(root),
+            SweepCleanup {
+                _old_dirs: Some(old_dirs),
+            },
+        ))
+    }
+
+    fn apply_sweep_leaves(
+        &mut self,
+        vanished: &[PathBuf],
+        moved: Vec<(PathBuf, LeafSeen)>,
+        skip: Option<&std::collections::BTreeSet<PathBuf>>,
+    ) -> bool {
+        let bulk = vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
+        let record_log = !bulk;
+        let mut advanced = false;
+        let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
+        for rel in vanished {
+            if skip.is_some_and(|s| s.contains(rel)) {
+                continue;
+            }
+            self.journal_foreign_move(rel, None);
+            let removed = self.tree.remove_leaf(rel);
+            if removed && let Some(seq) = stamp_seq {
+                self.tree.stamp_chain(rel, seq);
+            }
+            advanced |= removed;
+            self.remove_leaf_entry(rel, record_log);
+        }
+        for (rel, entry) in moved {
+            if skip.is_some_and(|s| s.contains(&rel)) {
+                continue;
+            }
+            self.journal_foreign_move(&rel, Some(entry.digest));
+            let set = self.tree.set_leaf(&rel, entry.digest);
+            if set && let Some(seq) = stamp_seq {
+                self.tree.stamp_chain(&rel, seq);
+            }
+            advanced |= set;
+            self.insert_leaf_entry(rel, entry, record_log);
+        }
+        if bulk {
+            self.reset_leaf_log();
+        }
+        advanced
+    }
+
+    /// Attempt to commit an unlocked [`RootSweepOutput`] back into this memo
+    /// under its mutex without performing a locked fallback walk.
+    ///
+    /// # Errors
+    /// I/O failure only if `overlay_root` unexpectedly lacks a baseline.
+    pub fn try_commit_root_sweep(&mut self, out: RootSweepOutput) -> io::Result<SweepCommit> {
+        let (commit, _cleanup) = self.try_commit_root_sweep_deferred(out)?;
+        Ok(commit)
     }
 
     /// Commit an unlocked [`RootSweepOutput`] back into this memo under its
@@ -1930,6 +2223,7 @@ impl DomainCache {
         }
         self.served_folds += 1;
         let folded = model::RootVersion::law2(version).token(self.tree.fingerprint());
+        self.record_served_root(&folded);
         self.served = Some((version, folded.clone()));
         *self
             .served_mirror
@@ -2086,6 +2380,8 @@ impl DomainCache {
         // clock read serves the pass — every stamped value is one past the
         // tip as of the pass, which stays strictly greater than any token
         // minted before the change was absorbed.
+        let bulk = vanished.len().saturating_add(moved.len()) > LEAF_LOG_CAP;
+        let record_log = !bulk;
         let mut advanced = false;
         let stamp_seq = self.stamps.as_ref().map(|s| (s.clock)() + 1);
         for rel in &vanished {
@@ -2095,7 +2391,7 @@ impl DomainCache {
                 self.tree.stamp_chain(rel, seq);
             }
             advanced |= removed;
-            self.leaves.remove(rel);
+            self.remove_leaf_entry(rel, record_log);
         }
         for (rel, entry) in moved {
             self.journal_foreign_move(&rel, Some(entry.digest));
@@ -2104,7 +2400,10 @@ impl DomainCache {
                 self.tree.stamp_chain(&rel, seq);
             }
             advanced |= set;
-            self.leaves.insert(rel, entry);
+            self.insert_leaf_entry(rel, entry, record_log);
+        }
+        if bulk {
+            self.reset_leaf_log();
         }
         if advanced {
             self.served = None;
@@ -2194,27 +2493,7 @@ impl DomainCache {
     /// untrusted floor (reuse nothing, spoil every record), LOUDLY, never to
     /// silent trust.
     fn trust_context(&mut self, root: &WorkspaceRoot) -> stable::TrustCtx {
-        let dir = stable::meridian_dir(root);
-        let calibration = self
-            .calibration
-            .get_or_insert_with(|| stable::calibrate(&dir));
-        let granule_ns = match calibration {
-            stable::Calibration::Measured { granule_ns } => *granule_ns,
-            stable::Calibration::Unavailable { .. } => return stable::TrustCtx::untrusted(),
-        };
-        match stable::watermark(&dir) {
-            Ok(w) => stable::TrustCtx {
-                granule_ns: Some(granule_ns),
-                watermark: Some(w),
-            },
-            Err(e) => {
-                timing::say!(
-                    "merkle: observation watermark capture failed ({e}) — this pass trusts \
-                     no stat identity and spoils its records (merkle-spec 6.2)"
-                );
-                stable::TrustCtx::untrusted()
-            }
-        }
+        trust_context_with(root, &mut self.calibration)
     }
 
     /// [`hash_domain`]'s traversal, with the listing of an unmoved directory
@@ -2276,7 +2555,7 @@ impl DomainCache {
 
         let mut files = Vec::new();
         let mut offenders = Vec::new();
-        let mut fresh_dirs = BTreeMap::new();
+        let mut fresh_dirs = DirMemo::new();
         let mut listings = 0u64;
 
         // The root's own scan runs serially — flat trees never see a thread.
@@ -2369,7 +2648,7 @@ impl DomainCache {
             files.append(&mut dir_files);
         }
         offenders.append(&mut s.offenders);
-        fresh_dirs.extend(s.dirs);
+        fresh_dirs.extend_from_iter(s.dirs);
         listings += s.listings;
         Ok((files, offenders, fresh_dirs, listings))
     }
@@ -2396,6 +2675,15 @@ impl DomainCache {
             .collect()
     }
 
+    /// An `O(1)` persistent snapshot of this memo's current leaf set, safe to
+    /// materialize or diff completely outside `Mutex<DomainCache>`.
+    #[must_use]
+    pub fn leaves_snapshot(&self) -> LeafSnapshot {
+        LeafSnapshot {
+            leaves: self.leaves.clone(),
+        }
+    }
+
     /// The movers between `prior` — a build's recorded leaf set — and this
     /// memo's leaf set ([`leaf_delta`]): the incremental pass's input
     /// (merkle-spec §6.8). One ordered merge, no copy of either set; take it
@@ -2409,24 +2697,63 @@ impl DomainCache {
         )
     }
 
+    /// Derive the movers since a prior build stamped with `since_root` in
+    /// `O(moved log corpus)` when `since_root` stands inside the retained
+    /// leaf-change log, or return an `O(1)` [`LeafSnapshot`] fallback so the
+    /// caller drops `Mutex<DomainCache>` before running the full merge
+    /// unlocked (merkle-spec §6.8).
+    #[must_use]
+    pub fn leaf_delta_plan(
+        &self,
+        since_root: Option<&model::MerkleRoot>,
+        prior: &model::Leaves,
+    ) -> LeafDeltaPlan {
+        if let Some(root) = since_root
+            && let Some(&since_seq) = self.root_to_leaf_seq.get(&root.0)
+            && since_seq >= self.leaf_log_floor
+        {
+            let mut candidates: std::collections::BTreeSet<&PathBuf> =
+                std::collections::BTreeSet::new();
+            for (seq, rel) in self.leaf_log.iter().rev() {
+                if *seq <= since_seq {
+                    break;
+                }
+                candidates.insert(rel);
+            }
+            let mut moves = Vec::with_capacity(candidates.len());
+            for rel in candidates {
+                let was = prior.get(rel).copied();
+                let now = self.leaves.get(rel).map(|s| s.digest);
+                if was != now {
+                    moves.push((rel.clone(), now));
+                }
+            }
+            #[cfg(debug_assertions)]
+            if self.leaves.len() <= 5_000 {
+                debug_assert_eq!(
+                    moves,
+                    self.leaf_delta(prior),
+                    "O(moved) leaf_delta_plan diverged from full leaf_delta"
+                );
+            }
+            return LeafDeltaPlan::Ready(moves);
+        }
+        LeafDeltaPlan::Fallback(self.leaves_snapshot())
+    }
+
     /// What the push plane's backstop (merkle-spec §6.7, detect row) compares
-    /// disk against: the domain as last observed plus every member's recorded
-    /// key and digest. Each row also records whether the floor would decline
-    /// its key match ([`stable::TrustCtx::trusts`] — a spoiled overlay key, a
-    /// racy-window record). Taken under the memo lock, O(members) memory and
-    /// one watermark write, no walk. `None` before any observation has landed.
-    pub fn backstop_snapshot(&mut self, root: &WorkspaceRoot) -> Option<BackstopSnapshot> {
+    /// disk against: the domain as last observed plus an `O(1)` persistent
+    /// snapshot of every recorded leaf and the calibration. Taken under the
+    /// memo lock in `O(1)` with zero disk I/O; [`backstop_movers`] captures
+    /// the watermark and evaluates trust unlocked. `None` before any
+    /// observation has landed.
+    pub fn backstop_snapshot(&mut self, _root: &WorkspaceRoot) -> Option<BackstopSnapshot> {
         let scope = self.scope_seen.clone()?;
-        let trust = self.trust_context(root);
-        let rows = self
-            .leaves
-            .iter()
-            .map(|(rel, seen)| {
-                let reread = !trust.trusts(&seen.key, seen.seen);
-                (rel.clone(), (seen.key, seen.digest, reread))
-            })
-            .collect();
-        Some(BackstopSnapshot { scope, rows })
+        Some(BackstopSnapshot {
+            scope,
+            leaves: self.leaves.clone(),
+            calibration: self.calibration.clone(),
+        })
     }
 
     /// Whether this memo's record of `rel` is the file `on_disk` names
@@ -2501,13 +2828,14 @@ impl DomainCache {
             return Ok(false);
         }
         self.stamp_advance(rel);
-        self.leaves.insert(
+        self.insert_leaf_entry(
             rel.to_path_buf(),
             LeafSeen {
                 key: StatKey::spoiled(),
                 digest,
                 seen: None,
             },
+            true,
         );
         self.served = None;
         self.record_overlay_path(rel);
@@ -2547,7 +2875,7 @@ impl DomainCache {
             return Ok(false);
         }
         self.stamp_advance(rel);
-        self.leaves.remove(rel);
+        self.remove_leaf_entry(rel, true);
         self.served = None;
         self.record_overlay_path(rel);
         Ok(true)
@@ -2559,10 +2887,7 @@ impl DomainCache {
     #[must_use]
     pub fn members_under(&self, prefix: &Path) -> Vec<PathBuf> {
         self.leaves
-            .range::<Path, _>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
-            ))
+            .range_from(prefix)
             .take_while(|(rel, _)| rel.starts_with(prefix))
             .map(|(rel, _)| rel.clone())
             .collect()
@@ -2576,10 +2901,7 @@ impl DomainCache {
         let mut out = Vec::new();
         for (rel, _) in self
             .leaves
-            .range::<Path, _>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
-            ))
+            .range_from(prefix)
             .take_while(|(rel, _)| rel.starts_with(prefix))
         {
             if out.len() >= limit {
@@ -2604,20 +2926,32 @@ impl DomainCache {
     /// # Errors
     /// No observation has landed yet (as [`Self::overlay_leaf`]).
     pub fn overlay_membership(&mut self, scope: domain::Scope) -> io::Result<bool> {
-        let _ = self.overlay_scope()?;
+        let same_rules = self.overlay_scope()?.domain.same_rules(&scope.domain);
         let domain = &scope.domain;
-        let departed: Vec<PathBuf> = self
-            .leaves
-            .keys()
-            .filter(|rel| !domain.contains(rel))
-            .cloned()
-            .collect();
+        // Skip the O(corpus) membership scan when custom ignore rules did not
+        // change or when the new domain has no custom ignore rules at all
+        // (membership can only widen; existing members already passed the
+        // structural *.md + dot-segment floor).
+        let departed: Vec<PathBuf> = if same_rules || !domain.has_rules() {
+            Vec::new()
+        } else {
+            self.leaves
+                .keys()
+                .filter(|rel| !domain.contains(rel))
+                .cloned()
+                .collect()
+        };
+        let bulk = departed.len() > LEAF_LOG_CAP;
+        let record_log = !bulk;
         for rel in &departed {
             // Its leaf at the mark, for the pass below.
             self.journal_foreign_move(rel, None);
             let _ = self.tree.remove_leaf(rel);
-            self.leaves.remove(rel);
+            self.remove_leaf_entry(rel, record_log);
             self.stamp_advance(rel);
+        }
+        if bulk {
+            self.reset_leaf_log();
         }
         if let Some(journal) = &mut self.overlay_journal {
             for (rel, leaf) in &mut journal.moved {
@@ -2878,10 +3212,49 @@ impl DomainCache {
         let Some(mut journal) = old.overlay_journal.take() else {
             return;
         };
-        for (rel, _) in self.leaf_delta(&old.leaf_digests()) {
-            let chain = old.leaves.get(&rel).map(|seen| seen.digest);
-            journal.moved.entry(rel).or_insert(JournalLeaf {
-                chain,
+        let mut prior = old.leaves.iter().peekable();
+        for (rel, entry) in self.leaves.iter() {
+            let mut order = std::cmp::Ordering::Less;
+            while let Some((was, prior_seen)) = prior.peek() {
+                order = if was.as_os_str() == rel.as_os_str() {
+                    std::cmp::Ordering::Equal
+                } else {
+                    (*was).cmp(rel)
+                };
+                match order {
+                    std::cmp::Ordering::Less => {
+                        journal.moved.entry((*was).clone()).or_insert(JournalLeaf {
+                            chain: Some(prior_seen.digest),
+                            own: false,
+                            left: false,
+                        });
+                        prior.next();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if prior_seen.digest != entry.digest {
+                            journal.moved.entry(rel.clone()).or_insert(JournalLeaf {
+                                chain: Some(prior_seen.digest),
+                                own: false,
+                                left: false,
+                            });
+                        }
+                        prior.next();
+                        break;
+                    }
+                    std::cmp::Ordering::Greater => break,
+                }
+            }
+            if order != std::cmp::Ordering::Equal {
+                journal.moved.entry(rel.clone()).or_insert(JournalLeaf {
+                    chain: None,
+                    own: false,
+                    left: false,
+                });
+            }
+        }
+        for (was, prior_seen) in prior {
+            journal.moved.entry(was.clone()).or_insert(JournalLeaf {
+                chain: Some(prior_seen.digest),
                 own: false,
                 left: false,
             });
@@ -10628,5 +11001,414 @@ mod stable_trust_tests {
             None
         );
         assert!(super::read_member_nofollow(&ws, Path::new("dir_as_md.md")).is_err());
+    }
+
+    #[test]
+    #[ignore = "325k-entry DomainCache lock-hold measurement harness"]
+    #[allow(clippy::print_stderr, clippy::too_many_lines)]
+    fn measure_domaincache_lock_holders() {
+        use crate::{DirEntryKind, DirSeen, LeafDeltaPlan, RootSweepOutput, SweepCommit};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        const N_LEAVES: usize = 325_609;
+        const FILES_PER_DIR: usize = 20;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+
+        let mut cache = DomainCache::new();
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let trust = cache.trust_context(&root);
+        let seen_stamp = trust.record_seen();
+        let base_key = StatKey {
+            dev: 1,
+            ino: 1,
+            size: 1024,
+            mtime: (1_700_000_000, 0),
+            ctime: (1_700_000_000, 0),
+        };
+
+        let t_setup = Instant::now();
+        let mut prior_leaves = model::Leaves::new();
+        let mut dir_entries_template = Vec::with_capacity(FILES_PER_DIR);
+        for f in 0..FILES_PER_DIR {
+            dir_entries_template.push(DirEntryKind {
+                name: std::ffi::OsString::from(format!("card-{f:02}.md")),
+                is_dir: false,
+                is_file: true,
+                is_symlink: false,
+            });
+        }
+        let template_arc: Arc<[DirEntryKind]> = dir_entries_template.into();
+
+        let n_dirs = N_LEAVES.div_ceil(FILES_PER_DIR);
+        for d in 0..n_dirs {
+            let dir_path = PathBuf::from(format!("year=2026/month=12/25-04-sess-{d:05}/tasks"));
+            cache.dirs.insert(
+                dir_path.clone(),
+                DirSeen {
+                    key: base_key,
+                    seen: seen_stamp,
+                    entries: Arc::clone(&template_arc),
+                },
+            );
+            let start = d * FILES_PER_DIR;
+            let end = (start + FILES_PER_DIR).min(N_LEAVES);
+            for i in start..end {
+                let f = i - start;
+                let rel = dir_path.join(format!("card-{f:02}.md"));
+                let mut digest = [0u8; 32];
+                digest[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                let mut key = base_key;
+                key.ino = i as u64 + 10;
+                cache.insert_leaf_entry(
+                    rel.clone(),
+                    LeafSeen {
+                        key,
+                        digest,
+                        seen: seen_stamp,
+                    },
+                    false,
+                );
+                cache.tree.set_leaf(&rel, digest);
+                prior_leaves.insert(rel, digest);
+            }
+        }
+        cache.scope_seen = Some(scope.clone());
+        let prior_root = cache.overlay_root().unwrap();
+        eprintln!(
+            "setup: leaves={} dirs={} elapsed={:?}",
+            cache.leaves.len(),
+            cache.dirs.len(),
+            t_setup.elapsed()
+        );
+
+        let med = |mut xs: Vec<Duration>| -> Duration {
+            xs.sort();
+            xs[xs.len() / 2]
+        };
+
+        // 1. Mutate 1 leaf, then measure leaf_delta_plan (fast O(moved) + fallback lock hold) and full leaf_delta.
+        let hot = PathBuf::from("year=2026/month=12/25-04-sess-08000/tasks/card-05.md");
+        let new_digest = [0xABu8; 32];
+        cache.overlay_leaf(&hot, new_digest).unwrap();
+        let _ = cache.overlay_root().unwrap();
+
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            let plan = cache.leaf_delta_plan(Some(&prior_root), &prior_leaves);
+            samples.push(t.elapsed());
+            assert!(matches!(plan, LeafDeltaPlan::Ready(ref m) if m.len() == 1));
+        }
+        eprintln!(
+            "holder=leaf_delta_plan(325k,1-move)   median={:?}",
+            med(samples)
+        );
+
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            let plan = cache.leaf_delta_plan(None, &prior_leaves);
+            samples.push(t.elapsed());
+            assert!(matches!(plan, LeafDeltaPlan::Fallback(_)));
+            drop(plan);
+        }
+        eprintln!(
+            "holder=leaf_delta_plan(325k,fallback) median={:?}",
+            med(samples)
+        );
+
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let t = Instant::now();
+            let moves = cache.leaf_delta(&prior_leaves);
+            samples.push(t.elapsed());
+            assert_eq!(moves.len(), 1);
+        }
+        eprintln!(
+            "holder=leaf_delta_full(325k,1-move)   median={:?}",
+            med(samples)
+        );
+
+        // 2. backstop_snapshot(&root)
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            let snap = cache.backstop_snapshot(&root).unwrap();
+            samples.push(t.elapsed());
+            std::hint::black_box(&snap);
+            drop(snap);
+        }
+        eprintln!(
+            "holder=backstop_snapshot(325k)        median={:?}",
+            med(samples)
+        );
+
+        // 3. prepare_root_sweep(&root, scope)
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let sc = scope.clone();
+            let t = Instant::now();
+            let prep = cache.prepare_root_sweep(&root, sc);
+            samples.push(t.elapsed());
+            drop(prep);
+        }
+        eprintln!(
+            "holder=prepare_root_sweep(325k)       median={:?}",
+            med(samples)
+        );
+
+        // 4. try_commit_root_sweep_deferred (1 moved, old dirs dropped off-lock)
+        let mut samples = Vec::new();
+        for iter in 0..10u8 {
+            let sc = scope.clone();
+            let prep = cache.prepare_root_sweep(&root, sc);
+            let out = RootSweepOutput {
+                instance_id: prep.instance_id,
+                sweep_start_seq: prep.sweep_start_seq,
+                observe_seq: prep.observe_seq,
+                membership_seq: prep.membership_seq,
+                mut_seq: prep.mut_seq,
+                losses_at_start: prep.losses_at_start,
+                scope: prep.scope,
+                calibration: prep.calibration,
+                fresh_dirs: prep.dirs,
+                listings: 0,
+                member_stats: N_LEAVES as u64,
+                reads: 1,
+                watermark_rereads: 0,
+                suspect_reads: 0,
+                fenced_reads: 0,
+                vanished: Vec::new(),
+                moved: vec![(
+                    hot.clone(),
+                    LeafSeen {
+                        key: base_key,
+                        digest: [iter.wrapping_add(1); 32],
+                        seen: seen_stamp,
+                    },
+                )],
+                scope_held: true,
+                guard: prep.guard,
+            };
+            let t = Instant::now();
+            let (res, cleanup) = cache.try_commit_root_sweep_deferred(out).unwrap();
+            samples.push(t.elapsed());
+            assert!(matches!(res, SweepCommit::Committed(_)));
+            drop(cleanup);
+        }
+        eprintln!(
+            "holder=try_commit_root_sweep(1-move)  median={:?}",
+            med(samples)
+        );
+
+        // 5. checkpoint::prepare(&mut cache, &id)
+        let id = crate::checkpoint::SaveIdentity {
+            workspace: root.0.clone(),
+            journal_instance: "test".to_owned(),
+            journal_seq: 1,
+        };
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            let snap = crate::checkpoint::prepare(&mut cache, &id).unwrap();
+            samples.push(t.elapsed());
+            std::hint::black_box(&snap);
+            drop(snap);
+        }
+        eprintln!(
+            "holder=checkpoint::prepare(325k)      median={:?}",
+            med(samples)
+        );
+
+        // 6. leaves_snapshot() (O(1) lock hold for ring::memo_observation / restore_parsed_prior)
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            let snap = cache.leaves_snapshot();
+            samples.push(t.elapsed());
+            assert_eq!(snap.len(), N_LEAVES);
+            drop(snap);
+        }
+        eprintln!(
+            "holder=leaves_snapshot(325k)          median={:?}",
+            med(samples)
+        );
+
+        // 7. heap_bytes() (O(1) lock hold for floor_census at registry.rs:2057)
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            let bytes = cache.heap_bytes();
+            samples.push(t.elapsed());
+            assert!(bytes > 0);
+        }
+        eprintln!(
+            "holder=heap_bytes(325k)               median={:?}",
+            med(samples)
+        );
+
+        // 8. overlay_membership(scope) (same rules / version bump fast path)
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            let _ = cache.overlay_membership(scope.clone()).unwrap();
+            samples.push(t.elapsed());
+        }
+        eprintln!(
+            "holder=overlay_membership(325k,same)  median={:?}",
+            med(samples)
+        );
+
+        // 9. overlay_leaf + overlay_root fast-path baseline
+        let mut samples = Vec::new();
+        for i in 0..50u8 {
+            let t = Instant::now();
+            let _ = cache.overlay_leaf(&hot, [i.wrapping_add(10); 32]).unwrap();
+            let _ = cache.overlay_root().unwrap();
+            samples.push(t.elapsed());
+        }
+        eprintln!(
+            "holder=overlay_leaf+root(1-move)      median={:?}",
+            med(samples)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn leaf_delta_plan_matches_full_leaf_delta_across_all_scenarios() {
+        use crate::LeafDeltaPlan;
+
+        let (_tmp, root) = workspace(&[
+            ("a.md", b"# A v1\n".as_slice()),
+            ("b.md", b"# B v1\n".as_slice()),
+            ("drafts/x.md", b"# X v1\n".as_slice()),
+        ]);
+        let mut cache = DomainCache::new();
+        let r0 = cache.root(&root).unwrap();
+        let leaves0 = cache.leaf_digests();
+
+        // 1. Add, edit, remove, and round-trip A -> B -> A.
+        let edited_a = model::leaf_digest(b"# A v2\n");
+        let added_c = model::leaf_digest(b"# C v1\n");
+        let temp_b = model::leaf_digest(b"# B tmp\n");
+        let orig_b = leaves0[Path::new("b.md")];
+        cache.overlay_leaf(Path::new("a.md"), edited_a).unwrap();
+        cache.overlay_leaf(Path::new("c.md"), added_c).unwrap();
+        cache.overlay_remove(Path::new("drafts/x.md")).unwrap();
+        // Round-trip b.md back to original digest: must emit nothing for b.md.
+        cache.overlay_leaf(Path::new("b.md"), temp_b).unwrap();
+        cache.overlay_leaf(Path::new("b.md"), orig_b).unwrap();
+        let r1 = cache.overlay_root().unwrap();
+
+        // Two concurrent builds from r0: reading must never drain the log.
+        let plan_a = cache.leaf_delta_plan(Some(&r0), &leaves0);
+        let plan_b = cache.leaf_delta_plan(Some(&r0), &leaves0);
+        assert!(matches!(plan_a, LeafDeltaPlan::Ready(_)));
+        assert!(matches!(plan_b, LeafDeltaPlan::Ready(_)));
+        let want1 = cache.leaf_delta(&leaves0);
+        assert_eq!(plan_a.into_moves(&leaves0), want1);
+        assert_eq!(plan_b.into_moves(&leaves0), want1);
+        let leaves1 = cache.leaf_digests();
+
+        // 2. Missed events recovered by an unlocked floor sweep.
+        std::fs::write(root.0.join("missed.md"), b"# Missed\n").unwrap();
+        std::fs::remove_file(root.0.join("a.md")).unwrap();
+        std::fs::write(root.0.join("c.md"), b"# C v1\n").unwrap();
+        std::fs::remove_file(root.0.join("drafts/x.md")).unwrap();
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, scope);
+        let out = prep.run(&root).unwrap();
+        let (committed, _cleanup) = cache.try_commit_root_sweep_deferred(out).unwrap();
+        let r2 = match committed {
+            crate::SweepCommit::Committed(r) => r,
+            crate::SweepCommit::Retry => panic!("sweep must commit"),
+        };
+        let plan_sweep = cache.leaf_delta_plan(Some(&r1), &leaves1);
+        assert!(matches!(plan_sweep, LeafDeltaPlan::Ready(_)));
+        assert_eq!(plan_sweep.into_moves(&leaves1), cache.leaf_delta(&leaves1));
+        let leaves2 = cache.leaf_digests();
+
+        // 3. Config move (overlay_membership narrowing + floor sweep widening).
+        let ignores_b = "---\nignore:\n  - \"b.md\"\n---\n";
+        std::fs::create_dir_all(root.0.join("meridian")).unwrap();
+        std::fs::write(root.0.join("meridian/domain.md"), ignores_b).unwrap();
+        let narrowed = crate::domain::Scope::markdown(ignores_b);
+        cache.overlay_membership(narrowed).unwrap();
+        let r3 = cache.overlay_root().unwrap();
+        let plan_narrow = cache.leaf_delta_plan(Some(&r2), &leaves2);
+        assert!(matches!(plan_narrow, LeafDeltaPlan::Ready(_)));
+        assert_eq!(plan_narrow.into_moves(&leaves2), cache.leaf_delta(&leaves2));
+        let leaves3 = cache.leaf_digests();
+
+        std::fs::write(root.0.join("meridian/domain.md"), "# All\n").unwrap();
+        let widened_scope = crate::domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, widened_scope);
+        let out = prep.run(&root).unwrap();
+        let _ = cache.try_commit_root_sweep(out).unwrap();
+        let plan_widen = cache.leaf_delta_plan(Some(&r3), &leaves3);
+        assert!(matches!(plan_widen, LeafDeltaPlan::Ready(_)));
+        assert_eq!(plan_widen.into_moves(&leaves3), cache.leaf_delta(&leaves3));
+
+        // 4. Diverged build (S2/F2): prior holds a divergent root/leaves not served
+        //    by the memo while the file reverted on disk. Exact-root lookup misses
+        //    and falls back to full off-lock leaf_delta, recovering the mover.
+        let mut diverged_leaves = cache.leaf_digests();
+        diverged_leaves.insert(
+            PathBuf::from("b.md"),
+            model::leaf_digest(b"# Diverged D2\n"),
+        );
+        let diverged_root = model::MerkleRoot(
+            "b3:0000000000000000000000000000000000000000000000000000000000000001".to_owned(),
+        );
+        let plan_div = cache.leaf_delta_plan(Some(&diverged_root), &diverged_leaves);
+        assert!(matches!(plan_div, LeafDeltaPlan::Fallback(_)));
+        assert_eq!(
+            plan_div.into_moves(&diverged_leaves),
+            cache.leaf_delta(&diverged_leaves)
+        );
+
+        // 5. Restored drawer prior (since_root = None) falls back cleanly.
+        let plan_none = cache.leaf_delta_plan(None, &leaves0);
+        assert!(matches!(plan_none, LeafDeltaPlan::Fallback(_)));
+        assert_eq!(plan_none.into_moves(&leaves0), cache.leaf_delta(&leaves0));
+
+        // 6. Memo swap / re-baseline (new DomainCache instance): r0 is unknown on
+        //    fresh instance -> falls back cleanly and matches full leaf_delta.
+        let mut swapped = DomainCache::new();
+        let _ = swapped.root(&root).unwrap();
+        let plan_swap = swapped.leaf_delta_plan(Some(&r0), &leaves0);
+        assert!(matches!(plan_swap, LeafDeltaPlan::Fallback(_)));
+        assert_eq!(plan_swap.into_moves(&leaves0), swapped.leaf_delta(&leaves0));
+
+        // 7. Log overflow past LEAF_LOG_CAP evicts old seq -> falls back cleanly;
+        //    a fresh root recorded after overflow hits Ready again.
+        let before_overflow = cache.overlay_root().unwrap();
+        let before_leaves = cache.leaf_digests();
+        for i in 0..=(crate::LEAF_LOG_CAP + 4) {
+            let p = PathBuf::from(format!("burst/f-{}.md", i % 2));
+            let d = model::leaf_digest(format!("v{i}").as_bytes());
+            cache.overlay_leaf(&p, d).unwrap();
+        }
+        let after_overflow = cache.overlay_root().unwrap();
+        let after_leaves = cache.leaf_digests();
+        let plan_evicted = cache.leaf_delta_plan(Some(&before_overflow), &before_leaves);
+        assert!(matches!(plan_evicted, LeafDeltaPlan::Fallback(_)));
+        assert_eq!(
+            plan_evicted.into_moves(&before_leaves),
+            cache.leaf_delta(&before_leaves)
+        );
+        cache
+            .overlay_leaf(Path::new("post.md"), model::leaf_digest(b"# Post\n"))
+            .unwrap();
+        let plan_post = cache.leaf_delta_plan(Some(&after_overflow), &after_leaves);
+        assert!(matches!(plan_post, LeafDeltaPlan::Ready(_)));
+        assert_eq!(
+            plan_post.into_moves(&after_leaves),
+            cache.leaf_delta(&after_leaves)
+        );
     }
 }

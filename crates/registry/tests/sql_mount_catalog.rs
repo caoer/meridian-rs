@@ -166,4 +166,17 @@ fn sql_resolves_a_link_into_a_mounted_root() {
         json!([[2]]),
         "a moved mounted destination appends a generation: {pins}"
     );
+
+    // A new destination moves neither the ambient head nor its base fold.
+    write(&other, "deep/absent.md", "# Found\n");
+    let rows = registry::test_support::resident_query(
+        server.registry(),
+        &ws.canonicalize().unwrap(),
+        "SELECT dest_root_path FROM link WHERE target_raw = 'other:deep/absent.md'",
+    )
+    .unwrap();
+    assert_eq!(
+        rows[0][0].1,
+        policy::SqlValue::Text("deep/absent.md".into())
+    );
 }
