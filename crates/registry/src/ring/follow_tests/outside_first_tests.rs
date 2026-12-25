@@ -466,11 +466,18 @@ fn a_folder_guard_refuses_when_target_edited_outside_with_silent_feed() {
 
     let set_args = SpliceSetArgs {
         id: None,
-        files: vec![wire::SpliceFile {
-            path: wire::Path(CARD.to_owned()),
-            edits: Vec::new(),
-            plan_edits: note("two"),
-        }],
+        files: vec![
+            wire::SpliceFile {
+                path: wire::Path(CARD.to_owned()),
+                edits: Vec::new(),
+                plan_edits: note("two"),
+            },
+            wire::SpliceFile {
+                path: wire::Path(OTHER.to_owned()),
+                edits: Vec::new(),
+                plan_edits: note("two"),
+            },
+        ],
         origin: wire_serve::guard::Origin::Wire,
         actor: Some(alice()),
         now: None,
@@ -544,7 +551,28 @@ fn an_if_root_pin_refuses_when_target_edited_outside_with_silent_feed() {
 #[test]
 fn settled_root_bounds_memo_wait_under_flock() {
     let world = world();
-    let cache = world.registry.domain_cache(&world.root.0);
+    let cache = world.registry.write_door_cache(&world.root.0);
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = {
+        let cache = Arc::clone(&cache);
+        std::thread::spawn(move || {
+            let _held = cache.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        })
+    };
+    locked_rx.recv().unwrap();
+
+    let plane = DoorPlane::new(&world.registry, &world.root, &world.ring, &cache);
+    let observe = || plane.chain_head();
+    let supplied = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+
     let args = SpliceArgs {
         premises: Vec::new(),
         id: None,
@@ -563,21 +591,17 @@ fn settled_root_bounds_memo_wait_under_flock() {
     };
 
     // Tight admission deadline: refuses promptly without hanging.
-    let _held = cache.lock().unwrap();
     let start = Instant::now();
-    let err = world
-        .door(|plane, supplied| {
-            wire_serve::write::splice_until(
-                &world.root,
-                Some(plane),
-                &args,
-                &[],
-                Some(supplied),
-                Some(Instant::now() + Duration::from_millis(80)),
-            )
-        })
-        .unwrap_err();
-    assert_eq!(err, ErrorCode::WorkspaceBusy);
+    let err = wire_serve::write::splice_until(
+        &world.root,
+        Some(&plane),
+        &args,
+        &[],
+        Some(supplied),
+        Some(Instant::now() + Duration::from_millis(80)),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::WorkspaceBusy);
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "bounded by tight deadline, took {:?}",
@@ -587,11 +611,18 @@ fn settled_root_bounds_memo_wait_under_flock() {
     // No deadline (plain `splice_set_with_cache`): bounded by FLOCKED_MEMO_WAIT (2 s).
     let set_args = SpliceSetArgs {
         id: None,
-        files: vec![wire::SpliceFile {
-            path: wire::Path(CARD.to_owned()),
-            edits: Vec::new(),
-            plan_edits: note("two"),
-        }],
+        files: vec![
+            wire::SpliceFile {
+                path: wire::Path(CARD.to_owned()),
+                edits: Vec::new(),
+                plan_edits: note("two"),
+            },
+            wire::SpliceFile {
+                path: wire::Path(OTHER.to_owned()),
+                edits: Vec::new(),
+                plan_edits: note("two"),
+            },
+        ],
         origin: wire_serve::guard::Origin::Wire,
         actor: Some(alice()),
         now: None,
@@ -601,24 +632,29 @@ fn settled_root_bounds_memo_wait_under_flock() {
         dry: false,
         force: true,
     };
+    let supplied2 = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
     let start = Instant::now();
-    let err = world
-        .door(|plane, supplied| {
-            wire_serve::write::splice_set_with_cache(
-                &world.root,
-                Some(plane),
-                &set_args,
-                &[],
-                Some(supplied),
-            )
-        })
-        .unwrap_err();
-    assert_eq!(err, ErrorCode::WorkspaceBusy);
+    let err = wire_serve::write::splice_set_with_cache(
+        &world.root,
+        Some(&plane),
+        &set_args,
+        &[],
+        Some(supplied2),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::WorkspaceBusy);
     assert!(
         start.elapsed() >= Duration::from_millis(1800) && start.elapsed() < Duration::from_secs(5),
         "bounded by FLOCKED_MEMO_WAIT, took {:?}",
         start.elapsed()
     );
+    let _ = release_tx.send(());
+    holder.join().unwrap();
 }
 
 const PIN_RULE_PAGE: &str = "\
@@ -952,11 +988,18 @@ fn stale_guards_refuse_when_in_domain_receipt_or_mw_member_edited_outside() {
 
     let set_args = SpliceSetArgs {
         id: None,
-        files: vec![wire::SpliceFile {
-            path: wire::Path(OTHER.to_owned()),
-            edits: Vec::new(),
-            plan_edits: note("two"),
-        }],
+        files: vec![
+            wire::SpliceFile {
+                path: wire::Path(OTHER.to_owned()),
+                edits: Vec::new(),
+                plan_edits: note("two"),
+            },
+            wire::SpliceFile {
+                path: wire::Path(CARD.to_owned()),
+                edits: Vec::new(),
+                plan_edits: note("two"),
+            },
+        ],
         origin: wire_serve::guard::Origin::Wire,
         actor: Some(alice()),
         now: None,
