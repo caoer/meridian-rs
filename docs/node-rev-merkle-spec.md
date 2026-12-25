@@ -1477,14 +1477,14 @@ be read and checked. Keep a segment while any serving descriptor, baseline or
 operation references it; reclaim obsolete segments, compacting live records
 in bounded chunks without invalidating live handles. The daemon's host keeps its store under `<cache-root>/registry/backing/` as a
 process-scoped directory (`raw-<pid>-<time>-<serial>`) held under an exclusive
-advisory directory lock (`DrawerLock`); holding the singleton lock at start, it
-removes every store directory an earlier process left there before it creates
-its own. A successor warming beside a serving daemon does not hold the
-singleton lock: at start it sweeps only `raw-<pid>-*` directories whose owning
-process is confirmed dead (`ESRCH`) and unlocked, leaving any live process's
-store (including an older resident without a per-store lock) untouched; if
-interrupted or failed before handover commit it closes its store against
-further writes and removes its own directory immediately. The serving daemon's
+advisory directory lock (`DrawerLock`). A daemon that holds the singleton lock at its start, with a host or
+without, removes every `raw-<pid>-*` directory whose lock is unheld, whoever
+holds that pid number now; a successor still warming holds its store's lock.
+A successor at its start, holding no singleton lock, removes only those whose
+owning process is also confirmed dead (`ESRCH`). A
+successor that is interrupted or fails before handover commit closes its store against
+further writes and removes its own directory immediately. A resident that
+handed over removes its own as it exits. The serving daemon's
 reaper sweeps dead-process, unlocked `raw-<pid>-*` directories on each reap
 pass so `SIGKILL` or crash debris is reclaimed without restarting the resident.
 
@@ -2033,7 +2033,8 @@ bytes: its bodies are the controller's, which sheds them to its own limit as
 their pins release, and its metadata is in the host floor, which the sweep
 evicts whole workspaces to meet (§6.4, the reaper under a host). `mrd daemon`
 installs a host of `MRD_RESIDENCY_HOST_BYTES`, of physical memory when the
-variable is unset, and none under `0` (§6.4).
+variable is unset, and none under `0` or unset where physical memory cannot
+be read (§6.4).
 
 **Cold access and consumers.** `Document` remains immutable and pure;
 `model` owns membership/access contracts, not I/O or a registry. Replace the

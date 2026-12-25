@@ -2019,8 +2019,8 @@ grep -o 'phase=currency\.floor\.[a-z_]*' "$L" | sort | uniq -c   # by cause
 `snapshot.*` comes from `fs`, not this plane: **every** caller of
 `domain_snapshot*` lights it up, so **a `phase=snapshot` line does not imply a
 run.** Callers that fold and report it under their own `cmd=`: `mrd sql`,
-`mrd check`, `mrd walk`, `mrd repair`, `mrd retire`, `mrd links`, the daemon's
-resident rebuild, its watch loop. On the in-process lanes it also repeats per
+`mrd check`, `mrd walk`, `mrd repair`, `mrd retire`, `mrd links`, the resident
+rebuild of a daemon without a residency host, the daemon's watch loop. On the in-process lanes it also repeats per
 mount corpus (`load_mounts_for` → `mount_corpus::build_in_process`, calling
 `fs::domain_snapshot`): once for the workspace corpus, once per mounted root
 addressed — lock-addressed on `walk`/`check`/`status`, link-addressed on
@@ -2061,8 +2061,9 @@ build splits it.
 
 `corpus.build` is the same class, from `fs::build_corpus`: its callers are
 `mrd sql`, `mrd check`, `mrd walk`, `mrd repair`, `mrd retire`, `mrd links`,
-the daemon's resident rebuild and the write-door referrer scan
-(`wire_serve::write::inbound_referrers`), so **a `phase=corpus.build` line does
+the resident rebuild of a daemon without a residency host and the write-door
+referrer scan (`wire_serve::write::inbound_referrers`). Under a host, the
+default, `registry::resident_update` emits it for the cold generation. So **a `phase=corpus.build` line does
 not imply a links call** — read `cmd=` first. It repeats per mount corpus as
 `snapshot` does; neither name distinguishes workspace from mount, so count the
 lines.
