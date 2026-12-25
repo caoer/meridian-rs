@@ -402,7 +402,11 @@ pub fn overlay_written(cache: &WriteCache, written: &[(&str, &str)]) -> Result<(
     overlay_reserved(&mut cache, written)
 }
 
-fn overlay_reserved(
+/// [`overlay_written`] inside a memo hold its caller already has.
+///
+/// # Errors
+/// As [`overlay_written`].
+pub fn overlay_reserved(
     cache: &mut fs::DomainCache,
     written: &[(&str, &str)],
 ) -> Result<(), Box<ErrorBody>> {
