@@ -1144,3 +1144,47 @@ fn quiet_stop_end_commits_returns_promptly() {
         "quiet end_commits took {elapsed:?}"
     );
 }
+
+/// Review round 1 older P1 on PR 669 (`server.rs:2008`): `end_commits` must
+/// also wait for an in-flight commit on a workspace whose ring was evicted or
+/// unregistered from `ring_workspaces()` (present only in
+/// `fs::WRITE_LOCK_HOLDERS`), so its commit is never cut by process exit.
+#[test]
+fn end_commits_waits_for_evicted_workspace_commit_in_write_lock_holders() {
+    let tmp = TempDir::new().unwrap();
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let ws = tmp.path().join("ws_evicted");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A before\n").unwrap();
+    let ws = std::fs::canonicalize(&ws).unwrap();
+    // Workspace is not in `ring_workspaces()` (simulating ring eviction or
+    // unregistration after `require_published_pair()` succeeded).
+    assert!(
+        !server.registry().ring_workspaces().contains(&ws),
+        "workspace must not be in ring_workspaces()"
+    );
+
+    let ours = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone()))
+        .unwrap()
+        .timed("flock.hold.door");
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_flag = std::sync::Arc::clone(&finished);
+    let ws_bg = ws.clone();
+    let commit = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(ws_bg.join("a.md"), "# A after\n").unwrap();
+        done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(ours);
+    });
+
+    server.end_commits();
+
+    let done_at_return = finished.load(std::sync::atomic::Ordering::SeqCst);
+    commit.join().unwrap();
+    server.shutdown();
+
+    assert!(
+        done_at_return,
+        "end_commits returned while an in-flight door commit on an evicted workspace was still holding write.lock"
+    );
+}

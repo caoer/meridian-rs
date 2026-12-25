@@ -6930,6 +6930,20 @@ impl WriteLock {
             })
     }
 
+    /// All workspace roots currently recorded as holding a timed write flock
+    /// inside this process ([`Self::timed`]). Used by daemon shutdown
+    /// (`end_commits`) so in-flight commits on workspaces whose ring was
+    /// evicted or unregistered are waited out alongside `ring_workspaces()`.
+    #[must_use]
+    pub fn held_workspaces() -> Vec<PathBuf> {
+        WRITE_LOCK_HOLDERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// The workspace this lock is held on. A door that needs both a lock and
     /// the workspace being written takes the workspace from HERE instead of
     /// accepting it as a second parameter — two values that must agree become
@@ -10054,6 +10068,39 @@ mod tests {
             fs::read_to_string(&b_path).unwrap(),
             "# B\n\noutside save\n",
             "outside save on member 2 preserved"
+        );
+    }
+
+    #[test]
+    fn active_set_commits_tracks_in_flight_staged_set_renames() {
+        use crate::{StagedEntry, StagedSet, active_set_commits};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(tmp.path().to_path_buf());
+        fs::write(root.0.join("a.md"), b"# A\n\nbefore\n").unwrap();
+        fs::write(root.0.join("b.md"), b"# B\n\nbefore\n").unwrap();
+
+        let a_after = model::candidate_of_body("a.md", "# A\n\nafter\n".to_string());
+        let b_after = model::candidate_of_body("b.md", "# B\n\nafter\n".to_string());
+        let staged_a =
+            stage_replace(&root, Path::new("a.md"), b"# A\n\nbefore\n", &a_after).expect("stage a");
+        let staged_b =
+            stage_replace(&root, Path::new("b.md"), b"# B\n\nbefore\n", &b_after).expect("stage b");
+
+        let mut seen_during_renames = false;
+        StagedSet::from_staged(vec![
+            StagedEntry::Replace(staged_a),
+            StagedEntry::Replace(staged_b),
+        ])
+        .commit_stepped(|step| {
+            if step == 1 {
+                seen_during_renames = active_set_commits() >= 1;
+            }
+        })
+        .expect("commit");
+        assert!(
+            seen_during_renames,
+            "active_set_commits must be > 0 between rename 0 and rename 1"
         );
     }
 
