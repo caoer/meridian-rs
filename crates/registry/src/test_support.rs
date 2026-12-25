@@ -227,9 +227,13 @@ pub fn resident_query(
 
     let cache = registry.write_door_cache(ws);
     let world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
-    let snapshot = world.open_snapshot()?.ok_or("no resident snapshot")?;
+    let snapshot = world
+        .open_snapshot()
+        .map_err(|e| e.to_string())?
+        .ok_or("no resident snapshot")?;
     snapshot
-        .overlay(&std::collections::BTreeMap::new())?
+        .overlay(&std::collections::BTreeMap::new())
+        .map_err(|e| e.to_string())?
         .query(query)
 }
 

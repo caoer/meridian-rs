@@ -886,6 +886,20 @@ pub enum Op {
         #[serde(skip_serializing_if = "Option::is_none")]
         now: Option<String>,
     },
+    /// § A.14 batch replication door (v3-only, cap `replicate.batch`): bounded
+    /// batch of peer-committed files landed atomically under one write flock
+    /// and one memo hold. Shares the `replicate` tag: the hand-rolled strict
+    /// decoder routes on the presence of `files`.
+    #[serde(rename = "replicate", skip_deserializing)]
+    ReplicateBatch {
+        files: Vec<ReplicateFile>,
+        /// §9: recorded exactly as given into the Delta.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+        /// §9: RFC 3339, format-validated never generated.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        now: Option<String>,
+    },
     /// § A.10 pin-graph context assembly (v3-only, cap `walk`): up (default)
     /// = what `path` draws from, transitively; `down: true` = who pins it —
     /// the dependents listing and blast radius. `depth` bounds the hops
@@ -1798,6 +1812,9 @@ pub struct Response {
 /// error envelope under the `error` key. `ok` mirrors which arm rides.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+// `ErrorBody` carries the flat typed §8 extras across every refusal code; keep
+// its value shape directly in the envelope without breaking callers' matches.
+#[allow(clippy::large_enum_variant)]
 pub enum ResponsePayload {
     Body { body: ResponseBody },
     Error { error: ErrorBody },
@@ -2144,6 +2161,17 @@ pub enum ResponseBody {
         dry: Option<bool>,
         /// The §11 rules-as-data surface over the death's before-state.
         verdicts: Vec<Verdict>,
+    },
+    /// § A.14 batch `replicate` reply (v3-only, cap `replicate.batch`): one
+    /// entry per member in request order under ONE root transition and ONE
+    /// `seq`. Ordered before [`ResponseBody::Replicate`] in this untagged enum.
+    ReplicateBatch {
+        files: Vec<ReplicatedFile>,
+        root_before: Root,
+        root_after: Root,
+        /// Absent when every member already stood here: no Delta was made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
     },
     /// § A.14 `replicate` reply (v3-only): the rev transition the peer's bytes
     /// made here. It carries no `verdicts`, which `Create` and `Remove`
@@ -3261,6 +3289,52 @@ pub struct ErrorBody {
     /// set, display form, batch order — the §8.2 text names the same set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uncovered: Option<Vec<String>>,
+    /// `cas_mismatch` on batch `replicate` (§ A.14, v3-additive): every batch
+    /// member's live state in request order so a caller classifies landed vs
+    /// retryable vs diverged members in one round-trip.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<CasMemberState>>,
+}
+
+/// One member of a § A.14 batch `replicate` request (`replicate.batch`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicateFile {
+    pub path: Path,
+    /// The whole file, verbatim.
+    pub body: String,
+    /// The file rev the writing desk's engine answered for `body`.
+    pub rev: NodeRev,
+    /// The rev the writing desk's commit replaced; exactly one of this and
+    /// `if_absent`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub if_file_rev: Option<NodeRev>,
+    /// `true`: the writing desk's commit was the file's birth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub if_absent: Option<bool>,
+}
+
+/// One member outcome of a § A.14 batch `replicate` reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedFile {
+    pub path: Path,
+    /// Absent on a birth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_rev_before: Option<NodeRev>,
+    pub file_rev_after: NodeRev,
+}
+
+/// Per-member live state on a § A.14 batch `cas_mismatch` refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CasMemberState {
+    pub path: Path,
+    /// The member's `if_file_rev`, or [`ABSENT_REV`] (`"af1349b9f5f9a1a6"`) on
+    /// a birth.
+    pub expected: NodeRev,
+    /// The live 16-hex file rev, [`ABSENT_REV`] (`"af1349b9f5f9a1a6"`) when no
+    /// file stands there, or `None` when the path could not be read as UTF-8 or
+    /// is not a regular file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<NodeRev>,
 }
 
 impl ErrorBody {
@@ -3296,6 +3370,7 @@ impl ErrorBody {
             referrers: None,
             scope: None,
             uncovered: None,
+            files: None,
         }
     }
 

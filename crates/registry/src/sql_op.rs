@@ -190,7 +190,7 @@ fn lock_store_bounded<'s, T>(
     ws: &StdPath,
     wait: Duration,
 ) -> Result<MutexGuard<'s, T>, Box<ErrorBody>> {
-    lock_store_bounded_for_caller(store, ws, wait, &|| false)
+    lock_store_bounded_for_caller(store, ws, wait, &|| false, false)
         .map(|guard| guard.expect("an unwatched sql store wait never drops early"))
 }
 
@@ -199,6 +199,7 @@ fn lock_store_bounded_for_caller<'s, T>(
     ws: &StdPath,
     wait: Duration,
     caller_left: &(dyn Fn() -> bool + Sync),
+    door_deadline: bool,
 ) -> Result<Option<MutexGuard<'s, T>>, Box<ErrorBody>> {
     let deadline = Instant::now() + wait;
     loop {
@@ -213,6 +214,14 @@ fn lock_store_bounded_for_caller<'s, T>(
                     return Ok(None);
                 }
                 if Instant::now() >= deadline {
+                    if door_deadline {
+                        let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                        e.message = Some(
+                            "splice deadline elapsed before commit — nothing was committed; retry"
+                                .to_owned(),
+                        );
+                        return Err(Box::new(e));
+                    }
                     let mut e = ErrorBody::new(ErrorCode::LockTimeout);
                     e.message = Some(format!(
                         "another sql call has held this workspace's projection cache for \
@@ -498,42 +507,147 @@ fn answer(
     }
 }
 
-/// Sync the workspace's resident `SqlStore` to `engine`'s generation and open
-/// a held read handle for middleware `ctx.sql` tests. Production middleware
-/// callers route through [`warm_and_open_read`] so superseded snapshots retry.
+/// Warm `ws`, sync the shared `SqlStore` without ever moving it back to an
+/// older generation, and open a held read handle for middleware `ctx.sql`
+/// within `deadline`. Reuses the same monotonic `engine_seq` / `Superseded`
+/// retry guard as [`warm_and_open_read`], while bounding every internal wait
+/// to `deadline` and preserving typed wire refusals (`workspace_busy`,
+/// `lock_timeout`) so the write door tells the writer to retry instead of
+/// blaming the armed rule.
 ///
 /// # Errors
-/// Store open, append, or lock-timeout failure formatted as a string for the
-/// middleware `ctx.sql` seam.
+/// Typed wire refusal (`WorkspaceBusy`, `LockTimeout`, or `IoError`).
+pub(crate) fn warm_and_open_read_for_middleware_until(
+    registry: &Registry,
+    ws: &Path,
+    deadline: Option<Instant>,
+) -> Result<
+    (
+        std::sync::Arc<crate::engine::WorkspaceEngine>,
+        view::store::SqlRead,
+    ),
+    Box<ErrorBody>,
+> {
+    for attempt in 0..MAX_SYNC_RETRIES {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            e.message = Some(
+                "splice deadline elapsed before commit — nothing was committed; retry".to_owned(),
+            );
+            return Err(Box::new(e));
+        }
+        let (_, engine) = registry
+            .warm_generation_until(ws, deadline)
+            .map_err(|e| crate::server::warm_err_to_wire(&e))?;
+        let retry_if_resident_newer = attempt + 1 < MAX_SYNC_RETRIES;
+        let outcome = {
+            // The append is everyone's and runs to its end, as `sql`'s does.
+            let _finish = fs::caller::hold();
+            try_with_appender_until(
+                registry,
+                ws,
+                &engine,
+                AppenderOptions {
+                    snapshot: false,
+                    require_base_walk: true,
+                    sample_recording: SampleRecording::Record,
+                    deadline,
+                },
+                |append, complete| {
+                    sync_and_open_read_checked_with_wait(
+                        registry,
+                        ws,
+                        append,
+                        &|| false,
+                        None,
+                        false,
+                        complete,
+                        deadline,
+                        engine.generation_seq(),
+                        retry_if_resident_newer,
+                    )
+                },
+            )?
+            .expect("entry reads wait for both walks")
+        };
+        match outcome {
+            SyncReadOutcome::Ready(held) => return Ok((engine, held.read)),
+            SyncReadOutcome::CallerLeft => {
+                let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                e.message =
+                    Some("sql store read interrupted — nothing was committed; retry".to_owned());
+                return Err(Box::new(e));
+            }
+            SyncReadOutcome::Superseded => {}
+        }
+    }
+    Err(superseded_busy(ws))
+}
+
+/// Sync the workspace's resident `SqlStore` to `engine`'s generation and open
+/// a held read handle for middleware `ctx.sql` tests. Production middleware
+/// callers route through [`warm_and_open_read_for_middleware_until`] so
+/// superseded snapshots retry.
+///
+/// # Errors
+/// Typed wire refusal (`WorkspaceBusy`, `LockTimeout`, or `IoError`).
 #[cfg(test)]
 pub(crate) fn sync_and_open_read_for_middleware(
     registry: &Registry,
     ws: &Path,
     engine: &crate::engine::WorkspaceEngine,
-) -> Result<view::store::SqlRead, String> {
-    let outcome = with_appender(registry, ws, engine, |append, complete| {
-        sync_and_open_read_checked(
-            registry,
-            ws,
-            append,
-            &|| false,
-            None,
-            false,
-            complete,
-            engine.generation_seq(),
-            false,
-        )
-    })
-    .map_err(|e| {
-        e.message
-            .unwrap_or_else(|| format!("sql store error ({:?})", e.code))
-    })?;
+) -> Result<view::store::SqlRead, Box<ErrorBody>> {
+    sync_and_open_read_for_middleware_until(registry, ws, engine, None)
+}
+
+#[cfg(test)]
+pub(crate) fn sync_and_open_read_for_middleware_until(
+    registry: &Registry,
+    ws: &Path,
+    engine: &crate::engine::WorkspaceEngine,
+    deadline: Option<Instant>,
+) -> Result<view::store::SqlRead, Box<ErrorBody>> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+        e.message =
+            Some("splice deadline elapsed before commit — nothing was committed; retry".to_owned());
+        return Err(Box::new(e));
+    }
+    let outcome = try_with_appender_until(
+        registry,
+        ws,
+        engine,
+        AppenderOptions {
+            snapshot: false,
+            require_base_walk: true,
+            sample_recording: SampleRecording::Record,
+            deadline,
+        },
+        |append, complete| {
+            sync_and_open_read_checked_with_wait(
+                registry,
+                ws,
+                append,
+                &|| false,
+                None,
+                false,
+                complete,
+                deadline,
+                engine.generation_seq(),
+                false,
+            )
+        },
+    )?
+    .expect("entry reads wait for both walks");
     match outcome {
         SyncReadOutcome::Ready(held) => Ok(held.read),
-        SyncReadOutcome::CallerLeft => Err("sql store read interrupted".to_owned()),
-        SyncReadOutcome::Superseded => {
-            Err("sql store moved to a newer generation; retry".to_owned())
+        SyncReadOutcome::CallerLeft => {
+            let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            e.message =
+                Some("sql store read interrupted — nothing was committed; retry".to_owned());
+            Err(Box::new(e))
         }
+        SyncReadOutcome::Superseded => Err(superseded_busy(ws)),
     }
 }
 
@@ -572,6 +686,36 @@ fn sync_and_open_read_checked(
     engine_seq: u64,
     retry_if_resident_newer: bool,
 ) -> Result<SyncReadOutcome, Box<ErrorBody>> {
+    sync_and_open_read_checked_with_wait(
+        registry,
+        ws,
+        append,
+        caller_left,
+        peer_pid,
+        snapshot,
+        base_complete,
+        None,
+        engine_seq,
+        retry_if_resident_newer,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal sync gate carrying the caller's check, admission deadline, generation seq, and retry policy"
+)]
+fn sync_and_open_read_checked_with_wait(
+    registry: &Registry,
+    ws: &Path,
+    append: &mut Append<'_>,
+    caller_left: &(dyn Fn() -> bool + Sync),
+    peer_pid: Option<u32>,
+    snapshot: bool,
+    base_complete: bool,
+    deadline: Option<Instant>,
+    engine_seq: u64,
+    retry_if_resident_newer: bool,
+) -> Result<SyncReadOutcome, Box<ErrorBody>> {
     if caller_left() {
         return Ok(SyncReadOutcome::CallerLeft);
     }
@@ -594,7 +738,18 @@ fn sync_and_open_read_checked(
             }
         }
     } else {
-        match lock_store_bounded_for_caller(&store, ws, SQL_STORE_WAIT, caller_left) {
+        let (wait, by_door_deadline) = match deadline {
+            Some(end) => {
+                let rem = end.saturating_duration_since(Instant::now());
+                if rem < SQL_STORE_WAIT {
+                    (rem, true)
+                } else {
+                    (SQL_STORE_WAIT, false)
+                }
+            }
+            None => (SQL_STORE_WAIT, false),
+        };
+        match lock_store_bounded_for_caller(&store, ws, wait, caller_left, by_door_deadline) {
             Ok(Some(guard)) => guard,
             Ok(None) => {
                 wait_span.stop();
@@ -621,8 +776,11 @@ fn sync_and_open_read_checked(
         return Ok(SyncReadOutcome::Superseded);
     }
     let sync_span = timing::op::phase("sql.sync");
+    let drain_wait = deadline.map_or(RETIRED_DRAIN_WAIT, |end| {
+        RETIRED_DRAIN_WAIT.min(end.saturating_duration_since(Instant::now()))
+    });
     let read = (|| {
-        recover_retired_for_serve(&mut guard)?;
+        recover_retired_for_serve_within(&mut guard, drain_wait)?;
         append_escalating(registry, &mut guard, append)?;
         guard.record_synced_seq(engine_seq);
         registry.record_sql_synced_seq(ws, engine_seq);
@@ -652,7 +810,10 @@ fn sync_and_open_read_checked(
 /// reads and wait briefly ([`RETIRED_DRAIN_WAIT`]) for them to drop, then
 /// reopen the instance — logging the reopen or a rate-limited list of the
 /// reads still holding it open.
-fn recover_retired_for_serve(store: &mut view::store::SqlStore) -> Result<(), Box<ErrorBody>> {
+fn recover_retired_for_serve_within(
+    store: &mut view::store::SqlStore,
+    drain_wait: Duration,
+) -> Result<(), Box<ErrorBody>> {
     if !store.is_retired() {
         return Ok(());
     }
@@ -666,7 +827,7 @@ fn recover_retired_for_serve(store: &mut view::store::SqlStore) -> Result<(), Bo
         );
     }
     store.interrupt_reads();
-    let _ = store.wait_for_reads(RETIRED_DRAIN_WAIT);
+    let _ = store.wait_for_reads(drain_wait);
     let before = store.retirement_state();
     match store.recover_retired() {
         Ok(()) => {
@@ -744,6 +905,20 @@ pub(crate) fn with_appender_for_compact<T>(
         .map(|result| result.expect("entry reads wait for both walks"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleRecording {
+    Record,
+    Skip,
+}
+
+#[derive(Clone, Copy)]
+struct AppenderOptions {
+    snapshot: bool,
+    require_base_walk: bool,
+    sample_recording: SampleRecording,
+    deadline: Option<Instant>,
+}
+
 /// Return None only if a snapshot caller declined to wait for a walk.
 /// Strict reads and maintenance always run the supplied body.
 fn try_with_appender<T>(
@@ -754,6 +929,37 @@ fn try_with_appender<T>(
     record_sample: bool,
     body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
 ) -> Result<Option<T>, Box<ErrorBody>> {
+    try_with_appender_until(
+        registry,
+        ws,
+        engine,
+        AppenderOptions {
+            snapshot,
+            require_base_walk: false,
+            sample_recording: if record_sample {
+                SampleRecording::Record
+            } else {
+                SampleRecording::Skip
+            },
+            deadline: None,
+        },
+        body,
+    )
+}
+
+fn try_with_appender_until<T>(
+    registry: &Registry,
+    ws: &Path,
+    engine: &crate::engine::WorkspaceEngine,
+    opts: AppenderOptions,
+    body: impl FnOnce(&mut Append<'_>, bool) -> Result<T, Box<ErrorBody>>,
+) -> Result<Option<T>, Box<ErrorBody>> {
+    let AppenderOptions {
+        snapshot,
+        require_base_walk,
+        sample_recording,
+        deadline,
+    } = opts;
     let root = fs::WorkspaceRoot(ws.to_path_buf());
 
     // An unreadable domain config FAILS the door (decision 0034 — degrading
@@ -784,7 +990,25 @@ fn try_with_appender<T>(
 
     // One cookie barrier shared by both feed-maintained secondary planes so a
     // single sync pays one barrier round-trip.
-    let barrier = registry.cookie_barrier(ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+        e.message =
+            Some("splice deadline elapsed before commit — nothing was committed; retry".to_owned());
+        return Err(Box::new(e));
+    }
+    let barrier_timeout = deadline.map_or(crate::registry::DOOR_COOKIE_TIMEOUT, |end| {
+        crate::registry::DOOR_COOKIE_TIMEOUT.min(end.saturating_duration_since(Instant::now()))
+    });
+    // A wait cut short by this write's own deadline says nothing about the
+    // stream, so it must not put the whole workspace in doubt.
+    let full = barrier_timeout == crate::registry::DOOR_COOKIE_TIMEOUT;
+    let barrier = registry.cookie_barrier_as(ws, barrier_timeout, full);
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+        e.message =
+            Some("splice deadline elapsed before commit — nothing was committed; retry".to_owned());
+        return Err(Box::new(e));
+    }
 
     // The `.base` plane's own walk, under the SAME domain (`base-projection.md`
     // §3). A walk that fails hands the build no members: the append then leaves
@@ -792,14 +1016,25 @@ fn try_with_appender<T>(
     // must never read as an empty one, or the next append would tombstone every
     // member the workspace still has.
     let base_span = timing::op::phase("sql.base_walk");
-    let Some(walk) = registry
+    let Some(walk_res) = registry
         .base_walk_with_barrier(ws, &domain, barrier, snapshot)
         .transpose()
     else {
         base_span.stop_as("sql.base_walk.busy");
         return Ok(None);
     };
-    let walk = walk.ok();
+    let walk = match walk_res {
+        Ok(w) => Some(w),
+        Err(err) if require_base_walk => {
+            base_span.stop_as("sql.base_walk.err");
+            let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            e.message = Some(format!(
+                "cannot walk the base plane: {err} — nothing was committed; transient, retry"
+            ));
+            return Err(Box::new(e));
+        }
+        Err(_) => None,
+    };
     base_span.stop();
 
     // The out-of-domain link fallback index (`base-projection.md` §7), cached
@@ -845,7 +1080,7 @@ fn try_with_appender<T>(
             base.as_ref(),
             sample.sampled_utc_ms,
         )?;
-        if record_sample {
+        if sample_recording == SampleRecording::Record {
             registry.record_snapshot_sample(ws, &engine.at_fingerprint.0, sample);
         }
         Ok(res)

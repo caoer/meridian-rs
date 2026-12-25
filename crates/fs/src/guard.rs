@@ -495,6 +495,10 @@ fn observe_refusal(refusal: crate::ObserveRefusal) -> GuardError {
         crate::ObserveRefusal::Io(e) => GuardError::Io(e),
         crate::ObserveRefusal::Symlink { count, first } => GuardError::Symlink { count, first },
         crate::ObserveRefusal::ScopeMoved => GuardError::ConfigChanged,
+        crate::ObserveRefusal::TooManyMovers => GuardError::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "more than the caller's mover bound changed during the observation",
+        )),
     }
 }
 

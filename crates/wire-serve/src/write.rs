@@ -45,7 +45,11 @@ use wire::{
 
 mod replicate;
 
-pub use replicate::{ReplicateArgs, ReplicateOutcome, replicate, replicate_response};
+pub use replicate::{
+    MAX_REPLICATE_BATCH_BYTES, MAX_REPLICATE_BATCH_FILES, ReplicateArgs, ReplicateBatchArgs,
+    ReplicateBatchOutcome, ReplicateFileArgs, ReplicateOutcome, replicate, replicate_batch,
+    replicate_batch_response, replicate_response,
+};
 
 use crate::read::{ambiguous, to_model_ref};
 use crate::{bad_request, load_doc};
@@ -181,14 +185,30 @@ impl WriteCacheHandle<'_> {
 
     /// [`DoorFeed::refresh`], called right before the write flock.
     fn refresh(&self, guards: Guards<'_>) -> Result<(), Box<ErrorBody>> {
-        if let Some(feed) = self.feed
-            && !guards.is_empty()
-        {
-            self.check_deadline()?;
-            self.wide.set(
-                feed.refresh(guards.if_root, guards.premises)
-                    .map_err(|e| door_memo_refusal(&e))?,
-            );
+        self.refresh_with_sql(guards, false)
+    }
+
+    /// [`Self::refresh`], forcing a wide feed refresh when middleware ran
+    /// `ctx.sql` (`used_sql == true`), even if the caller passed
+    /// `if_root: None` and empty or file-only premises. This arms
+    /// `DoorPlane::guard_feed` so `door.hold` drains queued `WorkspaceFeed`
+    /// events and checks `pending_losses` before `sql_head` is compared
+    /// against `memo.overlay_root()`, while keeping `door.hold` on the
+    /// caller's `guards` so drift retries instead of refusing `RootMismatch`.
+    fn refresh_with_sql(&self, guards: Guards<'_>, used_sql: bool) -> Result<(), Box<ErrorBody>> {
+        self.check_deadline()?;
+        if let Some(feed) = self.feed {
+            if !guards.is_empty() || used_sql {
+                self.check_deadline()?;
+                let sql_wide_root = used_sql.then(|| Root(String::new()));
+                self.wide.set(
+                    feed.refresh(guards.if_root.or(sql_wide_root.as_ref()), guards.premises)
+                        .map_err(|e| door_memo_refusal(&e))?,
+                );
+                self.check_deadline()?;
+            } else {
+                self.wide.set(false);
+            }
         }
         Ok(())
     }
@@ -246,7 +266,7 @@ impl WriteCacheHandle<'_> {
         targets: &[&Path],
         mut captured: Option<&mut HashMap<String, Vec<u8>>>,
     ) -> Result<fs::MemoGuard<'_, fs::DomainCache>, Box<ErrorBody>> {
-        let read = read_guarded_files(root, guards.premises);
+        let read = read_guarded_files(root, guards.premises, targets);
         #[cfg(test)]
         run_before_memo_hold();
         let budget = self.deadline.map_or(MEMO_BUDGET, |end| {
@@ -422,7 +442,11 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_MEMO_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_GUARDED_FALLBACK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     static AFTER_SET_GUARD_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_STAGE_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     /// Guarded files read while the memo was held.
     static GUARDED_READS_IN_HOLD: Cell<usize> = const { Cell::new(0) };
@@ -460,6 +484,22 @@ fn run_before_memo_hold() {
     }
 }
 
+/// Install a one-shot hook that runs inside `resolve_live_scope_token` after
+/// `symlink_metadata` sees a regular file and before the in-hold fallback read.
+/// Production has no hook.
+#[cfg(test)]
+fn before_guarded_fallback_read(hook: impl FnOnce() + 'static) {
+    BEFORE_GUARDED_FALLBACK_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_guarded_fallback_read() {
+    let hook = BEFORE_GUARDED_FALLBACK_READ.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Install a one-shot hook that runs after the next successful door-entry
 /// observation on this thread — the race-fixture seam (card
 /// bug-overlay-reread). Production has no hook.
@@ -480,6 +520,22 @@ pub fn before_commit_lock(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn run_before_commit_lock() {
     let hook = BEFORE_COMMIT_LOCK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Install a one-shot hook that runs immediately before receipt staging
+/// (`attach_receipt` / `stage_batch` / `stage_set`) after `before_receipt`
+/// has been loaded. Production has no hook.
+#[cfg(test)]
+fn before_stage_receipt(hook: impl FnOnce() + 'static) {
+    BEFORE_STAGE_RECEIPT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_stage_receipt() {
+    let hook = BEFORE_STAGE_RECEIPT.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -772,11 +828,10 @@ pub struct SpliceOutcome {
 /// # Errors
 /// A typed validation refusal (§5.2 failure split) mapped to its wire frame, an
 /// ambient-root/domain failure, or an I/O error — in every error case no Delta
-/// exists and nothing was committed, with one exception that is a disk fault
-/// rather than a refusal: a pin's anchor promotion is a second rename, so an
-/// I/O failure in the commit after that rename lands can leave the marker
-/// behind. It is fingerprint-neutral and idempotently reused by the next pin.
-/// Every refusal rung, including all of the pin's, runs before that rename.
+/// exists and nothing was committed (any pin anchor promotion rides the same
+/// commit seam with rollback and overlays the memo only after commit succeeds;
+/// only a crash mid-sequence or a failed restore after a rename can leave a
+/// prefix on disk, named in the error).
 pub fn splice(
     root: &fs::WorkspaceRoot,
     seq: Option<&dyn crate::seq::SeqSink>,
@@ -834,6 +889,17 @@ pub fn splice_until(
     // allocate `seq`, emit Delta and receipt.
     if args.pin.is_none() {
         return splice_commit_only_lock(root, seq, args, rulesets, &door, armed_law);
+    }
+    if !middleware_rows_of(&armed_law, &args.path.0).is_empty() {
+        return splice_pin_commit_only_lock(
+            root,
+            seq,
+            args,
+            rulesets,
+            &door,
+            armed_law,
+            git_blob.as_ref(),
+        );
     }
 
     let guards = Guards {
@@ -893,20 +959,23 @@ pub fn splice_until(
         .as_mut()
         .map(|p| std::mem::take(&mut p.gate))
         .unwrap_or_default();
-    // The promotion lands far below, after the last rung that can refuse: it is
-    // the one write that does not ride the batch (two inodes are two renames),
-    // so ordering it last is what makes a refused pin leave every file
-    // byte-unchanged.
+    // The promotion rides the commit seam below after the last rung that can
+    // refuse, so any refusal leaves every file and the resident memo unchanged.
     //
     // Nothing has moved on disk yet, so `root_before` and the pinning page's
     // pre-image both still stand — except when the promotion's target IS the
-    // pinning page: those promoted bytes are the pre-image this batch must be
-    // composed against, because they are what disk carries when `commit_batch`
-    // reads it back.
-    if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref())
-        && same_physical_file(&p.root, &p.target, root, &args.path)
-    {
-        doc = build_doc(&args.path, p.candidate.raw());
+    // pinning page (compose this batch against the promoted bytes) or IS the
+    // receipt file (re-check the §6.6 receipt anchor against the promoted doc
+    // so an anchor equal to the newly minted slug refuses before commit).
+    if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref()) {
+        if same_physical_file(&p.root, &p.target, root, &args.path) {
+            doc = build_doc(&args.path, p.candidate.raw());
+        }
+        if let Some(addr) = args.receipt.as_ref()
+            && same_physical_file(&p.root, &p.target, root, &addr.path)
+        {
+            preflight_receipt_anchor_doc(addr, p.candidate.document())?;
+        }
     }
     // The lock block is composed against the post-promotion pinning page and
     // rides the batch as the one engine-minted span edit (`model::EngineEdit`):
@@ -1460,8 +1529,14 @@ fn splice_commit_only_lock(
 
     // Helper: if pre-lock prep fails on a request carrying `if_root` or
     // `premises`, check those wider guards first so §5.1 / §5.4 refusal
-    // precedence holds identically to the in-lock path.
+    // precedence holds identically to the in-lock path. Never override a
+    // retryable engine refusal (`workspace_busy`, `lock_timeout`,
+    // `corpus_warming`, `corpus_race`) — doing so would take the write lock
+    // after the deadline or contention already refused the attempt.
     let with_guard_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
+        if err.code.recovery() == wire::Recovery::Retry {
+            return err;
+        }
         if let Err(wider) = check_guards_precedence(root, door, guards) {
             return wider;
         }
@@ -1738,7 +1813,7 @@ fn splice_commit_only_lock(
         #[cfg(test)]
         run_before_commit_lock();
 
-        door.refresh(guards)?;
+        door.refresh_with_sql(guards, mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
         let root_before = observed_root(root, door)?;
@@ -1762,17 +1837,22 @@ fn splice_commit_only_lock(
                     addr,
                 )?;
                 let before_receipt = load_optional(root, &rp).map_err(|e| match e {
-                    CommitError::Io(io) => commit_io_to_wire(&io, &args.path),
+                    CommitError::Io(io) => commit_io_to_wire_in_root(root, &io, &args.path),
                     CommitError::Env(err) => err,
                     CommitError::Refused(v) => {
                         verdict_to_wire(&v, &effective_edits, &doc, &args.path)
                     }
                 })?;
+                let expected_receipt = before_receipt
+                    .as_ref()
+                    .map_or(&[][..], |d| d.raw.as_bytes());
+                #[cfg(test)]
+                run_before_stage_receipt();
                 guard
                     .as_mut()
                     .expect("staged commit present")
-                    .attach_receipt(root, FsPath::new(&rp), &append)
-                    .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+                    .attach_receipt_expected(root, FsPath::new(&rp), &append, expected_receipt)
+                    .map_err(|e| commit_io_to_wire_in_root(root, &e, &args.path))?;
                 Ok(Some((rp, append, before_receipt)))
             })(),
             _ => Ok(None),
@@ -1795,15 +1875,24 @@ fn splice_commit_only_lock(
 
         // C1 Unit 6 bounded re-validation at commit:
         // - If middleware ran `ctx.sql` (whole-tree read), the evaluation
-        //   holds ONLY while `root_before == mw.sql_head`.
+        //   holds ONLY while the live hold head (`memo.overlay_root()`) still
+        //   equals `mw.sql_head` (not pre-hold `root_before`, which misses
+        //   changes absorbed while waiting for `door.hold`).
         // - Regardless of `used_sql`, any file read via `ctx.read`, any
         //   secondary member edited by a rule, and any birth path must still
         //   match their pre-lock state.
         // On drift, drop the flock and staged temps, then re-evaluate outside
         // the lock up to `MAX_MW_RETRIES` times.
         let mut drift_path: Option<Path> = None;
-        if mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
-            drift_path = Some(args.path.clone());
+        if mw.used_sql {
+            let live_head = Root(
+                memo.overlay_root()
+                    .map_err(|e| io_refusal(e.to_string()))?
+                    .0,
+            );
+            if mw.sql_head.as_ref() != Some(&live_head) {
+                drift_path = Some(args.path.clone());
+            }
         }
         if drift_path.is_none() {
             for (rel, expected) in &mw.read_files {
@@ -1890,19 +1979,14 @@ fn splice_commit_only_lock(
             births.push(match staged_birth {
                 Some(staged_birth) => staged_birth,
                 None => fs::stage_create(root, FsPath::new(&path.0), candidate)
-                    .map_err(|e| commit_io_to_wire(&e, path))?,
+                    .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
             });
         }
         guard
             .take()
             .expect("staged commit present")
             .commit_with(staged_members, births)
-            .map_err(|e| {
-                let moved = fs::write_conflict_path(&e)
-                    .and_then(|p| p.strip_prefix(&root.0).ok())
-                    .map(|p| Path(p.to_string_lossy().into_owned()));
-                commit_io_to_wire(&e, moved.as_ref().unwrap_or(&args.path))
-            })?;
+            .map_err(|e| commit_io_to_wire_in_root(root, &e, &args.path))?;
 
         // Overlay written leaf(s) and fold `root_after` (~21 µs), assembling
         // one ordered Delta frame matching `commit_set`'s exact order:
@@ -2283,13 +2367,23 @@ fn run_door_middleware(
                 &crate::gate::no_edges,
             )
         });
-        let outcome = policy::run_middleware(
+        let outcome = match policy::run_middleware(
             source,
             &policy::MwCtxInput { change, fields },
             &world,
             row.rule().limits(),
-        )
-        .map_err(|e| mw_fault_to_wire(row, e.to_string()))?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if let Some(mut wire_err) = world.take_wire_error() {
+                    if wire_err.path.is_none() {
+                        wire_err.path = Some(path.clone());
+                    }
+                    return Err(wire_err);
+                }
+                return Err(mw_fault_to_wire(row, e.to_string()));
+            }
+        };
         if !outcome.refusals.is_empty() {
             return Err(mw_refusal_to_wire(row.id().as_str(), outcome.refusals));
         }
@@ -2521,13 +2615,23 @@ fn run_birth_middleware(
                 &crate::gate::no_edges,
             )
         });
-        let outcome = policy::run_middleware(
+        let outcome = match policy::run_middleware(
             source,
             &policy::MwCtxInput { change, fields },
             &world,
             row.rule().limits(),
-        )
-        .map_err(|e| mw_fault_to_wire(row, e.to_string()))?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if let Some(mut wire_err) = world.take_wire_error() {
+                    if wire_err.path.is_none() {
+                        wire_err.path = Some(path.clone());
+                    }
+                    return Err(wire_err);
+                }
+                return Err(mw_fault_to_wire(row, e.to_string()));
+            }
+        };
         if !outcome.refusals.is_empty() {
             return Err(mw_refusal_to_wire(row.id().as_str(), outcome.refusals));
         }
@@ -2591,6 +2695,580 @@ fn run_birth_middleware(
         sql_head: world.sql_head(),
         read_files: world.read_files(),
     })
+}
+
+/// One-file `splice` carrying a pin WITH armed middleware rows: evaluates
+/// pin preparation, guards, middleware (including `ctx.sql`), and
+/// secondary member/birth validation OUTSIDE `.meridian/write.lock`, then
+/// acquires the commit lock only to re-verify live target/pinning bytes,
+/// `ctx.sql` snapshot head, and `ctx.read`/member/birth state before
+/// promoting and committing inside the single bounded memo hold.
+#[allow(clippy::too_many_lines)]
+fn splice_pin_commit_only_lock(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &SpliceArgs,
+    rulesets: &[policy::CompiledRuleset],
+    door: &WriteCacheHandle<'_>,
+    initial_armed_law: policy::ArmedLaw,
+    git_blob: Option<&PinBlob>,
+) -> Result<SpliceOutcome, Box<ErrorBody>> {
+    preflight_guard_grammar(args.if_root.as_ref(), &args.premises)?;
+    let guards = Guards {
+        if_root: args.if_root.as_ref(),
+        premises: &args.premises,
+    };
+    let with_guard_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
+        if err.code.recovery() == wire::Recovery::Retry {
+            return err;
+        }
+        if let Err(wider) = check_guards_precedence(root, door, guards) {
+            return wider;
+        }
+        err
+    };
+
+    let minting = args.pin.as_ref().filter(|spec| spec.retire != Some(true));
+    let retiring = args.pin.as_ref().filter(|spec| spec.retire == Some(true));
+    let mut initial_law = Some(initial_armed_law);
+
+    for attempt in 0..=MAX_MW_RETRIES {
+        door.check_deadline()?;
+        let armed_law = match initial_law.take() {
+            Some(law) => law,
+            None => crate::armed_disk::resolve_at(root, &args.path.0),
+        };
+        door.refuse_stale_root(guards)?;
+
+        let mut doc = load_doc(root, &args.path).map_err(with_guard_precedence)?;
+        let disk_doc_bytes = doc.raw.as_bytes().to_vec();
+        preflight_receipt_anchor(root, args.receipt.as_ref()).map_err(with_guard_precedence)?;
+
+        if retiring.is_some() {
+            retire_guard(root, args).map_err(with_guard_precedence)?;
+        }
+        let mut pin = match minting {
+            Some(spec) => Some(
+                mint_pin_inner(
+                    root,
+                    spec,
+                    args.actor.as_deref(),
+                    args.force,
+                    BlobAsk::Asked(git_blob),
+                    false,
+                )
+                .map_err(with_guard_precedence)?,
+            ),
+            None => None,
+        };
+        let mut pin_gate = pin
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.gate))
+            .unwrap_or_default();
+        if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref())
+            && same_physical_file(&p.root, &p.target, root, &args.path)
+        {
+            doc = build_doc(&args.path, p.candidate.raw());
+        }
+        let mut pin_retired = None;
+        let (pin_engine, pin_block) = match (&pin, retiring) {
+            (Some(p), _) => {
+                let (edit, block) =
+                    lock_engine_edit(&doc, &args.path, p).map_err(with_guard_precedence)?;
+                (Some(edit), Some(block))
+            }
+            (None, Some(spec)) => {
+                let (edit, block, fact) = retire_engine_edit(root, &doc, &args.path, spec)
+                    .map_err(with_guard_precedence)?;
+                pin_retired = Some(Box::new(fact));
+                (Some(edit), Some(block))
+            }
+            (None, None) => (None, None),
+        };
+
+        let (mut effective_edits, mut born) = if args.plan_edits.is_empty() {
+            let n = args.edits.len();
+            (args.edits.clone(), vec![None; n])
+        } else {
+            let lowered =
+                crate::plan::lower(&doc, &args.plan_edits).map_err(with_guard_precedence)?;
+            (lowered.edits, lowered.born)
+        };
+        let demands = crate::guard::coverage_gate(
+            args.origin,
+            args.force,
+            &doc,
+            &args.path,
+            &args.plan_edits,
+            &effective_edits,
+            &args.premises,
+            args.if_root.is_some(),
+            || in_hash_domain(root, &args.path),
+        )
+        .map_err(with_guard_precedence)?;
+        preflight_target_file_premises(root, &args.premises, &args.path, &disk_doc_bytes)
+            .map_err(with_guard_precedence)?;
+        let bypassed =
+            crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)
+                .map_err(with_guard_precedence)?;
+
+        let (model_edits, mut before_facts) =
+            model_edits_and_before_facts(&doc, &effective_edits, &args.path)
+                .map_err(with_guard_precedence)?;
+        let mut batch = model::SpliceRequest {
+            if_root: None,
+            edits: model_edits,
+            engine: pin_engine,
+        };
+        let mut sealed = match model::validate_batch(&doc, None, &batch, None) {
+            model::SpliceVerdict::Validated(b) => b,
+            refused => {
+                return Err(with_guard_precedence(verdict_to_wire(
+                    &refused,
+                    &effective_edits,
+                    &doc,
+                    &args.path,
+                )));
+            }
+        };
+        let mut after_doc = build_after_doc(&sealed, &args.path);
+        let placeholder_root = Root(String::new());
+
+        let mw = run_door_middleware(
+            root,
+            &armed_law,
+            &args.path,
+            args.actor.as_deref(),
+            args.force,
+            &args.fields,
+            &doc,
+            &placeholder_root,
+            &mut effective_edits,
+            &mut born,
+            &mut batch,
+            &mut sealed,
+            &mut after_doc,
+            &mut before_facts,
+            door,
+        )
+        .map_err(with_guard_precedence)?;
+
+        strip_fp_candidate(
+            &doc,
+            &placeholder_root,
+            &args.path,
+            &before_facts,
+            &mut batch,
+            &mut sealed,
+            &mut after_doc,
+        )
+        .map_err(with_guard_precedence)?;
+        translate_stored_candidate(
+            &doc,
+            &placeholder_root,
+            &args.path,
+            &before_facts,
+            &mut batch,
+            &mut sealed,
+            &mut after_doc,
+        )
+        .map_err(with_guard_precedence)?;
+        lock_artifact_guard(&doc, after_doc.document(), pin_block.as_deref(), &args.path)
+            .map_err(with_guard_precedence)?;
+        let self_set = self_set_rows(&mw.self_keys, after_doc.document());
+        let armed_edits = simulate_armed_edits(
+            after_doc.document(),
+            &effective_edits,
+            &before_facts,
+            &born,
+            &sealed,
+        )
+        .map_err(with_guard_precedence)?;
+
+        if let Some(refusal) = crate::check_write::verdict(
+            &doc,
+            after_doc.document(),
+            &conformance_target(root, &args.path),
+            args.actor.as_deref().unwrap_or_default(),
+            args.now.as_deref().unwrap_or_default(),
+        )
+        .refuse
+        {
+            return Err(with_guard_precedence(conformance_to_wire(
+                &refusal, &args.path,
+            )));
+        }
+
+        let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
+        let gate_pass = crate::gate::gate_write_with_law(
+            &armed_law,
+            &doc,
+            after_doc.document(),
+            &batch.edits,
+            policy::ChangeOp::Splice,
+            args.actor.as_deref(),
+            args.force,
+            after_doc.document(),
+        )
+        .map_err(with_guard_precedence)?;
+        verdicts.extend(gate_pass.verdicts);
+        verdicts.extend(std::mem::take(&mut pin_gate.verdicts));
+        verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
+
+        let mut mw_entries: Vec<SetEntryState> = Vec::new();
+        if !mw.members.is_empty() {
+            let member_args = SpliceSetArgs {
+                id: args.id,
+                files: mw.members.clone(),
+                origin: crate::guard::Origin::InProcess,
+                actor: args.actor.clone(),
+                now: args.now.clone(),
+                receipt: None,
+                if_root: None,
+                premises: Vec::new(),
+                dry: args.dry,
+                force: false,
+            };
+            for file in &member_args.files {
+                let preloaded = pin
+                    .as_ref()
+                    .and_then(|m| m.promotion.as_ref())
+                    .filter(|p| same_physical_file(&p.root, &p.target, root, &file.path))
+                    .map(|p| p.candidate.raw().as_bytes().to_vec());
+                let entry = validate_set_member(
+                    root,
+                    &member_args,
+                    file,
+                    &placeholder_root,
+                    &[],
+                    &mut verdicts,
+                    preloaded,
+                )
+                .map_err(|e| with_guard_precedence(mw_member_refusal(&file.path, e)))?;
+                mw_entries.push(entry);
+            }
+        }
+        for (path, candidate) in &mw.births {
+            verdicts.extend(
+                crate::gate::gate_write(
+                    root,
+                    &crate::gate::absent_doc(path),
+                    candidate.document(),
+                    &[],
+                    policy::ChangeOp::Create,
+                    args.actor.as_deref(),
+                    false,
+                    candidate.document(),
+                )
+                .map_err(|e| with_guard_precedence(mw_member_refusal(path, e)))?
+                .verdicts,
+            );
+        }
+
+        door.check_deadline()?;
+        door.refresh(guards)?;
+
+        // ── Commit instant (tree flock held only from here to return/retry) ──
+        let flock = acquire_write_lock(root)?;
+        door.check_deadline()?;
+
+        let live_bytes = read_live_bytes(root, &args.path)?;
+        let root_before = observed_root(root, door)?;
+        world_guard(args.if_root.as_ref(), &root_before)?;
+        if !guards.is_empty() {
+            drop(door.hold(root, guards, &[&args.path])?);
+        }
+        if live_bytes.as_deref() != Some(disk_doc_bytes.as_slice()) {
+            return Err(commit_io_to_wire(
+                &fs::write_conflict(FsPath::new(&args.path.0)),
+                &args.path,
+            ));
+        }
+
+        let mut target_drift = false;
+        if let Some(minted) = pin.as_mut() {
+            if let Some(name) = minted.target_mount.as_ref() {
+                minted.target_flock =
+                    Some(acquire_write_lock(&minted.target_root).map_err(|mut e| {
+                        if e.code == ErrorCode::WorkspaceBusy {
+                            e.message = Some(format!(
+                                "another meridian writer holds the target root {name}'s \
+                                     .meridian/write.lock — transient; retry"
+                            ));
+                        }
+                        e
+                    })?);
+            }
+            let live_target = read_live_bytes(&minted.target_root, &minted.target_rel)?;
+            if live_target.as_deref() != Some(minted.target_raw.as_slice()) {
+                target_drift = true;
+            }
+        }
+        if target_drift {
+            drop(pin);
+            drop(flock);
+            if attempt < MAX_MW_RETRIES {
+                continue;
+            }
+            return Err(commit_io_to_wire(
+                &fs::write_conflict(FsPath::new(&args.path.0)),
+                &args.path,
+            ));
+        }
+
+        let mut drift_path: Option<Path> = None;
+        if mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
+            drift_path = Some(args.path.clone());
+        }
+        if drift_path.is_none() {
+            for (rel, expected) in &mw.read_files {
+                if rel == &args.path.0 {
+                    continue;
+                }
+                let p = Path(rel.clone());
+                let live = read_live_bytes(root, &p)?;
+                if &live != expected {
+                    drift_path = Some(p);
+                    break;
+                }
+            }
+        }
+        if drift_path.is_none() {
+            for entry in &mw_entries {
+                let live = read_live_bytes(root, &entry.path)?;
+                let expected = pin
+                    .as_ref()
+                    .and_then(|m| m.promotion.as_ref())
+                    .filter(|p| same_physical_file(&p.root, &p.target, root, &entry.path))
+                    .map_or(entry.doc.raw.as_bytes(), |p| p.before.raw.as_bytes());
+                if live.as_deref() != Some(expected) {
+                    drift_path = Some(entry.path.clone());
+                    break;
+                }
+            }
+        }
+        if drift_path.is_none() {
+            for (birth_path, _) in &mw.births {
+                if std::fs::symlink_metadata(root.0.join(&birth_path.0)).is_ok() {
+                    if attempt < MAX_MW_RETRIES {
+                        drift_path = Some(birth_path.clone());
+                        break;
+                    }
+                    let actual = occupant_rev(root, birth_path)?.unwrap_or_else(absent_rev);
+                    return Err(mw_member_refusal(
+                        birth_path,
+                        cas_mismatch(&absent_rev(), &actual),
+                    ));
+                }
+            }
+        }
+        if let Some(conflict_path) = drift_path {
+            drop(pin);
+            drop(flock);
+            if attempt < MAX_MW_RETRIES {
+                continue;
+            }
+            return Err(mw_retry_exhausted_refusal(&conflict_path, mw.used_sql));
+        }
+
+        if args.dry {
+            let candidate = after_doc.document().raw.as_str().to_owned();
+            return Ok(SpliceOutcome {
+                candidate: Some(candidate),
+                body: ResponseBody::Splice {
+                    armed: Armed {
+                        path: args.path.clone(),
+                        file_rev_after: None,
+                        edits: armed_edits,
+                        effects: Vec::new(),
+                        intents: None,
+                        set: None,
+                        self_set,
+                    },
+                    receipt: None,
+                    root_before,
+                    root_after: None,
+                    seq: None,
+                    dry: Some(true),
+                    verdicts,
+                    pin: pin.map(|p| Box::new(p.fact)),
+                    pin_retired,
+                },
+                committed: None,
+            });
+        }
+
+        let pending_promotion = pin.as_mut().and_then(|m| m.promotion.take());
+        let promo_error_root = pending_promotion
+            .as_ref()
+            .map(|p| (p.root.clone(), p.target.clone()));
+        let promo_target_in_root: Option<Path> = pending_promotion
+            .as_ref()
+            .filter(|p| promotion_under(root, p))
+            .and_then(|p| promotion_frame_path(root, p))
+            .map(Path);
+
+        let receipt_input = match &args.receipt {
+            Some(addr) => {
+                let promo_len = pending_promotion
+                    .as_ref()
+                    .filter(|p| same_physical_file(&p.root, &p.target, root, &addr.path))
+                    .map(|p| p.candidate.raw().len());
+                Some(receipt_input_with_len(
+                    root,
+                    args,
+                    &effective_edits,
+                    &root_before,
+                    &armed_edits,
+                    &born,
+                    addr,
+                    promo_len,
+                )?)
+            }
+            None => None,
+        };
+
+        let mut targets: Vec<&Path> = Vec::with_capacity(
+            1 + mw_entries.len()
+                + mw.births.len()
+                + usize::from(args.receipt.is_some())
+                + usize::from(promo_target_in_root.is_some()),
+        );
+        targets.push(&args.path);
+        for entry in &mw_entries {
+            targets.push(&entry.path);
+        }
+        for (birth_path, _) in &mw.births {
+            targets.push(birth_path);
+        }
+        if let Some(addr) = &args.receipt {
+            targets.push(&addr.path);
+        }
+        if let Some(promo_path) = &promo_target_in_root {
+            targets.push(promo_path);
+        }
+
+        let map_commit_io = |err: std::io::Error| -> Box<ErrorBody> {
+            if fs::is_write_conflict(&err)
+                && let Some((promo_root, promo_target)) = &promo_error_root
+                && promo_root.0 != root.0
+                && fs::write_conflict_path(&err)
+                    .is_some_and(|p| p == promo_root.0.join(&promo_target.0))
+            {
+                return commit_io_to_wire_in_root(promo_root, &err, promo_target);
+            }
+            commit_io_to_wire_in_root(root, &err, &args.path)
+        };
+
+        let admission = Admission {
+            door,
+            guards,
+            targets,
+        };
+        let (frame, publish) = if mw_entries.is_empty() && mw.births.is_empty() {
+            commit_batch(
+                seq,
+                &flock,
+                &CommitRequest {
+                    content_path: args.path.0.clone(),
+                    planned_on: Arc::clone(&doc.raw),
+                    batch,
+                    receipt: receipt_input,
+                    actor: args.actor.clone(),
+                    now: args.now.clone(),
+                    promotion: None,
+                },
+                &root_before,
+                admission,
+                pending_promotion.as_ref(),
+            )
+            .map_err(|e| match e {
+                CommitError::Refused(v) => verdict_to_wire(&v, &effective_edits, &doc, &args.path),
+                CommitError::Env(err) => err,
+                CommitError::Io(err) => map_commit_io(err),
+            })?
+        } else {
+            let mut entries: Vec<CommitSetEntry> = Vec::with_capacity(1 + mw_entries.len());
+            entries.push(CommitSetEntry::Edit {
+                content_path: args.path.0.clone(),
+                planned: Box::new(doc.clone()),
+                batch,
+            });
+            entries.extend(mw_entries.iter().map(|e| CommitSetEntry::Edit {
+                content_path: e.path.0.clone(),
+                planned: Box::new(e.doc.clone()),
+                batch: e.batch.clone(),
+            }));
+            entries.extend(mw.births.iter().map(|(p, c)| CommitSetEntry::Birth {
+                content_path: p.0.clone(),
+                body: c.raw().to_string(),
+            }));
+            commit_set(
+                seq,
+                &flock,
+                &CommitSetRequest {
+                    entries,
+                    receipt: receipt_input,
+                    actor: args.actor.clone(),
+                    now: args.now.clone(),
+                    promotion: None,
+                },
+                &root_before,
+                admission,
+                pending_promotion.as_ref(),
+            )
+            .map_err(|e| match e {
+                CommitSetError::Refused { index, verdict } => {
+                    if index == 0 {
+                        verdict_to_wire(&verdict, &effective_edits, &doc, &args.path)
+                    } else if let Some(entry) = mw_entries.get(index - 1) {
+                        mw_member_refusal(
+                            &entry.path,
+                            verdict_to_wire(
+                                &verdict,
+                                &entry.effective_edits,
+                                &entry.doc,
+                                &entry.path,
+                            ),
+                        )
+                    } else {
+                        bad_request(format!("set commit refused at entry {index}: {verdict:?}"))
+                    }
+                }
+                CommitSetError::Env(err) => err,
+                CommitSetError::Io(err) => map_commit_io(err),
+            })?
+        };
+
+        let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
+        crate::seq::publish(publish, &flock, &frame);
+
+        return Ok(SpliceOutcome {
+            body: ResponseBody::Splice {
+                armed: Armed {
+                    path: args.path.clone(),
+                    file_rev_after: Some(NodeRev(after_doc.document().root.node_rev.0.clone())),
+                    edits: armed_edits,
+                    effects: Vec::new(),
+                    set: Some(armed_set_members(&mw, &frame.delta)),
+                    intents: Some(mw.intents),
+                    self_set,
+                },
+                receipt: receipt_fact,
+                root_before: frame.delta.root_before.clone(),
+                root_after: Some(frame.delta.root_after.clone()),
+                seq: Some(frame.delta.seq),
+                dry: None,
+                verdicts,
+                pin: pin.map(|p| Box::new(p.fact)),
+                pin_retired,
+            },
+            committed: Some(frame),
+            candidate: None,
+        });
+    }
+
+    unreachable!("bounded retry loop returns on final attempt")
 }
 
 // ---------------------------------------------------------------------------
@@ -2672,6 +3350,24 @@ pub fn splice_set_with_cache(
     rulesets: &[policy::CompiledRuleset],
     supplied: Option<ResidentDoor<'_>>,
 ) -> Result<SpliceOutcome, Box<ErrorBody>> {
+    splice_set_until(root, seq, args, rulesets, supplied, None)
+}
+
+/// [`splice_set_with_cache`] with one absolute admission deadline, checked
+/// before entering the flock and again inside the commit memo hold before the
+/// first rename.
+///
+/// # Errors
+/// As [`splice_set_with_cache`], plus `workspace_busy` when `deadline` elapses.
+#[allow(clippy::too_many_lines)]
+pub fn splice_set_until(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &SpliceSetArgs,
+    rulesets: &[policy::CompiledRuleset],
+    supplied: Option<ResidentDoor<'_>>,
+    deadline: Option<Instant>,
+) -> Result<SpliceOutcome, Box<ErrorBody>> {
     // The set walls, enforced here as well as at decode — in-process callers
     // reach this door without the decode pass.
     if args.files.len() < 2 {
@@ -2703,7 +3399,9 @@ pub fn splice_set_with_cache(
 
     // One flock spans the whole critical section: guard check + member read,
     // validation, and the commit's hold → verify → renames (§3 one bracket).
-    let door = door_cache(root, supplied);
+    let mut door = door_cache(root, supplied);
+    door.deadline = deadline;
+    door.check_deadline()?;
     let guards = Guards {
         if_root: args.if_root.as_ref(),
         premises: &args.premises,
@@ -3302,7 +4000,14 @@ fn commit_set<'s>(
             },
         )
         .collect();
-    let mut staged = fs::stage_set(
+    #[cfg(test)]
+    if req.receipt.is_some() {
+        run_before_stage_receipt();
+    }
+    let expected_receipt = before_receipt
+        .as_ref()
+        .map_or(&[][..], |d| d.raw.as_bytes());
+    let mut staged = fs::stage_set_expected(
         root,
         &members,
         if receipt_promo {
@@ -3310,7 +4015,7 @@ fn commit_set<'s>(
         } else {
             req.receipt
                 .as_ref()
-                .map(|(rp, append)| (FsPath::new(rp.as_str()), append))
+                .map(|(rp, append)| (FsPath::new(rp.as_str()), append, expected_receipt))
         },
     )
     .map_err(CommitSetError::Io)?;
@@ -3678,13 +4383,30 @@ pub fn create(
 ///
 /// # Errors
 /// As [`create`].
-#[allow(clippy::too_many_lines)]
 pub fn create_with_cache(
     root: &fs::WorkspaceRoot,
     seq: Option<&dyn crate::seq::SeqSink>,
     args: &CreateArgs,
     rulesets: &[policy::CompiledRuleset],
     supplied: Option<ResidentDoor<'_>>,
+) -> Result<CreateOutcome, Box<ErrorBody>> {
+    create_until(root, seq, args, rulesets, supplied, None)
+}
+
+/// [`create_with_cache`] with one absolute admission deadline, checked before
+/// preparation, at each middleware retry, and inside the commit memo hold
+/// before the birth lands.
+///
+/// # Errors
+/// As [`create_with_cache`], plus `workspace_busy` when `deadline` elapses.
+#[allow(clippy::too_many_lines)]
+pub fn create_until(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &CreateArgs,
+    rulesets: &[policy::CompiledRuleset],
+    supplied: Option<ResidentDoor<'_>>,
+    deadline: Option<Instant>,
 ) -> Result<CreateOutcome, Box<ErrorBody>> {
     let fs_path = FsPath::new(&args.path.0);
     path_confined(root, &args.path)?;
@@ -3694,13 +4416,18 @@ pub fn create_with_cache(
     machinery_contained(&args.path)?;
     preflight_guard_grammar(args.if_root.as_ref(), &[])?;
 
-    let door = door_cache(root, supplied);
+    let mut door = door_cache(root, supplied);
+    door.deadline = deadline;
+    door.check_deadline()?;
     let guards = Guards {
         if_root: args.if_root.as_ref(),
         premises: &[],
     };
 
     let with_world_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
+        if err.code.recovery() == wire::Recovery::Retry {
+            return err;
+        }
         if let Err(wider) = check_guards_precedence(root, &door, guards) {
             return wider;
         }
@@ -3736,6 +4463,7 @@ pub fn create_with_cache(
     // `if_root` and any `ctx.sql` chain head / `ctx.read` files, retrying up
     // to `MAX_MW_RETRIES` outside the lock if they moved.
     for attempt in 0..=MAX_MW_RETRIES {
+        door.check_deadline()?;
         let armed_law = crate::armed_disk::resolve_at(root, &args.path.0);
 
         door.refuse_stale_root(guards)?;
@@ -3818,7 +4546,7 @@ pub fn create_with_cache(
                 .map_err(|e| io_to_wire(&e))?
         };
 
-        door.refresh(guards)?;
+        door.refresh_with_sql(guards, birth_mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
         let root_before = observed_root(root, &door)?;
@@ -3826,8 +4554,15 @@ pub fn create_with_cache(
         let mut memo = door.hold(root, guards, &[&args.path])?;
 
         let mut drift_path: Option<Path> = None;
-        if birth_mw.used_sql && birth_mw.sql_head.as_ref() != Some(&root_before) {
-            drift_path = Some(args.path.clone());
+        if birth_mw.used_sql {
+            let live_head = Root(
+                memo.overlay_root()
+                    .map_err(|e| io_refusal(e.to_string()))?
+                    .0,
+            );
+            if birth_mw.sql_head.as_ref() != Some(&live_head) {
+                drift_path = Some(args.path.clone());
+            }
         }
         if drift_path.is_none() && !birth_mw.read_files.is_empty() {
             let drift = timing::op::phase("write.drift");
@@ -3874,6 +4609,11 @@ pub fn create_with_cache(
                 self_set,
             });
         }
+
+        // Prune abandoned move journals whose OLD vanished before this birth
+        // lands, so recreating an externally deleted OLD cannot inherit a stale
+        // recovery journal (`move.md` §9). O(1) stat no-op when absent.
+        crate::relocate::prune_stale_move_journals(root);
 
         // The if_absent CAS lives at the disk edge: an occupied path is
         // `AlreadyExists`, mapped to `cas_mismatch{expected:absent,
@@ -4086,7 +4826,6 @@ pub fn remove_with_cache(
 ///
 /// # Errors
 /// As [`remove`].
-#[allow(clippy::too_many_lines)]
 pub fn remove_with_guard(
     root: &fs::WorkspaceRoot,
     seq: Option<&dyn crate::seq::SeqSink>,
@@ -4095,14 +4834,36 @@ pub fn remove_with_guard(
     supplied: Option<ResidentDoor<'_>>,
     check_referrers: Option<&ResidentRemoveGuard<'_>>,
 ) -> Result<RemoveGuardOutcome, Box<ErrorBody>> {
+    remove_with_guard_until(root, seq, args, rulesets, supplied, check_referrers, None)
+}
+
+/// [`remove_with_guard`] with one absolute admission deadline, checked before
+/// taking `.meridian/write.lock` and again inside the commit memo hold before
+/// the file is unlinked.
+///
+/// # Errors
+/// As [`remove_with_guard`], plus `workspace_busy` when `deadline` elapses.
+#[allow(clippy::too_many_lines)]
+pub fn remove_with_guard_until(
+    root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
+    args: &RemoveArgs,
+    rulesets: &[policy::CompiledRuleset],
+    supplied: Option<ResidentDoor<'_>>,
+    check_referrers: Option<&ResidentRemoveGuard<'_>>,
+    deadline: Option<Instant>,
+) -> Result<RemoveGuardOutcome, Box<ErrorBody>> {
     let fs_path = FsPath::new(&args.path.0);
     path_confined(root, &args.path)?;
+
+    let mut door = door_cache(root, supplied);
+    door.deadline = deadline;
+    door.check_deadline()?;
 
     // D9: deaths serialize on the same write flock (read-rev CAS →
     // referential check → unlink is ONE critical section like any other
     // write).
     let flock = acquire_write_lock(root)?;
-    let door = door_cache(root, supplied);
 
     let guards = Guards {
         if_root: args.if_root.as_ref(),
@@ -4199,6 +4960,9 @@ pub fn remove_with_guard(
         ));
     }
     fs::remove_file(root, fs_path).map_err(|e| io_to_wire(&e))?;
+    // Prune any move journal whose OLD was this unlinked file (`move.md` §9).
+    // O(1) stat no-op when `.meridian/move-journal` does not exist.
+    crate::relocate::prune_stale_move_journals(root);
     // Death lands through the overlay, never a second observe.
     overlay_unlinked(&mut memo, &args.path.0)?;
     let (root_after, publish) = close_hold(memo, seq)?;
@@ -4604,6 +5368,12 @@ struct PinMint {
     /// so no hold-and-wait cycle can form.
     #[allow(dead_code)] // held for Drop — the lock IS the use
     target_flock: Option<fs::WriteLock>,
+    /// Target coordinates and pre-image bytes observed during pre-lock minting
+    /// so `splice_pin_commit_only_lock` can re-verify them under the flock.
+    target_root: fs::WorkspaceRoot,
+    target_rel: Path,
+    target_mount: Option<addr::MountName>,
+    target_raw: Vec<u8>,
 }
 
 /// An anchor promotion that has been decided and not written: the exact bytes,
@@ -4669,6 +5439,18 @@ fn mint_pin(
     force: bool,
     ask: BlobAsk<'_>,
 ) -> Result<PinMint, Box<ErrorBody>> {
+    mint_pin_inner(root, spec, actor, force, ask, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn mint_pin_inner(
+    root: &fs::WorkspaceRoot,
+    spec: &wire::PinSpec,
+    actor: Option<&str>,
+    force: bool,
+    ask: BlobAsk<'_>,
+    lock_target: bool,
+) -> Result<PinMint, Box<ErrorBody>> {
     let target = resolve_pin_target(root, &spec.target)?;
     // The spelling every fact, lock row and refusal names: the ruled
     // `name:rel` form for a genuinely foreign target (D-A — carried verbatim
@@ -4690,7 +5472,7 @@ fn mint_pin(
     // The pre-flock rehearsal takes no flock at all: it only reads, and its
     // answer is believed under the flock for byte-identical bytes alone.
     let target_flock = match &target.mount {
-        _ if matches!(ask, BlobAsk::Git(_)) => None,
+        _ if !lock_target || matches!(ask, BlobAsk::Git(_)) => None,
         Some(name) => Some(acquire_write_lock(&target.root).map_err(|mut e| {
             if e.code == ErrorCode::WorkspaceBusy {
                 e.message = Some(format!(
@@ -4895,6 +5677,7 @@ fn mint_pin(
     refuse_unrepresentable_heading(pinned_doc, &span, fact_anchor.as_deref(), &selector_text)?;
     let row = pin_row(&spelled, fact_anchor.as_deref(), &segments, blob.as_deref())?;
 
+    let target_raw = target_doc.raw.as_bytes().to_vec();
     Ok(PinMint {
         fact: wire::PinFact {
             target: spelled,
@@ -4914,6 +5697,10 @@ fn mint_pin(
         }),
         gate,
         target_flock,
+        target_root: target.root,
+        target_rel: target.rel,
+        target_mount: target.mount,
+        target_raw,
     })
 }
 
@@ -5169,9 +5956,8 @@ pub(crate) fn occurrence_slug(title: &str, n: Option<u32>) -> Result<String, Box
 /// owes, without writing it: the promoted document, its exact bytes, and the
 /// armed gate's pass (whose verdicts and forced skips the caller merges).
 ///
-/// The promotion is the one write in a pin that does not ride `commit_batch`, so
-/// both rungs live here rather than at the write site, while a refusal still
-/// costs nothing:
+/// Both rungs live here so a refusal fires at mint time — before dry returns
+/// and before any file stages at the commit seam:
 ///
 /// - **the artifact guard**: a marker line must be lock-neutral, or this door
 ///   reaches the attestation bytes the batch door refuses to.
@@ -6208,7 +6994,14 @@ fn machinery_contained(path: &Path) -> Result<(), Box<ErrorBody>> {
 fn is_domain_config(path: &str) -> bool {
     match path.strip_suffix(fs::domain::DOMAIN_CONFIG_PATH) {
         Some("") => true,
-        Some(prefix) => prefix.ends_with('/'),
+        Some(prefix) => {
+            prefix.ends_with('/')
+                && !prefix.split('/').any(|seg| {
+                    MACHINERY_DIRS
+                        .iter()
+                        .any(|dir| seg.eq_ignore_ascii_case(dir))
+                })
+        }
         None => false,
     }
 }
@@ -6690,18 +7483,24 @@ fn check_scope_token(
 /// identity, leaf digest, and observation watermark (merkle-spec §6.2).
 type GuardedFiles = BTreeMap<PathBuf, fs::GuardedLeafRead>;
 
-/// Read every member file a premise names, before the memo is taken, under the
-/// §6.2 stable-read protocol (`O_NOFOLLOW`, before/after `fstat`, shared
-/// observation watermark). What cannot be read here is left out: the hold
-/// reads it and gives the refusal, in its place behind the wider guards.
+/// Read every non-target member file a premise names, before the memo is
+/// taken, under the §6.2 stable-read protocol (`O_NOFOLLOW`, before/after
+/// `fstat`, shared observation watermark). Target files are skipped because
+/// `hold_inner` always absorbs them via `absorb_live_leaf` under the hold.
+/// What cannot be read here is left out: the hold reads it and gives the
+/// refusal, in its place behind the wider guards.
 fn read_guarded_files(
     root: &fs::WorkspaceRoot,
     premises: &[crate::guard::Premise],
+    targets: &[&Path],
 ) -> GuardedFiles {
     let mut files = GuardedFiles::new();
     let mut domain = None;
     let mut watermark = None;
     for scope in premises.iter().filter_map(|p| p.scope.as_deref()) {
+        if targets.iter().any(|t| std::path::Path::new(&t.0) == scope) {
+            continue;
+        }
         if scope.is_absolute()
             || scope
                 .components()
@@ -6768,12 +7567,18 @@ fn resolve_live_scope_token(
                 *digest
             } else {
                 match read.get(scope) {
-                    Some(pre) if memo.trusts_guarded_read(root, pre, &meta) => pre.digest(),
+                    Some(pre) if memo.trusts_guarded_read(pre, &meta) => pre.digest(),
                     _ => {
                         #[cfg(test)]
-                        GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
-                        let bytes = fs::read_regular_nonblock(&abs)
-                            .map_err(|e| io_refusal(e.to_string()))?;
+                        {
+                            GUARDED_READS_IN_HOLD.with(|n| n.set(n.get() + 1));
+                            run_before_guarded_fallback_read();
+                        }
+                        let Some(bytes) = fs::read_member_nofollow(&root.0, scope)
+                            .map_err(|e| io_refusal(e.to_string()))?
+                        else {
+                            return Ok(fs::ScopeToken::Absent);
+                        };
                         model::leaf_digest(&bytes)
                     }
                 }
@@ -6782,17 +7587,24 @@ fn resolve_live_scope_token(
                 model::RootVersion::law2(dom.version()).token(digest),
             ))
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(fs::ScopeToken::Absent),
-        _ if !wide => {
-            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-            busy.message = Some(format!(
-                "`{}` became a folder while this write was prepared — nothing was committed; \
-                 transient, retry",
-                scope.display()
-            ));
-            Err(Box::new(busy))
+        Ok(meta) if meta.is_dir() => {
+            if wide {
+                Ok(cached_token)
+            } else {
+                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                busy.message = Some(format!(
+                    "`{}` became a folder while this write was prepared — nothing was committed; \
+                     transient, retry",
+                    scope.display()
+                ));
+                Err(Box::new(busy))
+            }
         }
-        _ => Ok(cached_token),
+        Ok(_) => Ok(fs::ScopeToken::Absent),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(fs::ScopeToken::Absent)
+        }
+        Err(e) => Err(io_refusal(e.to_string())),
     }
 }
 
@@ -7104,26 +7916,23 @@ fn write_conflict_wire_path(
     err: &std::io::Error,
     fallback: &Path,
 ) -> Path {
-    let Some(conflict) = err
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<fs::WriteConflict>())
-    else {
+    let Some(conflict_path) = fs::write_conflict_path(err) else {
         return fallback.clone();
     };
     if let Some(root) = root {
-        if let Ok(rel) = conflict.path.strip_prefix(&root.0)
+        if let Ok(rel) = conflict_path.strip_prefix(&root.0)
             && !rel.as_os_str().is_empty()
         {
             return Path(rel.to_string_lossy().into_owned());
         }
-        if conflict.path.is_absolute()
-            && let Some(rel) = fs::workspace_relative(root, &conflict.path.to_string_lossy())
+        if conflict_path.is_absolute()
+            && let Some(rel) = fs::workspace_relative(root, &conflict_path.to_string_lossy())
         {
             return Path(rel);
         }
     }
-    if !conflict.path.is_absolute() && !conflict.path.as_os_str().is_empty() {
-        return Path(conflict.path.to_string_lossy().into_owned());
+    if !conflict_path.is_absolute() && !conflict_path.as_os_str().is_empty() {
+        return Path(conflict_path.to_string_lossy().into_owned());
     }
     fallback.clone()
 }
@@ -7264,7 +8073,30 @@ fn preflight_receipt_anchor(
         return Ok(());
     }
     let receipt_doc = load_doc(root, &addr.path)?;
-    let standing = match model::resolve(&receipt_doc, &target) {
+    preflight_receipt_anchor_resolved(addr, &receipt_doc, &target)
+}
+
+fn preflight_receipt_anchor_doc(
+    addr: &ReceiptAddr,
+    receipt_doc: &model::Document,
+) -> Result<(), Box<ErrorBody>> {
+    let target = model::Ref::anchor(addr.anchor.clone()).map_err(|_| {
+        bad_request(format!(
+            "receipt anchor ^{} is outside the block-id charset ([A-Za-z0-9-], §2.4), so no \
+             door could address the receipt it would mint. No edit was applied; the batch is \
+             refused whole. Fix: re-send with an anchor in that charset.",
+            addr.anchor
+        ))
+    })?;
+    preflight_receipt_anchor_resolved(addr, receipt_doc, &target)
+}
+
+fn preflight_receipt_anchor_resolved(
+    addr: &ReceiptAddr,
+    receipt_doc: &model::Document,
+    target: &model::Ref,
+) -> Result<(), Box<ErrorBody>> {
+    let standing = match model::resolve(receipt_doc, target) {
         Err(model::ResolveError::NotFound) => return Ok(()),
         Ok(_) => 1,
         Err(model::ResolveError::Ambiguous(hits)) => hits.len(),
@@ -8960,7 +9792,13 @@ fn commit_batch<'s>(
         &Path(req.content_path.clone()),
     )
     .map_err(CommitError::Env)?;
-
+    #[cfg(test)]
+    if req.receipt.is_some() {
+        run_before_stage_receipt();
+    }
+    let expected_receipt = before_receipt
+        .as_ref()
+        .map_or(&[][..], |d| d.raw.as_bytes());
     let mut staged = if self_promo {
         let mut commit = fs::stage_replace(
             root,
@@ -8972,7 +9810,12 @@ fn commit_batch<'s>(
         .into_commit()
         .map_err(CommitError::Io)?;
         if let Some((rp, append)) = &req.receipt
-            && let Err(e) = commit.attach_receipt(root, FsPath::new(rp.as_str()), append)
+            && let Err(e) = commit.attach_receipt_expected(
+                root,
+                FsPath::new(rp.as_str()),
+                append,
+                expected_receipt,
+            )
         {
             commit.discard();
             return Err(CommitError::Io(e));
@@ -9008,12 +9851,13 @@ fn commit_batch<'s>(
         StagedCommitGuard::new(commit)
     } else {
         StagedCommitGuard::new(
-            fs::stage_batch(
+            fs::stage_batch_expected(
                 root,
                 FsPath::new(&req.content_path),
                 req.receipt.as_ref().map(|(rp, _)| FsPath::new(rp.as_str())),
                 &sealed,
                 before_content.raw.as_bytes(),
+                req.receipt.as_ref().map(|_| expected_receipt),
                 &candidate,
             )
             .map_err(CommitError::Io)?,
@@ -11931,6 +12775,9 @@ mod c1_unit5_commit_only_lock_tests {
 mod guard_hold_tests;
 
 #[cfg(test)]
+mod deadline_tests;
+
+#[cfg(test)]
 mod c1_unit6_rule_before_lock_tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12069,7 +12916,10 @@ mod c1_unit6_rule_before_lock_tests {
     }
 
     impl ResidentSqlWorld for HookSqlWorld {
-        fn open_snapshot(&self) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, String> {
+        fn open_snapshot(
+            &self,
+        ) -> Result<Option<Box<dyn ResidentSqlSnapshot>>, crate::middleware::SqlWorldError>
+        {
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
             let head = {
                 let mut memo = self.cache.lock().unwrap();
@@ -12091,7 +12941,7 @@ mod c1_unit6_rule_before_lock_tests {
         fn overlay(
             &self,
             _pending: &BTreeMap<String, Arc<model::Document>>,
-        ) -> Result<Box<dyn SqlProjection>, String> {
+        ) -> Result<Box<dyn SqlProjection>, crate::middleware::SqlWorldError> {
             Ok(Box::new(HookSqlProjection {
                 head: self.head.clone(),
                 attempt: self.attempt,
@@ -12422,5 +13272,574 @@ mod c1_unit6_rule_before_lock_tests {
             .expect("the pipe holds read_live_bytes")
             .expect_err("a pipe must not return live bytes");
         assert_eq!(err.code, ErrorCode::IoError, "{err:?}");
+    }
+
+    /// Round 5 Row 6: a same-length outside edit to the receipt file between
+    /// `load_optional` and `attach_receipt` must refuse `write_conflict`
+    /// naming the receipt path instead of landing `(R2 + append)` on disk
+    /// while overlaying `(R1 + append)` into the resident memo.
+    #[test]
+    fn same_length_receipt_edit_between_load_and_stage_refuses_instead_of_diverging_memo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let plan_before = "---\nstatus: open\n---\n# Plan\n";
+        let receipt_r1 = "# Receipts\n\n- entry-AAAA\n";
+        let receipt_r2 = "# Receipts\n\n- entry-BBBB\n";
+        assert_eq!(receipt_r1.len(), receipt_r2.len());
+        write_page(&root, "notes/plan.md", plan_before);
+        write_page(&root, "notes/receipts.md", receipt_r1);
+
+        let (cache, _) = seed_cache(&root);
+        let receipt_abs = dir.path().join("notes/receipts.md");
+        super::before_stage_receipt(move || {
+            std::fs::write(&receipt_abs, receipt_r2).unwrap();
+        });
+
+        let mut args = status_splice("notes/plan.md", "closed");
+        args.receipt = Some(wire::ReceiptAddr {
+            path: Path("notes/receipts.md".into()),
+            anchor: "r-same-len".into(),
+        });
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("same-length receipt drift must refuse instead of diverging memo from disk");
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(
+            err.path,
+            Some(Path("notes/receipts.md".into())),
+            "receipt drift must name receipt path: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/plan.md")).unwrap(),
+            plan_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/receipts.md")).unwrap(),
+            receipt_r2
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 Row 6 on `splice_set` / `commit_set`: a same-length outside
+    /// edit to the receipt between `load_optional_set` and `stage_set` must
+    /// refuse `write_conflict` naming the receipt path.
+    #[test]
+    fn same_length_receipt_edit_in_splice_set_refuses_instead_of_diverging_memo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let a_before = "---\nstatus: open\n---\n# A\n";
+        let b_before = "---\nstatus: open\n---\n# B\n";
+        let receipt_r1 = "# Receipts\n\n- entry-AAAA\n";
+        let receipt_r2 = "# Receipts\n\n- entry-BBBB\n";
+        assert_eq!(receipt_r1.len(), receipt_r2.len());
+        write_page(&root, "notes/a.md", a_before);
+        write_page(&root, "notes/b.md", b_before);
+        write_page(&root, "notes/receipts.md", receipt_r1);
+
+        let (cache, _) = seed_cache(&root);
+        let receipt_abs = dir.path().join("notes/receipts.md");
+        super::before_stage_receipt(move || {
+            std::fs::write(&receipt_abs, receipt_r2).unwrap();
+        });
+
+        let args = super::SpliceSetArgs {
+            id: None,
+            origin: crate::guard::Origin::InProcess,
+            files: vec![
+                wire::SpliceFile {
+                    path: Path("notes/a.md".into()),
+                    edits: vec![Edit {
+                        target: SecRef::FmKey {
+                            fm_key: "status".into(),
+                        },
+                        edit: EditShape::Put {
+                            at: PutAt::Upsert,
+                            text: "closed".into(),
+                        },
+                        if_node_rev: None,
+                    }],
+                    plan_edits: Vec::new(),
+                },
+                wire::SpliceFile {
+                    path: Path("notes/b.md".into()),
+                    edits: vec![Edit {
+                        target: SecRef::FmKey {
+                            fm_key: "status".into(),
+                        },
+                        edit: EditShape::Put {
+                            at: PutAt::Upsert,
+                            text: "closed".into(),
+                        },
+                        if_node_rev: None,
+                    }],
+                    plan_edits: Vec::new(),
+                },
+            ],
+            actor: Some("agent:r6".into()),
+            now: None,
+            receipt: Some(wire::ReceiptAddr {
+                path: Path("notes/receipts.md".into()),
+                anchor: "r-set-same-len".into(),
+            }),
+            if_root: None,
+            premises: Vec::new(),
+            dry: false,
+            force: false,
+        };
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = super::splice_set_with_cache(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("same-length receipt drift in splice_set must refuse");
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(
+            err.path,
+            Some(Path("notes/receipts.md".into())),
+            "receipt drift must name receipt path: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/a.md")).unwrap(),
+            a_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes/receipts.md")).unwrap(),
+            receipt_r2
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 Row 8: an `attach_receipt` conflict in `splice_commit_only_lock`
+    /// must report the drifted receipt path, not the unchanged content path.
+    #[test]
+    fn attach_receipt_conflict_in_commit_only_lock_names_receipt_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "notes/plan.md", "---\nstatus: open\n---\n# Plan\n");
+        write_page(&root, "receipts/2026-07-18.md", "# Receipts\n");
+
+        let (cache, _) = seed_cache(&root);
+        let receipt_abs = dir.path().join("receipts/2026-07-18.md");
+        super::before_stage_receipt(move || {
+            std::fs::write(&receipt_abs, "# Receipts\n- outside append\n").unwrap();
+        });
+
+        let mut args = status_splice("notes/plan.md", "closed");
+        args.receipt = Some(wire::ReceiptAddr {
+            path: Path("receipts/2026-07-18.md".into()),
+            anchor: "r-drift".into(),
+        });
+        let observe = || cache.lock().unwrap().overlay_root();
+        let err = splice(
+            &root,
+            None,
+            &args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("receipt drift must refuse");
+        assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+        assert_eq!(
+            err.path,
+            Some(Path("receipts/2026-07-18.md".into())),
+            "attach_receipt conflict must name receipt path, not notes/plan.md: {err:?}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 row 10 (`crates/wire-serve/src/write.rs`): when a `ctx.sql`
+    /// middleware rule evaluates on `head0`, and the resident memo advances to
+    /// `head1` AFTER `observed_root` captured `root_before == head0` but BEFORE
+    /// `door.hold` acquires the memo, `splice` must detect drift against the
+    /// hold's live `memo.overlay_root()` and retry middleware instead of
+    /// committing the stale `head0` evaluation.
+    #[test]
+    fn ctx_sql_splice_retries_when_memo_moves_after_observed_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/a.md", "---\nstatus: open\n---\n# A\n");
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-r5-row10-splice",
+            "tasks/a.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let cache_hook = Arc::clone(&cache);
+        let b_abs = root.0.join("tasks/b.md");
+        super::before_memo_hold(move || {
+            let moved = "---\nstatus: moved-in-hold\n---\n# B\n";
+            std::fs::write(&b_abs, moved).expect("write moved b");
+            cache_hook
+                .lock()
+                .unwrap()
+                .absorb_leaf(
+                    std::path::Path::new("tasks/b.md"),
+                    model::leaf_digest(moved.as_bytes()),
+                )
+                .expect("absorb b");
+        });
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let out = splice(
+            &root,
+            None,
+            &status_splice("tasks/a.md", "review"),
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: None,
+            }),
+        )
+        .expect("splice retries middleware against moved memo and commits");
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "middleware must re-evaluate after memo moved between observed_root and door.hold"
+        );
+        let delta = out.committed.expect("delta").delta;
+        assert_ne!(delta.root_before, head0, "must commit on post-move head");
+        let a_bytes = std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap();
+        assert!(
+            a_bytes.contains("seen: \"1\"") || a_bytes.contains("seen: 1"),
+            "must land retry attempt's ctx.sql output: {a_bytes}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Round 5 row 10 (`crates/wire-serve/src/write.rs`): same hold-head drift
+    /// check for `create_with_cache` when birth middleware runs `ctx.sql`.
+    #[test]
+    fn ctx_sql_create_retries_when_memo_moves_after_observed_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-r5-row10-create",
+            "tasks/born.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let cache_hook = Arc::clone(&cache);
+        let b_abs = root.0.join("tasks/b.md");
+        super::before_memo_hold(move || {
+            let moved = "---\nstatus: moved-in-hold\n---\n# B\n";
+            std::fs::write(&b_abs, moved).expect("write moved b");
+            cache_hook
+                .lock()
+                .unwrap()
+                .absorb_leaf(
+                    std::path::Path::new("tasks/b.md"),
+                    model::leaf_digest(moved.as_bytes()),
+                )
+                .expect("absorb b");
+        });
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let birth = super::CreateArgs {
+            id: None,
+            path: Path("tasks/born.md".into()),
+            body: "---\nstatus: open\n---\n# Born\n".into(),
+            actor: Some("agent:test".into()),
+            now: Some("2026-12-25T10:00:00Z".into()),
+            if_root: None,
+            dry: false,
+            fields: BTreeMap::default(),
+            props: BTreeMap::default(),
+        };
+        let out = super::create_with_cache(
+            &root,
+            None,
+            &birth,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: None,
+            }),
+        )
+        .expect("create retries birth middleware against moved memo and commits");
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "birth middleware must re-evaluate after memo moved between observed_root and door.hold"
+        );
+        let delta = out.committed.expect("delta").delta;
+        assert_ne!(delta.root_before, head0, "must commit on post-move head");
+        let born_bytes = std::fs::read_to_string(dir.path().join("tasks/born.md")).unwrap();
+        assert!(
+            born_bytes.contains("seen: \"1\"") || born_bytes.contains("seen: 1"),
+            "must land retry attempt's ctx.sql output: {born_bytes}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Models `DoorPlane`'s `guard_feed` contract (`crates/registry/src/ring.rs`):
+    /// `refresh` arms `guard_feed` ONLY when a wide guard is supplied
+    /// (`if_root.is_some()` or a non-file premise), and `lock` drains queued
+    /// `WorkspaceFeed` events into the memo ONLY when `guard_feed` was armed.
+    struct GuardFeedGatedFeed {
+        root: fs::WorkspaceRoot,
+        guard_feed_armed: AtomicBool,
+        queued_change: Mutex<Option<(std::path::PathBuf, [u8; 32])>>,
+    }
+
+    impl super::DoorFeed for GuardFeedGatedFeed {
+        fn refresh(
+            &self,
+            if_root: Option<&Root>,
+            premises: &[crate::guard::Premise],
+        ) -> std::io::Result<bool> {
+            let wide = if_root.is_some()
+                || premises.iter().any(|p| {
+                    let Some(scope) = &p.scope else {
+                        return true;
+                    };
+                    match std::fs::symlink_metadata(self.root.0.join(scope)) {
+                        Ok(meta) => !meta.is_file(),
+                        Err(e) => {
+                            e.kind() != std::io::ErrorKind::NotFound
+                                || scope.extension().is_none_or(|ext| ext != "md")
+                        }
+                    }
+                });
+            if wide {
+                self.guard_feed_armed.store(true, Ordering::SeqCst);
+            }
+            Ok(wide)
+        }
+
+        fn lock<'c>(
+            &self,
+            cache: &'c WriteCache,
+            budget: std::time::Duration,
+        ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+            let mut memo = fs::lock_within(cache, Some(budget))?;
+            if self.guard_feed_armed.load(Ordering::SeqCst)
+                && let Some((rel, digest)) = self.queued_change.lock().unwrap().take()
+            {
+                memo.absorb_leaf(&rel, digest)?;
+            }
+            Ok(memo)
+        }
+    }
+
+    /// PR #655 review P1: `splice_commit_only_lock` with `mw.used_sql == true`
+    /// and `if_root: None` (empty or file-only caller premises) must still
+    /// request a wide `door.refresh` so `DoorPlane` arms `guard_feed` and
+    /// drains queued `WorkspaceFeed` events during `door.hold`, retrying
+    /// middleware instead of admitting a stale `ctx.sql` commit (and without
+    /// turning the caller's guardless write into `RootMismatch`).
+    #[test]
+    fn ctx_sql_splice_arms_wide_feed_refresh_without_wide_caller_guards() {
+        for with_file_premise in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+            write_page(&root, "tasks/a.md", "---\nstatus: open\n---\n# A\n");
+            write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+            write_page(&root, "tasks/c.md", "---\nstatus: open\n---\n# C\n");
+            arm_mw(
+                &root,
+                "000-pr655-p1-splice",
+                "tasks/a.md",
+                "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+            );
+
+            let (cache, head0) = seed_cache(&root);
+            let c_tok = match cache
+                .lock()
+                .unwrap()
+                .scope_token(std::path::Path::new("tasks/c.md"))
+                .expect("c token")
+            {
+                fs::ScopeToken::Token(tok) => tok.0,
+                fs::ScopeToken::Absent => panic!("tasks/c.md token missing"),
+            };
+
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let world = HookSqlWorld {
+                cache: Arc::clone(&cache),
+                attempts: Arc::clone(&attempts),
+                on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+            };
+
+            let moved = "---\nstatus: queued-event\n---\n# B\n";
+            std::fs::write(root.0.join("tasks/b.md"), moved).expect("write moved b");
+            let feed = GuardFeedGatedFeed {
+                root: root.clone(),
+                guard_feed_armed: AtomicBool::new(false),
+                queued_change: Mutex::new(Some((
+                    std::path::PathBuf::from("tasks/b.md"),
+                    model::leaf_digest(moved.as_bytes()),
+                ))),
+            };
+
+            let mut splice_args = status_splice("tasks/a.md", "review");
+            if with_file_premise {
+                splice_args.premises.push(crate::guard::Premise {
+                    scope: Some(std::path::PathBuf::from("tasks/c.md")),
+                    value: crate::guard::PremiseValue::Token(c_tok),
+                });
+            }
+
+            let observe = || cache.lock().unwrap().overlay_root();
+            let out = splice(
+                &root,
+                None,
+                &splice_args,
+                &[],
+                Some(ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: Some(&world),
+                    feed: Some(&feed),
+                }),
+            )
+            .expect("splice with ctx.sql must retry on drained feed event, not fail");
+
+            assert!(
+                feed.guard_feed_armed.load(Ordering::SeqCst),
+                "with_file_premise={with_file_premise}: ctx.sql must arm wide feed refresh"
+            );
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                2,
+                "with_file_premise={with_file_premise}: must re-evaluate ctx.sql after hold drained queued event"
+            );
+            let delta = out.committed.expect("delta").delta;
+            assert_ne!(delta.root_before, head0, "must commit on post-drain head");
+            let a_bytes = std::fs::read_to_string(dir.path().join("tasks/a.md")).unwrap();
+            assert!(
+                a_bytes.contains("seen: \"1\"") || a_bytes.contains("seen: 1"),
+                "must land retry attempt's ctx.sql output: {a_bytes}"
+            );
+            assert_no_tmp_litter(dir.path());
+        }
+    }
+
+    /// PR #655 review P1: `create_with_cache` with `birth_mw.used_sql == true`
+    /// and `if_root: None` must likewise request a wide `door.refresh` so
+    /// `DoorPlane` arms `guard_feed` and drains queued events during `door.hold`.
+    #[test]
+    fn ctx_sql_create_arms_wide_feed_refresh_without_wide_caller_guards() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        write_page(&root, "tasks/b.md", "---\nstatus: open\n---\n# B\n");
+        arm_mw(
+            &root,
+            "000-pr655-p1-create",
+            "tasks/born.md",
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = ctx.after.path, key = \"seen\", value = str(rows[0][\"n\"]))\n",
+        );
+
+        let (cache, head0) = seed_cache(&root);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let moved = "---\nstatus: queued-event\n---\n# B\n";
+        std::fs::write(root.0.join("tasks/b.md"), moved).expect("write moved b");
+        let feed = GuardFeedGatedFeed {
+            root: root.clone(),
+            guard_feed_armed: AtomicBool::new(false),
+            queued_change: Mutex::new(Some((
+                std::path::PathBuf::from("tasks/b.md"),
+                model::leaf_digest(moved.as_bytes()),
+            ))),
+        };
+
+        let observe = || cache.lock().unwrap().overlay_root();
+        let birth = super::CreateArgs {
+            id: None,
+            path: Path("tasks/born.md".into()),
+            body: "---\nstatus: open\n---\n# Born\n".into(),
+            actor: Some("agent:test".into()),
+            now: Some("2026-12-25T10:00:00Z".into()),
+            if_root: None,
+            dry: false,
+            fields: BTreeMap::default(),
+            props: BTreeMap::default(),
+        };
+        let out = super::create_with_cache(
+            &root,
+            None,
+            &birth,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: Some(&feed),
+            }),
+        )
+        .expect("create with ctx.sql must retry on drained feed event");
+
+        assert!(
+            feed.guard_feed_armed.load(Ordering::SeqCst),
+            "birth ctx.sql must arm wide feed refresh"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "birth middleware must re-evaluate after hold drained queued event"
+        );
+        let delta = out.committed.expect("delta").delta;
+        assert_ne!(delta.root_before, head0, "must commit on post-drain head");
+        let born_bytes = std::fs::read_to_string(dir.path().join("tasks/born.md")).unwrap();
+        assert!(
+            born_bytes.contains("seen: \"1\"") || born_bytes.contains("seen: 1"),
+            "must land retry attempt's ctx.sql output: {born_bytes}"
+        );
+        assert_no_tmp_litter(dir.path());
     }
 }
