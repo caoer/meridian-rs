@@ -2178,7 +2178,7 @@ fn render_receipt(
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent).map_err(io_err)?;
     }
-    let len = match std::fs::read(&abs) {
+    let len = match fs::read_regular_nonblock(&abs) {
         Ok(bytes) => bytes.len(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
         Err(e) => return Err(io_err(e)),

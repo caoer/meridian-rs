@@ -510,7 +510,7 @@ pub fn publish_group(
 fn reverify(root: &WorkspaceRoot, dests: &[DestImage]) -> Result<(), PublishError> {
     for d in dests {
         let dest = root.0.join(&d.rel);
-        let live = match std::fs::read(&dest) {
+        let live = match fs::read_regular_nonblock(&dest) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(PublishError::Io(e)),
