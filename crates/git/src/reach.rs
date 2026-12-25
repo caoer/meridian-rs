@@ -513,29 +513,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stopped_build_is_continued_not_started_over() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = history();
-        let tools = tempfile::tempdir().expect("tempdir");
-        let log = tools.path().join("asked");
-        // A git that fails from its fourth object walk on, while `stop` exists.
-        let stop = tools.path().join("stop");
-        let fake = tools.path().join("git");
-        fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\ncase \"$*\" in *--objects*) ;; *) exec git \"$@\";; esac\n\
-                 echo walk >> '{log}'\n\
-                 [ -e '{stop}' ] && [ $(wc -l < '{log}') -ge 4 ] && exit 1\n\
-                 exec git \"$@\"\n",
-                log = log.display(),
-                stop = stop.display(),
-            ),
-        )
-        .expect("fake git");
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let log = dir.path().join("git-walks.log");
+        let stop = dir.path().join("stop-walks");
         fs::write(&stop, "").expect("stop");
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/git-stop.sh");
 
-        let repo = Repo::at_with_program(dir.path(), &fake);
+        let repo = Repo::at_with_program(dir.path(), fake);
         repo.reachable_in(EACH_COMMIT).expect_err("stopped");
         let path = dir.path().join(".git/meridian/reach-v1.bin");
         let left = read_cache(&path).expect("read").expect("a cache");
