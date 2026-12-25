@@ -240,28 +240,34 @@ origin has left the disk.
 
 1. *Before the lock*: the corpus is read and parsed, caught up with what other
    writers landed meanwhile, the move is planned, and every rewritten page is
-   staged to a temp file beside its destination.
+   staged to a temp file beside its destination. A page another writer removes
+   or moves while the corpus is being read is one that left, and the read goes
+   on.
 2. *Under the lock*: the operands are checked again, and one sweep of the hash
    domain — a `stat` per directory and member, bytes only for a member that
    moved — names the pages that changed since the plan. Those pages alone are
    read, planned and staged again, so a link another writer landed during the
-   move is rewritten like any other. Then the pages land, OLD is renamed (§9),
-   and what the move touched is read back: each rewritten page, and the member
-   set under NEW.
+   move is rewritten like any other. The canvases that sweep listed are read
+   and compared with the ones the plan read. Then the pages land, OLD is
+   renamed (§9), and what the move touched is read back: each rewritten page,
+   and the member set under NEW.
 3. *After the lock*: the canvases are read back and the census is computed.
 
 A change since the plan that could alter the answer for a page that did not
 itself change releases the lock, and the door catches up and plans again off
 it: a page added, removed or re-aliased under a name a reference to a moved
 page, or a link held by one, can resolve through; a member added to or removed
-from OLD; a rewritten canvas whose bytes moved; more than 64 changed members.
+from OLD; a canvas written, added or removed; more than 64 changed members.
 After four plans the door refuses `workspace_busy` with nothing moved. A lock
 another writer holds is waited on for at most 5 s, then `workspace_busy`.
 
 A `.canvas` is no cooperating writer's file, so the lock orders nothing about
-one: a canvas created after the plan's walk is not seen. Every rewritten canvas
-is compared with its planned bytes before anything lands, and again, like a
-page, as it is replaced (§9).
+one: a canvas written after the lock's comparison is not seen. A rewritten one
+is compared again, like a page, as it is replaced (§9).
+
+NEW may lie in a directory reached through a symlink. The corpus walk follows
+none: it finds the file at its real path, so a link that names NEW dangles, the
+census read back counts it so, and the exit is 1.
 
 The in-process consequences are stated, not hidden: there is no seq sink, so
 no Delta is minted and `changes_seq` does not move (the fingerprint does —
