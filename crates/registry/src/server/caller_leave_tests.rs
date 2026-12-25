@@ -462,3 +462,69 @@ fn a_fire_whose_child_ran_lands_its_effects_though_its_caller_left() {
         dropped(&ws)
     );
 }
+
+/// One `run` of two fires whose caller leaves while the first one's child
+/// waits for the file `go`; the second births `born.md`.
+fn a_run_of_two_fires_whose_caller_left(tmp: &TempDir) -> (RunningServer, std::path::PathBuf) {
+    let ws = workspace(tmp);
+    let hook = |body: &str| {
+        format!(
+            "---\ncaps: [md.create]\n---\n\n# Hooks\n\n```starlark\ndeclare(on = \"Join\")\n\n\
+             def run(event):\n    {body}\n```\n^hook\n"
+        )
+    };
+    let wait = "bash(cmd = \"touch started; until [ -e go ]; do sleep 0.05; done\")";
+    std::fs::write(ws.join("first.md"), hook(wait)).unwrap();
+    let born = "create(path = \"born.md\", body = \"# Born\\n\")";
+    std::fs::write(ws.join("second.md"), hook(born)).unwrap();
+    let server = RunningServer::start(test_config(tmp)).unwrap();
+    let (mut c, c_in) = bound(server.socket_path(), &ws);
+    let fire = |page: &str| json!({"page": page, "block": "hook", "mode": "fire", "input": {}});
+    send(
+        &mut c,
+        &json!({"id": 2, "op": "run", "invocation": "once",
+            "targets": [fire("first.md"), fire("second.md")]}),
+    );
+    assert!(
+        until(Duration::from_secs(30), || ws.join("started").exists()),
+        "the first hook never ran"
+    );
+    drop((c, c_in));
+    std::thread::sleep(Duration::from_millis(200));
+    (server, ws)
+}
+
+/// A fire that had not begun when its caller left runs all the same: it may be
+/// one nobody sends again.
+#[test]
+fn a_fire_whose_caller_left_before_it_began_still_runs() {
+    let tmp = TempDir::new().unwrap();
+    let (_server, ws) = a_run_of_two_fires_whose_caller_left(&tmp);
+    std::fs::write(ws.join("go"), "").unwrap();
+    assert!(
+        until(Duration::from_secs(15), || ws.join("born.md").exists()),
+        "the second hook never ran: {:?}",
+        dropped(&ws)
+    );
+}
+
+/// A stop is no departure: the fire that had not begun starts no child under a
+/// process that is ending.
+#[test]
+fn a_stop_starts_no_further_fire() {
+    let tmp = TempDir::new().unwrap();
+    let (server, ws) = a_run_of_two_fires_whose_caller_left(&tmp);
+    server.shutdown();
+    std::fs::write(ws.join("go"), "").unwrap();
+    assert!(
+        until(Duration::from_secs(15), || !dropped(&ws).is_empty()),
+        "the run was not ended by the stop; born: {}",
+        ws.join("born.md").exists()
+    );
+    let lines = dropped(&ws);
+    assert!(
+        lines[0].contains("the engine is stopping; 1 of 2 targets answered"),
+        "{lines:?}"
+    );
+    assert!(!ws.join("born.md").exists());
+}
