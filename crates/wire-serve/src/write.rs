@@ -389,6 +389,14 @@ struct Admission<'a> {
     door: &'a WriteCacheHandle<'a>,
     guards: Guards<'a>,
     targets: Vec<&'a Path>,
+    /// When middleware ran `ctx.sql`, the chain head its SQL query saw:
+    /// compared against `memo.overlay_root()` inside the commit hold so events
+    /// absorbed while waiting on `door.hold` trigger a retry rather than
+    /// committing over a stale SQL decision (older P1 beside PR #655).
+    expected_sql_head: Option<&'a Root>,
+    /// Set to `true` when `expected_sql_head` mismatched inside the hold,
+    /// distinguishing a retryable SQL-head drift from a hard refusal.
+    sql_head_drifted: Option<&'a Cell<bool>>,
 }
 
 impl<'a> Admission<'a> {
@@ -396,7 +404,21 @@ impl<'a> Admission<'a> {
         self,
         root: &fs::WorkspaceRoot,
     ) -> Result<fs::MemoGuard<'a, fs::DomainCache>, Box<ErrorBody>> {
-        self.door.hold(root, self.guards, &self.targets)
+        let mut memo = self.door.hold(root, self.guards, &self.targets)?;
+        if let Some(expected) = self.expected_sql_head {
+            let live_head = Root(
+                memo.overlay_root()
+                    .map_err(|e| io_refusal(e.to_string()))?
+                    .0,
+            );
+            if &live_head != expected {
+                if let Some(flag) = self.sql_head_drifted {
+                    flag.set(true);
+                }
+                return Err(Box::new(ErrorBody::new(ErrorCode::WriteConflict)));
+            }
+        }
+        Ok(memo)
     }
 }
 
@@ -1561,6 +1583,8 @@ pub fn splice_until(
         door: &door,
         guards,
         targets,
+        expected_sql_head: None,
+        sql_head_drifted: None,
     };
     let (frame, publish) = if mw_entries.is_empty() && mw.births.is_empty() {
         commit_batch(
@@ -3176,7 +3200,7 @@ fn splice_pin_commit_only_lock(
         }
 
         door.check_deadline()?;
-        door.refresh(root, guards)?;
+        door.refresh_with_sql(root, guards, mw.used_sql)?;
 
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
@@ -3311,6 +3335,23 @@ fn splice_pin_commit_only_lock(
         }
 
         if args.dry {
+            if mw.used_sql {
+                let mut memo = door.hold(root, guards, &targets)?;
+                let live_head = Root(
+                    memo.overlay_root()
+                        .map_err(|e| io_refusal(e.to_string()))?
+                        .0,
+                );
+                drop(memo);
+                if mw.sql_head.as_ref() != Some(&live_head) {
+                    drop(pin);
+                    drop(flock);
+                    if attempt < MAX_MW_RETRIES {
+                        continue;
+                    }
+                    return Err(mw_retry_exhausted_refusal(&args.path, true));
+                }
+            }
             let candidate = after_doc.document().raw.as_str().to_owned();
             return Ok(SpliceOutcome {
                 candidate: Some(candidate),
@@ -3374,12 +3415,23 @@ fn splice_pin_commit_only_lock(
             commit_io_to_wire_in_root(root, &err, &args.path)
         };
 
+        let sql_head_drifted = Cell::new(false);
         let admission = Admission {
             door,
             guards,
             targets,
+            expected_sql_head: if mw.used_sql {
+                mw.sql_head.as_ref()
+            } else {
+                None
+            },
+            sql_head_drifted: if mw.used_sql {
+                Some(&sql_head_drifted)
+            } else {
+                None
+            },
         };
-        let (frame, publish) = if mw_entries.is_empty() && mw.births.is_empty() {
+        let commit_res = if mw_entries.is_empty() && mw.births.is_empty() {
             commit_batch(
                 seq,
                 &flock,
@@ -3400,7 +3452,7 @@ fn splice_pin_commit_only_lock(
                 CommitError::Refused(v) => verdict_to_wire(&v, &effective_edits, &doc, &args.path),
                 CommitError::Env(err) => err,
                 CommitError::Io(err) => map_commit_io(err),
-            })?
+            })
         } else {
             let mut entries: Vec<CommitSetEntry> = Vec::with_capacity(1 + mw_entries.len());
             entries.push(CommitSetEntry::Edit {
@@ -3451,7 +3503,19 @@ fn splice_pin_commit_only_lock(
                 }
                 CommitSetError::Env(err) => err,
                 CommitSetError::Io(err) => map_commit_io(err),
-            })?
+            })
+        };
+        let (frame, publish) = match commit_res {
+            Ok(ok) => ok,
+            Err(_) if sql_head_drifted.get() => {
+                drop(pin);
+                drop(flock);
+                if attempt < MAX_MW_RETRIES {
+                    continue;
+                }
+                return Err(mw_retry_exhausted_refusal(&args.path, true));
+            }
+            Err(err) => return Err(err),
         };
 
         let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
@@ -3727,6 +3791,8 @@ pub fn splice_set_until(
             door: &door,
             guards,
             targets,
+            expected_sql_head: None,
+            sql_head_drifted: None,
         },
         None,
     )
@@ -15028,7 +15094,7 @@ mod c1_unit6_rule_before_lock_tests {
             write_page(
                 &root,
                 "docs/target.md",
-                "# Spec\n\n## Alpha ^alpha\n\nbody.\n",
+                "# Spec\n\n## Alpha\n^alpha\n\nbody.\n",
             );
             let starlark = if with_member {
                 "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = \"tasks/c.md\", key = \"seen\", value = str(rows[0][\"n\"]))\n"
