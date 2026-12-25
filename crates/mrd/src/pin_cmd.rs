@@ -40,7 +40,7 @@
 
 mod refresh;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use wire::{Path as WirePath, PinSpec, ReadSel};
@@ -84,7 +84,54 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
         }
         Format::Human => print_human(&parsed, &body),
     }
+    if !parsed.dry {
+        let promoted = !parsed.retire
+            && body
+                .get("pin")
+                .and_then(|p| p.get("promoted"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let promoted_target = body
+            .get("pin")
+            .and_then(|p| p.get("target"))
+            .and_then(Value::as_str)
+            .unwrap_or(&parsed.target);
+        if promoted {
+            warn_pin_writes(&workspace, &parsed.page, &[promoted_target]);
+        } else {
+            warn_pin_writes(&workspace, &parsed.page, &[]);
+        }
+    }
     Ok(())
+}
+
+/// Emit non-refusing writing-desk warnings on stderr for every file a live `mrd pin` or
+/// `mrd pin --refresh` wrote: each target into which an anchor was promoted (resolving any
+/// cross-root `name:rel` target to its own workspace and stripped relative path, failing open
+/// if resolution fails) plus the pinning page itself.
+fn warn_pin_writes(workspace: &Path, page: &str, promoted_targets: &[&str]) {
+    let mut by_ws: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut push = |ws: PathBuf, rel: String| {
+        if let Some((_, paths)) = by_ws.iter_mut().find(|(w, _)| *w == ws) {
+            paths.push(rel);
+        } else {
+            by_ws.push((ws, vec![rel]));
+        }
+    };
+
+    for &target in promoted_targets {
+        match crate::rooted::enter(target, "pin", "") {
+            Ok(Some((rel, rooted))) => push(rooted.workspace, rel),
+            Ok(None) => push(workspace.to_path_buf(), target.to_owned()),
+            Err(_) => {}
+        }
+    }
+    push(workspace.to_path_buf(), page.to_owned());
+
+    for (ws, paths) in &by_ws {
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        crate::writing_desk::warn_if_wrong_desk_many(ws, &refs);
+    }
 }
 
 /// The workspace PAGE names. On the rooted lane `page` is rewritten to the rel half the wire
