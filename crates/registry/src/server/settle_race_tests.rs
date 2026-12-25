@@ -309,3 +309,96 @@ fn splice_entry_wait_counts_against_the_final_rename_deadline() {
         PLAN
     );
 }
+
+/// With no live feed nothing reports a sibling edited after the guards were
+/// observed. The stale guard is not admitted, and the sibling's writer is
+/// not lost behind it.
+#[test]
+fn a_wide_guard_sees_a_sibling_edited_during_preparation_without_a_feed() {
+    for scope in [None, Some("area")] {
+        let (_dir, root, registry) = setup();
+        std::fs::create_dir(root.0.join("area")).unwrap();
+        let target = root.0.join("area/notes.md");
+        let before = "# Notes\n\nship by August\n";
+        std::fs::write(&target, before).unwrap();
+        let sibling = root.0.join("area/other.md");
+        std::fs::write(&sibling, "# Other\n").unwrap();
+        let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
+        registry.fail_feed(&root.0);
+        assert!(registry.live_feed(&root.0).is_none());
+
+        let mut request = edit("area/notes.md");
+        request["op"] = json!("splice");
+        if let Some(folder) = scope {
+            let cache = registry.domain_cache(&root.0);
+            let fs::ScopeToken::Token(token) = cache
+                .lock()
+                .unwrap()
+                .scope_token(Path::new(folder))
+                .unwrap()
+            else {
+                panic!("expected a folder token");
+            };
+            request["guards"] = json!([{"scope": folder, "fingerprint": token.0}]);
+        } else {
+            request["if_root"] = json!(start.0);
+        }
+        after_prepare_guards(move || {
+            std::fs::write(&sibling, "# Changed during preparation\n").unwrap();
+        });
+        let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+        let refusal = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None)
+            .expect_err("a guard nobody can vouch for is not admitted");
+        assert!(
+            matches!(
+                refusal.code,
+                ErrorCode::RootMismatch | ErrorCode::WorkspaceBusy
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+    }
+}
+
+/// The same workspace, left alone: a dead feed does not refuse for ever.
+#[test]
+fn a_wide_guard_that_holds_is_admitted_without_a_feed() {
+    let (_dir, root, registry) = setup();
+    let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
+    registry.fail_feed(&root.0);
+    let mut request = edit("notes.md");
+    request["op"] = json!("splice");
+    request["if_root"] = json!(start.0);
+    let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+    let landed = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
+    assert!(landed.is_ok(), "the guard holds: {landed:?}");
+}
+
+/// A guard that says a folder is absent, and another writer who creates it
+/// during preparation with its event queued: the folder is there at commit.
+#[test]
+fn an_absent_guard_sees_a_folder_born_during_preparation() {
+    let (_dir, root, registry) = setup();
+    registry.ring(&root.0).prime(&root, &registry).unwrap();
+    let registry = Arc::new(registry);
+    let mut request = edit("notes.md");
+    request["op"] = json!("splice");
+    request["force"] = json!(true);
+    request["guards"] = json!([{"scope": "born", "fingerprint": "absent"}]);
+    let (at, hinted) = (root.0.clone(), Arc::clone(&registry));
+    after_prepare_guards(move || {
+        std::fs::create_dir(at.join("born")).unwrap();
+        std::fs::write(at.join("born/page.md"), "# Born\n").unwrap();
+        assert!(hinted.note_dirty(&at, &[PathBuf::from("born/page.md")]));
+    });
+    let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+    let refusal = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None)
+        .expect_err("the folder is there");
+    assert_eq!(refusal.code, ErrorCode::RootMismatch, "{refusal:?}");
+    assert_eq!(refusal.scope.as_deref(), Some("born"));
+    assert!(
+        std::fs::read_to_string(root.0.join("notes.md"))
+            .unwrap()
+            .contains("ship by August")
+    );
+}
