@@ -3505,6 +3505,8 @@ fn dispatch_read(
             let plane = crate::ring::DoorPlane::new(registry, &ws_root, &ring, &cache)
                 .prepare_guards(args.if_root.as_ref(), &args.premises, deadline)
                 .map_err(|e| wire_serve::write::door_memo_refusal(&e))?;
+            #[cfg(test)]
+            run_after_prepare_guards();
             let observe = || plane.chain_head();
             let sql_world = crate::mw_sql::ResidentSql::new(registry, ws, &cache);
             let out = wire_serve::write::splice_until(
@@ -4355,6 +4357,28 @@ pub(crate) fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
     let mut err = ErrorBody::new(ErrorCode::IoError);
     err.cause = Some(e.to_string());
     Box::new(err)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_PREPARE_GUARDS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a one-shot hook that runs on this thread after the next splice
+/// observed its guards and before it enters the choke-point: another writer
+/// during preparation. Production has no hook.
+#[cfg(test)]
+fn after_prepare_guards(hook: impl FnOnce() + 'static) {
+    AFTER_PREPARE_GUARDS.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_after_prepare_guards() {
+    let hook = AFTER_PREPARE_GUARDS.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]

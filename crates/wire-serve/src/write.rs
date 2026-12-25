@@ -240,6 +240,24 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_COMMIT_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_MEMO_HOLD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a one-shot hook that runs under the flock, right before a splice
+/// takes the memo it renames under: the reader that held it up. Production
+/// has no hook.
+#[cfg(test)]
+fn before_memo_hold(hook: impl FnOnce() + 'static) {
+    BEFORE_MEMO_HOLD.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_memo_hold() {
+    let hook = BEFORE_MEMO_HOLD.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// Install a one-shot hook that runs after the next successful door-entry
@@ -1641,6 +1659,8 @@ fn splice_commit_only_lock(
 
         // Reserve the overlay before the first rename. No memo wait can
         // then turn an already committed splice into a client timeout.
+        #[cfg(test)]
+        run_before_memo_hold();
         let mut memo = door.reserve_memo()?;
         // Atomic rename of pre-staged+fsynced temp file(s): primary target,
         // then secondary members, then secondary births, then receipt LAST.
@@ -11157,6 +11177,9 @@ mod c1_unit5_commit_only_lock_tests {
         assert_eq!(err.actual.as_ref().map(|r| &r.0), Some(&head1.0));
     }
 }
+
+#[cfg(test)]
+mod guard_hold_tests;
 
 #[cfg(test)]
 mod c1_unit6_rule_before_lock_tests {
