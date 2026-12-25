@@ -2290,7 +2290,7 @@ impl<'a> DoorPlane<'a> {
         if self.registry.is_stopping() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                "registry daemon is stopping",
+                fs::caller::Gone::Stopping,
             ));
         }
         if self.verify_published
@@ -2515,6 +2515,15 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
                 .push(cleanup);
         }
         Ok(memo)
+    }
+
+    fn vouch_for_premises(
+        &self,
+        budget: Duration,
+        expected: &wire_serve::write::PremiseVouchExpectation<'_>,
+    ) -> bool {
+        self.registry
+            .door_observation_vouched_strict(&self.ws_root.0, self.cache, budget, expected)
     }
 }
 
