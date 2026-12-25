@@ -7244,11 +7244,19 @@ impl StagedSet {
     /// [`write_conflict`] when a destination drifted, or the rename failure
     /// with its restore outcome named.
     pub fn commit(self) -> io::Result<()> {
+        self.commit_stepped(|_| {})
+    }
+
+    /// [`Self::commit`] with `before_step` called ahead of each step: step `i`
+    /// renames member `i`, the step after the last member renames the receipt.
+    /// The tests put another writer's save between two renames through it.
+    fn commit_stepped(self, mut before_step: impl FnMut(usize)) -> io::Result<()> {
         if let Err(conflict) = self.verify_pre_images() {
             self.discard();
             return Err(conflict);
         }
         for i in 0..self.contents.len() {
+            before_step(i);
             if let Err(e) = commit_rename(&self.contents[i].0) {
                 let restore = self.restore_renamed(i);
                 self.discard();
@@ -7263,6 +7271,7 @@ impl StagedSet {
         // ┄┄ stated set window: a crash between here and the receipt rename
         // lands content-without-receipt for the whole set — §6.6 stays honest
         // (no resolvable anchor ⇒ the caller cannot mistake it for landed) ┄┄
+        before_step(self.contents.len());
         if let Some((staged, _)) = &self.receipt
             && let Err(e) = commit_rename(staged)
         {
@@ -8239,6 +8248,181 @@ mod tests {
             fs::read(dir.path().join(receipt_rel())).unwrap(),
             RECEIPT_OLD.as_bytes(),
             "receipt file untouched"
+        );
+    }
+
+    const OUTSIDE: &str = "# Goals\n\nsaved by another writer\n";
+
+    /// Another writer saves a member after the set's first rename and before
+    /// that member's own: the save stands, the set refuses, and the member
+    /// already renamed is back at its pre-image.
+    #[test]
+    fn set_commit_keeps_a_save_made_between_its_renames() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let second = dir.path().join(&rels[1]);
+
+        let result = stage_set(&root, &members, None)
+            .unwrap()
+            .commit_stepped(|step| {
+                if step == 1 {
+                    fs::write(&second, OUTSIDE).unwrap();
+                }
+            });
+
+        assert_eq!(
+            fs::read_to_string(&second).unwrap(),
+            OUTSIDE,
+            "the other writer's save stands"
+        );
+        let err = result.expect_err("a member that moved refuses the set");
+        assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+        for rel in [&rels[0], &rels[2]] {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(rel)).unwrap(),
+                SET_S0,
+                "{} holds its pre-image",
+                rel.display()
+            );
+        }
+        for rel in &rels {
+            assert!(
+                !any_tmp_in(&dir.path().join(rel.parent().unwrap())),
+                "refusal leaves no staged litter"
+            );
+        }
+    }
+
+    /// Another writer creates a birth's path after the set's first rename: the
+    /// new file stands and the set refuses.
+    #[test]
+    fn set_commit_keeps_a_file_created_at_a_birth_between_its_renames() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let mut members = set_members(&rels[..2], &owned[..2]);
+        let born = PathBuf::from("notes/d3/born.md");
+        members[1] = SetMember {
+            content_path: &born,
+            payload: SetPayload::Birth {
+                candidate: &owned[1].1,
+            },
+        };
+        let born_abs = dir.path().join(&born);
+
+        let result = stage_set(&root, &members, None)
+            .unwrap()
+            .commit_stepped(|step| {
+                if step == 1 {
+                    fs::write(&born_abs, OUTSIDE).unwrap();
+                }
+            });
+
+        assert_eq!(
+            fs::read_to_string(&born_abs).unwrap(),
+            OUTSIDE,
+            "the other writer's file stands"
+        );
+        let err = result.expect_err("an occupied birth refuses the set");
+        assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(&rels[0])).unwrap(),
+            SET_S0,
+            "the edited member holds its pre-image"
+        );
+    }
+
+    /// Another writer appends to the receipt file while the members rename:
+    /// its line stands, the set refuses, every member is back.
+    #[test]
+    fn set_commit_keeps_a_receipt_line_appended_between_its_renames() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let append = receipt_append();
+        let receipt = dir.path().join(receipt_rel());
+        let appended = format!("{RECEIPT_OLD}another writer's line\n");
+
+        let result = stage_set(&root, &members, Some((&receipt_rel(), &append)))
+            .unwrap()
+            .commit_stepped(|step| {
+                if step == rels.len() {
+                    fs::write(&receipt, &appended).unwrap();
+                }
+            });
+
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap(),
+            appended,
+            "the other writer's line stands"
+        );
+        let err = result.expect_err("a receipt file that moved refuses the set");
+        assert!(is_write_conflict(&err), "typed write-conflict, got {err:?}");
+        for rel in &rels {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(rel)).unwrap(),
+                SET_S0,
+                "{} holds its pre-image",
+                rel.display()
+            );
+        }
+    }
+
+    /// Another writer saves two members the set has already renamed, an edit
+    /// and a birth, and a later rename then fails: the rollback writes over
+    /// neither save, restores the rest, and the error names both.
+    #[test]
+    fn set_rollback_keeps_a_save_made_on_a_renamed_member() {
+        let (dir, root, rels) = set_workspace();
+        let owned = set_batches(&rels);
+        let mut members = set_members(&rels, &owned);
+        let born = PathBuf::from("notes/d1/born.md");
+        members.insert(
+            0,
+            SetMember {
+                content_path: &born,
+                payload: SetPayload::Birth {
+                    candidate: &owned[0].1,
+                },
+            },
+        );
+        let staged = stage_set(&root, &members, None).unwrap();
+        let last_tmp = staged.contents[3].0.tmp.clone();
+        let saved = [dir.path().join(&born), dir.path().join(&rels[0])];
+
+        let err = staged
+            .commit_stepped(|step| {
+                if step == 3 {
+                    for path in &saved {
+                        fs::write(path, OUTSIDE).unwrap();
+                    }
+                    fs::remove_file(&last_tmp).unwrap();
+                }
+            })
+            .expect_err("the last rename has no temp to rename");
+
+        for path in &saved {
+            assert_eq!(
+                fs::read_to_string(path).ok().as_deref(),
+                Some(OUTSIDE),
+                "the save on {} stands",
+                path.display()
+            );
+        }
+        for rel in &rels[1..] {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(rel)).unwrap(),
+                SET_S0,
+                "{} holds its pre-image",
+                rel.display()
+            );
+        }
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Left as another writer saved them")
+                && msg.contains("born.md")
+                && msg.contains("f1.md"),
+            "the error names the files it left: {msg}"
         );
     }
 
