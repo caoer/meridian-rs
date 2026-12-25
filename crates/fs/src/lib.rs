@@ -41,9 +41,15 @@ pub mod forest;
 pub mod guard;
 pub mod hydration;
 pub mod intent;
+mod listing;
 pub mod radix;
 pub mod resident;
 pub mod stable;
+
+#[cfg(test)]
+use listing::DirSeen;
+use listing::{DirEntryKind, DirMemo};
+pub use listing::{IgnoredListings, Listings};
 
 /// The workspace root every wire `path` resolves strictly inside. Constructed
 /// once at process start; path-escape rejection (`bad_path`) anchors here.
@@ -684,43 +690,48 @@ fn walk_domain_dir(
 ///
 /// A directory that will not enumerate contributes nothing — absence, the
 /// standing posture for an unlistable directory in a non-hashed walk. The
-/// return says whether the walk saw everything: `false` when a directory
-/// would not list or an entry could not be identified, so a caller that
-/// keeps a walk can refuse to keep a partial one (`base-projection.md` §7).
-pub(crate) fn walk_extension_dir(
-    abs_dir: &Path,
-    rel_dir: &Path,
+/// result's `complete` says whether the walk saw everything: `false` when a
+/// directory would not list or an entry could not be identified, so a caller
+/// that keeps a walk can refuse to keep a partial one (`base-projection.md`
+/// §7). `kept` spares the listing of a directory that has not moved.
+///
+/// Members come back in path order.
+pub(crate) fn walk_extension(
+    root: &WorkspaceRoot,
     domain: &domain::Domain,
     ext: &str,
-    out: &mut Vec<PathBuf>,
-) -> bool {
-    let Ok(entries) = fs::read_dir(abs_dir) else {
-        return false;
-    };
-    let mut complete = true;
-    for entry in entries {
-        let Ok((entry, file_type)) = entry.and_then(|e| e.file_type().map(|t| (e, t))) else {
-            complete = false;
-            continue;
-        };
-        let name = entry.file_name();
-        // A non-UTF-8 name matches no extension we serve, and could not be
-        // served as a wire path even if it did.
-        let Some(name) = name.to_str() else { continue };
-        let rel = rel_dir.join(name);
-        if file_type.is_dir() {
-            if domain::dot_segment(name) || domain.prunes_dir(&rel) {
+    kept: &Listings,
+) -> listing::Found {
+    let scan = listing::scan_tree(&kept.prior(), &root.0, true, |rel_dir, entries| {
+        let mut members = Vec::new();
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            // A non-UTF-8 name matches no extension we serve, and could not be
+            // served as a wire path even if it did.
+            let Some(name) = entry.name.to_str() else {
                 continue;
+            };
+            let rel = rel_dir.join(name);
+            if entry.is_dir {
+                if !domain::dot_segment(name) && !domain.prunes_dir(&rel) {
+                    subdirs.push(rel);
+                }
+            } else if entry.is_file
+                && Path::new(name).extension().is_some_and(|e| e == ext)
+                && in_extension_domain(domain, &rel)
+            {
+                members.push(rel);
             }
-            complete &= walk_extension_dir(&entry.path(), &rel, domain, ext, out);
-        } else if file_type.is_file()
-            && Path::new(name).extension().is_some_and(|e| e == ext)
-            && in_extension_domain(domain, &rel)
-        {
-            out.push(rel);
         }
+        (members, subdirs)
+    });
+    let mut rels: Vec<PathBuf> = scan.found.into_iter().flat_map(|(_, m)| m).collect();
+    rels.sort();
+    listing::Found {
+        rels,
+        complete: scan.err.is_none(),
+        enumerated: scan.enumerated,
     }
-    complete
 }
 
 /// The membership predicate for a FILE whose name already carries the walked
@@ -1322,63 +1333,6 @@ impl cow_map::HeapCost for LeafSeen {
     fn heap_cost(&self) -> usize {
         0
     }
-}
-
-/// The remembered listings: each directory's [`StatKey`] at enumeration
-/// time, the observation watermark of that record (`None` = spoiled — a
-/// same-quantum entry change would be invisible to the key compare, exactly
-/// the leaf memo's racy window), and the entry set it held then.
-type DirMemo = cow_map::CowMap<PathBuf, DirSeen>;
-
-/// One remembered directory listing with its trust record (see [`DirMemo`]).
-#[derive(Debug, Clone)]
-struct DirSeen {
-    key: StatKey,
-    seen: Option<stable::FsStamp>,
-    /// Shared with every scan that reuses this listing ([`scan_dir`]).
-    entries: Arc<[DirEntryKind]>,
-}
-
-impl cow_map::HeapCost for DirSeen {
-    fn heap_cost(&self) -> usize {
-        let DirSeen {
-            key: _,
-            seen: _,
-            entries,
-        } = self;
-        entries.iter().fold(
-            model::allocation::arc_dyn_bytes(&**entries),
-            |bytes, entry| {
-                let DirEntryKind {
-                    name,
-                    is_dir: _,
-                    is_file: _,
-                    is_symlink: _,
-                } = entry;
-                bytes.saturating_add(name.capacity())
-            },
-        )
-    }
-}
-
-/// One remembered directory entry: its name and its `read_dir` file type — the
-/// only facts [`hash_domain`]'s walk takes from an enumeration, so remembering
-/// them is remembering the listing.
-///
-/// All three flags are kept because `read_dir`'s type is `lstat`-shaped: a
-/// symlink is neither `is_dir` nor `is_file`, and the domain walk descends
-/// only the first and admits only the second. Deriving one from another would
-/// quietly start following symlinks into the hash domain. `is_symlink` is
-/// what lets the GUARDED observation ([`DomainCache::observe`]) refuse links
-/// from remembered listings exactly as the fresh strict walk does — a link's
-/// creation or removal moves its directory's own timestamps, so an unmoved
-/// listing still carries the truth about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DirEntryKind {
-    name: std::ffi::OsString,
-    is_dir: bool,
-    is_file: bool,
-    is_symlink: bool,
 }
 
 /// How often an observation starts over because the domain config moved under
@@ -2511,19 +2465,8 @@ impl DomainCache {
     /// way: an unreadable directory stat re-enumerates rather than trusting
     /// what it remembers.
     ///
-    /// The fan-out (ported from arm-A `f84c1912`, re-derived on this memo
-    /// walk): even fully memoized, the sweep pays one directory `stat` per
-    /// tree node, ~25k serial syscalls at production 2x scale, and the kernel
-    /// answers eight at once — so every directory is a work item on a shared
-    /// queue (2–8 scoped workers), termination witnessed by
-    /// queue-empty-and-none-active, first scan error refusing the sweep. The
-    /// caller sorts the member list and folds through ordered maps, so collect
-    /// order — the only thing parallelism changes — is invisible to the fold;
-    /// which error is named when SEVERAL directories fail at once is the one
-    /// nondeterminism, disclosed in the fuse ledger. Trees with no
-    /// subdirectories never see a thread. Liveness is untouched: one
-    /// synchronous, kernel-fresh metadata pass per call — the constant moved,
-    /// not the semantics.
+    /// The parallel walk itself is [`listing::scan_tree`]; the first scan
+    /// error refuses the sweep.
     ///
     /// Returns `(member files, symlink offenders, fresh dir memo, enumerations
     /// run)`. Offenders are non-empty only under [`ObserveLaw::Guarded`]; the
@@ -2537,120 +2480,21 @@ impl DomainCache {
         law: ObserveLaw,
         trust: stable::TrustCtx,
     ) -> io::Result<(Vec<PathBuf>, Vec<String>, DirMemo, u64)> {
-        struct Shared {
-            /// Rel dirs awaiting a scan.
-            todo: VecDeque<PathBuf>,
-            /// Scans in flight — with `todo`, the termination witness: the
-            /// walk is done when the queue is empty AND no worker holds one.
-            active: usize,
-            /// Each scanned directory's member files, in name order.
-            files: Vec<(PathBuf, Vec<PathBuf>)>,
-            offenders: Vec<String>,
-            dirs: Vec<(PathBuf, DirSeen)>,
-            listings: u64,
-            /// The first scan failure; the sweep fails with it (a tree that
-            /// cannot be walked refuses the whole pass, unchanged).
-            err: Option<io::Error>,
-        }
-
-        let mut files = Vec::new();
-        let mut offenders = Vec::new();
-        let mut fresh_dirs = DirMemo::new();
-        let mut listings = 0u64;
-
-        // The root's own scan runs serially — flat trees never see a thread.
-        let scan = scan_dir(prior, root, Path::new(""), trust)?;
-        listings += u64::from(scan.enumerated);
-        let (mut root_files, subdirs, mut root_offenders) =
-            classify(&scan.entries, Path::new(""), domain, law);
-        if let Some(seen) = scan.into_seen() {
-            fresh_dirs.insert(PathBuf::new(), seen);
-        }
-        files.append(&mut root_files);
-        offenders.append(&mut root_offenders);
-        if subdirs.is_empty() {
-            return Ok((files, offenders, fresh_dirs, listings));
-        }
-
-        let shared = std::sync::Mutex::new(Shared {
-            todo: subdirs.into(),
-            active: 0,
-            files: Vec::new(),
-            offenders: Vec::new(),
-            dirs: Vec::new(),
-            listings: 0,
-            err: None,
+        let prior = listing::Prior::of(prior, trust);
+        let scan = listing::scan_tree(&prior, root, false, |rel, entries| {
+            let (files, subdirs, offenders) = classify(entries, rel, domain, law);
+            ((files, offenders), subdirs)
         });
-        let idle = std::sync::Condvar::new();
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
-
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    loop {
-                        let rel = {
-                            let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                            loop {
-                                if s.err.is_some() {
-                                    return;
-                                }
-                                if let Some(rel) = s.todo.pop_front() {
-                                    s.active += 1;
-                                    break rel;
-                                }
-                                if s.active == 0 {
-                                    return; // queue drained and nobody holds a scan
-                                }
-                                s = idle.wait(s).unwrap_or_else(PoisonError::into_inner);
-                            }
-                        };
-                        let scanned = scan_dir(prior, root, &rel, trust).map(|scan| {
-                            let split = classify(&scan.entries, &rel, domain, law);
-                            (scan, split)
-                        });
-                        let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                        s.active -= 1;
-                        match scanned {
-                            Ok((scan, (new_files, new_subdirs, mut new_offenders))) => {
-                                s.listings += u64::from(scan.enumerated);
-                                if !new_files.is_empty() {
-                                    s.files.push((rel.clone(), new_files));
-                                }
-                                s.offenders.append(&mut new_offenders);
-                                s.todo.extend(new_subdirs);
-                                if let Some(seen) = scan.into_seen() {
-                                    s.dirs.push((rel, seen));
-                                }
-                                // Every push can wake every sleeper: workers
-                                // outnumber the queue's contents at the fringe.
-                                idle.notify_all();
-                            }
-                            Err(e) => {
-                                s.err.get_or_insert(e);
-                                idle.notify_all();
-                                return;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
-        let mut s = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
-        if let Some(err) = s.err {
+        if let Some(err) = scan.err {
             return Err(err);
         }
-        // Directories in path order, each one's files in name order: close to
-        // the path order the caller sorts into, whatever order the workers
-        // finished in.
-        s.files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, mut dir_files) in s.files {
+        let mut files = Vec::new();
+        let mut offenders = Vec::new();
+        for (_, (mut dir_files, mut dir_offenders)) in scan.found {
             files.append(&mut dir_files);
+            offenders.append(&mut dir_offenders);
         }
-        offenders.append(&mut s.offenders);
-        fresh_dirs.extend_from_iter(s.dirs);
-        listings += s.listings;
-        Ok((files, offenders, fresh_dirs, listings))
+        Ok((files, offenders, scan.dirs, scan.enumerated))
     }
 
     /// How many directories this memo has ENUMERATED (`read_dir`) over its
@@ -2739,6 +2583,14 @@ impl DomainCache {
             return LeafDeltaPlan::Ready(moves);
         }
         LeafDeltaPlan::Fallback(self.leaves_snapshot())
+    }
+
+    /// The directory listings this memo keeps, for a walk of a plane beside it
+    /// (`base-projection.md` §7). They are evidence, checked per directory by
+    /// the walk that uses them, so they may be taken at any time and are never
+    /// stale to it. One watermark write, no walk.
+    pub fn kept_listings(&mut self, root: &WorkspaceRoot) -> Listings {
+        Listings::new(self.dirs.clone(), self.trust_context(root))
     }
 
     /// What the push plane's backstop (merkle-spec §6.7, detect row) compares
@@ -3535,88 +3387,6 @@ impl DomainCache {
             io::Error::other("overlay before any observation: the resident tree has no baseline")
         })
     }
-}
-
-/// One directory's scan during [`DomainCache`]'s walk: its identity, its
-/// entries (remembered, or freshly enumerated when the identity moved), and
-/// whether an enumeration actually ran — the walk's unit of work.
-struct DirScan {
-    key: Option<StatKey>,
-    /// The watermark this scan's record rides: a reused listing keeps its
-    /// original record watermark; a fresh enumeration takes the pass's
-    /// ([`stable::TrustCtx::record_seen`] — `None` under the untrusted
-    /// floor, so a later pass re-enumerates).
-    seen: Option<stable::FsStamp>,
-    entries: Arc<[DirEntryKind]>,
-    enumerated: bool,
-}
-
-impl DirScan {
-    /// This scan's memo record — `None` when the directory vanished under
-    /// the stat (nothing to remember).
-    fn into_seen(self) -> Option<DirSeen> {
-        self.key.map(|key| DirSeen {
-            key,
-            seen: self.seen,
-            entries: self.entries,
-        })
-    }
-}
-
-/// Scan one directory for [`DomainCache::walk_tree`]: `stat` it, take its
-/// listing from `prior` when the identity is unmoved AND the §6.2 watermark
-/// law clears the record (a directory whose entry set changed in the same
-/// stamp quantum as its remembered scan is exactly the leaf memo's racy
-/// window — an unmoved-looking key hiding a moved listing), `read_dir`
-/// otherwise. An unreadable directory stat re-enumerates rather than
-/// trusting what the memo remembers — the serial walk's own failure posture.
-fn scan_dir(
-    prior: &DirMemo,
-    root: &Path,
-    rel_dir: &Path,
-    trust: stable::TrustCtx,
-) -> io::Result<DirScan> {
-    let abs_dir = if rel_dir.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rel_dir)
-    };
-    let key = StatKey::of_path(&abs_dir)
-        .map_err(|e| corpus_listing_refusal(&e, rel_dir, "cannot be identified"))?;
-    let remembered = key.and_then(|key| {
-        prior
-            .get(rel_dir)
-            .filter(|seen| seen.key == key && trust.trusts(&key, seen.seen))
-            .map(|seen| (Arc::clone(&seen.entries), seen.seen))
-    });
-    let (entries, seen, enumerated) = if let Some((entries, seen)) = remembered {
-        (entries, seen, false)
-    } else {
-        let mut entries = Vec::new();
-        for entry in list_dir(&abs_dir, rel_dir)? {
-            let entry =
-                entry.map_err(|e| corpus_listing_refusal(&e, rel_dir, "cannot be listed"))?;
-            let file_type = entry.file_type().map_err(|e| {
-                corpus_listing_refusal(&e, &rel_dir.join(entry.file_name()), "cannot be identified")
-            })?;
-            entries.push(DirEntryKind {
-                is_dir: file_type.is_dir(),
-                is_file: file_type.is_file(),
-                is_symlink: file_type.is_symlink(),
-                name: entry.file_name(),
-            });
-        }
-        // Name order, so the walk hands members out already in path order
-        // within their directory and the pass's sort has little left to do.
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        (Arc::from(entries), trust.record_seen(), true)
-    };
-    Ok(DirScan {
-        key,
-        seen,
-        entries,
-        enumerated,
-    })
 }
 
 /// Which walk law a cached observation runs under ([`DomainCache::observe`]).

@@ -23,7 +23,8 @@ use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::WorkspaceRoot;
+use crate::listing::scan_tree;
+use crate::{IgnoredListings, Listings, WorkspaceRoot};
 
 /// The legacy custom-ignore config file. Not markdown ⇒ never in its own
 /// domain. Superseded by [`DOMAIN_CONFIG_PATH`]; still read when it is the only
@@ -435,62 +436,65 @@ impl<'a> LinkTargetProbe<'a> {
 /// the index incomplete so a caching caller will not keep a partial snapshot.
 #[must_use]
 pub fn build_fallback_index(root: &WorkspaceRoot, domain: &Domain) -> FallbackIndex {
-    fn walk(
-        abs: &Path,
-        rel_dir: &str,
-        domain: &Domain,
-        by_name: &mut BTreeMap<Arc<str>, Vec<Arc<str>>>,
-        paths: &mut BTreeSet<Arc<str>>,
-    ) -> bool {
-        let Ok(entries) = std::fs::read_dir(abs) else {
-            return false;
-        };
-        let mut complete = true;
+    build_fallback_index_from(root, domain, &Listings::none()).0
+}
+
+/// [`build_fallback_index`], listing only the directories that moved since
+/// `kept` (`base-projection.md` §7). Also answers the listings of the
+/// directories the md memo behind `kept` does not hold, for the next build,
+/// and how many directories this one listed.
+#[must_use]
+pub fn build_fallback_index_from(
+    root: &WorkspaceRoot,
+    domain: &Domain,
+    kept: &Listings,
+) -> (FallbackIndex, IgnoredListings, u64) {
+    let phase = timing::op::phase("exclusion.walk");
+    let scan = scan_tree(&kept.prior(), &root.0, true, |rel_dir, entries| {
+        let mut files: Vec<Arc<str>> = Vec::new();
+        let mut subdirs = Vec::new();
         for entry in entries {
-            let Ok((entry, file_type)) = entry.and_then(|e| e.file_type().map(|t| (e, t))) else {
-                complete = false;
-                continue;
-            };
-            let name = entry.file_name();
             // A non-UTF-8 name can never match a UTF-8 target.
-            let Some(name) = name.to_str() else { continue };
-            if dot_segment(name) {
+            let Some(name) = entry.name.to_str().filter(|name| !dot_segment(name)) else {
                 continue;
-            }
-            let rel = if rel_dir.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{rel_dir}/{name}")
             };
-            if file_type.is_dir() {
+            let rel = rel_dir.join(name);
+            if entry.is_dir {
                 // No pruning of custom-ignored directories: their files are
                 // exactly what this index exists to find.
-                complete &= walk(&entry.path(), &rel, domain, by_name, paths);
-            } else if file_type.is_file() && domain.exclusion(Path::new(&rel)).is_some() {
-                let arc: Arc<str> = Arc::from(rel.as_str());
-                paths.insert(Arc::clone(&arc));
-                if let Some(list) = by_name.get_mut(name) {
-                    list.push(arc);
-                } else {
-                    by_name.insert(Arc::from(name), vec![arc]);
-                }
+                subdirs.push(rel);
+            } else if entry.is_file
+                && domain.exclusion(&rel).is_some()
+                && let Some(rel) = rel.to_str()
+            {
+                files.push(Arc::from(rel));
             }
         }
-        complete
-    }
-    let span = timing::op::phase("exclusion.walk");
-    let mut by_name = BTreeMap::new();
+        (files, subdirs)
+    });
+    let mut by_name: BTreeMap<Arc<str>, Vec<Arc<str>>> = BTreeMap::new();
     let mut paths = BTreeSet::new();
-    let complete = walk(&root.0, "", domain, &mut by_name, &mut paths);
+    for path in scan.found.into_iter().flat_map(|(_, files)| files) {
+        if let Some(name) = basename(&path) {
+            let listed = Arc::clone(&path);
+            if let Some(list) = by_name.get_mut(name) {
+                list.push(listed);
+            } else {
+                by_name.insert(Arc::from(name), vec![listed]);
+            }
+        }
+        paths.insert(path);
+    }
     for list in by_name.values_mut() {
         list.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     }
-    span.stop();
-    FallbackIndex {
+    phase.stop();
+    let index = FallbackIndex {
         by_name,
         paths,
-        complete,
-    }
+        complete: scan.err.is_none(),
+    };
+    (index, kept.beyond_memo(&scan.dirs), scan.enumerated)
 }
 
 fn normalized_non_dot_rel(rel: &Path) -> Option<String> {

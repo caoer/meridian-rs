@@ -44,9 +44,31 @@ pub fn ignored(path_with_trailing_slash: &[u8]) -> bool {
     })
 }
 
+/// Whether an event the kernel flagged as lost can concern the subscriber of
+/// `prefix`. The kernel gives such an event the path of a directory above its
+/// object, or a path cut short, so what changed is under the parent of the
+/// path given. A record without a path concerns everyone.
+fn loss_reaches(prefix: &[u8], ev: &Event<'_>) -> bool {
+    let mut given = ev.paths.iter().flatten().peekable();
+    if given.peek().is_none() {
+        return true;
+    }
+    given.any(|(path, _)| {
+        let parent = match path.iter().rposition(|&b| b == b'/') {
+            Some(slash) => &path[..slash.max(1)],
+            // Not a path (the kernel's "NOPATH").
+            None => return true,
+        };
+        relative(prefix, parent).is_some() || relative(parent, prefix).is_some()
+    })
+}
+
 /// Append to `out` the records the subscriber of `prefix` gets for `ev`.
 pub fn records_for(prefix: &[u8], ev: &Event<'_>, out: &mut Vec<u8>) -> Outcome {
     if ev.lost {
+        if !loss_reaches(prefix, ev) {
+            return Outcome::Nothing;
+        }
         wire::encode(fse::DROPPED, Node::Unknown, b"", out);
         return Outcome::Sent;
     }
@@ -100,6 +122,40 @@ mod tests {
             .map(|Record { kind, path, .. }| (kind, String::from_utf8(path).unwrap()))
             .collect();
         (outcome, recs)
+    }
+
+    #[test]
+    fn a_loss_with_a_path_reaches_only_the_roots_it_can_touch() {
+        let hit = |paths: [Option<&str>; 2]| {
+            let ev = Event {
+                kind: fse::CREATE_FILE,
+                pid: 1,
+                lost: true,
+                paths: paths.map(|p| p.map(|p| (p.as_bytes(), Node::Unknown))),
+            };
+            let mut out = Vec::new();
+            let sent = records_for(b"/a/b", &ev, &mut out) == Outcome::Sent;
+            assert_eq!(sent, !out.is_empty());
+            sent
+        };
+        assert!(hit([None, None]), "the kernel's own loss record");
+        assert!(hit([Some("NOPATH"), None]));
+        assert!(hit([Some("/"), None]));
+        assert!(hit([Some("/a"), None]), "a directory above the root");
+        assert!(hit([Some("/a/b/deep/dir"), None]));
+        assert!(
+            hit([Some("/a/bui"), None]),
+            "a cut path: its parent holds the root"
+        );
+        assert!(
+            !hit([Some("/a/build/deep"), None]),
+            "a tree beside the root"
+        );
+        assert!(!hit([Some("/z/x/y"), None]));
+        assert!(
+            hit([Some("/z/x/y"), Some("/a/b/x")]),
+            "a rename's other path"
+        );
     }
 
     #[test]

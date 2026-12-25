@@ -63,6 +63,9 @@ mod macos {
     /// a mark the kernel dropped is never read.
     const MARK_AGAIN: Duration = Duration::from_millis(2);
 
+    /// At most one loss line in the log per this long.
+    const LOSS_LOG_EVERY: Duration = Duration::from_secs(10);
+
     #[repr(C, packed(4))]
     struct CloneArgs {
         event_list: *mut i8,
@@ -133,6 +136,62 @@ mod macos {
         }
     }
 
+    /// What the log line says about losses: which side lost, and whether the
+    /// helper came late to the device or was held up by its own file.
+    struct Losses {
+        kernel: u64,
+        backlog: u64,
+        /// The longest time between two reads of the device, the second of
+        /// which reported a kernel loss, and the part of it spent in
+        /// [`Marks::raise`].
+        worst: (Duration, Duration),
+        /// When the last read returned, and the time in `raise` since.
+        read_at: Instant,
+        raising: Duration,
+        logged: Option<Instant>,
+    }
+
+    impl Losses {
+        fn new() -> Losses {
+            Losses {
+                kernel: 0,
+                backlog: 0,
+                worst: (Duration::ZERO, Duration::ZERO),
+                read_at: Instant::now(),
+                raising: Duration::ZERO,
+                logged: None,
+            }
+        }
+
+        /// A read that began `gap` after the last one reported a kernel loss.
+        fn kernel(&mut self, gap: Duration, raising: Duration) {
+            self.kernel += 1;
+            self.worst = self.worst.max((gap, raising));
+        }
+
+        /// Write the line when there is a loss to tell and the last line is
+        /// old enough, and start counting again.
+        fn log(&mut self) {
+            if self.kernel + self.backlog == 0
+                || self.logged.is_some_and(|at| at.elapsed() < LOSS_LOG_EVERY)
+            {
+                return;
+            }
+            let (gap, raising) = self.worst;
+            eprintln!(
+                "mrd-fsevents-helper: events lost: {} by the kernel (at most {} ms between two \
+                 reads, {} ms of it making a barrier file), {} by a subscriber that did not read",
+                self.kernel,
+                gap.as_millis(),
+                raising.as_millis(),
+                self.backlog
+            );
+            (self.kernel, self.backlog) = (0, 0);
+            self.worst = (Duration::ZERO, Duration::ZERO);
+            self.logged = Some(Instant::now());
+        }
+    }
+
     pub(crate) fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let socket = match args.as_slice() {
@@ -166,11 +225,13 @@ mod macos {
         std::fs::set_permissions(socket, Permissions::from_mode(0o666))
             .and_then(|()| listener.set_nonblocking(true))
             .map_err(|e| format!("{socket}: {e}"))?;
+        run_first();
         drop_root().map_err(|e| format!("drop root: {e}"))?;
         // Rust's runtime ignores SIGPIPE, so a write to a closed subscriber is EPIPE.
         let mut conns: Vec<Conn> = Vec::new();
         let mut fds: Vec<libc::pollfd> = Vec::with_capacity(2 + MAX_CONNS);
         let mut buf = vec![0u8; READ_BUF];
+        let mut losses = Losses::new();
         loop {
             fds.clear();
             let poll_in = |fd| libc::pollfd {
@@ -217,6 +278,7 @@ mod macos {
                 &mut device,
                 &mut buf,
                 &mut marks,
+                &mut losses,
                 &mut conns,
                 fds[0].revents != 0,
                 fencing,
@@ -242,6 +304,7 @@ mod macos {
                 }
             }
             conns.retain(|c| !c.dead);
+            losses.log();
         }
     }
 
@@ -252,6 +315,7 @@ mod macos {
         device: &mut File,
         buf: &mut [u8],
         marks: &mut Marks,
+        losses: &mut Losses,
         conns: &mut [Conn],
         device_ready: bool,
         fencing: bool,
@@ -261,7 +325,9 @@ mod macos {
         // read that returns a mark began after the mark was raised.
         let asked = conns.iter().any(|c| c.asked.is_some());
         if asked || (fencing && marks.at.elapsed() >= MARK_AGAIN) {
+            let raising = Instant::now();
             marks.raise();
+            losses.raising += raising.elapsed();
             for c in conns.iter_mut() {
                 if let Some(serial) = c.asked.take() {
                     let covered = c.fence.map_or(serial, |(_, earlier)| earlier.max(serial));
@@ -270,13 +336,21 @@ mod macos {
             }
         }
         if device_ready || asked {
+            let gap = losses.read_at.elapsed();
             let len = read_device(device, buf).map_err(|e| format!("read /dev/fsevents: {e}"))?;
+            losses.read_at = Instant::now();
+            let raising = std::mem::take(&mut losses.raising);
             for ev in device::parse(&buf[..len]) {
                 let ev = ev.map_err(|_| "malformed /dev/fsevents buffer")?;
                 let mark = marks.number(&ev);
+                if ev.kind == fse::DROPPED {
+                    losses.kernel(gap, raising);
+                }
                 for c in conns.iter_mut() {
                     let Some(s) = &mut c.sub else { continue };
+                    let behind = s.lost;
                     c.dead |= !queue(s, |prefix, out| route::records_for(prefix, &ev, out));
+                    losses.backlog += u64::from(s.lost && !behind);
                     if let (Some(mark), Some((waits_for, serial))) = (mark, c.fence)
                         && mark >= waits_for
                     {
@@ -317,6 +391,19 @@ mod macos {
             return Err(io::Error::last_os_error());
         }
         Ok(clone)
+    }
+
+    /// Take the highest priority a process may ask for. The kernel discards
+    /// this watcher's whole queue once 768 events wait in it, and every engine
+    /// then pays a floor pass, so the helper has to run before the work that
+    /// raises the events. Root only, and kept across [`drop_root`]. A refusal
+    /// is logged: the helper still serves, at the default priority.
+    fn run_first() {
+        // SAFETY: setpriority takes plain integers; 0 names this process.
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) } != 0 {
+            let e = io::Error::last_os_error();
+            eprintln!("mrd-fsevents-helper: priority not raised: {e}");
+        }
     }
 
     /// Become `nobody` for good. Root was needed to open the device and to
