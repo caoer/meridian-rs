@@ -1359,7 +1359,10 @@ fn files_admitted_by_a_removed_config_name_it_as_the_cause() {
 /// path the old rules kept out is a birth right after it.
 #[test]
 fn a_birth_after_a_scope_that_moved_alone_is_told_by_name() {
-    let world = World::new(false);
+    let mut world = World::new(false);
+    // A cycle that runs out of it has not proven its read, and the birth is
+    // then told as a count.
+    world.ring.probe_budget = Duration::from_secs(60);
     std::fs::remove_dir_all(world.root.0.join("drafts")).unwrap();
     let config = world.root.0.join(fs::domain::CONFIG_FILE_NAME);
     std::fs::write(&config, "ignore:\n  - \"drafts/**\"\n").unwrap();
@@ -1421,7 +1424,7 @@ fn settle_after_single_outside_edit_does_not_enumerate_corpus() {
 
         // Write door calls WorkspaceRing::settle under flock.
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
-        let settled_root = ring.settle(&root, &cache, None, None, true).unwrap();
+        let settled_root = ring.settle(&root, &cache, None, None).unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
         let frames = ring.frames_after(0);
         let watch_root = ring.state().watch.root().cloned();
@@ -1484,10 +1487,7 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
             )
             .unwrap();
         }
-        world
-            .ring
-            .settle(&world.root, &cache, None, None, true)
-            .unwrap();
+        world.ring.settle(&world.root, &cache, None, None).unwrap();
 
         // 2. Domain config narrowing (drops drafts/*) settled via door.
         let cfg_rel = fs::domain::DOMAIN_CONFIG_PATH;
@@ -1503,10 +1503,7 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
             )
             .unwrap();
         }
-        world
-            .ring
-            .settle(&world.root, &cache, None, None, true)
-            .unwrap();
+        world.ring.settle(&world.root, &cache, None, None).unwrap();
 
         // 3. Door commit after settle.
         world.files.insert("a.md".to_owned(), 99);
@@ -1640,7 +1637,7 @@ fn settle_after_overlapped_commit_chain_root_stays_o_moved_and_matches_full_diff
         //    (compare against force_whole from the exact same chain_root watch state).
         ring.follow_whole.store(force_whole, Ordering::SeqCst);
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
-        let settled_root = ring.settle(&root, &cache, None, None, true).unwrap();
+        let settled_root = ring.settle(&root, &cache, None, None).unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
         let frames = ring.frames_after(0);
         let watch_root = ring.state().watch.root().cloned();
