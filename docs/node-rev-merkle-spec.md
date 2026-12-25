@@ -590,15 +590,16 @@ engine-side.
   guard on the whole tree is refused `workspace_busy` there. Every write door
   and run resolves `(ring, memo)` as one published pair and fills a cold memo
   before `.meridian/write.lock`, and checks under the flock that the pair is
-  still published (`is_published_pair`) and that the workspace root `(dev, ino)`
-  has not been replaced on disk (whether under a live feed — guarded or
-  unguarded — or under a failed feed), refusing `workspace_busy` with no cold
-  entry, no memo mutation, and no corpus walk under the flock if an eviction,
-  idle reap, or outside root replacement invalidated either half meanwhile;
-  `RingSink::prepare_pair` falls through to a fresh pair outside the flock on
-  the same condition, and `WorkspaceRing::prime` checks the published pair
-  under the flock so a subscribe overlapping an eviction never primes from a
-  dropped memo.
+  still published (`is_published_pair`) and that the published memo's workspace
+  root `(dev, ino)` has not been retired or replaced on disk (whether under a
+  live feed — guarded or unguarded — or under a failed feed), refusing
+  `workspace_busy` with no cold entry and no corpus walk under the flock if an
+  eviction, idle reap, or outside root replacement invalidated either half
+  meanwhile (`RingSink::opening` rejects before `take_in_live` and releases its
+  door pin on refusal; `RingSink::prepare_pair` falls through to a fresh pair
+  outside the flock on the same condition); `WorkspaceRing::prime` checks the
+  published pair under the flock so a subscribe overlapping an eviction never
+  primes from a dropped memo.
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all

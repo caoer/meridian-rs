@@ -98,7 +98,7 @@ impl<'a> RingSink<'a> {
             && self.registry.is_published_pair(&root.0, &held.ring, cache)
             && self
                 .registry
-                .check_published_cache_root(&root.0, cache)
+                .require_published_cache_root(&root.0, cache)
                 .is_ok()
         {
             let cache = Arc::clone(cache);
@@ -149,15 +149,7 @@ impl<'a> RingSink<'a> {
         }
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = &held.cache
-<<<<<<< HEAD
             && self.registry.pin_published_pair(&root.0, &held.ring, cache)
-=======
-            && self.registry.is_published_pair(&root.0, &held.ring, cache)
-            && self
-                .registry
-                .check_published_cache_root(&root.0, cache)
-                .is_ok()
->>>>>>> a074c2b7 (fix(registry,docs): reject replaced workspace root in DoorPlane, RingSink, and door_observation_probe)
         {
             *self.pin.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(crate::ring::DoorPin::from_pinned(Arc::clone(&held.ring)));
@@ -246,11 +238,11 @@ impl DeltaSink for RingSink<'_> {
             plane.require_published_pair()?;
             let expected_root_id = self
                 .registry
-                .check_published_cache_root(&root.0, &cache)
+                .require_published_cache_root(&root.0, &cache)
                 .map_err(|()| {
                     std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
-                        "workspace root replaced before commit",
+                        "workspace root replaced or memo retired before commit",
                     )
                 })?;
             let mut live = BTreeMap::new();

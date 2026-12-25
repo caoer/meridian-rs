@@ -4779,24 +4779,31 @@ impl Registry {
         }
     }
 
-    /// Check whether `cache` is still the workspace's published memo whose root
-    /// directory on disk was lost or replaced.
+    /// Verify that `cache` is still the workspace's published memo and that
+    /// `workspace` on disk still matches its recorded root `(dev, ino)` (and
+    /// any live feed's watched root).
     ///
-    /// Returns:
-    /// - `Ok(Some(id))` (Unix): `cache` is currently published and `workspace`
-    ///   still has Unix `(dev, ino) == id` (callers may re-verify with
-    ///   [`feed::dir_identity`] after acquiring `Mutex<DomainCache>` without
-    ///   taking any registry map lock inside the memo lock).
-    /// - `Ok(None)`: `cache` is an evicted/private memo (or non-Unix).
-    /// - `Err(())`: `cache` is currently published AND the workspace root was
-    ///   lost or replaced on disk (collapsing any live feed via
-    ///   [`feed::WorkspaceFeed::detect_root_lost`]).
-    pub(crate) fn check_published_cache_root(
+    /// Fails closed (`Err(())`) whenever `cache` is no longer the published
+    /// memo (e.g. concurrently retired by [`Self::retire_lost_feed`] or
+    /// [`Self::retire_replaced_memo`], or evicted), its recorded `(dev, ino)`
+    /// is missing, or `dir_identity(workspace)` no longer matches — collapsing
+    /// any live feed via [`feed::WorkspaceFeed::detect_root_lost`].
+    ///
+    /// Returns `Ok(Some(id))` on Unix so callers can re-verify
+    /// [`feed::dir_identity`] after acquiring `Mutex<DomainCache>` without
+    /// taking any registry map lock inside the memo lock, and `Ok(None)` on
+    /// non-Unix once published membership and live-feed status pass.
+    pub(crate) fn require_published_cache_root(
         &self,
         workspace: &Path,
         cache: &Arc<Mutex<fs::DomainCache>>,
     ) -> Result<Option<(u64, u64)>, ()> {
-        let feed = self.feed_of(workspace, cache);
+        let Some((published, feed)) = self.published_memo(workspace) else {
+            return Err(());
+        };
+        if !Arc::ptr_eq(&published, cache) {
+            return Err(());
+        }
         if feed.as_ref().is_some_and(|feed| feed.detect_root_lost()) {
             return Err(());
         }
@@ -4809,7 +4816,7 @@ impl Registry {
                     .unwrap_or_else(PoisonError::into_inner);
                 match root_ids.get(workspace) {
                     Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
-                    _ => return Ok(None),
+                    _ => return Err(()),
                 }
             };
             let current = feed::dir_identity(workspace).ok();

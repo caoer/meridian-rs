@@ -2746,11 +2746,11 @@ fn lock_current<'c>(
     Option<crate::feed::ApplyCleanup>,
 )> {
     let expected_root_id = registry
-        .check_published_cache_root(&ws_root.0, published_cache)
+        .require_published_cache_root(&ws_root.0, published_cache)
         .map_err(|()| {
             std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                "workspace root replaced before memo lock",
+                "workspace root replaced or memo retired before memo lock",
             )
         })?;
     let Some(feed) = feed else {
@@ -2936,12 +2936,12 @@ impl<'a> DoorPlane<'a> {
         }
         if self
             .registry
-            .check_published_cache_root(&self.ws_root.0, self.cache)
+            .require_published_cache_root(&self.ws_root.0, self.cache)
             .is_err()
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
-                "workspace root replaced before commit",
+                "workspace root replaced or memo retired before commit",
             ));
         }
         Ok(())
@@ -2968,7 +2968,7 @@ impl<'a> DoorPlane<'a> {
         };
         if self
             .registry
-            .check_published_cache_root(&self.ws_root.0, self.cache)
+            .require_published_cache_root(&self.ws_root.0, self.cache)
             .is_err()
         {
             return Err(std::io::ErrorKind::WouldBlock.into());

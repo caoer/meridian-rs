@@ -1474,6 +1474,7 @@ fn ring_sink_opening_rejects_replaced_root_without_mutating_memo() {
     let root = fs::WorkspaceRoot(ws.clone());
     let sink = crate::delta_sink::RingSink::new(&reg, &ws);
     sink.prepare(&root).unwrap();
+    let old_ring = reg.ring(&ws);
     let old_cache = reg.published_memo(&ws).unwrap().0;
     let old_root = old_cache.lock().unwrap().overlay_root().unwrap();
     let feed = reg.live_feed(&ws).expect("live feed");
@@ -1493,6 +1494,10 @@ fn ring_sink_opening_rejects_replaced_root_without_mutating_memo() {
             "RingSink::opening must refuse replaced root under write.lock"
         );
     }
+    assert!(
+        !old_ring.is_eviction_pinned(),
+        "RingSink::opening must release its DoorPin on replaced-root refusal"
+    );
     assert_eq!(
         old_cache.lock().unwrap().overlay_root().unwrap().0,
         old_root.0,
@@ -1559,4 +1564,53 @@ fn door_observation_probe_rejects_replaced_root_after_sighting() {
         feed.root_lost(),
         "post-apply detect_root_lost must collapse the dead feed"
     );
+}
+
+/// Once a published memo is concurrently retired (`retire_lost_feed` or
+/// `retire_replaced_memo`), `DoorPlane` (`require_published_pair`,
+/// `follow_feed`, `chain_head`, `DoorFeed::lock`) must fail closed with
+/// `WouldBlock` rather than treating absence from `memo_root_ids` as an
+/// unchecked pass.
+#[cfg(unix)]
+#[test]
+fn retired_cache_fails_closed_in_door_plane_and_lock_current() {
+    use wire_serve::write::DoorFeed as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "retired-fail-closed");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let (ring, cache) = reg
+        .door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false)
+        .unwrap();
+    let feed = reg.live_feed(&ws).expect("live feed");
+    reg.retire_lost_feed(&ws, &feed, &cache);
+
+    for plane in [
+        crate::ring::DoorPlane::published(&reg, &root, &ring, &cache),
+        crate::ring::DoorPlane::new(&reg, &root, &ring, &cache),
+    ] {
+        assert_eq!(
+            plane.require_published_pair().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "retired cache must fail closed in require_published_pair"
+        );
+        assert_eq!(
+            plane.follow_feed().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "retired cache must fail closed in follow_feed"
+        );
+        assert_eq!(
+            plane.chain_head().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "retired cache must fail closed in chain_head / lock_current"
+        );
+        assert_eq!(
+            plane
+                .lock(&cache, DOOR_COOKIE_TIMEOUT)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock),
+            "retired cache must fail closed in DoorFeed::lock"
+        );
+    }
 }
