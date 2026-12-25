@@ -497,6 +497,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_STAGE_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_VALIDATE_SET_MEMBER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Guarded files read while the memo was held.
     static GUARDED_READS_IN_HOLD: Cell<usize> = const { Cell::new(0) };
 }
@@ -569,6 +571,22 @@ pub fn before_commit_lock(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn run_before_commit_lock() {
     let hook = BEFORE_COMMIT_LOCK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Install a one-shot hook that runs in `splice_commit_only_lock` after
+/// capturing `member_snap` and before calling `validate_set_member`.
+/// Production has no hook.
+#[cfg(test)]
+fn before_validate_set_member(hook: impl FnOnce() + 'static) {
+    BEFORE_VALIDATE_SET_MEMBER.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_validate_set_member() {
+    let hook = BEFORE_VALIDATE_SET_MEMBER.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -1836,6 +1854,8 @@ fn splice_commit_only_lock(
                 let member_snap =
                     crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &file.path.0);
                 armed_snapshot.absorb_inputs(&member_snap);
+                #[cfg(test)]
+                run_before_validate_set_member();
                 let entry = validate_set_member(
                     root,
                     &member_args,
@@ -3093,6 +3113,9 @@ fn splice_pin_commit_only_lock(
             );
             armed_snapshot.absorb_inputs(&birth_snap);
         }
+
+        #[cfg(test)]
+        run_before_commit_lock();
 
         door.check_deadline()?;
         door.refresh(guards)?;
