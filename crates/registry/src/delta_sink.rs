@@ -87,14 +87,21 @@ fn overlaid_root(
 }
 
 impl DeltaSink for RingSink<'_> {
-    fn opening(&self, root: &fs::WorkspaceRoot, page: &str) -> std::io::Result<model::MerkleRoot> {
+    fn opening(
+        &self,
+        root: &fs::WorkspaceRoot,
+        files: &[&str],
+    ) -> std::io::Result<model::MerkleRoot> {
         let cache = self.cache(root)?;
-        let bytes = match std::fs::read(root.0.join(page)) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        let live = BTreeMap::from([(page.to_owned(), bytes)]);
+        let mut live = BTreeMap::new();
+        for file in files {
+            let bytes = match std::fs::read(root.0.join(file)) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            live.insert((*file).to_owned(), bytes);
+        }
         {
             let mut memo = fs::lock_within(cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
             wire_serve::write::take_in_live(root, &mut memo, &live)?;

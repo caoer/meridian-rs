@@ -919,7 +919,7 @@ fn a_change_absorbed_inside_a_run_bracket_is_told_after_the_commit() {
     let (start, _) = ring.prime(&world.root, &world.registry).unwrap();
     let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
     let flock = fs::WriteLock::acquire(&world.root).unwrap();
-    let opened = sink.opening(&world.root, "a.md").unwrap();
+    let opened = sink.opening(&world.root, &["a.md"]).unwrap();
     assert_eq!(opened.0, start.0);
     world.land_and_absorb(MidDoor {
         rel: "notes/b.md",
@@ -964,7 +964,7 @@ fn a_change_the_run_bracket_could_not_settle_is_told_by_the_detector() {
             resume.send(()).unwrap();
             saw
         });
-        let opened = sink.opening(&world.root, "a.md").unwrap();
+        let opened = sink.opening(&world.root, &["a.md"]).unwrap();
         (opened, reader.join().unwrap())
     });
     assert_eq!(
@@ -1097,7 +1097,7 @@ fn run_commits_config(world: &World, ring: &WorkspaceRing, text: &str, receipt: 
     ring.prime(&world.root, &world.registry).unwrap();
     let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
     let _flock = fs::WriteLock::acquire(&world.root).unwrap();
-    let opened = sink.opening(&world.root, config).unwrap();
+    let opened = sink.opening(&world.root, &[config]).unwrap();
     let before = fs::load(&world.root, Path::new(config)).unwrap();
     std::fs::write(world.root.0.join(config), text).unwrap();
     if let Some(receipt) = receipt {

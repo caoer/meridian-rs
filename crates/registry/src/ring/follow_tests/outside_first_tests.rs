@@ -274,7 +274,7 @@ fn an_outside_key_is_told_before_a_run_writes_the_page() {
     let blocker = world.root.0.join(crate::feed::COOKIE_DIR);
     let _ = std::fs::remove_dir_all(&blocker);
     std::fs::write(&blocker, "").unwrap();
-    let opened = sink.opening(&world.root, CARD).unwrap();
+    let opened = sink.opening(&world.root, &[CARD]).unwrap();
     outside(&world, CARD, &card("done", "two"));
     let after = fs::load(&world.root, Path::new(CARD)).unwrap();
     sink.committed(
@@ -304,4 +304,33 @@ fn an_outside_key_is_told_before_a_run_writes_the_page() {
         fm_key: key.to_owned(),
     };
     assert_eq!(keys, [(None, key("exit")), (Some("run:t1"), key("note"))]);
+}
+
+/// A burst holds outside edits of two cards. The first door numbers it, the
+/// second one writes the other card before anything is minted: both cards are
+/// told with their key.
+#[test]
+fn a_second_door_past_a_burst_leaves_the_key_of_its_own_card() {
+    let world = world();
+    for rel in [CARD, OTHER] {
+        outside(&world, rel, &card("done", "one"));
+    }
+    for i in 0..=SETTLE_MAX_MOVERS {
+        outside(&world, &format!("agents/a1/n{i:02}.md"), "# N\n");
+    }
+    let cache = world.registry.domain_cache(&world.root.0);
+    observe(&world.registry, &world.root, &cache);
+    put_note(&world, CARD);
+    put_note(&world, OTHER);
+    let told = told(&world);
+    for rel in [CARD, OTHER] {
+        let of_card: Vec<_> = told.iter().filter(|(_, path, _, _)| path == rel).collect();
+        assert_eq!(
+            of_card,
+            [
+                &row(None, rel, FileChange::Modified, &["exit"]),
+                &row(Some(alice()), rel, FileChange::Modified, &["note"]),
+            ]
+        );
+    }
 }
