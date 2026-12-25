@@ -624,21 +624,23 @@ engine-side.
   (`INOTIFY_UNWATCHED_INFO`) whenever it changed, ahead of the events and
   errors of the same step, so a barrier that sights its cookie knows every
   gap older than the cookie. It then looks at each of them before it answers
-  `Seen`: it lists and stats the files under it, compares with its previous
-  look, and enters each file that is new, gone or changed into the dirty set
-  and the `.base` and exclusion planes, as an event would have. An equal stat
-  counts as unchanged only when the file's newest stamp was more than 2 s
-  older than the sentinel's at the previous look; a younger file is entered
-  again. The first look has nothing to compare with and enters everything
-  there, with the directory itself as a departed prefix. A listing is also
-  compared with what the memo and the two kept planes hold under the
-  directory: a member a write door or a sweep brought in after one look and
-  that is gone before the next is in neither listing. A directory that
+  `Seen`: it lists and stats the files under it and compares them with what
+  the memo and the `.base` and exclusion planes hold there now. Never with an
+  earlier look alone: a write door, a sweep or a plane's walk can move those
+  between two looks, and a directory moved away and back leaves two looks
+  equal. For the memo, each member's leaf digest is compared under the memo
+  lock before the take, and a member listed with other bytes, listed and not
+  held, or held and not listed enters the dirty set, as an event would have
+  entered it. The planes verify what they hold under the directory at every
+  look, which also moves their count past a walk still running. The previous
+  look spares bytes only: a file is not read again when its stat is equal and
+  its newest stamp was more than 2 s older than the sentinel's then. A directory that
   leaves the set gets one more look, for what changed before its watch armed.
   A directory inside an unwatched one that newly refuses to be listed is a
   missed-event.
   - *Cost.* One listing per directory and one `stat` per file under the
-    unwatched directories, per barrier, plus the bytes of what differs. It
+    unwatched directories, per barrier, plus the bytes of each file that
+    changed since the last look or is younger than 2 s. It
     grows with the unwatched part of the tree, not with the workspace. A
     watch refused at the limit opens no doubt of its own, so it sends no
     answer to the floor. Where the workspace root itself is in the set, a look
@@ -1778,7 +1780,7 @@ Two grades, bound to their consumers:
 | `wire-contract.md` § A.11 post-result `live` | did the corpus move past the rows? | current-as-of-the-question | same call, same vouch |
 | `wire-contract.md` §4.7 scoped mint (`fingerprint {scope}`) | the scope's token now? | current-as-of-the-question | **file scope:** computed directly from that record's settled bytes (`model::leaf_digest`) and `Domain::load`'s version (`fs::file_scope_token`), without acquiring the workspace memo lock or running a whole-tree currency pass — byte-identical to `DomainCache::scope_token`. **folder scope** (and bare root mint): same call, same vouch; the scope folds from the memo under its lock (`Registry::currency_refresh_with`). A mint is a premise a write door re-checks at door grade, so it needs no grade above the read family's |
 | wire write door `root_before` (`splice`, `splice_set`, `create`, `remove`) | §6.1 commit-instant chain head | chain head + record bytes | `DoorPlane::chain_head` reads the resident memo's folded head at the commit instant without a cookie barrier or whole-tree walk (seeding once on a cold memo); a root or folder premise first refreshes the memo outside the flock and settles pending changes at commit (`remove` instead makes a vouched or floor observation under the flock on every attempt, §6.8), file-scoped premises check the file's live bytes on disk, and premise-less writes re-verify their pre-lock loaded bytes under the commit lock (refusing `write_conflict` on drift). `root_after` is the commit's own overlay |
-| `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | guard | `Registry::door_observation`: barrier, take-and-apply, vouch, floor on a named miss. On a feed whose source does not prove order (the FSEvents stream; §6.4) it asks no barrier and takes the floor (`door.floor.stream_unordered`). The bracket's `root_after` is the commit's own overlay |
+| `script` commit leg and run plane delta-mint bracket `root_before` | the settled chain head after the §6.1 door-entry observation | unlocked premise guard + bounded vouched probe under flock | when `if_root` or a folder/root-scoped premise is carried, `script_op::commit` and `BirthDoor::create` run `Registry::door_observation` UNLOCKED before acquiring `.meridian/write.lock` (so whole-tree premises never false-pass on an unvouched or unordered feed while keeping floor sweeps strictly off the write lock). Under `.meridian/write.lock`, `DoorPlane::observe` runs only the bounded vouched probe (`Registry::door_observation_vouched`, recording `door.vouched` or `door.unvouched`; skipped on unordered streams per §6.4) and settles small deltas inline — never running a full-corpus floor sweep under `.meridian/write.lock`. The bracket's `root_after` is the commit's own overlay |
 | prewarm quiet check | may this sweep be skipped? | latency-only | O(1), no cookie: nothing pending after take-and-apply, memo `Trusted`, cached served fold == the engine's stamp. `domain_stat_signature` walk survives only with no live feed (`FeedSlot::Failed`), under the quiet backoff |
 | `wire-contract.md` §4.7 detect pre-check (`WorkspaceRing::detect`) | root or scope moved since baseline? | latency-only + fallback clock | the same O(1) quiet check through the shared memo, against the baseline's root and its scope: a config can move the scope and no leaf. §6.6's poll survives: even under a quiet vouch the backstop runs once per `DETECT_FLOOR_CADENCE` (30 s) — the push plane's guard against silent capture loss. The backstop is a stat pass that holds no memo lock across its I/O: it snapshots the memo's member keys under the lock (`DomainCache::backstop_snapshot`), walks and stats the domain unlocked, reads bytes only for members the floor would not trust on a key match (`fs::backstop_movers`), and hands every disagreement to the feed as a dirty hint (§6.4 additional-feed door). It re-reads the domain config unlocked first; a config the memo has not observed (including a non-member legacy config, which raises no member event) marks `vouch-failure`, and the observation becomes the full sweep. The cycle's vouched observation then applies the hints at O(dirty). A hint only adds work and never grants trust. Without a live feed there is nothing to hint into, and the backstop is the true floor, as before. A floor held under the shared memo on a 63k-member root parks every reader for the whole sweep |
 
@@ -1887,21 +1889,32 @@ The memo takes nothing of a pass that did not stand on one scope.
 frame-parity gated. The alternative — one full corpus snapshot of every
 member's bytes per external batch — measured ~1/s under foreign writes.
 
-- On a moved root or a moved scope the cycle takes the workspace flock, observes through the
-  shared memo again, and hands the classifier that leaf set and root, read
-  from the memo under one lock hold: a reader's observation landing between
-  two separate reads would pair a root with leaves it does not fold. Under the
-  flock any later memo motion is another observation, of a state no door is
-  mid-landing, so the cycle classifies against the pair it read. A write
-  door's settle step does the same before any byte lands: it classifies the
-  memo's own pair, so a change a reader observed before the commit instant is
-  told in the settle frame. Every write door takes `root_before` from the
-  settled chain head, so its frame chains onto the settle frame: the wire write
+- On a moved root or a moved scope the steady-state detect cycle stages the
+  reconcile UNLOCKED before taking the workspace flock: it reads the memo pair
+  under one lock hold, copies only the lightweight baseline entry handles for
+  movers under a brief ring-state lock, and runs verified disk reads, `RawStore`
+  retention, wire classification, and batched armed reaction hook evaluation
+  (`ArmedBatch`, parsing the armed artifact and each firing rule page at most
+  once per batch) off `.meridian/write.lock` and `ring.state`. It then takes the
+  workspace flock, runs a bounded vouched probe (`door_observation_vouched`),
+  verifies the memo still matches `staged.disk_root` (or that only chained
+  internal write-door commits landed on top of `staged.disk_root`), and commits
+  the transition in O(movers) with retired baseline handles dropped after
+  releasing the locks. A write door's settle step (`WorkspaceRing::settle`)
+  bounds inline reconcile under `.meridian/write.lock` (at most 16 movers and
+  512 KiB total planned/read bytes): small external deltas settle inline so the
+  door's frame chains directly onto the settle frame, while bulk bursts defer
+  and record a deferred baseline marker so subsequent write doors skip corpus
+  diffs in O(1) until the detector commits the staged external prefix. Every
+  write door takes `root_before` from the settled chain head: the wire write
   doors (`splice`, `splice_set`, `create`, `remove`, `lock_write`) with no
-  observation of their own (`DoorPlane::chain_head`), the run plane's delta-mint
-  bracket and the script doors after theirs (`DoorPlane::observe`). A settle step
-  that refuses leaves the baseline behind that head, and the detector tells the
-  gap. The door's follow step
+  observation of their own (`DoorPlane::chain_head`), and the run plane's
+  delta-mint bracket and script doors after a bounded vouched probe that never
+  runs a full-corpus floor sweep under `.meridian/write.lock`
+  (`DoorPlane::observe`). A settle step that refuses or defers leaves the
+  baseline behind that head, and the detector tells the gap; `RootRing::batches_between`
+  validates strict frame contiguity and falls back to `root_unknown` across any
+  unsettled gap rather than omitting external files. The door's follow step
   moves the baseline to the commit's `root_after`. It classifies the commit's
   own leaves, as the overlay journal names them (§6.1), when the journal
   starts at the frame's `root_before`, the root the baseline is at; leaves
@@ -1917,12 +1930,14 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   cycle; a skip costs latency only. The probe's own timeout neither collapses
   the memo nor starts the cookie holdoff: it grants no trust, and the events it
   waited for still arrive. The backstop cycle (once per `DETECT_FLOOR_CADENCE`)
-  and the priming cycle make the full §6.1 door-grade observation, floor
-  included, so a dead feed, a sticky `Failed` slot or a sustained `Unproven`
-  delays a frame by at most `DETECT_FLOOR_CADENCE`. On a stream that does not
-  prove order that observation is always the floor (§6.4), so a write an
-  ordinary cycle's sighting ran ahead of is told when its own event arrives,
-  and at the latest by the next backstop cycle.
+  and the priming cycle run the full §6.1 `backstop` + `door_observation` floor
+  UNLOCKED before acquiring `.meridian/write.lock`; under the flock they only
+  run the bounded vouched probe (never a full-corpus floor sweep under the write
+  lock), only call `watch.all_read` when vouched, and anchor `last_floor` to the
+  pre-pass timestamp only once the baseline converges. On a stream that does not
+  prove order the unlocked pass runs the floor (§6.4), so a write an ordinary
+  cycle's sighting ran ahead of is told when its own event arrives, and at the
+  latest by the next backstop cycle.
 - The classifier diffs those digests against the watcher's retained baseline
   (entries carry a leaf digest and the §6.4 byte handle), reads bytes only for
   movers, and mints the same frames. Renames pair by digest (byte-equality's

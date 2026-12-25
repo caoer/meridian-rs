@@ -1017,12 +1017,6 @@ impl EventLoop {
                 }
                 Err(e) => {
                     let limit = matches!(e.kind, ErrorKind::MaxFilesWatch);
-                    // Refused at the limit, so the watch on the books for this
-                    // path is another inode's, and so are those under it. They
-                    // go before the record, which the removal would clear.
-                    if limit && self.watches.contains_key(&entry_path) {
-                        let _ = self.remove_watch(entry_path.clone(), true);
-                    }
                     self.mark_incomplete(&entry_path, depth);
                     if limit {
                         // `watch()` itself fails whole; its caller holds no
@@ -1211,8 +1205,18 @@ impl EventLoop {
                     watchmask.remove(WatchMask::MASK_ADD);
                     // meridian-rs patch: reuse caller's `is_dir` instead of a
                     // second `metadata(&path)` syscall per directory.
-                    self.watches
+                    let replaced = self
+                        .watches
                         .insert(path.clone(), (w.clone(), watchmask, is_recursive, is_dir));
+                    // meridian-rs patch: the path names another inode than the
+                    // one watched for it. That watch would go on reporting the
+                    // old directory's events under this path.
+                    if let Some((old, ..)) = replaced {
+                        if old != w && self.paths.get(&old) == Some(&path) {
+                            Self::remove_single_descriptor(&mut inotify.watches(), old.clone());
+                            self.paths.remove(&old);
+                        }
+                    }
                     self.paths.insert(w, path);
                     self.sync_watch_count();
                     Ok(())

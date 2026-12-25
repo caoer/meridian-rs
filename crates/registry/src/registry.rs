@@ -4926,6 +4926,9 @@ impl Registry {
                 _ => return None,
             }
         };
+        if !self.stream_ordered(Some(&feed)) {
+            return None;
+        }
         let cookie = feed.cookie_probe(workspace, budget);
         if cookie != feed::CookieOutcome::Seen {
             return None;

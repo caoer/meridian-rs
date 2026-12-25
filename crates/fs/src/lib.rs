@@ -6747,13 +6747,13 @@ fn rollback_error(
 /// One retained baseline member: its bytes at the baseline plus their §12.2
 /// leaf digest — the digest is what a memo-served leaf set diffs against
 /// ([`Watcher::diff_leaves`]), computed ONCE when the entry lands.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct BaselineEntry {
     identity: model::bytes::ByteIdentity,
     body: BaselineBody,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum BaselineBody {
     Memory(model::bytes::SharedBytes),
     Retained(Arc<dyn model::bytes::RetainedBytes>),
@@ -6924,6 +6924,15 @@ impl PreparedBaseline {
             })
             .collect()
     }
+
+    /// Lease one retained member's bytes from this prepared/cloned set without
+    /// touching a live [`Watcher`]. Absence means absent membership only.
+    ///
+    /// # Errors
+    /// Backing or admission fails, or the loaded identity disagrees.
+    pub fn pin_bytes(&self, path: &str) -> io::Result<Option<Box<dyn model::bytes::ByteLease>>> {
+        self.0.get(path).map(BaselineEntry::pin).transpose()
+    }
 }
 
 impl Watcher {
@@ -7077,6 +7086,38 @@ impl Watcher {
             .and_then(|baseline| baseline.get(path))
             .map(BaselineEntry::pin)
             .transpose()
+    }
+
+    /// Clone only the lightweight baseline entry handles (`Arc` / `SharedBytes`)
+    /// for the named paths — zero disk I/O and zero body copies — so a caller
+    /// can drop the watcher lock before pinning baseline bytes from disk.
+    pub fn clone_entries<'a>(&self, paths: impl Iterator<Item = &'a str>) -> PreparedBaseline {
+        let Some(baseline) = self.baseline.as_ref() else {
+            return PreparedBaseline::default();
+        };
+        let mut cloned = BTreeMap::new();
+        for path in paths {
+            if let Some(entry) = baseline.get(path) {
+                cloned.insert(path.to_owned(), entry.clone());
+            }
+        }
+        PreparedBaseline(cloned)
+    }
+
+    /// The byte length of a baseline member's retained body, without pinning or
+    /// reading backing bytes from disk.
+    #[must_use]
+    pub fn entry_len(&self, path: &str) -> Option<u64> {
+        self.baseline
+            .as_ref()
+            .and_then(|baseline| baseline.get(path))
+            .map(|entry| entry.identity.len)
+    }
+
+    /// Borrow this watcher's retention provider, if configured.
+    #[must_use]
+    pub fn retention(&self) -> Option<&Arc<dyn model::bytes::ByteRetention>> {
+        self.retention.as_ref()
     }
 
     /// Diff a CURRENT leaf view (the resident memo's, String-spelled) against
