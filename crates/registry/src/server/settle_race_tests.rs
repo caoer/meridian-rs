@@ -377,7 +377,7 @@ fn a_wide_guard_that_holds_is_admitted_without_a_feed() {
 /// A guard that says a folder is absent, and another writer who creates it
 /// during preparation with its event queued: the folder is there at commit.
 #[test]
-fn an_absent_guard_sees_a_folder_born_during_preparation() {
+fn an_absent_guard_sees_a_folder_born_after_the_refresh() {
     let (_dir, root, registry) = setup();
     registry.ring(&root.0).prime(&root, &registry).unwrap();
     let registry = Arc::new(registry);
@@ -386,7 +386,7 @@ fn an_absent_guard_sees_a_folder_born_during_preparation() {
     request["force"] = json!(true);
     request["guards"] = json!([{"scope": "born", "fingerprint": "absent"}]);
     let (at, hinted) = (root.0.clone(), Arc::clone(&registry));
-    during_preparation(move || {
+    after_refresh(move || {
         std::fs::create_dir(at.join("born")).unwrap();
         std::fs::write(at.join("born/page.md"), "# Born\n").unwrap();
         assert!(hinted.note_dirty(&at, &[PathBuf::from("born/page.md")]));

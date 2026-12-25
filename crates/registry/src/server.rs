@@ -4359,6 +4359,8 @@ pub(crate) fn warm_err_to_wire(e: &io::Error) -> Box<ErrorBody> {
 thread_local! {
     static DURING_PREPARATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_REFRESH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Install a one-shot hook that runs on this thread when the next write door
@@ -4372,6 +4374,21 @@ fn during_preparation(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 pub(crate) fn run_during_preparation() {
     let hook = DURING_PREPARATION.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// [`during_preparation`]'s twin right after the guards were observed and
+/// before the flock: only an event the feed holds can tell this edit.
+#[cfg(test)]
+fn after_refresh(hook: impl FnOnce() + 'static) {
+    AFTER_REFRESH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn run_after_refresh() {
+    let hook = AFTER_REFRESH.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }

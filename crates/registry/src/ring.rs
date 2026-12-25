@@ -1603,6 +1603,8 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
                 .door_observation(&self.ws_root.0, self.cache, timeout)?;
             self.follow_feed();
         }
+        #[cfg(test)]
+        crate::server::run_after_refresh();
         Ok(wide)
     }
 

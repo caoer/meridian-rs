@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{Config, ErrorCode, Rev, RunningServer, after_prepare_guards, dispatch_read};
+use super::{Config, ErrorCode, Rev, RunningServer, during_preparation, dispatch_read};
 use crate::feed::{PlanePlan, WorkspaceFeed};
 
 #[allow(clippy::duration_suboptimal_units)]
@@ -287,7 +287,7 @@ fn a_tree_guard_sees_an_unwatched_edit_made_during_preparation() {
         }
         let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
         let ws = b.ws.clone();
-        after_prepare_guards(move || {
+        during_preparation(move || {
             write(
                 &ws,
                 "late/sibling.md",

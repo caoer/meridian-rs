@@ -832,7 +832,7 @@ Laws:
 - File `change ∈ {created, modified, deleted, renamed, unattested}`. `renamed` carries `from_path`; `unattested` (§ A.9's re-scope word) means the file left the attested set — the §12 hash domain — while its bytes remain on disk — v3-only, demoted to `deleted` for a frozen v2 session.
 - Node `change ∈ {added, edited, removed, anchored}`. `anchored` means the node moved solely by gaining an anchor id — a byte verdict, never an intent; content change plus a new anchor stays `edited`. v3-only, demoted to `edited` for a frozen v2 session.
 - Node entries name the **deepest section containing each changed byte range**; ancestor section revs change implicitly (rev = span hash), are re-readable via `toc`, never duplicated into the delta.
-- External changes (a human editing in Obsidian) produce deltas with `actor`/`now` **absent** — the engine never invents identity or time. `seq` is assigned at detection. Wire write doors hold the workspace tree lock for the commit instant only (loading, validating, checking record-scoped tokens against live file bytes, and staging + fsyncing temp files outside the lock for single-record writes) and take `root_before` from the chain's settled head. A whole-root or folder guard requires a fresh observation before preparation. The daemon applies pending changes, using the disk floor outside the write lock if the feed cannot vouch for the result. At commit it settles the head with any further pending changes before checking the guard. File-only guards check live file bytes, and writes without premises re-check their pre-lock loaded bytes at commit (refusing `write_conflict` on drift). Both keep the direct chain-head path. An already-observed change sitting in the memo ahead of a primed watcher baseline is told first by the door's settle step in its own actor-absent Delta, and the commit's Delta chains onto that settled head. The commit's `root_after` folds that head with the commit's own leaves alone: a change the shared memo absorbs between the head and the fold is never folded into it, and the detector tells it after the commit in its own Delta. A change the door's settle step does not tell before the commit — one still mid-write at that step, or a step whose reconcile refuses — is committed past: the detector tells it from the baseline the door left, and that Delta may re-name the commit's files. A file may then be told twice, never not at all. A change a reader observes after the settle step, while the door still holds the workspace, is told by the detector after the commit. An outside edit to the very file the commit writes is not told apart: the commit's row compares the bytes the door loaded with the bytes it wrote, so nodes the outside edit moved before that load are not named. The detector observes states, not writes: external writes inside one detect cycle are one change, and bytes returned to their previous value inside one cycle are no change.
+- External changes (a human editing in Obsidian) produce deltas with `actor`/`now` **absent** — the engine never invents identity or time. `seq` is assigned at detection. Wire write doors hold the workspace tree lock for the commit instant only (loading, validating, checking record-scoped tokens against live file bytes, and staging + fsyncing temp files outside the lock for single-record writes) and take `root_before` from the chain's settled head. A whole-root or folder guard requires a fresh observation, made after preparation and right before the write lock. The daemon applies pending changes, using the disk floor outside the write lock if the feed cannot vouch for the result. At commit it applies any further pending changes, compares the write's own targets with their live bytes, checks every guard and lands the files in one hold of the shared memo, so no change the memo takes in can pass between the check and the write. What stays outside such a guard is an outside edit to another file that no event reports (no live feed, or a directory the watcher does not cover) and that lands after the observation has passed that file. File-only guards check live file bytes, and writes without premises re-check their pre-lock loaded bytes at commit (refusing `write_conflict` on drift). Both keep the direct chain-head path. An already-observed change sitting in the memo ahead of a primed watcher baseline is told first by the door's settle step in its own actor-absent Delta, and the commit's Delta chains onto that settled head. The commit's `root_after` folds that head with the commit's own leaves alone: a change the shared memo absorbs between the head and the fold is never folded into it, and the detector tells it after the commit in its own Delta. A change the door's settle step does not tell before the commit — one still mid-write at that step, or a step whose reconcile refuses — is committed past: the detector tells it from the baseline the door left, and that Delta may re-name the commit's files. A file may then be told twice, never not at all. A change a reader observes after the settle step, while the door still holds the workspace, is told by the detector after the commit. An outside edit to the very file the commit writes is not told apart: the commit's row compares the bytes the door loaded with the bytes it wrote, so nodes the outside edit moved before that load are not named. The detector observes states, not writes: external writes inside one detect cycle are one change, and bytes returned to their previous value inside one cycle are no change.
 
 ### §7.2 Node-grain at birth
 
@@ -1792,8 +1792,8 @@ guarded put):**
   workspace memo before taking the write lock. This entry wait has a longer
   budget than the wait inside the lock. Ordinary single-file splices have
   one 8 s admission deadline from dispatch, including up to 6 s for entry,
-  guard observation, preparation and middleware retries. The daemon reserves
-  the memo and checks the deadline before the first rename. If time runs
+  guard observation, preparation and middleware retries. The daemon takes
+  the memo, checks the deadline and judges the guards before the first rename. If time runs
   out before admission it returns `workspace_busy` and commits nothing.
   The remaining 2 s of a 10 s client request are headroom for commit and
   delivery. Filesystem and transport latency can still exceed that headroom.
@@ -2057,14 +2057,13 @@ containment law):**
   resident generation's fold). Sampling the head before reading the bytes
   forbids serving an older body under a newer root, so a world-guarded
   `splice` carrying that token cannot overwrite a concurrent door write.
-- At commit under the write lock, a world-guarded write (`if_fingerprint` /
-  `if_root` or a root-scoped `guards[]` entry) also compares each target
-  record's live on-disk leaf digest against the resident memo and absorbs any
-  unabsorbed outside edit on that target before checking the world guard, so
-  an unabsorbed outside edit on the target record refuses
-  `fingerprint_mismatch` instead of being overwritten. Unabsorbed outside
-  edits on unrelated records stay outside the world guard until the feed
-  absorbs them (§7.1).
+- At commit under the write lock, a write whose root or folder guard
+  (`if_fingerprint` / `if_root` or a `guards[]` entry) covers its target also
+  compares that target's live on-disk leaf digest against the resident memo and
+  absorbs any unabsorbed outside edit before checking the guard, so an
+  unabsorbed outside edit on the target record refuses `fingerprint_mismatch`
+  instead of being overwritten. This holds on every write door, with or without
+  a pin. Which outside edits to other records a guard sees: §7.1.
 - After a write-door commit (`splice`, `create`, `remove`), the chain head
   already reflects the commit, so `fingerprint` equals `fingerprint_after` and
   a subsequent world-guarded `splice` commits. After an outside edit on disk
