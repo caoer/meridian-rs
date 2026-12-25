@@ -12,7 +12,9 @@ use registry::Client;
 use serde_json::{Value, json};
 use wire::PinRow;
 
-use crate::engine::{call, call_through_retries, hello_has_cap, hello_identity_skew, resident_lost};
+use crate::engine::{
+    call, call_through_retries, hello_has_cap, hello_identity_skew, resident_lost,
+};
 use crate::{Fail, Format};
 
 /// The daemon's § A.13 answer.
@@ -40,10 +42,7 @@ impl DaemonSession {
     /// `Ok(None)` = no daemon serves this workspace, or the daemon lacks a
     /// required cap (e.g. an older daemon without `sql`), so the caller degrades
     /// to the in-process lane.
-    pub(crate) fn connect(
-        workspace: &Path,
-        required_caps: &[&str],
-    ) -> Result<Option<Self>, Fail> {
+    pub(crate) fn connect(workspace: &Path, required_caps: &[&str]) -> Result<Option<Self>, Fail> {
         let dialing = timing::phase("daemon.dial");
         let Ok(client) = Client::from_default() else {
             return Ok(None);
@@ -107,11 +106,7 @@ impl DaemonSession {
 
     /// Send one request through the daemon's `retry` loop, stamping a
     /// connection-unique `id`.
-    pub(crate) fn call(
-        &mut self,
-        workspace: &Path,
-        mut request: Value,
-    ) -> Result<Value, Fail> {
+    pub(crate) fn call(&mut self, workspace: &Path, mut request: Value) -> Result<Value, Fail> {
         let id = self.next_id;
         self.next_id += 1;
         if let Some(obj) = request.as_object_mut() {
@@ -144,8 +139,7 @@ impl DaemonSession {
             return Err(Fail::tool(crate::engine::refusal_text(&error)));
         }
         let field = |key: &str| response.get("body").and_then(|body| body.get(key)).cloned();
-        let rows =
-            field("pins").and_then(|pins| serde_json::from_value::<Vec<PinRow>>(pins).ok());
+        let rows = field("pins").and_then(|pins| serde_json::from_value::<Vec<PinRow>>(pins).ok());
         let Some(rows) = rows else {
             return Err(Fail::tool(format!(
                 "the resident daemon answered `pins` with a body this build cannot read as the \

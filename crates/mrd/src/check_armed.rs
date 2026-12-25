@@ -168,7 +168,7 @@ pub(crate) fn prepare(root: &fs::WorkspaceRoot) -> Prepared {
             let leg = query_leg(row, &pages)?;
             let row_index = all_rows
                 .iter()
-                .position(|candidate| std::ptr::eq(candidate, *row))
+                .position(|candidate| candidate == row)
                 .expect("firing row comes from artifact.rows()");
             Some(PendingQuery { row_index, leg })
         })
@@ -181,19 +181,6 @@ pub(crate) fn prepare(root: &fs::WorkspaceRoot) -> Prepared {
         artifact,
         queries,
     })
-}
-
-/// Assess the armed plane of `root` over `docs`, the check's snapshot.
-pub(crate) fn assess(
-    root: &fs::WorkspaceRoot,
-    docs: &model::Docs,
-    domain: &fs::domain::Domain,
-    fold: &str,
-) -> ArmedPlane {
-    match prepare(root) {
-        Prepared::Settled(plane) => plane,
-        Prepared::NeedsQueries(pending) => pending.eval_in_process(root, docs, domain, fold),
-    }
 }
 
 impl PendingQueries {
@@ -281,65 +268,15 @@ impl PendingQueries {
             for (idx, sql) in sql_jobs {
                 results[idx] = Some(run_daemon_sql(&mut session, workspace, format, &sql)?);
             }
-        } else {
-            let worker_count = sql_jobs.len().min(MAX_DAEMON_SQL_WORKERS);
-            let next_job = AtomicUsize::new(0);
-            let failed = AtomicBool::new(false);
-            let results_lock: Mutex<&mut Vec<Option<Result<Vec<Finding>, String>>>> =
-                Mutex::new(&mut results);
-            let first_fail: Mutex<Option<Fail>> = Mutex::new(None);
-            let socket = session.socket.clone();
-            let mut primary = Some(session);
-
-            std::thread::scope(|scope| {
-                for worker in 0..worker_count {
-                    let mut worker_session = if worker == 0 {
-                        primary.take()
-                    } else {
-                        DaemonSession::connect_additional(&socket, workspace, &["sql"])
-                    };
-                    let Some(mut sess) = worker_session.take() else {
-                        continue;
-                    };
-                    let jobs_ref = &sql_jobs;
-                    let next_ref = &next_job;
-                    let failed_ref = &failed;
-                    let results_ref = &results_lock;
-                    let fail_ref = &first_fail;
-                    scope.spawn(move || {
-                        loop {
-                            if failed_ref.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let job_idx = next_ref.fetch_add(1, Ordering::AcqRel);
-                            let Some((rule_idx, sql)) = jobs_ref.get(job_idx) else {
-                                break;
-                            };
-                            match run_daemon_sql(&mut sess, workspace, format, sql) {
-                                Ok(answer) => {
-                                    if let Ok(mut guard) = results_ref.lock() {
-                                        guard[*rule_idx] = Some(answer);
-                                    }
-                                }
-                                Err(err) => {
-                                    failed_ref.store(true, Ordering::Release);
-                                    if let Ok(mut slot) = fail_ref.lock()
-                                        && slot.is_none()
-                                    {
-                                        *slot = Some(err);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-
-            if let Some(err) = first_fail.into_inner().ok().flatten() {
-                phase.stop();
-                return Err(err);
-            }
+        } else if let Err(err) = run_daemon_queries_parallel(
+            session,
+            workspace,
+            format,
+            &sql_jobs,
+            &mut results,
+        ) {
+            phase.stop();
+            return Err(err);
         }
 
         let rows = self.artifact.rows();
@@ -359,6 +296,74 @@ impl PendingQueries {
         phase.stop();
         Ok(self.plane)
     }
+}
+
+/// Fan out independent read-only armed `sql` queries across up to
+/// [`MAX_DAEMON_SQL_WORKERS`] daemon connections after the initial
+/// `_meridian_view.base_fold` probe has synced `sql.duckdb`.
+fn run_daemon_queries_parallel(
+    primary_session: DaemonSession,
+    workspace: &Path,
+    format: Format,
+    sql_jobs: &[(usize, String)],
+    results: &mut [Option<Result<Vec<Finding>, String>>],
+) -> Result<(), Fail> {
+    let worker_count = sql_jobs.len().min(MAX_DAEMON_SQL_WORKERS);
+    let next_job = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results_lock: Mutex<&mut [Option<Result<Vec<Finding>, String>>]> = Mutex::new(results);
+    let first_fail: Mutex<Option<Fail>> = Mutex::new(None);
+    let socket = primary_session.socket.clone();
+    let mut primary = Some(primary_session);
+
+    std::thread::scope(|scope| {
+        for worker in 0..worker_count {
+            let mut worker_session = if worker == 0 {
+                primary.take()
+            } else {
+                DaemonSession::connect_additional(&socket, workspace, &["sql"])
+            };
+            let Some(mut sess) = worker_session.take() else {
+                continue;
+            };
+            let next_ref = &next_job;
+            let failed_ref = &failed;
+            let results_ref = &results_lock;
+            let fail_ref = &first_fail;
+            scope.spawn(move || {
+                loop {
+                    if failed_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let job_idx = next_ref.fetch_add(1, Ordering::AcqRel);
+                    let Some((rule_idx, sql)) = sql_jobs.get(job_idx) else {
+                        break;
+                    };
+                    match run_daemon_sql(&mut sess, workspace, format, sql) {
+                        Ok(answer) => {
+                            if let Ok(mut guard) = results_ref.lock() {
+                                guard[*rule_idx] = Some(answer);
+                            }
+                        }
+                        Err(err) => {
+                            failed_ref.store(true, Ordering::Release);
+                            if let Ok(mut slot) = fail_ref.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_fail.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Build an error-carrying [`QueryRule`] for a row whose page or backend failed.

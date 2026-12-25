@@ -142,7 +142,12 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
 
     let (interval, mut worktree, staged, armed) = if let Some(pin_built) = scoped_built {
         match prepared_armed {
-            None => (pin_built.interval, pin_built.worktree, pin_built.staged, None),
+            None => (
+                pin_built.interval,
+                pin_built.worktree,
+                pin_built.staged,
+                None,
+            ),
             Some(crate::check_armed::Prepared::Settled(armed)) => (
                 pin_built.interval,
                 pin_built.worktree,
@@ -212,7 +217,10 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
                     (built.interval, built.worktree, built.staged, built.armed)
                 }
             }
-            (StagedProbe::Settled(interval), Some(crate::check_armed::Prepared::Settled(armed))) => {
+            (
+                StagedProbe::Settled(interval),
+                Some(crate::check_armed::Prepared::Settled(armed)),
+            ) => {
                 if let Some(plane) = crate::pins_lane::from_daemon(&canonical, parsed.format)? {
                     crate::voice_excluded_note(&plane.excluded);
                     let worktree = assess_rows(
