@@ -1115,42 +1115,54 @@ CURRENT tree. `check` answers at-rest truth, writing nothing and minting no
 receipt. `status = freshness, check = validity`: this verb answers "what
 lies?".
 
-**Where the pin plane is read.** A `check` whose staged interval does not
-diverge from the worktree and in which no armed query fires — `--commit-gate`
-included — takes its pin rows from the resident daemon's `pins` door
-(`wire-contract.md` § A.13) and builds no corpus; the daemon re-observes the
-root on disk before it answers, so the rows are the current tree's. The gate
-may ride it because that observation never trusts a stat alone: a file whose
-mtime or ctime sits inside the racy window of the daemon's last look is
-re-read by bytes (`wire-contract.md` § A.13, Freshness). The
-anchoring questions are still asked of git by the CLI. A `check` in which an
-armed query fires, or whose staged interval diverges from the worktree,
-builds the corpus in its own process, as does any `check` on a workspace no
-daemon serves.
+**Where the pin and armed planes are read.** An unscoped `check` whose staged
+interval does not diverge from the worktree — `--commit-gate` and armed query
+checks included — takes its pin rows from the resident daemon's `pins` door
+(`wire-contract.md` § A.13) and runs any firing armed queries through the
+resident daemon's `sql` door (`wire-contract.md` § A.11, default entry-current
+lane), building no corpus in its own process; the daemon re-observes the root
+on disk before it answers, so both planes describe the current tree. The gate
+may ride `pins` because that observation never trusts a stat alone: a file
+whose mtime or ctime sits inside the racy window of the daemon's last look is
+re-read by bytes (`wire-contract.md` § A.13, Freshness). On the `sql` door,
+`check` verifies `_meridian_view.base_fold` is present (and fails closed if
+absent or if the daemon reports `base_complete: false`) and refuses any
+non-entry-current state word, so a failed base walk or lagging snapshot cannot
+produce a false pass. The anchoring questions are still asked of git by the
+CLI. An unscoped `check` whose staged interval diverges from the worktree, or
+any `check` on a workspace no daemon serves (or whose daemon lacks `sql` when
+armed queries fire), builds the corpus in its own process.
 
-**Path-scoped `--commit-gate -- PATH…` stays bounded.** When `--commit-gate`
-names one or more non-root workspace paths (`-- PATH…`), `check` never reads,
-parses, or walks the whole corpus or mounted corpora, and never enters the
-`.build` gate — whether a daemon is warm, warming, or absent. It reads only
-the holder markdown file(s) under `PATH…`, checks staged divergence only for
+**Path-scoped `mrd check [--staged] [--commit-gate] -- PATH…` stays bounded.**
+When `check` names one or more non-root workspace paths (`-- PATH…`), the pin
+plane never reads, parses, or walks the whole corpus or mounted corpora, and
+never enters the `.build` gate — whether a daemon is warm, warming, or absent.
+It reads only the holder markdown file(s) under `PATH…`, checks staged
+divergence only when `--staged` (or `--commit-gate`) is asked and only for
 those holders and their direct pin targets, parses only those holders and the
 direct target pages they pin (ambient and bound mounted roots), voices the
 enumerator-clause note for any declined out-of-domain holders under `PATH…`,
 and scopes both the pin findings and the git blob-anchoring questions to
 holders under `PATH…` (matching how `-- PATH…` scopes pin rows across every
-lane). When a holder's pin target is not at its exact workspace or mount path,
-`assess_scoped` checks `<rel>.md` and queries the git index
+lane). Without `--commit-gate`, any firing armed queries run through the
+resident daemon's `sql` door (§ A.11, entry-current) so whole-corpus rules and
+controls are judged truthfully without building a corpus in the CLI process;
+when no daemon serves the workspace (or it lacks `sql`), the check falls back
+to the in-process corpus build so corpus-wide rules never answer falsely from a
+partial tree. When a holder's pin target is not at its exact workspace or mount
+path, `assess_scoped` checks `<rel>.md` and queries the git index
 (`git ls-files -z` case-insensitive exact / whole-segment suffix) before
 falling back: subdir-qualified tails and case-folded targets load directly in
 bounded scope, and deleted path-qualified targets stay in the bounded lane and
 refuse `red target-missing` without walking the corpus. Only an unresolved bare
 spelling (which may name a frontmatter `aliases:` entry), an ambiguous match
 (>16 candidates), a non-git root, or `PATH…` expanding to more than 64 holders
-falls back to the standard daemon-or-in-process lane — and that fallback keeps
-the 60 s scoped wall-clock bound armed (never relaxing to unbounded) and names
-the fallback reason on stderr (`MRD_CHECK_TIMEOUT_SECS=0` disables the bound
-when requested). The unscoped commit fence (`mrd check --commit-gate` with no
-`-- PATH…`) stays whole-commit and is not bounded by this fast path.
+falls back to the standard daemon-or-in-process lane — and under
+`--commit-gate -- PATH…` that fallback keeps the 60 s scoped wall-clock bound
+armed (never relaxing to unbounded) and names the fallback reason on stderr
+(`MRD_CHECK_TIMEOUT_SECS=0` disables the bound when requested). The unscoped
+commit fence (`mrd check --commit-gate` with no `-- PATH…`) stays whole-commit
+and is not bounded by this fast path.
 On the anchoring plane, `HEAD:<path>` (`git ls-tree -r -z HEAD -- <paths>` when
 small), the path's own history across anchoring refs (`git log --all` minus
 annex refs, `--raw --no-abbrev -z -- <paths>`), and live-file blob hashing

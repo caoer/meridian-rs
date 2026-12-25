@@ -5,13 +5,14 @@
 //! the rows is one code path.
 
 use std::io::BufReader;
-use std::path::Path;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 
 use registry::Client;
 use serde_json::{Value, json};
 use wire::PinRow;
 
-use crate::engine::{call, call_through_retries, hello_identity_skew, resident_lost};
+use crate::engine::{call, call_through_retries, hello_has_cap, hello_identity_skew, resident_lost};
 use crate::{Fail, Format};
 
 /// The daemon's § A.13 answer.
@@ -22,64 +23,152 @@ pub(crate) struct LockPlane {
     pub(crate) excluded: Vec<String>,
 }
 
+/// One greeted, workspace-bound daemon connection shared across `pins` and
+/// `sql` ops within a single `mrd check` invocation.
+pub(crate) struct DaemonSession {
+    pub(crate) writer: UnixStream,
+    pub(crate) reader: BufReader<UnixStream>,
+    pub(crate) socket: PathBuf,
+    next_id: u64,
+}
+
+impl DaemonSession {
+    /// Dial the resident daemon (auto-spawning if down), send `hello` for
+    /// `workspace`, verify the 0025 build identity, and confirm every required
+    /// cap is advertised.
+    ///
+    /// `Ok(None)` = no daemon serves this workspace, or the daemon lacks a
+    /// required cap (e.g. an older daemon without `sql`), so the caller degrades
+    /// to the in-process lane.
+    pub(crate) fn connect(
+        workspace: &Path,
+        required_caps: &[&str],
+    ) -> Result<Option<Self>, Fail> {
+        let dialing = timing::phase("daemon.dial");
+        let Ok(client) = Client::from_default() else {
+            return Ok(None);
+        };
+        let Some(stream) = crate::engine::connect_or_spawn(&client)? else {
+            return Ok(None);
+        };
+        let socket = client.socket_path().to_path_buf();
+        let session = Self::greet_stream(stream, socket, workspace, required_caps)?;
+        dialing.stop();
+        Ok(session)
+    }
+
+    /// Open a secondary connection to an already-verified daemon socket for
+    /// parallel read-only `sql` queries. Returns `Ok(None)` on any connect or
+    /// handshake miss so the primary connection can carry the work instead.
+    pub(crate) fn connect_additional(
+        socket: &Path,
+        workspace: &Path,
+        required_caps: &[&str],
+    ) -> Option<Self> {
+        let stream = UnixStream::connect(socket).ok()?;
+        registry::wedge::bind(&stream).ok()?;
+        Self::greet_stream(stream, socket.to_path_buf(), workspace, required_caps)
+            .ok()
+            .flatten()
+    }
+
+    fn greet_stream(
+        stream: UnixStream,
+        socket: PathBuf,
+        workspace: &Path,
+        required_caps: &[&str],
+    ) -> Result<Option<Self>, Fail> {
+        let mut writer = stream.try_clone().map_err(|e| resident_lost(&e))?;
+        let mut reader = BufReader::new(stream);
+        let hello = json!({
+            "op": "hello",
+            "proto": 1,
+            "contract": "v3",
+            "workspace": workspace.to_string_lossy(),
+        });
+        let greeted =
+            call(&mut writer, &mut reader, &socket, &hello).map_err(|e| resident_lost(&e))?;
+        if greeted.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Ok(None);
+        }
+        hello_identity_skew(greeted.get("body"), &socket).map_err(Fail::tool)?;
+        for cap in required_caps {
+            if !hello_has_cap(greeted.get("body"), cap) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self {
+            writer,
+            reader,
+            socket,
+            next_id: 1,
+        }))
+    }
+
+    /// Send one request through the daemon's `retry` loop, stamping a
+    /// connection-unique `id`.
+    pub(crate) fn call(
+        &mut self,
+        workspace: &Path,
+        mut request: Value,
+    ) -> Result<Value, Fail> {
+        let id = self.next_id;
+        self.next_id += 1;
+        if let Some(obj) = request.as_object_mut() {
+            obj.insert("id".to_owned(), json!(id));
+        }
+        call_through_retries(
+            &mut self.writer,
+            &mut self.reader,
+            &self.socket,
+            workspace,
+            &request,
+        )
+        .map_err(|e| resident_lost(&e))
+    }
+
+    /// Read the workspace's § A.13 `pins` rows on this connection.
+    pub(crate) fn pins(&mut self, workspace: &Path, format: Format) -> Result<LockPlane, Fail> {
+        let response = self.call(workspace, json!({ "op": "pins" }))?;
+        if response.get("ok").and_then(Value::as_bool) != Some(true) {
+            let Some(error) = response
+                .get("error")
+                .and_then(|e| serde_json::from_value::<wire::ErrorBody>(e.clone()).ok())
+            else {
+                return Err(Fail::tool(format!(
+                    "the resident daemon refused `pins` with a frame that is not the §8 envelope: \
+                     {response}"
+                )));
+            };
+            crate::engine::json_error_frame(format, workspace, &error);
+            return Err(Fail::tool(crate::engine::refusal_text(&error)));
+        }
+        let field = |key: &str| response.get("body").and_then(|body| body.get(key)).cloned();
+        let rows =
+            field("pins").and_then(|pins| serde_json::from_value::<Vec<PinRow>>(pins).ok());
+        let Some(rows) = rows else {
+            return Err(Fail::tool(format!(
+                "the resident daemon answered `pins` with a body this build cannot read as the \
+                 § A.13 rows: {response}"
+            )));
+        };
+        let excluded = field("excluded")
+            .and_then(|list| serde_json::from_value(list).ok())
+            .unwrap_or_default();
+        Ok(LockPlane { rows, excluded })
+    }
+}
+
 /// The daemon lane: `hello` binds and warms `workspace`, then one `pins`.
 ///
 /// `Ok(None)` = no daemon serves this workspace and the in-process lane
 /// answers. Once a daemon has accepted the connection it is the answer (§ A.10,
 /// the CLI ladder): every other outcome is the rows or an `Err`.
 pub(crate) fn from_daemon(workspace: &Path, format: Format) -> Result<Option<LockPlane>, Fail> {
-    let dialing = timing::phase("daemon.dial");
-    let Ok(client) = Client::from_default() else {
+    let Some(mut session) = DaemonSession::connect(workspace, &[])? else {
         return Ok(None);
     };
-    let Some(stream) = crate::engine::connect_or_spawn(&client)? else {
-        return Ok(None);
-    };
-    let mut writer = stream.try_clone().map_err(|e| resident_lost(&e))?;
-    let mut reader = BufReader::new(stream);
-    let socket = client.socket_path();
-
-    let hello = json!({
-        "op": "hello",
-        "proto": 1,
-        "contract": "v3",
-        "workspace": workspace.to_string_lossy(),
-    });
-    let greeted = call(&mut writer, &mut reader, socket, &hello).map_err(|e| resident_lost(&e))?;
-    if greeted.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Ok(None);
-    }
-    hello_identity_skew(greeted.get("body"), socket).map_err(Fail::tool)?;
-
-    let request = json!({ "op": "pins" });
-    let response = call_through_retries(&mut writer, &mut reader, socket, workspace, &request)
-        .map_err(|e| resident_lost(&e))?;
-    dialing.stop();
-    if response.get("ok").and_then(Value::as_bool) != Some(true) {
-        let Some(error) = response
-            .get("error")
-            .and_then(|e| serde_json::from_value::<wire::ErrorBody>(e.clone()).ok())
-        else {
-            return Err(Fail::tool(format!(
-                "the resident daemon refused `pins` with a frame that is not the §8 envelope: \
-                 {response}"
-            )));
-        };
-        crate::engine::json_error_frame(format, workspace, &error);
-        return Err(Fail::tool(crate::engine::refusal_text(&error)));
-    }
-    let field = |key: &str| response.get("body").and_then(|body| body.get(key)).cloned();
-    let rows = field("pins").and_then(|pins| serde_json::from_value::<Vec<PinRow>>(pins).ok());
-    let Some(rows) = rows else {
-        return Err(Fail::tool(format!(
-            "the resident daemon answered `pins` with a body this build cannot read as the \
-             § A.13 rows: {response}"
-        )));
-    };
-    let excluded = field("excluded")
-        .and_then(|list| serde_json::from_value(list).ok())
-        .unwrap_or_default();
-    Ok(Some(LockPlane { rows, excluded }))
+    session.pins(workspace, format).map(Some)
 }
 
 /// The in-process lane's rows: the daemon's own projection of the same
