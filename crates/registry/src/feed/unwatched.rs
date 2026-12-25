@@ -208,7 +208,9 @@ impl WorkspaceFeed {
 
     /// Compare the latest looks with `memo` and enter every member that
     /// differs: listed with other bytes, listed and not held, held and not
-    /// listed. The caller holds the memo lock and takes next.
+    /// listed. One that agrees is noted for a sweep still running, which may
+    /// have read it between two edits. The caller holds the memo lock and takes
+    /// next.
     pub(crate) fn enter_unlisted(&self, memo: &mut fs::DomainCache) {
         let looked = std::mem::take(&mut self.lock_state().unwatched.looked);
         let mut differ: Vec<PathBuf> = Vec::new();
@@ -229,8 +231,19 @@ impl WorkspaceFeed {
                     }
                     Leaf::Unread => false,
                 };
-                if !held && memo.overlay_scope().is_ok_and(|s| s.domain.contains(path)) {
+                if held {
+                    memo.note_concurrent_path(path);
+                } else if memo.overlay_scope().is_ok_and(|s| s.domain.contains(path)) {
                     differ.push(path.clone());
+                }
+            }
+            // The domain config may ignore itself, and is then no member: it is
+            // compared by the scope it states.
+            let config = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
+            if config.starts_with(rel) {
+                let on_disk = fs::domain::Scope::load(&fs::WorkspaceRoot(self.root.clone()));
+                if !on_disk.is_ok_and(|disk| memo.overlay_scope().is_ok_and(|seen| *seen == disk)) {
+                    differ.push(config.to_path_buf());
                 }
             }
         }

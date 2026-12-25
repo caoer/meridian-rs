@@ -196,6 +196,28 @@ fn a_file_no_look_ever_listed_leaves_with_the_disk() {
     b.server.shutdown();
 }
 
+/// A domain config that ignores itself is no member, and its edit still moves
+/// what the domain holds.
+#[test]
+fn an_unwatched_config_that_ignores_itself_is_still_obeyed() {
+    let mut b = bench();
+    let config =
+        |ignored: &str| format!("---\nignore:\n  - \"meridian/**\"\n{ignored}---\n# Domain\n");
+    std::fs::create_dir(b.ws.join("meridian")).unwrap();
+    write(&b.ws, "meridian/domain.md", &config(""));
+    assert_eq!(b.conn.docs(), json!([["a/one.md"], ["late/x.md"]]));
+    write(&b.ws, "meridian/domain.md", &config("  - \"a/**\"\n"));
+    assert_eq!(b.conn.docs(), json!([["late/x.md"]]));
+    let sweeps = b.feed.stats().rescans;
+    assert_eq!(b.conn.docs(), json!([["late/x.md"]]));
+    assert_eq!(
+        b.feed.stats().rescans,
+        sweeps,
+        "obeyed once, not swept again"
+    );
+    b.server.shutdown();
+}
+
 /// Two looks list the same file, and between them a sweep read another one in
 /// its place: the look answers to what the memo holds, not to the look before.
 #[test]
