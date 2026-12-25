@@ -63,14 +63,16 @@ pub fn canvas_files_at(root: &WorkspaceRoot, cache: &DomainCache) -> io::Result<
     read_all(root, cache.listed_extension("canvas"))
 }
 
-/// A canvas gone since it was listed is one that left: it carries nothing.
+/// A canvas gone since it was listed (or replaced by a symlink/non-regular file)
+/// is one that left: it carries nothing. Uses [`crate::read_member_nofollow`] so
+/// a symlink or FIFO swapped in after listing is never followed or blocked on.
 fn read_all(root: &WorkspaceRoot, rels: Vec<PathBuf>) -> io::Result<DomainFiles> {
     let mut out = DomainFiles::with_capacity(rels.len());
     for rel in rels {
         let Some(path) = rel.to_str() else { continue };
-        match crate::read_regular_nonblock(&root.0.join(&rel)) {
-            Ok(bytes) => out.push((path.to_owned(), bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        match crate::read_member_nofollow(&root.0, &rel) {
+            Ok(Some(bytes)) => out.push((path.to_owned(), bytes)),
+            Ok(None) => {}
             Err(e) => return Err(e),
         }
     }

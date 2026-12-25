@@ -625,6 +625,68 @@ pub fn hash_domain_under(
     Ok(out)
 }
 
+/// [`hash_domain_under`]'s `.canvas` carrier analogue: every `.canvas` file at
+/// or under `rel` that sits inside `domain` (dot-segment and custom-ignore
+/// applied, no symlinks followed), sorted. Empty when `rel` does not exist or
+/// is excluded.
+///
+/// # Errors
+/// I/O failure probing `rel` or traversing it.
+pub fn canvas_domain_under(
+    root: &WorkspaceRoot,
+    domain: &domain::Domain,
+    rel: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    let abs = root.0.join(rel);
+    let kind = match fs::symlink_metadata(&abs) {
+        Ok(meta) => meta.file_type(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    if kind.is_dir() {
+        walk_extension_dir(&abs, rel, domain, "canvas", &mut out)?;
+        out.retain(|member| domain.path_exclusion(member).is_none());
+        out.sort();
+    } else if kind.is_file()
+        && rel.extension().is_some_and(|e| e == "canvas")
+        && domain.path_exclusion(rel).is_none()
+    {
+        out.push(rel.to_path_buf());
+    }
+    Ok(out)
+}
+
+fn walk_extension_dir(
+    abs_dir: &Path,
+    rel_dir: &Path,
+    domain: &domain::Domain,
+    ext: &str,
+    out: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    caller::check()?;
+    for entry in list_dir(abs_dir, rel_dir)? {
+        let entry = entry.map_err(|e| corpus_listing_refusal(&e, rel_dir, "cannot be listed"))?;
+        let name = entry.file_name();
+        let rel = rel_dir.join(&name);
+        let file_type = entry
+            .file_type()
+            .map_err(|e| corpus_listing_refusal(&e, &rel, "cannot be identified"))?;
+        if file_type.is_dir() {
+            if domain::dot_segment(&name.to_string_lossy()) || domain.prunes_dir(&rel) {
+                continue;
+            }
+            walk_extension_dir(&entry.path(), &rel, domain, ext, out)?;
+        } else if file_type.is_file()
+            && rel.extension().is_some_and(|e| e == ext)
+            && domain.path_exclusion(&rel).is_none()
+        {
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
 /// [`DomainCache::backstop_snapshot`]'s answer: the observed scope, an `O(1)`
 /// persistent snapshot of every recorded leaf, and the calibration used by
 /// [`backstop_movers`] to evaluate trust unlocked.
@@ -864,10 +926,7 @@ fn extension_member(entry: &DirEntryKind, rel: &Path, domain: &domain::Domain, e
 /// custom-ignore — are asked exactly as the hash domain asks them. Asking
 /// through the domain's own `exclusion` keeps ONE rule surface.
 pub(crate) fn in_extension_domain(domain: &domain::Domain, rel: &Path) -> bool {
-    !matches!(
-        domain.exclusion(rel),
-        Some(domain::ExclusionReason::DotSegment | domain::ExclusionReason::CustomIgnore)
-    )
+    domain.path_exclusion(rel).is_none()
 }
 
 /// A cheap, stat-only fingerprint of the hash domain: the same walk
