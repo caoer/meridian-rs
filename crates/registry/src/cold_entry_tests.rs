@@ -2136,3 +2136,105 @@ fn look_timed_out_on_unseeded_memo_after_invalidate_for_reobserve_does_not_error
         "steady detect must stamp last_detect"
     );
 }
+
+/// PR #714 R1 P1 #2 + main #5273 inode-reuse root cause:
+/// 1) `feed::dir_identity` must reject a regular file with `NotADirectory`
+///    (so ext4/tmpfs inode reuse after `rm -rf ws && touch ws` never matches
+///    the old directory's `(dev, ino)`).
+/// 2) Even if `start_cold_feed` returns `FeedSlot::Failed` while `ws` is
+///    replaced by a regular file mid-entry, `enter_cold_inner` must skip
+///    publishing sticky `FeedSlot::Failed` and `memo_root_ids`.
+#[cfg(unix)]
+#[test]
+fn dir_identity_and_enter_cold_reject_regular_file_even_under_feed_slot_failed() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "dir-id-regular-file");
+
+    let file = home.path().join("plain.txt");
+    std::fs::write(&file, b"plain").unwrap();
+    assert_eq!(
+        feed::dir_identity(&file)
+            .expect_err("dir_identity must reject a regular file")
+            .kind(),
+        io::ErrorKind::NotADirectory
+    );
+
+    reg.fail_feed_start
+        .lock()
+        .unwrap()
+        .insert(ws.clone(), "injected start failure".to_owned());
+    let (arrived, mut release) = arm(&reg.pause_in_feed_start, &ws);
+    let sub = reg.subscribe(&ws);
+    let outcome = std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let ring_ref = sub.ring();
+        let entry = s.spawn(move || reg_ref.domain_cache_for_ring(ws_ref, ring_ref));
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::write(&ws, b"replaced mid start_cold_feed").unwrap();
+        release.now();
+        entry.join().unwrap()
+    });
+
+    assert!(
+        matches!(outcome, RingMemo::IoError(ref e) if e.kind() == io::ErrorKind::NotADirectory),
+        "regular-file replacement mid start_cold_feed must return IoError(NotADirectory), got {outcome:?}"
+    );
+    assert!(
+        !reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "must not publish memo for regular-file workspace root"
+    );
+    assert!(
+        !reg.feeds.lock().unwrap().contains_key(&ws),
+        "must not persist sticky FeedSlot::Failed for regular-file workspace root"
+    );
+}
+
+/// PR #714 R1 P1 #1: on `ProbeOutcome::LookTimedOut`, brief `Mutex<DomainCache>`
+/// contention during the zero-budget lock check must not fold `WouldBlock` on
+/// an already-seeded memo into `VouchedProbe::Unproven`; the lock-free
+/// `served_mirrors` fallback preserves `VouchedProbe::LookTimedOut`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn look_timed_out_under_brief_memo_contention_preserves_look_timed_out_for_seeded_memo() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "look-timed-out-contended");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    sub.ring().prime(&root, &reg).unwrap();
+
+    let (cache, feed) = reg.published_memo(&ws).unwrap();
+    let feed = feed.expect("live feed");
+    feed.set_fail_adds_max_watches(true);
+    std::fs::create_dir(ws.join("late")).unwrap();
+    std::fs::write(ws.join("late/x.md"), "# Late\n").unwrap();
+    let deadline = Instant::now() + ANSWERS_WITHIN;
+    while feed.incomplete_watch_count() == 0 {
+        assert!(Instant::now() < deadline, "watch refusal never recorded");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for i in 0..6 {
+        std::fs::create_dir(ws.join(format!("late/d{i}"))).unwrap();
+        std::fs::write(ws.join(format!("late/d{i}/m.md")), "# M\n").unwrap();
+    }
+
+    feed.set_look_dir_delay(Some(Duration::from_millis(450)));
+    let probe = std::thread::scope(|s| {
+        let _held = cache.lock().unwrap();
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let cache_ref = &cache;
+        s.spawn(move || reg_ref.door_observation_probe(ws_ref, cache_ref, DOOR_COOKIE_TIMEOUT))
+            .join()
+            .unwrap()
+    });
+    feed.set_look_dir_delay(None);
+
+    assert!(
+        matches!(probe, VouchedProbe::LookTimedOut),
+        "brief Mutex<DomainCache> contention on an already-seeded memo must preserve VouchedProbe::LookTimedOut, got {probe:?}"
+    );
+}

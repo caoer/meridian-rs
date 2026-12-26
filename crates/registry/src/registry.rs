@@ -5174,8 +5174,11 @@ impl Registry {
         engine: &WorkspaceEngine,
         root_meta: &std::fs::Metadata,
     ) -> bool {
+        if !root_meta.is_dir() {
+            return false;
+        }
         #[cfg(unix)]
-        if !engine.root_id_matches(Some(feed::dir_identity_from_meta(root_meta))) {
+        if !engine.root_id_matches(feed::dir_identity_from_meta(root_meta)) {
             return false;
         }
         #[cfg(not(unix))]
@@ -5207,6 +5210,9 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         meta: &std::fs::Metadata,
     ) -> bool {
+        let Some(current) = feed::dir_identity_from_meta(meta) else {
+            return false;
+        };
         let root_ids = self
             .memo_root_ids
             .lock()
@@ -5214,8 +5220,7 @@ impl Registry {
         root_ids
             .get(workspace)
             .is_some_and(|(published, recorded)| {
-                Arc::ptr_eq(published, cache)
-                    && *recorded == Some(feed::dir_identity_from_meta(meta))
+                Arc::ptr_eq(published, cache) && *recorded == Some(current)
             })
     }
 
@@ -7083,6 +7088,7 @@ impl Registry {
             if let Some(checked) = checked
                 && self.is_published_prime_pair(workspace, ring, &cache)
                 && checked.still_matches(workspace)
+                && feed.as_ref().is_none_or(|feed| !feed.detect_root_lost())
             {
                 return RingMemo::Live(cache);
             }
@@ -7580,10 +7586,10 @@ impl Registry {
         // EACCES, watch limit, injected failure) so residency surfaces the
         // cause; otherwise skip publish if the workspace vanished (`NotFound`)
         // or became a non-directory (`NotADirectory`) during restore.
-        let unusable_publish = if matches!(slot, Some(FeedSlot::Failed(_))) {
-            None
-        } else {
-            Self::cold_entry_unusable_root(workspace)
+        let unusable_publish = match Self::cold_entry_unusable_root(workspace) {
+            Some(ColdPublish::NotADirectory) => Some(ColdPublish::NotADirectory),
+            other if !matches!(slot, Some(FeedSlot::Failed(_))) => other,
+            _ => None,
         };
         let mut feed = None;
         let mut replaced = None;
@@ -9013,20 +9019,40 @@ impl Registry {
                 if self.require_published_cache_root(workspace, cache).is_err() {
                     return VouchedProbe::Unproven;
                 }
-                let seeded = if let Ok((mut memo, _, cleanup)) = self
-                    .apply_pending_and_lock_checked(workspace, cache, &feed, Some(Duration::ZERO))
-                {
-                    let ok = memo.overlay_root().is_ok() && memo.overlay_scope().is_ok();
-                    drop(memo);
-                    drop(cleanup);
-                    ok
-                } else {
-                    self.lock_published_memo(workspace, cache, Some(Duration::ZERO))
-                        .is_ok_and(|mut memo| {
-                            memo.overlay_root().is_ok() && memo.overlay_scope().is_ok()
-                        })
+                let seeded = match self.apply_pending_and_lock_checked(
+                    workspace,
+                    cache,
+                    &feed,
+                    Some(Duration::ZERO),
+                ) {
+                    Ok((memo, _, cleanup)) => {
+                        let ok = memo.overlay_scope().is_ok();
+                        drop(memo);
+                        drop(cleanup);
+                        Some(ok)
+                    }
+                    Err(_) => self
+                        .lock_published_memo(workspace, cache, Some(Duration::ZERO))
+                        .ok()
+                        .map(|memo| memo.overlay_scope().is_ok()),
                 };
-                if !seeded || self.require_published_cache_root(workspace, cache).is_err() {
+                // If both zero-budget locks were contended, fall back to the
+                // lock-free `served_mirrors` snapshot (cleared to `None` by
+                // `invalidate_for_reobserve`) rather than folding contention
+                // `WouldBlock` on an already-seeded memo into `Unproven`.
+                let is_seeded = seeded.unwrap_or_else(|| {
+                    self.served_mirrors
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(workspace)
+                        .is_some_and(|mirror| {
+                            mirror
+                                .read()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .is_some()
+                        })
+                });
+                if !is_seeded || self.require_published_cache_root(workspace, cache).is_err() {
                     VouchedProbe::Unproven
                 } else {
                     VouchedProbe::LookTimedOut
