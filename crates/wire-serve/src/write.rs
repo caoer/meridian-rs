@@ -459,28 +459,66 @@ fn handle_set_commit_event<'d>(
     }
 }
 
-/// Reconcile `DomainCache` after a post-rename commit rollback: a concurrent
-/// reader or feed may have observed already-renamed files while `memo` was
-/// dropped at a durability barrier or `BeforeRollback`, so note a loss, restore
-/// the live state (re-observing the workspace if a domain config file was
-/// among the rolled-back targets), and fold `overlay_root()` so `served_mirror`
-/// never retains a rolled-back phantom root (PR #686 R1/R2 P1).
+/// Reconcile `DomainCache` after a post-rename commit rollback off-lock:
+/// - Domain-config rollbacks (`DOMAIN_CONFIG_PATH` / `CONFIG_FILE_NAME`):
+///   invalidate in O(paths) under `Mutex<DomainCache>` (zero disk I/O; never
+///   runs `memo.root(root)` under the mutex) so the next observer re-baselines
+///   off-lock under the restored scope.
+/// - Non-config rollbacks: read restored live bytes for candidate `paths` OFF
+///   `Mutex<DomainCache>` while `.meridian/write.lock` stays held, then under
+///   raw `fs::lock_memo` unconditionally note every candidate path via
+///   `note_concurrent_path` (closing the `D1 -> D2 -> D1` unlocked-sweep race),
+///   apply live digests/removals in memory, and fold `overlay_root()` to update
+///   `served_mirror`. If any read/absorb/fold errors or `memo` has no baseline
+///   (`scope_seen.is_none()`, cold-sweep edge), route straight to
+///   `invalidate_for_reobserve` instead of swallowing an error.
 fn reconcile_memo_after_rollback(root: &fs::WorkspaceRoot, cache: &WriteCache, paths: &[&Path]) {
-    let mut memo = fs::lock_memo(cache);
-    memo.feed_gen().note_loss("write-door-commit-rollback");
+    let rel_paths: Vec<&FsPath> = paths.iter().map(|p| FsPath::new(&p.0)).collect();
     if paths
         .iter()
         .any(|p| p.0 == fs::domain::DOMAIN_CONFIG_PATH || p.0 == fs::domain::CONFIG_FILE_NAME)
     {
-        if memo.overlay_scope().is_ok() {
-            let _ = memo.root(root);
-        }
+        let mut memo = fs::lock_memo(cache);
+        memo.invalidate_for_reobserve(&rel_paths);
         return;
     }
-    for path in paths {
-        let _ = absorb_live_leaf(root, &mut memo, path);
+
+    let mut live_digests: Vec<Option<[u8; 32]>> = Vec::with_capacity(rel_paths.len());
+    let mut read_err = false;
+    for &rel in &rel_paths {
+        match fs::read_member_nofollow(&root.0, rel) {
+            Ok(Some(bytes)) => live_digests.push(Some(model::leaf_digest(&bytes))),
+            Ok(None) => live_digests.push(None),
+            Err(e) if e.kind() == ErrorKind::IsADirectory => live_digests.push(None),
+            Err(_) => {
+                read_err = true;
+                break;
+            }
+        }
     }
-    let _ = memo.overlay_root();
+
+    let mut memo = fs::lock_memo(cache);
+    if read_err || memo.overlay_scope().is_err() {
+        memo.invalidate_for_reobserve(&rel_paths);
+        return;
+    }
+    memo.feed_gen().note_loss("write-door-commit-rollback");
+    for (&rel, live_digest) in rel_paths.iter().zip(live_digests) {
+        memo.note_concurrent_path(rel);
+        if live_digest != memo.leaf_digest(rel) {
+            let res = match live_digest {
+                Some(digest) => memo.absorb_leaf(rel, digest),
+                None => memo.absorb_remove(rel),
+            };
+            if res.is_err() {
+                memo.invalidate_for_reobserve(&rel_paths);
+                return;
+            }
+        }
+    }
+    if memo.overlay_root().is_err() {
+        memo.invalidate_for_reobserve(&rel_paths);
+    }
 }
 
 /// How a commit gets its hold: taken by the seam right before the renames,
@@ -4535,7 +4573,22 @@ fn commit_set<'s>(
         staged.prepend_replace(staged_promo);
     }
     let door = admission.door;
-    let rollback_targets = admission.targets.clone();
+    let mut rollback_owned: Vec<Path> = req
+        .entries
+        .iter()
+        .map(|entry| Path(entry.content_path().to_string()))
+        .collect();
+    if let Some((rp, _)) = &req.receipt {
+        rollback_owned.push(Path(rp.clone()));
+    }
+    if promo_standalone
+        && let Some(p) = &pending_promotion
+        && promotion_under(root, p)
+        && let Some(path) = promotion_frame_path(root, p)
+    {
+        rollback_owned.push(Path(path));
+    }
+    let rollback_targets: Vec<&Path> = rollback_owned.iter().collect();
     let pending_syncs;
     let mut memo = match admission.hold(root) {
         Ok(memo) => Some(memo),
@@ -11263,7 +11316,18 @@ fn commit_batch<'s>(
     };
 
     let door = admission.door;
-    let rollback_targets = admission.targets.clone();
+    let mut rollback_owned: Vec<Path> = vec![Path(req.content_path.clone())];
+    if let Some((rp, _)) = &req.receipt {
+        rollback_owned.push(Path(rp.clone()));
+    }
+    if promo_standalone
+        && let Some(p) = &pending_promotion
+        && promotion_under(root, p)
+        && let Some(path) = promotion_frame_path(root, p)
+    {
+        rollback_owned.push(Path(path));
+    }
+    let rollback_targets: Vec<&Path> = rollback_owned.iter().collect();
     let pending_syncs;
     let mut memo = Some(admission.hold(root).map_err(CommitError::Env)?);
     let promo_path_for_pre = if promo_standalone

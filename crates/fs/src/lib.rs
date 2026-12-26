@@ -3134,6 +3134,41 @@ impl DomainCache {
         }
     }
 
+    /// Invalidate cached scope, served root, mirror, leaf log, and overlay
+    /// journal in O(paths) under `Mutex<DomainCache>` (zero disk I/O),
+    /// removing candidate `paths` from `leaves`/`tree` (advancing `stamps`)
+    /// and stripping their ancestor entries from `dirs` while bumping
+    /// `observe_seq`, `membership_seq`, and `mut_seq` so no in-flight unlocked
+    /// sweep or unlocked feed apply can commit transient pre-rollback state.
+    /// The next observer re-baselines off-lock via [`Self::prepare_root_sweep`].
+    pub fn invalidate_for_reobserve(&mut self, paths: &[&Path]) {
+        self.scope_seen = None;
+        self.served = None;
+        *self
+            .served_mirror
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.overlay_journal = None;
+        self.reset_leaf_log();
+        self.observe_seq += 1;
+        self.membership_seq += 1;
+        self.mut_seq += 1;
+        self.feed.note_loss("write-door-commit-rollback");
+        for &rel in paths {
+            self.stamp_advance(rel);
+            self.remove_leaf_entry(rel, false);
+            self.tree.remove_leaf(rel);
+            let mut parent = rel.parent();
+            while let Some(dir) = parent {
+                self.dirs.remove(dir);
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                parent = dir.parent();
+            }
+        }
+    }
+
     fn clear_idle_overlay_tracking(&mut self) {
         if self.recent_overlays.heap_bytes() > 0 {
             self.recent_overlays = RecentOverlays::default();
@@ -9208,6 +9243,7 @@ impl StagedSet {
         }
         let _active_set_commit = ActiveSetCommitGuard::enter();
         let mut syncs = PendingDirSyncs::default();
+        let mut any_renamed = false;
         for i in 0..self.contents.len() {
             if i == self.leading_count && self.leading_count > 0 && !syncs.dirs.is_empty() {
                 // Leading anchor promotion barrier (G3): make promoted target
@@ -9218,11 +9254,14 @@ impl StagedSet {
             before_step(i);
             let member = &self.contents[i];
             match member.land_without_dir_sync() {
-                Ok(Some(dst)) => syncs.push_parent(dst),
+                Ok(Some(dst)) => {
+                    any_renamed = true;
+                    syncs.push_parent(dst);
+                }
                 Ok(None) => {}
                 Err(e) => {
                     syncs.dirs.clear();
-                    if i > 0 {
+                    if any_renamed {
                         on_event(SetCommitEvent::BeforeRollback);
                     }
                     let restore = self.restore_renamed(i);
@@ -9247,7 +9286,7 @@ impl StagedSet {
             }
             if let Err(e) = self.verify_receipt().and_then(|()| rename_only(staged)) {
                 syncs.dirs.clear();
-                if !self.contents.is_empty() {
+                if any_renamed {
                     on_event(SetCommitEvent::BeforeRollback);
                 }
                 let restore = self.restore_renamed(self.contents.len());
