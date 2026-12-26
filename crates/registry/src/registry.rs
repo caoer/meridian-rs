@@ -3816,16 +3816,46 @@ impl Registry {
         keys
     }
 
-    /// Whether `workspace` already holds a resident warm engine (O(1) read
-    /// lock, no disk I/O), used during pre-quiesce handover draining to keep
-    /// named-document reads serving on already-warm workspaces without kicking
-    /// a cold build on an unclaimed workspace.
+    /// Whether a named-document read (`read`, `toc`, `cat`, `extract`) on
+    /// `workspace` and relative `path` can be served strictly from the resident
+    /// engine with zero disk walk, zero `warm_or_build`, zero `kick_batch_warm`,
+    /// and zero secondary-workspace touch (`docs/wire-contract.md` §A.3).
+    ///
+    /// Returns `false` (caller holds the request unread in the kernel socket
+    /// buffer during `draining_heavy`) for any cross-root `root:path` ref,
+    /// cold/unwarmed workspace, contended engines lock, replaced root, changed
+    /// domain config, modified file, or (for `read`) ambient pin target
+    /// mismatch.
     #[must_use]
-    pub(crate) fn is_warm(&self, workspace: &Path) -> bool {
-        self.engines
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(workspace)
+    pub(crate) fn can_fast_serve_named_read(
+        &self,
+        workspace: &Path,
+        path: &str,
+        check_pins: bool,
+    ) -> bool {
+        if path.is_empty() || path.contains(':') {
+            return false;
+        }
+        let Some(engine) = self.engine_snapshot_nowait(workspace) else {
+            return false;
+        };
+        let Ok(root_meta) = std::fs::metadata(workspace) else {
+            return false;
+        };
+        if !root_meta.is_dir() || !self.named_read_root_current(workspace, &engine, &root_meta) {
+            return false;
+        }
+        if !domain_config_matches_engine(workspace, &engine) {
+            return false;
+        }
+        let rel = Path::new(path);
+        if !file_matches_engine_leaf(workspace, rel, &engine) {
+            return false;
+        }
+        if check_pins && !pin_targets_match_engine_readonly(workspace, rel, &engine) {
+            return false;
+        }
+        true
     }
 
     /// The directory of this daemon's residency store, when it has a host.
@@ -5901,6 +5931,43 @@ impl Registry {
             let target_rel = Path::new(target);
             if !file_matches_engine_leaf(canonical, target_rel, engine) {
                 self.sight_named(canonical, target_rel);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Side-effect-free version of [`Self::pin_targets_match_engine`] used by
+    /// pre-quiesce fast-op admission ([`Self::can_fast_serve_named_read`]):
+    /// verifies every ambient pin target resolves inside `engine` and matches
+    /// disk without calling `sight_named` or touching any mounted root.
+    fn pin_targets_match_engine_readonly(
+        canonical: &Path,
+        rel: &Path,
+        engine: &WorkspaceEngine,
+    ) -> bool {
+        let Some(rel_str) = rel.to_str() else {
+            return false;
+        };
+        if model::catalog::DocumentCatalog::revision(engine, rel_str).is_none() {
+            return true;
+        }
+        let Ok(Some(lease)) = model::catalog::DocumentCatalog::pin_read(engine, rel_str) else {
+            return false;
+        };
+        let Ok(doc) = lease.document() else {
+            return false;
+        };
+        let Some(targets) =
+            wire_serve::read::ambient_pin_targets(&engine.index, engine, rel_str, doc)
+        else {
+            return false;
+        };
+        for target in &targets {
+            if target.contains(':') {
+                return false;
+            }
+            if !file_matches_engine_leaf(canonical, Path::new(target), engine) {
                 return false;
             }
         }

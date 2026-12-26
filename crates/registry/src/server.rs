@@ -2610,27 +2610,33 @@ fn ensure_detect_worker(
                 {
                     break;
                 }
-                if !worker_succession.quiescing() {
+                if !worker_succession.quiescing() && !worker_succession.draining_heavy() {
                     // Per-pass `caller::watch` so an abandoned handover's
-                    // `quiescing()` never latches `Gone::Stopping` across
-                    // `resume_all` (PR #715 R1 P1 #1), and disconnecting the
-                    // last subscriber aborts an in-flight floor pass promptly
-                    // without acquiring `.meridian/write.lock` (P1 #2).
+                    // `quiescing()` / `draining_heavy()` never latches
+                    // `Gone::Stopping` across `resume_all` (PR #715 R1 P1 #1),
+                    // `mrd-detect` pauses during Phase B `draining_heavy` so it
+                    // never competes with pre-quiesce `flush_subscribed_rings`
+                    // for `cycle_gate` / `.meridian/write.lock` (PR #730 R1 P1 #2),
+                    // and disconnecting the last subscriber aborts an in-flight
+                    // floor pass promptly without acquiring `.meridian/write.lock`.
                     let stopping = Arc::clone(&worker_shutdown);
                     let quiescing = Arc::clone(&worker_succession);
                     let ring_watch = Arc::clone(&worker_ring);
                     let _watch = fs::caller::watch(move || {
                         (stopping.load(Ordering::SeqCst)
                             || quiescing.quiescing()
+                            || quiescing.draining_heavy()
                             || !ring_watch.has_subscribers())
                         .then_some(fs::caller::Gone::Stopping)
                     });
                     if let Err(e) = worker_ring.detect_unless(&worker_ws, &worker_reg, || {
                         worker_shutdown.load(Ordering::SeqCst)
                             || worker_succession.quiescing()
+                            || worker_succession.draining_heavy()
                             || !worker_ring.has_subscribers()
                     }) && !worker_shutdown.load(Ordering::SeqCst)
                         && !worker_succession.quiescing()
+                        && !worker_succession.draining_heavy()
                         && worker_ring.has_subscribers()
                     {
                         timing::say!(
@@ -3208,41 +3214,148 @@ fn park_for_handover(
     Ok(())
 }
 
+thread_local! {
+    /// True on a connection thread while executing a fast-admitted request
+    /// (`heavy == None` during `draining_heavy`), structurally forbidding
+    /// `composed_read_warm` / `warm_engine_read_named` from falling through to
+    /// `warm_or_build`, `kick_batch_warm`, or `sight_named` (PR #730 R1 P1 #3).
+    static FAST_HANDOVER_READ_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct FastHandoverReadGuard(bool);
+
+impl FastHandoverReadGuard {
+    fn enter(active: bool) -> Self {
+        let prev = FAST_HANDOVER_READ_ONLY.with(|flag| flag.replace(active));
+        Self(prev)
+    }
+}
+
+impl Drop for FastHandoverReadGuard {
+    fn drop(&mut self) {
+        FAST_HANDOVER_READ_ONLY.with(|flag| flag.set(self.0));
+    }
+}
+
+fn in_fast_handover_read() -> bool {
+    FAST_HANDOVER_READ_ONLY.with(std::cell::Cell::get)
+}
+
 /// Whether `line` is a fast, read-only op that stays open during pre-quiesce
 /// heavy draining (`docs/wire-contract.md` §A.3): config-grade ops are always
-/// fast; named-document reads (`read`, `toc`, `cat`, `extract`) are fast when
-/// the connection's bound workspace is already warm in `registry`.
+/// fast; named-document reads (`read`, `toc`, `cat`, `extract`) are fast ONLY
+/// when `session.attached` is warm and `can_fast_serve_named_read` proves the
+/// request serves from the resident engine with zero cold warm, zero disk walk,
+/// and zero cross-root touch.
 fn is_fast_handover_op(line: &str, session: &Session, registry: &Registry) -> bool {
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
         return false;
     };
     match obj.get("op").and_then(Value::as_str) {
         Some("hello" | "mounts" | "ping" | "list" | "resolve_ws" | "residency") => true,
-        Some("read" | "toc" | "cat" | "extract") => session
-            .attached
-            .as_deref()
-            .is_some_and(|ws| registry.is_warm(ws)),
+        Some(op @ ("read" | "toc" | "cat" | "extract")) => {
+            let Some(ws) = session.attached.as_deref() else {
+                return false;
+            };
+            let Some(path) = obj.get("path").and_then(Value::as_str) else {
+                return false;
+            };
+            registry.can_fast_serve_named_read(ws, path, op == "read")
+        }
         _ => false,
     }
 }
 
-/// Exact prefix check for an oversized (>4 KiB) `handover` request line so a
-/// second concurrent successor still gets an immediate busy refusal without
-/// misclassifying a long heavy request (e.g. a `sql` query mentioning
-/// `"handover"`).
+/// Parse one JSON string literal starting at `bytes[idx]` (`b'"'`), returning
+/// `(content_slice, next_index_after_closing_quote)` when the closing quote
+/// falls inside `bytes`.
+fn scan_json_string(bytes: &[u8], start: usize) -> Option<(&[u8], usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+            }
+            b'"' => return Some((&bytes[start + 1..i], i + 1)),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Depth-aware JSON prefix check for an oversized (>4 KiB) `handover` request
+/// line so a second concurrent successor still gets an immediate busy refusal
+/// without misclassifying a long heavy/SQL request whose nested string or
+/// object contains `"op": "handover"` (PR #730 R1 P2).
 fn looks_like_handover_prefix(prefix: &str) -> bool {
-    let trimmed = prefix.trim_start();
-    if !trimmed.starts_with('{') {
+    let bytes = prefix.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
         return false;
     }
-    let Some(pos) = trimmed.find("\"op\"") else {
-        return false;
-    };
-    let after_key = trimmed[pos + 4..].trim_start();
-    let Some(after_colon) = after_key.strip_prefix(':') else {
-        return false;
-    };
-    after_colon.trim_start().starts_with("\"handover\"")
+    i += 1;
+    let mut depth: usize = 1;
+    // At depth == 1, `expect_key` is true right after `{` or `,`, false after `:`.
+    let mut expect_key = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                let Some((content, next)) = scan_json_string(bytes, i) else {
+                    return false;
+                };
+                i = next;
+                if depth == 1 && expect_key {
+                    expect_key = false;
+                    if content == b"op" {
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if bytes.get(i) != Some(&b':') {
+                            return false;
+                        }
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if let Some((val, _)) = scan_json_string(bytes, i) {
+                            return val == b"handover";
+                        }
+                        return false;
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return false;
+                }
+                i += 1;
+            }
+            b',' if depth == 1 => {
+                expect_key = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 /// Poll `stream` for readability (or hangup/error) up to `timeout`.
@@ -3359,6 +3472,7 @@ fn serve_conn(
         // caller as well as in an idle one's wait. On a non-handover stop,
         // exit promptly so `stop()` can drain in-flight requests cleanly.
         let mut fast_exact_read = false;
+        let mut peeked_handover = false;
         if pending.is_empty() && reader.buffer().is_empty() {
             heavy = None;
             if ctx.succession.quiescing() {
@@ -3388,7 +3502,9 @@ fn serve_conn(
                             pending = buf;
                             fast_exact_read = true;
                         }
-                        PeekLine::Handover => {}
+                        PeekLine::Handover => {
+                            peeked_handover = true;
+                        }
                         PeekLine::HoldHeavy => {
                             ctx.succession
                                 .wait_while_draining_heavy(succession::PARK_TICK);
@@ -3435,9 +3551,16 @@ fn serve_conn(
                 succession::grant(&ctx.succession, &ctx.registry, &stream, line, &resume)?;
                 return Ok(());
             }
+            if peeked_handover && heavy.is_none() {
+                // Defense-in-depth: a line that matched `PeekLine::Handover`
+                // prefix but did not parse as `is_handover` (malformed JSON)
+                // must never run without `HeavyOp`.
+                heavy = Some(ctx.succession.enter_heavy_held());
+            }
             if is_fast_handover_op(line, &session, &ctx.registry) && reader.buffer().is_empty() {
                 heavy = None;
             }
+            let _fast_only = FastHandoverReadGuard::enter(heavy.is_none());
             let armed = match serve_one(
                 &ctx.registry,
                 &mut session,
@@ -3448,7 +3571,20 @@ fn serve_conn(
             ) {
                 Ok(armed) => armed,
                 Err(err) => {
+                    drop(_fast_only);
                     if should_drain_pipelined_fires(&err, &ctx.shutdown) {
+                        // PR #730 R1 P1 #1: never execute pipelined fire frames
+                        // while `draining_heavy` or `quiescing` without holding
+                        // `HeavyOp`.
+                        let fire_heavy = if heavy.is_some() {
+                            None
+                        } else {
+                            match ctx.succession.begin_request_or_gate() {
+                                succession::RequestGate::Admitted(g) => Some(g),
+                                succession::RequestGate::DrainingHeavy
+                                | succession::RequestGate::Quiescing => return Err(err),
+                            }
+                        };
                         drain_pipelined_fires(
                             &ctx.registry,
                             &mut session,
@@ -3456,10 +3592,12 @@ fn serve_conn(
                             ctx.build_sha.as_deref(),
                             &ctx.shutdown,
                         );
+                        drop(fire_heavy);
                     }
                     return Err(err);
                 }
             };
+            drop(_fast_only);
             if reader.buffer().is_empty() {
                 heavy = None;
             }
@@ -5191,6 +5329,9 @@ fn composed_read_warm(
         }
         NamedReadFastPath::FullPass => {}
     }
+    if in_fast_handover_read() {
+        return Err(reaped_between_warm_and_serve());
+    }
     // The document a read names is checked against disk before its currency
     // pass (merkle-spec §6.7, the named document).
     registry.sight_named(ws, rel);
@@ -5362,6 +5503,9 @@ fn warm_engine_read_named<R>(
             return answer;
         }
         NamedReadFastPath::FullPass => {}
+    }
+    if in_fast_handover_read() {
+        return Err(reaped_between_warm_and_serve());
     }
     // The document a read names is checked against disk before its currency
     // pass (merkle-spec §6.7, the named document).
@@ -11478,30 +11622,36 @@ mod push_loop_floor_tests {
             drop(dying);
         });
 
-        // Wait until the handover has raised `quiesce`, then wait past
-        // `fs::caller::LOOK_EVERY` (50 ms) before releasing `backstop` so
-        // `backstop_movers`'s `caller::check()` polls `quiescing() == true`.
+        // Wait until the handover has entered pre-quiesce heavy drain (or raised
+        // `quiesce`), then wait past `fs::caller::LOOK_EVERY` (50 ms) before
+        // releasing `backstop` so `backstop_movers`'s `caller::check()` polls
+        // `draining_heavy() == true` and aborts cleanly so handover reaches
+        // `quiesce`, abandons, and `resume_all` clears both flags.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !server.succession.quiescing() && Instant::now() < deadline {
+        while !(server.succession.draining_heavy() || server.succession.quiescing())
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
-            server.succession.quiescing(),
-            "handover must raise quiesce while backstop holds cycle_gate"
+            server.succession.draining_heavy() || server.succession.quiescing(),
+            "handover must raise draining_heavy or quiesce while backstop holds cycle_gate"
         );
         std::thread::sleep(Duration::from_millis(80));
         let _ = release_tx.send(());
 
         handover.join().unwrap();
 
-        // Wait for `resume_all` to clear `quiesce`.
+        // Wait for `resume_all` to clear both `quiesce` and `draining_heavy`.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while server.succession.quiescing() && Instant::now() < deadline {
+        while (server.succession.quiescing() || server.succession.draining_heavy())
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            !server.succession.quiescing(),
-            "abandoned handover must clear quiesce via resume_all"
+            !server.succession.quiescing() && !server.succession.draining_heavy(),
+            "abandoned handover must clear quiesce and draining_heavy via resume_all"
         );
         assert!(!server.handed_over(), "abandoned handover must not commit");
 
@@ -11588,5 +11738,33 @@ mod push_loop_floor_tests {
         );
 
         server.shutdown();
+    }
+
+    /// Regression for PR #730 R1 P2: `looks_like_handover_prefix` must track
+    /// JSON depth and string escapes so a >4 KiB heavy/SQL request mentioning
+    /// `"op": "handover"` inside a nested string or object is never classified
+    /// as `PeekLine::Handover`.
+    #[test]
+    fn looks_like_handover_prefix_ignores_nested_strings_and_objects() {
+        assert!(looks_like_handover_prefix(
+            r#"{"op":"handover","warm":["/a","/b""#
+        ));
+        assert!(looks_like_handover_prefix(
+            r#"  { "warm" : ["/a"] , "op" : "handover" "#
+        ));
+        // Nested string containing literal `"op":"handover"` in a SQL query.
+        assert!(!looks_like_handover_prefix(
+            r#"{"op":"sql","query":"SELECT '\"op\":\"handover\"' FROM record WHERE body LIKE '{\"op\":\"handover\"}'"#
+        ));
+        // Nested object field before `"op"` with `"op": "handover"` inside it.
+        assert!(!looks_like_handover_prefix(
+            r#"{"meta":{"op":"handover"},"op":"splice","path":"a.md""#
+        ));
+        // Escaped quotes inside a top-level string value before `"op"`.
+        assert!(!looks_like_handover_prefix(
+            r#"{"note":"prefix \"op\":\"handover\" suffix","op":"sql""#
+        ));
+        assert!(!looks_like_handover_prefix(r#"{"op":"mounts"}"#));
+        assert!(!looks_like_handover_prefix(r#"not json"#));
     }
 }

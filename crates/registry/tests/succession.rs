@@ -5,7 +5,7 @@
 //! the serving daemon serving.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1727,7 +1727,7 @@ fn warm_succession_commits_under_continuous_sql_and_splice_without_sql_cache_dir
                 Err(e)
                     if matches!(
                         e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) => {}
                 Err(_) => break,
             }
@@ -1851,5 +1851,108 @@ fn warm_succession_commits_under_continuous_sql_and_splice_without_sql_cache_dir
     let mut verify = Conn::open(&socket);
     assert_eq!(verify.hello(&ws), "new");
     new.shutdown();
+    old.shutdown();
+}
+
+#[test]
+fn modified_and_cold_reads_are_held_during_draining_heavy_while_mounts_answers() {
+    let tmp = TempDir::new().unwrap();
+    let ws = write_ws(&tmp);
+    let ws_cold = tmp.path().join("ws_cold");
+    fs::create_dir_all(&ws_cold).unwrap();
+    fs::write(ws_cold.join("c.md"), "# Cold\n\nbody\n").unwrap();
+
+    let old = RunningServer::start(test_config(&tmp, "old")).unwrap();
+    let socket = old.socket_path().to_path_buf();
+
+    let mut held = Conn::open(&socket);
+    assert_eq!(held.hello(&ws), "old");
+    held.toc_until_warm();
+    let warm = Conn::open(&socket).call(&json!({"op": "handover", "warm": []}))["warm"].clone();
+
+    // Hold an incomplete heavy request in flight so handover stays in Phase B
+    // (`draining_heavy`, outside `quiesce`) for one `DRAIN_BOUND` (5 s).
+    let mut stalled = Conn::open(&socket);
+    stalled.hello(&ws);
+    stalled.writer.write_all(br#"{"op": "sql", "#).unwrap();
+    thread::sleep(Duration::from_millis(250));
+
+    let handover_sock = socket.clone();
+    let handover_warm = warm.clone();
+    let handover_start = Instant::now();
+    let handover_thread = thread::spawn(move || {
+        let resp =
+            Conn::open(&handover_sock).call(&json!({"op": "handover", "warm": handover_warm}));
+        (resp, handover_start.elapsed())
+    });
+
+    thread::sleep(Duration::from_millis(300));
+
+    // Modify `a.md` on disk so `can_fast_serve_named_read` returns false:
+    // a `read` on modified `a.md` must be HELD until `draining_heavy` clears
+    // (never triggering a currency sweep or `warm_or_build` with `heavy=None`).
+    fs::write(ws.join("a.md"), "# A\n\nupdated body during drain\n").unwrap();
+
+    let sock_mod = socket.clone();
+    let ws_mod = ws.clone();
+    let mod_read_thread = thread::spawn(move || {
+        let mut c = Conn::open(&sock_mod);
+        assert_eq!(c.hello(&ws_mod), "old");
+        let t0 = Instant::now();
+        let resp = c.call(&json!({"op": "read", "path": "a.md"}));
+        (resp, t0.elapsed())
+    });
+
+    // A `read` on a cold workspace (`ws_cold`) must likewise be HELD until
+    // `draining_heavy` clears, never warming `ws_cold` during drain.
+    let sock_cold = socket.clone();
+    let ws_cold_p = ws_cold.clone();
+    let cold_read_thread = thread::spawn(move || {
+        let mut c = Conn::open(&sock_cold);
+        assert_eq!(c.hello(&ws_cold_p), "old");
+        let t0 = Instant::now();
+        let resp = c.call(&json!({"op": "read", "path": "c.md"}));
+        (resp, t0.elapsed())
+    });
+
+    // Meanwhile pure config `mounts` keeps answering immediately.
+    let t_m = Instant::now();
+    let m = held.call(&json!({"op": "mounts"}));
+    assert_eq!(m["ok"], json!(true), "mounts failed during drain: {m}");
+    assert!(
+        t_m.elapsed() < Duration::from_millis(500),
+        "mounts stalled during drain: {:?}",
+        t_m.elapsed()
+    );
+
+    let (told, ho_elapsed) = handover_thread.join().unwrap();
+    assert_eq!(told["grant"], json!(false), "{told}");
+    assert_eq!(told["reason"], json!("busy"), "{told}");
+    // Single shared DRAIN_BOUND (5 s) cap for Phase B (PR #730 R1 P1 #4).
+    assert!(
+        ho_elapsed < Duration::from_secs(8),
+        "Phase B heavy drain exceeded single DRAIN_BOUND: {ho_elapsed:?}"
+    );
+
+    // Both held reads were held past 2 s (until `draining_heavy` cleared) and
+    // then answered cleanly with no error/hang.
+    let (mod_resp, mod_dt) = mod_read_thread.join().unwrap();
+    assert_eq!(
+        mod_resp["ok"],
+        json!(true),
+        "modified read failed: {mod_resp}"
+    );
+    assert!(
+        mod_dt >= Duration::from_secs(2),
+        "modified read bypassed draining_heavy instead of being held: dt={mod_dt:?}"
+    );
+
+    let (cold_resp, cold_dt) = cold_read_thread.join().unwrap();
+    assert!(
+        cold_dt >= Duration::from_secs(2),
+        "cold read bypassed draining_heavy instead of being held: dt={cold_dt:?}, resp={cold_resp}"
+    );
+
+    drop(stalled);
     old.shutdown();
 }

@@ -471,6 +471,12 @@ impl Succession {
         });
     }
 
+    /// Whether pre-quiesce heavy draining is active (Phase B of handover, while
+    /// `quiesce` is still false).
+    pub(crate) fn draining_heavy(&self) -> bool {
+        self.draining_heavy.load(Ordering::SeqCst)
+    }
+
     /// Atomically inspect `quiesce` / `draining_heavy` under `self.live()` and
     /// record an in-flight heavy slot when admitting a normal read, closing any
     /// race between reading a heavy request line and `begin_heavy_drain()`.
@@ -796,21 +802,21 @@ fn acquire_background(
     }
 }
 
-/// Prepare for handover OUTSIDE `quiesce` (while `accept()` stays open and
-/// fast config/warm-read ops keep answering in milliseconds):
-/// 1. take the background lock and wait out any `sql_compaction` look;
-/// 2. raise `draining_heavy` so new heavy/mutating/SQL ops stay unread in
-///    their kernel socket buffers (held, never refused), wake queued SQL reads,
-///    and drain already-executing heavy ops up to `DRAIN_BOUND` (abandoning
-///    with zero silence to hooks if one outlasts the bound);
-/// 3. prepare and flush all subscribed rings (both unvouchable floor walks and
-///    vouched rings, refusing transient §6.7 holdoff before `quiesce`) and wait
-///    for `push_loop` delivery while `draining_heavy` holds out resident write
-///    doors;
-/// 4. checkpoint any retired or dirty open sql caches outside `sql_stores` and
-///    close all clean/checkpoint-failed sql caches while `draining_heavy`
-///    prevents concurrent `sql`/`splice` ops from re-dirtying them (closing the
-///    `SqlCacheDirty` livelock).
+/// Prepare for handover OUTSIDE `quiesce` in two phases (`docs/wire-contract.md` §A.3):
+/// - **Phase A (zero callers held; `draining_heavy` and `quiesce` both false):**
+///   take the background lock, wait out any `sql_compaction` look, prepare
+///   subscribed workspaces (unvouchable floor walks and transient §6.7 cookie
+///   holdoff checks run with zero callers held), and run an initial unquiesced
+///   SQL checkpoint pass to flush bulk WAL pages while callers keep serving.
+/// - **Phase B (`draining_heavy` raised under ONE single shared `DRAIN_BOUND`
+///   deadline while `accept()` and fast config/verified-warm-read ops keep
+///   answering in milliseconds):** drain in-flight heavy/mutating/SQL ops
+///   (abandoning before `quiesce` with zero silence to hooks if one outlasts
+///   the shared bound), settle subscribed rings and `push_loop` delivery
+///   (with `mrd-detect` paused by `draining_heavy`), run a final incremental
+///   SQL checkpoint for any delta written since Phase A, and close all clean
+///   SQL caches while `draining_heavy` prevents concurrent `sql`/`splice` from
+///   re-dirtying `sql.duckdb` (closing the `SqlCacheDirty` livelock).
 fn prepare_unquiesced<'a>(
     succession: &'a Succession,
     registry: &Registry,
@@ -824,6 +830,7 @@ fn prepare_unquiesced<'a>(
     ),
     Undrained,
 > {
+    // Phase A: ZERO callers held.
     let bg_deadline = Instant::now() + DRAIN_BOUND;
     let background = acquire_background(succession, bg_deadline)?;
     while registry.sql_compaction().is_running() {
@@ -832,22 +839,6 @@ fn prepare_unquiesced<'a>(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let heavy_guard = succession.begin_heavy_drain();
-    let _sql_read_drain = registry.begin_sql_read_drain();
-    let heavy = succession.wait_heavy_drained(DRAIN_BOUND);
-    if heavy > 0 {
-        return Err(Undrained::Requests(heavy));
-    }
-    let compact_deadline = Instant::now() + DRAIN_BOUND;
-    while registry.sql_compaction().is_running() {
-        if Instant::now() >= compact_deadline {
-            return Err(Undrained::SqlRebuild);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if !covers(registry, claimed, primed) {
-        return Err(Undrained::Warm);
-    }
     let prewalked = match registry.prepare_subscribed_rings_unquiesced() {
         Ok(prewalked) => prewalked,
         Err(why) => {
@@ -855,22 +846,46 @@ fn prepare_unquiesced<'a>(
             return Err(Undrained::SubscribeFlush);
         }
     };
-    let flush_deadline = Instant::now() + DRAIN_BOUND;
-    if let Err(why) = registry.flush_subscribed_rings(flush_deadline, &prewalked) {
+    if !registry.checkpoint_dirty_sql_stores_unquiesced(DRAIN_BOUND) {
+        return Err(Undrained::SqlCache);
+    }
+
+    // Phase B: ONE single shared `DRAIN_BOUND` across the entire `draining_heavy` hold.
+    let drain_deadline = Instant::now() + DRAIN_BOUND;
+    let heavy_guard = succession.begin_heavy_drain();
+    let _sql_read_drain = registry.begin_sql_read_drain();
+    let rem = drain_deadline.saturating_duration_since(Instant::now());
+    let heavy = succession.wait_heavy_drained(rem);
+    if heavy > 0 {
+        return Err(Undrained::Requests(heavy));
+    }
+    while registry.sql_compaction().is_running() {
+        if Instant::now() >= drain_deadline {
+            return Err(Undrained::SqlRebuild);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !covers(registry, claimed, primed) {
+        return Err(Undrained::Warm);
+    }
+    // Flush every subscribed workspace (including any workspace that gained a
+    // subscriber during Phase A, which `flush_subscribed_rings` visits via
+    // `flush_detect` under `drain_deadline` — never skipped).
+    if let Err(why) = registry.flush_subscribed_rings(drain_deadline, &prewalked) {
         timing::say!(
             "registry: pre-handover subscribe flush did not settle before quiesce ({why})"
         );
         return Err(Undrained::SubscribeFlush);
     }
-    let push_budget = flush_deadline
+    let push_budget = drain_deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_millis(500));
     succession.wait_push_flushed(push_budget);
-    // Checkpoint dirty open sql caches LAST before `quiesce` (and outside
-    // `sql_stores`), then close all clean caches while `draining_heavy` holds
-    // out new `sql`/`splice` calls so nothing can re-dirty `sql.duckdb` before
-    // the quiesced flip.
-    if !registry.checkpoint_dirty_sql_stores_unquiesced(DRAIN_BOUND) {
+    // Final incremental checkpoint for any delta written since Phase A, then
+    // close all clean caches while `draining_heavy` holds out new `sql`/`splice`
+    // calls so nothing can re-dirty `sql.duckdb` before the quiesced flip.
+    let ckpt_rem = drain_deadline.saturating_duration_since(Instant::now());
+    if !registry.checkpoint_dirty_sql_stores_unquiesced(ckpt_rem) {
         return Err(Undrained::SqlCache);
     }
     if let Err(why) = registry.close_clean_sql_stores() {
