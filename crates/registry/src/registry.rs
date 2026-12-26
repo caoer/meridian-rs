@@ -597,6 +597,11 @@ pub struct Registry {
     /// detached write door that enters `DoorPlane::observe` after this flag
     /// flips refuses with `WouldBlock` (`workspace_busy`) before touching disk.
     stopping: AtomicBool,
+    /// Set by `RunningServer::stop_serving` before `drain_cold_builds`: cancels
+    /// optional post-warm SQL plane pre-warming on detached `drawer-rebuild`
+    /// threads via `fs::caller::watch` so shutdown never stalls or touches disk
+    /// after releasing the singleton lock.
+    post_warm_cancel: AtomicBool,
     cache_root: PathBuf,
     /// The residency host every engine generation of this registry is built
     /// through (merkle-spec §6.8); `None` builds generations that own their
@@ -772,12 +777,18 @@ fn remaining_budget(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
 }
 
 /// §3.2 cold-read state: which workspaces have a background drawer rebuild
-/// running, and the cause of the last rebuild that failed.
+/// running, how many post-warm background steps (SQL secondary-plane pre-warms)
+/// are still running, and the cause of the last rebuild that failed.
 #[derive(Debug, Default)]
 struct ColdBuilds {
     /// Workspaces with a background rebuild in flight — the single-flight
     /// key: however many callers ask, one rebuild runs per workspace.
     in_flight: BTreeSet<PathBuf>,
+    /// Background `drawer-rebuild` threads currently running post-publish
+    /// secondary-plane pre-warm (`prewarm_sql_planes`). Not consulted by
+    /// `cold_gate` (so reads and `sub` unblock immediately when the drawer
+    /// publishes), but waited on by `drain_cold_builds` and `cold_builds_idle`.
+    post_warm: usize,
     /// The last background rebuild failure per workspace. Served (and
     /// cleared) by the next cold read as `io_error{cause}` — warming never
     /// masks a broken corpus; the read after that kicks a fresh rebuild.
@@ -2847,6 +2858,7 @@ impl Registry {
             persist_gate: Mutex::new(()),
             retired: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            post_warm_cancel: AtomicBool::new(false),
             cache_root,
             residency: None,
             floor_over: AtomicBool::new(false),
@@ -3295,47 +3307,7 @@ impl Registry {
         let key = canonical.clone();
         let spawned = std::thread::Builder::new()
             .name("drawer-rebuild".into())
-            .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    registry.warm_or_build(&canonical)
-                }));
-                {
-                    let mut builds = registry
-                        .cold_builds
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    builds.in_flight.remove(&canonical);
-                    match &outcome {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => {
-                            builds.failed.insert(canonical.clone(), e.to_string());
-                        }
-                        // A panicking rebuild must not wedge the workspace
-                        // in a warming state no thread will ever end.
-                        Err(_) => {
-                            builds.failed.insert(
-                                canonical.clone(),
-                                "the background drawer rebuild panicked".to_owned(),
-                            );
-                        }
-                    }
-                }
-                registry.cold_builds_done.notify_all();
-                match outcome {
-                    Ok(Ok(outcome)) => timing::say!(
-                        "registry: drawer warm for {} ({outcome:?})",
-                        canonical.display()
-                    ),
-                    Ok(Err(e)) => timing::say!(
-                        "registry: background drawer rebuild failed for {} ({e})",
-                        canonical.display()
-                    ),
-                    Err(_) => timing::say!(
-                        "registry: background drawer rebuild panicked for {}",
-                        canonical.display()
-                    ),
-                }
-            });
+            .spawn(move || registry.run_cold_drawer_rebuild(&canonical));
         if spawned.is_err() {
             // Could not spawn the builder: clear the flag and serve inline
             // rather than wedging every read in a warming state no thread
@@ -3364,6 +3336,97 @@ impl Registry {
             return Ok(ColdGate::Failed(cause));
         }
         Ok(ColdGate::Serve)
+    }
+
+    fn run_cold_drawer_rebuild(self: &Arc<Self>, canonical: &Path) {
+        struct PostWarmGuard {
+            registry: Arc<Registry>,
+        }
+        impl Drop for PostWarmGuard {
+            fn drop(&mut self) {
+                let mut builds = self
+                    .registry
+                    .cold_builds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                builds.post_warm = builds.post_warm.saturating_sub(1);
+                drop(builds);
+                self.registry.cold_builds_done.notify_all();
+            }
+        }
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.warm_or_build(canonical)
+        }));
+        let mut post_warm_guard = None;
+        {
+            let mut builds = self
+                .cold_builds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            builds.in_flight.remove(canonical);
+            match &outcome {
+                Ok(Ok(_)) => {
+                    if !self.should_cancel_post_warm() {
+                        builds.post_warm += 1;
+                        post_warm_guard = Some(PostWarmGuard {
+                            registry: Arc::clone(self),
+                        });
+                    }
+                }
+                Ok(Err(e)) => {
+                    builds.failed.insert(canonical.to_path_buf(), e.to_string());
+                }
+                // A panicking rebuild must not wedge the workspace
+                // in a warming state no thread will ever end.
+                Err(_) => {
+                    builds.failed.insert(
+                        canonical.to_path_buf(),
+                        "the background drawer rebuild panicked".to_owned(),
+                    );
+                }
+            }
+        }
+        self.cold_builds_done.notify_all();
+        match outcome {
+            Ok(Ok(outcome)) => {
+                timing::say!(
+                    "registry: drawer warm for {} ({outcome:?})",
+                    canonical.display()
+                );
+                if post_warm_guard.is_some() {
+                    // Pre-warm `.base` and out-of-domain exclusion planes after
+                    // unblocking reads/`sub`, so the first cold-boot `sql` avoids
+                    // full-tree walks inline. No-op when `sql.duckdb` is absent;
+                    // cancelled promptly via `fs::caller::watch` on shutdown/retire.
+                    let reg_watch = Arc::clone(self);
+                    let _watch = fs::caller::watch(move || {
+                        reg_watch
+                            .should_cancel_post_warm()
+                            .then_some(fs::caller::Gone::Stopping)
+                    });
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.prewarm_sql_planes(canonical);
+                    }))
+                    .is_err()
+                    {
+                        timing::say!(
+                            "registry: post-warm sql plane pre-warm panicked for {}",
+                            canonical.display()
+                        );
+                    }
+                }
+            }
+            Ok(Err(e)) => timing::say!(
+                "registry: background drawer rebuild failed for {} ({e})",
+                canonical.display()
+            ),
+            Err(_) => timing::say!(
+                "registry: background drawer rebuild panicked for {}",
+                canonical.display()
+            ),
+        }
+        drop(post_warm_guard);
     }
 
     /// Watch priming's candidates (merkle-spec §6.7): the resident
@@ -3430,6 +3493,10 @@ impl Registry {
     }
 
     /// Is no background drawer rebuild or batch refresh in flight?
+    ///
+    /// Optional post-warm SQL plane pre-warming (`builds.post_warm`) is
+    /// deliberately excluded so succession handover is never starved by a
+    /// secondary-plane walk after the workspace drawer itself is already warm.
     pub(crate) fn cold_builds_idle(&self) -> bool {
         let cold_idle = self
             .cold_builds
@@ -3443,6 +3510,26 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty();
         cold_idle && batch_idle
+    }
+
+    /// Whether `workspace` already holds a primed watch ring (read without
+    /// creating a ring or taking a subscriber claim).
+    pub(crate) fn has_primed_ring(&self, workspace: &Path) -> bool {
+        let ring = {
+            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            rings.get(workspace).cloned()
+        };
+        ring.is_some_and(|ring| ring.watch_root().is_some())
+    }
+
+    /// Cancel optional post-warm SQL plane pre-warming on detached
+    /// `drawer-rebuild` threads before `drain_cold_builds` runs on shutdown.
+    pub(crate) fn cancel_post_warm(&self) {
+        self.post_warm_cancel.store(true, Ordering::Release);
+    }
+
+    fn should_cancel_post_warm(&self) -> bool {
+        self.post_warm_cancel.load(Ordering::Acquire) || self.retired() || self.is_stopping()
     }
 
     /// Begin a drain scope on every currently open sql cache's bloated-cache
@@ -3877,7 +3964,9 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner);
             let (_builds, timed) = self
                 .cold_builds_done
-                .wait_timeout_while(builds, timeout, |builds| !builds.in_flight.is_empty())
+                .wait_timeout_while(builds, timeout, |builds| {
+                    !builds.in_flight.is_empty() || builds.post_warm != 0
+                })
                 .unwrap_or_else(PoisonError::into_inner);
             timed.timed_out()
         };
@@ -18405,6 +18494,167 @@ mod engine_tests {
             fold_after,
             Ok(::fs::resident::ScopeFold::Value(v2_digest)),
             "memo leaf must converge to v2, not remain regressed at v1"
+        );
+    }
+
+    /// Cold-boot `cold_gate` background `drawer-rebuild` pre-warms `base_walk`
+    /// and `exclusion_index` after publishing the engine when an on-disk
+    /// `sql.duckdb` already exists, and skips them when none exists.
+    #[test]
+    fn cold_gate_drawer_rebuild_prewarms_sql_planes_when_sql_cache_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_with_sql = dir.path().join("ws_with_sql");
+        let ws_no_sql = dir.path().join("ws_no_sql");
+        let cache_dir = dir.path().join("cache");
+        for ws in [&ws_with_sql, &ws_no_sql] {
+            fs::create_dir_all(ws).unwrap();
+            fs::write(ws.join("a.md"), "# A\n").unwrap();
+            fs::write(
+                ws.join("notes.base"),
+                "views:\n  - type: table\n    name: all\n",
+            )
+            .unwrap();
+            fs::write(ws.join("extra.txt"), "non-markdown\n").unwrap();
+        }
+        fs::create_dir_all(&cache_dir).unwrap();
+        let can_sql = workspace::canonicalize(&ws_with_sql).unwrap();
+        let can_no_sql = workspace::canonicalize(&ws_no_sql).unwrap();
+        let dom_sql = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can_sql.clone())).unwrap();
+        let dom_no_sql =
+            ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can_no_sql.clone())).unwrap();
+
+        // Seed on-disk `sql.duckdb` for `ws_with_sql` only, then shut down prior registry.
+        {
+            let prior = Registry::new(
+                crate::state::StateStore::new(dir.path().join("state1.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            prior.register(&can_sql);
+            prior.warm_or_build(&can_sql).unwrap();
+            let _ = prior.sql_store(&can_sql).unwrap();
+            assert!(prior.close_sql_stores());
+        }
+
+        // Fresh cold-boot registry with `myself` wired (background `drawer-rebuild`).
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can_sql);
+        cold.register(&can_no_sql);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for ws in [&can_sql, &can_no_sql] {
+            while cold.cold_gate(ws).unwrap() != ColdGate::Serve {
+                assert!(Instant::now() < deadline, "cold_gate never served");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(
+            cold.cold_builds_idle(),
+            "cold_builds_idle must not block on optional post_warm once in_flight is empty"
+        );
+        assert!(
+            cold.drain_cold_builds(Duration::from_secs(10)),
+            "post-warm sql planes must finish inside drain_cold_builds"
+        );
+
+        let feed_sql = cold
+            .live_feed(&can_sql)
+            .expect("live feed after cold_gate rebuild");
+        assert!(
+            matches!(
+                feed_sql.plan_base_walk(&dom_sql),
+                feed::PlanePlan::Reuse { .. }
+            ),
+            "cold_gate drawer-rebuild must pre-warm base_walk when sql.duckdb exists"
+        );
+        assert!(
+            matches!(
+                feed_sql.plan_exclusion_index(&dom_sql),
+                feed::PlanePlan::Reuse { .. }
+            ),
+            "cold_gate drawer-rebuild must pre-warm exclusion_index when sql.duckdb exists"
+        );
+        assert!(
+            cold.open_sql_workspaces().is_empty(),
+            "drawer-rebuild post-warm must not open DuckDB"
+        );
+
+        let feed_no_sql = cold
+            .live_feed(&can_no_sql)
+            .expect("live feed for workspace without sql.duckdb");
+        assert!(
+            matches!(
+                feed_no_sql.plan_base_walk(&dom_no_sql),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cold_gate drawer-rebuild must skip base_walk when sql.duckdb is absent"
+        );
+        assert!(
+            matches!(
+                feed_no_sql.plan_exclusion_index(&dom_no_sql),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cold_gate drawer-rebuild must skip exclusion_index when sql.duckdb is absent"
+        );
+    }
+
+    /// Once `cancel_post_warm` is set (daemon shutdown), a cold `drawer-rebuild`
+    /// skips optional post-warm SQL plane walks promptly.
+    #[test]
+    fn cold_gate_cancel_post_warm_skips_sql_plane_prewarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws_cancelled");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            ws.join("notes.base"),
+            "views:\n  - type: table\n    name: all\n",
+        )
+        .unwrap();
+        let can = workspace::canonicalize(&ws).unwrap();
+        let dom = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can.clone())).unwrap();
+        {
+            let prior = Registry::new(
+                crate::state::StateStore::new(dir.path().join("state1.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            prior.register(&can);
+            prior.warm_or_build(&can).unwrap();
+            let _ = prior.sql_store(&can).unwrap();
+            assert!(prior.close_sql_stores());
+        }
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+        cold.cancel_post_warm();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(
+                Instant::now() < deadline,
+                "cancelled cold_gate never served"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cold.drain_cold_builds(Duration::from_secs(10)));
+        let feed = cold
+            .live_feed(&can)
+            .expect("live feed after cancelled post-warm");
+        assert!(
+            matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
+            "cancel_post_warm must skip post-warm base_walk"
         );
     }
 }

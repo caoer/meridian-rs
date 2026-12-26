@@ -1090,7 +1090,14 @@ fn unprimable_subscribed_workspace_does_not_block_succession() {
     let ok_inst = ack_ok["body"]["tree_instance"].as_str().unwrap().to_owned();
     let ok_start_fp = ack_ok["body"]["fingerprint"].as_str().unwrap().to_owned();
 
-    // Subscribe ws_bad WITHOUT warming it so only `prime_beside` touches it.
+    // Prime ws_bad's ring in-process WITHOUT warming its drawer so `sub` skips
+    // the §3.2 cold gate (ring already primed) and only `prime_beside` touches
+    // ws_bad during succession.
+    let can_bad = fs::canonicalize(&ws_bad).unwrap();
+    old.registry()
+        .ring(&can_bad)
+        .prime(&::fs::WorkspaceRoot(can_bad.clone()), old.registry())
+        .unwrap();
     let mut sub_bad = Conn::open(&socket);
     assert_eq!(sub_bad.hello(&ws_bad), "old");
     let ack_bad = sub_bad.sub();
