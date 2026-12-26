@@ -2153,11 +2153,18 @@ the named file directly from disk as `splice` does and resolves the candidate's
 definitions from disk. It needs neither a resident generation nor a currency
 pass, even when the named file itself changed (wire § A.3).
 
-**The cookie holdoff (posture, both doors).** Before declaring a
-`CookieTimeout`, a barrier (`doubt_on_timeout = true`) makes one retry within
-its `timeout` budget when the first attempt times out with no standing doubt,
-root loss, concurrent feed loss, or holdoff; the retry accepts sighting either
-the first or second sentinel once `losses` is unchanged. A `CookieTimeout`
+**The cookie holdoff (posture, both doors).** Each barrier attempt starts its
+sighting deadline (and unwatched-subtree look budget) only after its sentinel
+write completes (or, on the macOS helper, after the fence request is sent),
+never before `cookie_dir_ready`, `ensure_cookie_watch`, or `std::fs::write`, so
+a filesystem write stall longer than `timeout` does not consume the watcher
+sighting budget or time out the cookie by itself; Linux cookie-watch re-arm IPC
+(`ensure_cookie_watch`) keeps its own per-attempt bounded timeout. Before
+declaring a `CookieTimeout`, a barrier (`doubt_on_timeout = true`) makes one
+retry within its `timeout` sighting budget (`timeout / 2` per attempt) when the
+first attempt times out with no standing doubt, root loss, concurrent feed
+loss, or holdoff; the retry accepts sighting either the first or second
+sentinel once `losses` is unchanged. A `CookieTimeout`
 collapse is sticky doubt until the next take, which converts it to a full sweep
 and clears it. Ruled posture: the barrier answers `Unproven` at once for
 `COOKIE_HOLDOFF` (60 s) and one probe per window re-tests the stream, so a dead
