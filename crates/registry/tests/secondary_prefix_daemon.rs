@@ -96,7 +96,7 @@ fn daemon_honors_secondary_prefix_across_links_pins_walk_and_sql() {
         "a1b2c3d4",
         "0123456789abcdef0123456789abcdef01234567",
         lock::Selector::Path(vec!["^n1".to_owned()]),
-        active_fp,
+        &active_fp,
     ));
     let sibling_body = format!(
         "---\ntype: memo\n---\n# Sibling\n\nSee [[a1b2c3d4]].\n\n{}\n",
