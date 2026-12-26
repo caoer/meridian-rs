@@ -730,8 +730,8 @@ fn requeue_removed_prefix_in_flight_sweep_never_vouches_deleted_file() {
     let _ = feed.cookie_barrier(&ws, WAIT);
     let _ = feed.take();
 
-    // Queue `removed_prefixes = ["sub"]` and run unlocked apply via
-    // `door_observation_probe`, parking between off-lock read and commit on
+    // Queue `removed_prefixes = ["sub"]` and run unlocked apply through an
+    // `ApplyMode::Full` caller, parking between off-lock read and commit on
     // EVERY attempt so retries exhaust into `Applied::Requeued`.
     feed.requeue_pending(feed::Pending::Updates {
         paths: Vec::new(),
@@ -741,19 +741,32 @@ fn requeue_removed_prefix_in_flight_sweep_never_vouches_deleted_file() {
     let r_bg = Arc::clone(&reg);
     let ws_bg = ws.clone();
     let cache_bg = Arc::clone(&cache);
-    let probe_caller =
-        std::thread::spawn(move || r_bg.door_observation_probe(&ws_bg, &cache_bg, WAIT));
+    let feed_bg = Arc::clone(&feed);
+    let apply_caller = std::thread::spawn(move || {
+        apply_pending_and_lock_inner(
+            &ws_bg,
+            &cache_bg,
+            &feed_bg,
+            Some(WAIT),
+            ApplyMode::Full,
+            None,
+            Some(&r_bg.pause_in_feed_apply),
+        )
+        .map(|(_memo, applied, _cleanup)| applied)
+    });
 
     drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |_| {
         let mut memo = cache.lock().unwrap();
         memo.overlay_leaf(Path::new("sub/a.md"), model::leaf_digest(b"# A door\n"))
             .unwrap();
     });
-    let probe = probe_caller.join().unwrap();
-    assert_eq!(
-        probe,
-        VouchedProbe::Unproven,
-        "exhausted requeued removed-prefix apply must return Unproven"
+    let applied = apply_caller
+        .join()
+        .unwrap()
+        .expect("exhausted requeued removed-prefix apply must return Ok");
+    assert!(
+        matches!(applied, Some(feed::Applied::Requeued(_))),
+        "exhausted requeued removed-prefix apply must return Applied::Requeued, got {applied:?}"
     );
 
     // Commit the in-flight floor sweep that saw `sub/unseen.md`.
@@ -1023,4 +1036,95 @@ fn requeue_near_expiry_budget_skips_speculative_retry_and_keeps_held_memo() {
         "speculative attempt 1 must NOT run when remaining budget < UNLOCKED_APPLY_RETRY_MIN_BUDGET"
     );
     attempt1_release.now();
+}
+
+/// PR #734 R2 P1 (`registry.rs:2462,2525`): when a bounded caller hits
+/// `CommitPathsOutcome::Retry` on attempt 0 with `< UNLOCKED_APPLY_RETRY_MIN_BUDGET`
+/// remaining, `apply_paths_unlocked_inner` must defer as `Applied::Requeued`
+/// (re-queueing pending paths without calling `note_loss(MissedEvent)` or
+/// returning `WouldBlock`) rather than falling into the retry-exhaustion
+/// collapse branch.
+#[test]
+fn retry_near_expiry_budget_defers_as_requeued_without_missed_event_loss() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let plan = plan_page("August");
+    let ws = write_two_file_ws(
+        home.path(),
+        "ws-retry-budget-floor",
+        &plan,
+        "# Other\n\nv0\n",
+    );
+    let (_r0, cache, feed) = warm_and_vouch(&reg, &ws);
+    let fs_root = fs::WorkspaceRoot(ws.clone());
+
+    std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-v1\n").unwrap();
+    feed.note_dirty([Path::new("notes/other.md")]);
+
+    let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+    let r_bg = Arc::clone(&reg);
+    let ws_bg = ws.clone();
+    let cache_bg = Arc::clone(&cache);
+    let feed_bg = Arc::clone(&feed);
+    let tight_budget = Duration::from_millis(45);
+    let caller = std::thread::spawn(move || {
+        apply_pending_and_lock_inner(
+            &ws_bg,
+            &cache_bg,
+            &feed_bg,
+            Some(tight_budget),
+            ApplyMode::Full,
+            None,
+            Some(&r_bg.pause_in_feed_apply),
+        )
+        .map(|(_memo, applied, _cleanup)| applied)
+    });
+
+    arrived
+        .recv_timeout(WAIT)
+        .expect("attempt 0 must park in apply_paths_unlocked_inner");
+
+    // Start a concurrent floor sweep while attempt 0 is off-lock so
+    // `next_sweep_start_seq` advances and `commit_paths_apply` returns
+    // `CommitPathsOutcome::Retry`.
+    let _sweep_prep = {
+        let scope = fs::domain::Scope::load(&fs_root).unwrap();
+        let mut memo = cache.lock().unwrap();
+        memo.prepare_root_sweep(&fs_root, scope)
+    };
+    let (attempt1_arrived, mut attempt1_release) = arm(&reg.pause_in_feed_apply, &ws);
+    release.now();
+
+    let applied = caller.join().unwrap().expect(
+        "near-expiry CommitPathsOutcome::Retry must keep held memo and return Ok, not WouldBlock",
+    );
+    assert!(
+        matches!(applied, Some(feed::Applied::Requeued(0))),
+        "near-expiry CommitPathsOutcome::Retry must defer as Applied::Requeued(0), not MissedEvent sweep, got {applied:?}"
+    );
+    assert_eq!(
+        cache.lock().unwrap().pending_losses(),
+        0,
+        "budget-floor deferral without removed_prefixes must NOT record a MissedEvent loss or poison Trusted"
+    );
+    assert!(
+        attempt1_arrived.try_recv().is_err(),
+        "speculative attempt 1 must NOT run when remaining budget < UNLOCKED_APPLY_RETRY_MIN_BUDGET"
+    );
+    attempt1_release.now();
+
+    // Deferred path must remain queued in the feed.
+    match feed.take() {
+        feed::Pending::Paths(paths) => {
+            assert_eq!(paths, vec![PathBuf::from("notes/other.md")]);
+        }
+        feed::Pending::Updates {
+            paths,
+            removed_prefixes,
+        } => {
+            assert_eq!(paths, vec![PathBuf::from("notes/other.md")]);
+            assert!(removed_prefixes.is_empty());
+        }
+        other => panic!("expected deferred notes/other.md in feed, got {other:?}"),
+    }
 }

@@ -2459,8 +2459,9 @@ fn apply_paths_unlocked_inner<'a>(
         }
         rollback.pending = None;
         looked = std::mem::take(&mut rollback.looked);
-        let can_retry = attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS
-            && left().is_none_or(|rem| rem >= UNLOCKED_APPLY_RETRY_MIN_BUDGET);
+        let has_retry_attempt = attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS;
+        let has_retry_budget = left().is_none_or(|rem| rem >= UNLOCKED_APPLY_RETRY_MIN_BUDGET);
+        let can_retry = has_retry_attempt && has_retry_budget;
         match feed::commit_paths_apply(&mut memo, out) {
             feed::CommitPathsOutcome::Done {
                 applied: feed::Applied::Requeued(n),
@@ -2545,6 +2546,24 @@ fn apply_paths_unlocked_inner<'a>(
                         return Err(io::Error::new(io::ErrorKind::WouldBlock, msg));
                     }
                 }
+            }
+            feed::CommitPathsOutcome::Retry {
+                paths,
+                kept_prefixes,
+            } if has_retry_attempt => {
+                if !kept_prefixes.is_empty() && memo.sweep_in_flight() {
+                    memo.feed_gen().note_loss("requeue-removed-prefix");
+                }
+                if !paths.is_empty() || !kept_prefixes.is_empty() {
+                    feed.requeue_pending(feed::Pending::Updates {
+                        paths,
+                        removed_prefixes: kept_prefixes,
+                    });
+                }
+                feed.restore_unwatched_looked(looked);
+                let applied = feed::Applied::Requeued(applied_acc.take());
+                record_apply_outcome(workspace, feed, &applied, was_pending_all);
+                return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
             }
             feed::CommitPathsOutcome::Retry {
                 paths,

@@ -1011,9 +1011,14 @@ engine-side.
   (`currency_refresh`, `door_observation*`, `vouched_quiet*`, `lock_current`,
   or quiesced `NonCollapsing` borrow) can vouch the stale overlay root as
   current or admit a guarded write on a stale `if_root`. Commit also retries on
-  a concurrent floor sweep or membership change, and rolls any uncommitted
-  taken pending set back into the feed before releasing the apply gate if a
-  bounded commit lock expires.
+  a concurrent floor sweep or membership change; when a bounded caller has less
+  than `UNLOCKED_APPLY_RETRY_MIN_BUDGET` remaining on `CommitPathsOutcome::Retry`
+  before retry exhaustion, it defers without collapsing to `MissedEvent`
+  (re-queueing `paths` and `kept_prefixes`, noting `"requeue-removed-prefix"`
+  only when `kept_prefixes` is non-empty with a sweep in flight, restoring
+  unwatched looks, and returning `Applied::Requeued` with the held memo), and
+  rolls any uncommitted taken pending set back into the feed before releasing
+  the apply gate if a bounded commit lock expires.
   On `Rung::Rebaseline`, `adopt_from_rebaseline` transfers the overlay journal
   and the shared `served_mirror` handle onto the replacement memo (immediately
   publishing the replacement's folded root so lock-free `mirrored_head` and
