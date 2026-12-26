@@ -43,8 +43,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1332,7 +1332,9 @@ fn adopt_subscribed_baselines(
                     if stop.load(Ordering::SeqCst) {
                         return AdoptDecision::Interrupted;
                     }
-                    if Instant::now() >= deadline || e.message.contains("stopping") {
+                    if Instant::now() >= deadline
+                        || e.message.as_deref().is_some_and(|m| m.contains("stopping"))
+                    {
                         return AdoptDecision::Busy(format!(
                             "subscribed baseline sync exceeded adopt budget for {}: {e:?}",
                             entry.workspace.display()
