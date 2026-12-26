@@ -887,6 +887,7 @@ impl WorkspaceRing {
 
     fn acquire_handover_write_lock(
         ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
         budget: Duration,
         phase: &'static str,
         context: &str,
@@ -898,6 +899,16 @@ impl WorkspaceRing {
                     let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
                     busy.message = Some(format!(
                         "writer held .meridian/write.lock during {context}: {e}"
+                    ));
+                    Box::new(busy)
+                } else if e.kind() == std::io::ErrorKind::NotFound
+                    || registry.retire_if_published_root_invalid(&ws_root.0)
+                {
+                    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+                    let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                    busy.message = Some(format!(
+                        "workspace root absent or replaced while acquiring .meridian/write.lock \
+                         during {context}: {e}"
                     ));
                     Box::new(busy)
                 } else {
@@ -1074,6 +1085,7 @@ impl WorkspaceRing {
     ) -> Result<bool, Box<ErrorBody>> {
         let write_lock = Self::acquire_handover_write_lock(
             ws_root,
+            registry,
             crate::registry::DOOR_COOKIE_TIMEOUT,
             "flock.hold.handover_abandon",
             "pre-quiesce subscribe abandon",
@@ -1653,6 +1665,7 @@ impl WorkspaceRing {
         let staged = self.stage_unquiesced_if_settled(ws_root, registry, &cache, &prep_checked)?;
         let write_lock = Self::acquire_handover_write_lock(
             ws_root,
+            registry,
             crate::registry::DOOR_COOKIE_TIMEOUT,
             "flock.hold.handover_prep",
             "pre-quiesce subscribe prep",
@@ -1797,6 +1810,7 @@ impl WorkspaceRing {
             .max(Duration::from_millis(1));
         let _write_lock = Self::acquire_handover_write_lock(
             ws_root,
+            registry,
             rem,
             "flock.hold.handover",
             "pre-handover hole drain",
@@ -1892,6 +1906,7 @@ impl WorkspaceRing {
         }
         let _write_lock = Self::acquire_handover_write_lock(
             ws_root,
+            registry,
             rem(),
             "flock.hold.handover",
             "pre-handover flush",
@@ -2002,6 +2017,7 @@ impl WorkspaceRing {
         }
         let _write_lock = Self::acquire_handover_write_lock(
             ws_root,
+            registry,
             rem(),
             "flock.hold.handover",
             "pre-handover flush",
@@ -3976,7 +3992,29 @@ impl WorkspaceRing {
     ) -> Result<bool, Box<ErrorBody>> {
         let step = {
             let mut state = self.state_to_push();
-            if state.watch.root().is_none() || !state.matches_checked(checked, &ws_root.0) {
+            if state.watch.root().is_none() {
+                if !checked.still_matches(&ws_root.0) {
+                    return Ok(false);
+                }
+                drop(state);
+                let captured =
+                    wire_serve::watch::capture_baseline(ws_root, self.retention.as_ref())?;
+                let retired = {
+                    let mut state = self.state_to_push();
+                    if state.watch.root().is_some() || !checked.still_matches(&ws_root.0) {
+                        return Ok(false);
+                    }
+                    let retired = wire_serve::watch::install_baseline(&mut state.watch, captured);
+                    #[cfg(unix)]
+                    if retired.is_some() {
+                        state.root_id = checked.root_id();
+                    }
+                    retired
+                };
+                drop(retired);
+                return Ok(false);
+            }
+            if !state.matches_checked(checked, &ws_root.0) {
                 return Ok(false);
             }
             let Some(step) = state.watch.step(seen) else {
@@ -4033,26 +4071,27 @@ impl WorkspaceRing {
                 return None;
             }
             let Some(step) = state.watch.step(seen) else {
+                #[cfg(unix)]
+                let needs_adopt = checked.is_some_and(|c| {
+                    state.watch.root().is_some() && !c.matches_ring_root(state.root_id)
+                });
+                #[cfg(not(unix))]
+                let needs_adopt = false;
+                if needs_adopt
+                    && (state.watch.root() != Some(&seen.root)
+                        || !state.holes.is_empty()
+                        || state.watch.has_debt())
+                {
+                    return None;
+                }
                 let retired = if state.watch.root() == Some(&seen.root) {
                     Some(state.watch.take_scope(&seen.scope))
                 } else {
                     None
                 };
                 #[cfg(unix)]
-                if let Some(c) = checked
-                    && state.watch.root().is_some()
-                    && !c.matches_ring_root(state.root_id)
-                {
-                    if state.watch.root() == Some(&seen.root)
-                        && state.holes.is_empty()
-                        && !state.watch.has_debt()
-                    {
-                        state.root_id = c.root_id();
-                    } else {
-                        drop(state);
-                        drop(retired);
-                        return None;
-                    }
+                if needs_adopt && let Some(c) = checked {
+                    state.root_id = c.root_id();
                 }
                 drop(state);
                 return Some((false, retired));
@@ -4126,26 +4165,27 @@ impl WorkspaceRing {
                 return None;
             }
             let Some(step) = state.watch.step_moved(root_after, scope, moves) else {
+                #[cfg(unix)]
+                let needs_adopt = checked.is_some_and(|c| {
+                    state.watch.root().is_some() && !c.matches_ring_root(state.root_id)
+                });
+                #[cfg(not(unix))]
+                let needs_adopt = false;
+                if needs_adopt
+                    && (state.watch.root() != Some(root_after)
+                        || !state.holes.is_empty()
+                        || state.watch.has_debt())
+                {
+                    return None;
+                }
                 let retired = if state.watch.root() == Some(root_after) {
                     Some(state.watch.take_scope(scope))
                 } else {
                     None
                 };
                 #[cfg(unix)]
-                if let Some(c) = checked
-                    && state.watch.root().is_some()
-                    && !c.matches_ring_root(state.root_id)
-                {
-                    if state.watch.root() == Some(root_after)
-                        && state.holes.is_empty()
-                        && !state.watch.has_debt()
-                    {
-                        state.root_id = c.root_id();
-                    } else {
-                        drop(state);
-                        drop(retired);
-                        return None;
-                    }
+                if needs_adopt && let Some(c) = checked {
+                    state.root_id = c.root_id();
                 }
                 drop(state);
                 return Some((false, retired));
@@ -4326,11 +4366,12 @@ impl WorkspaceRing {
             root.zip(state.watch.scope().cloned())
                 .map(|(r, s)| (r, s, blind))
         };
+        let baseline_was_none = baseline.is_none();
         #[cfg(test)]
         let force_whole = self.follow_whole.load(Ordering::SeqCst);
         #[cfg(not(test))]
         let force_whole = false;
-        let (head, behind, checked) = {
+        let (head, memo_scope, behind, checked) = {
             // Declare `cleanup` before `memo` so even on `?` early return or
             // unwind, `memo` releases `Mutex<DomainCache>` before `cleanup` drops.
             let cleanup;
@@ -4345,11 +4386,15 @@ impl WorkspaceRing {
             overlay.stop();
             let head =
                 overlay_root.map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?;
+            let memo_scope = memo
+                .overlay_scope()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::WouldBlock, e))?
+                .clone();
             memo.mark_overlay_moves();
             let behind = settle_behind(&memo, &head, baseline, force_whole)?;
             let checked = memo.into_checked();
             drop(cleanup);
-            (head, behind, checked)
+            (head, memo_scope, behind, checked)
         };
         if !checked.still_matches(&ws_root.0) {
             return Err(std::io::Error::new(
@@ -4367,7 +4412,7 @@ impl WorkspaceRing {
         self.keep_replaced(replaced);
         match behind {
             None => {
-                if !self.root_id_matches(&checked) {
+                if baseline_was_none || !self.root_id_matches(&checked) {
                     let mut state = self.state_to_push();
                     if !checked.still_matches(&ws_root.0) {
                         return Err(std::io::Error::new(
@@ -4375,19 +4420,24 @@ impl WorkspaceRing {
                             "workspace root replaced during settle",
                         ));
                     }
-                    #[cfg(unix)]
-                    if state.watch.root().is_some() && !checked.matches_ring_root(state.root_id) {
-                        if state.watch.root().is_some_and(|r| r.0 == head.0)
-                            && state.holes.is_empty()
-                            && !state.watch.has_debt()
-                        {
-                            state.root_id = checked.root_id();
-                        } else {
+                    if state.watch.root().is_some() {
+                        if !state.watch.stands_at(&head.0, &memo_scope) {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::WouldBlock,
-                                "workspace ring root_id could not adopt replacement root during \
-                                 settle",
+                                "workspace ring baseline diverged from memo during settle",
                             ));
+                        }
+                        #[cfg(unix)]
+                        if !checked.matches_ring_root(state.root_id) {
+                            if state.holes.is_empty() && !state.watch.has_debt() {
+                                state.root_id = checked.root_id();
+                            } else {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::WouldBlock,
+                                    "workspace ring root_id could not adopt replacement root \
+                                     during settle",
+                                ));
+                            }
                         }
                     }
                 }
@@ -4401,27 +4451,30 @@ impl WorkspaceRing {
                             "workspace root replaced during settle",
                         ));
                     }
+                    #[cfg(unix)]
+                    let needs_adopt =
+                        state.watch.root().is_some() && !checked.matches_ring_root(state.root_id);
+                    #[cfg(not(unix))]
+                    let needs_adopt = false;
+                    if needs_adopt
+                        && (state.watch.root() != Some(&root)
+                            || !state.holes.is_empty()
+                            || state.watch.has_debt())
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "workspace ring root_id could not adopt replacement root during \
+                             scope-only settle",
+                        ));
+                    }
                     let retired = if state.watch.root() == Some(&root) {
                         Some(state.watch.take_scope(&scope))
                     } else {
                         None
                     };
                     #[cfg(unix)]
-                    if state.watch.root().is_some() && !checked.matches_ring_root(state.root_id) {
-                        if state.watch.root() == Some(&root)
-                            && state.holes.is_empty()
-                            && !state.watch.has_debt()
-                        {
-                            state.root_id = checked.root_id();
-                        } else {
-                            drop(state);
-                            drop(retired);
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::WouldBlock,
-                                "workspace ring root_id could not adopt replacement root during \
-                                 scope-only settle",
-                            ));
-                        }
+                    if needs_adopt {
+                        state.root_id = checked.root_id();
                     }
                     retired
                 };

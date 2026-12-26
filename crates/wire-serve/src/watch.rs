@@ -1059,6 +1059,61 @@ pub struct Observation {
     pub scope: fs::domain::Scope,
 }
 
+/// A full disk baseline captured off `ring.state` under the workspace write
+/// flock, ready to install into an unprimed [`WatchState`] after re-verifying
+/// root identity (PR #732 R1 P1 #1).
+#[derive(Debug)]
+pub struct CapturedBaseline {
+    prepared: fs::PreparedBaseline,
+    root: Root,
+    scope: fs::domain::Scope,
+}
+
+/// Capture a full disk baseline without holding `ring.state` (mirrors
+/// [`reconcile`]'s unprimed arm, streaming when a retention provider is set).
+///
+/// # Errors
+/// Walking, reading, or preparing retention fails.
+pub fn capture_baseline(
+    ws_root: &fs::WorkspaceRoot,
+    retention: Option<&std::sync::Arc<dyn model::bytes::ByteRetention>>,
+) -> Result<CapturedBaseline, Box<ErrorBody>> {
+    if let Some(retention) = retention {
+        let watcher = fs::Watcher::with_retention(ws_root.clone(), retention.clone());
+        let (prepared, root, scope) = capture_streamed(ws_root, &watcher)?;
+        return Ok(CapturedBaseline {
+            prepared,
+            root,
+            scope,
+        });
+    }
+    let (files, folded, scope) =
+        fs::domain_snapshot_scoped(ws_root).map_err(|e| snapshot_error(&e))?;
+    let root = Root(folded.0);
+    let prepared = fs::Watcher::new(ws_root.clone())
+        .prepare_snapshot(files)
+        .map_err(|error| backing_error(&error))?;
+    Ok(CapturedBaseline {
+        prepared,
+        root,
+        scope,
+    })
+}
+
+/// Install a [`CapturedBaseline`] into an unprimed [`WatchState`]. Returns
+/// `Some(Retired)` when installed (caller drops off-lock), or `None` if
+/// `watch` was already primed concurrently.
+pub fn install_baseline(watch: &mut WatchState, captured: CapturedBaseline) -> Option<Retired> {
+    if watch.root.is_some() {
+        return None;
+    }
+    let retired = watch.watcher.replace(captured.prepared);
+    watch.reset_versions();
+    watch.root = Some(captured.root);
+    watch.scope = Some(captured.scope);
+    Some(Retired(vec![retired]))
+}
+
 /// One reconcile step. Returns the emitted external frame, if any — the caller
 /// flushes it to subscribers.
 ///
