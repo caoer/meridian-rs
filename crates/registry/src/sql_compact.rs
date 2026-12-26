@@ -54,10 +54,11 @@ pub(crate) const COMPACT_DIR: &str = "sql-compact";
 /// free for foreground hooks and queries while cutting per-thread buffers.
 pub(crate) const COMPACT_MAX_THREADS: u64 = 2;
 
-/// Steady `memory_limit` ceiling for a background compaction build (512 MiB).
-/// Cold builds spill cleanly to `sql-compact/sql-spill` at 1–2 threads, so
-/// running a second full `L` (1.4–2 GiB) instance beside the live cache
-/// unnecessarily inflates peak RSS/swap on busy hosts.
+/// Steady `memory_limit` floor and ceiling for a background compaction build
+/// (256 MiB–512 MiB). Cold builds spill cleanly to `sql-compact/sql-spill` at
+/// 1–2 threads, so running a second full `L` (1.4–2 GiB) instance beside the
+/// live cache unnecessarily inflates peak RSS/swap on busy hosts.
+pub(crate) const COMPACT_MEMORY_LIMIT_MIN: u64 = 256 << 20;
 pub(crate) const COMPACT_MEMORY_LIMIT_MAX: u64 = 512 << 20;
 
 /// Escalation ceiling for a background compaction build (1–2 GiB).
@@ -66,13 +67,13 @@ const COMPACT_APPEND_CAP_MAX: u64 = 2 << 30;
 
 /// Steady `memory_limit` for a background compaction build, derived from the
 /// workspace's steady cache limit `L`: `L / 2` clamped between
-/// [`crate::residency::SQL_CACHE_LIMIT`] (256 MiB) and
+/// [`COMPACT_MEMORY_LIMIT_MIN`] (256 MiB) and
 /// [`COMPACT_MEMORY_LIMIT_MAX`] (512 MiB), never above `L` itself.
 #[must_use]
 pub(crate) fn compact_memory_limit(steady_limit: Option<u64>) -> Option<u64> {
     steady_limit.map(|steady| {
         (steady / 2)
-            .clamp(crate::residency::SQL_CACHE_LIMIT, COMPACT_MEMORY_LIMIT_MAX)
+            .clamp(COMPACT_MEMORY_LIMIT_MIN, COMPACT_MEMORY_LIMIT_MAX)
             .min(steady)
     })
 }
@@ -89,7 +90,7 @@ pub(crate) fn compact_append_cap(
     compact_limit: Option<u64>,
 ) -> Option<u64> {
     match (steady_limit, compact_limit) {
-        (Some(steady), Some(compact)) if steady >= crate::residency::SQL_CACHE_LIMIT => Some(
+        (Some(steady), Some(compact)) if steady >= COMPACT_MEMORY_LIMIT_MIN => Some(
             steady
                 .saturating_mul(2)
                 .clamp(COMPACT_APPEND_CAP_MIN, COMPACT_APPEND_CAP_MAX)

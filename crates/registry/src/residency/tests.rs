@@ -879,10 +879,10 @@ fn an_older_census_neither_overwrites_nor_forgets_a_newer_measurement() {
     assert_eq!(host.settle(Owner::Ring, 5, vec![(ws("a"), None)]), 0);
 }
 
-/// L is B/32 held between 256 MiB and 2 GiB (merkle-spec §6.4, rv-m380): the
-/// floor on a small host, B's share on a large one, whose stores need more,
-/// and the ceiling past 64 GiB. The caches kept open hold the pools' steady
-/// sum to B/4, and at least one stays open under 1 GiB.
+/// L is B/16 held between 512 MiB and 2 GiB (merkle-spec §6.4, rv-m380): the
+/// floor on a small host (6–8 GiB), B's share on a medium/large one (12–32 GiB),
+/// and the ceiling past 32 GiB. The caches kept open hold the pools' steady
+/// sum to at most max(L, B/4), and at least one stays open under 2 GiB.
 #[test]
 fn the_sql_cache_limit_grows_with_the_budget_between_its_floor_and_ceiling() {
     const MIB: u64 = 1 << 20;
@@ -896,24 +896,58 @@ fn the_sql_cache_limit_grows_with_the_budget_between_its_floor_and_ceiling() {
     assert_eq!(
         at(512 * MIB),
         SqlBudget {
-            cache_limit: 256 * MIB,
+            cache_limit: 512 * MIB,
             open_caches: 1,
             append_cap: 256 * MIB,
         }
     );
     assert_eq!(
+        at(6 * GIB),
+        SqlBudget {
+            cache_limit: 512 * MIB,
+            open_caches: 3,
+            append_cap: 3 * GIB,
+        },
+        "small host (e.g. timeline-lax): floor 512 MiB, 3 caches sum to 1.5 GiB = B/4"
+    );
+    assert_eq!(
         at(8 * GIB),
         SqlBudget {
-            cache_limit: 256 * MIB,
-            open_caches: 8,
+            cache_limit: 512 * MIB,
+            open_caches: 4,
             append_cap: 4 * GIB,
+        }
+    );
+    assert_eq!(
+        at(12 * GIB),
+        SqlBudget {
+            cache_limit: 768 * MIB,
+            open_caches: 4,
+            append_cap: 6 * GIB,
+        }
+    );
+    assert_eq!(
+        at(16 * GIB),
+        SqlBudget {
+            cache_limit: GIB,
+            open_caches: 4,
+            append_cap: 8 * GIB,
+        },
+        "default desk ceiling: 1 GiB per cache (T=8 at 128 MiB/thread), 4 caches = 4 GiB = B/4"
+    );
+    assert_eq!(
+        at(32 * GIB),
+        SqlBudget {
+            cache_limit: 2 * GIB,
+            open_caches: 4,
+            append_cap: 16 * GIB,
         }
     );
     assert_eq!(
         at(55 * GIB),
         SqlBudget {
-            cache_limit: 1760 * MIB,
-            open_caches: 8,
+            cache_limit: 2 * GIB,
+            open_caches: 6,
             append_cap: 55 * GIB / 2,
         },
         "devstation-nyc-1, the host of the largest store"
@@ -925,5 +959,30 @@ fn the_sql_cache_limit_grows_with_the_budget_between_its_floor_and_ceiling() {
             open_caches: 32,
             append_cap: 128 * GIB,
         }
+    );
+    for gb in [2_u64, 4, 6, 8, 12, 16, 24, 32, 47, 55, 64, 128, 256] {
+        let b = gb * GIB;
+        let policy = at(b);
+        assert!(
+            (policy.open_caches as u64) * policy.cache_limit <= b / 4,
+            "steady open-cache pool must stay <= B/4 for B={gb} GiB: {policy:?}"
+        );
+    }
+    // Paired with SQL_THREAD_MEMORY = 128 MiB: small (6 GiB), harness (12 GiB),
+    // and default-ceiling (16 GiB) hosts retain T = 4, 6, 8 threads respectively
+    // (sql-query-slow-on-main regression guard: B/32 gave T = 2, 3, 4).
+    let p = thread::available_parallelism()
+        .map_or(1, |n| u64::try_from(n.get()).unwrap_or(u64::MAX));
+    assert_eq!(
+        view::store::sql_threads(Some(at(6 * GIB).cache_limit)),
+        p.min(4)
+    );
+    assert_eq!(
+        view::store::sql_threads(Some(at(12 * GIB).cache_limit)),
+        p.min(6)
+    );
+    assert_eq!(
+        view::store::sql_threads(Some(at(16 * GIB).cache_limit)),
+        p.min(8)
     );
 }
