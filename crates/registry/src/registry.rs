@@ -21880,7 +21880,9 @@ mod engine_tests {
                     "CREATE TABLE s2_sentinel (v BIGINT); INSERT INTO s2_sentinel VALUES (42);",
                 )
                 .expect("write s2_sentinel");
-            guard.prepare_close_without_checkpoint();
+            guard
+                .prepare_close_without_checkpoint()
+                .expect("prepare_close_without_checkpoint");
         }
         drop(s2);
         let _ = reg.unregister(&ws);
@@ -22026,7 +22028,11 @@ mod engine_tests {
         let _ = (new_id, disk_id);
 
         // Close without checkpoint so WAL replay proves new WAL survived old drop.
-        store.lock().unwrap().prepare_close_without_checkpoint();
+        store
+            .lock()
+            .unwrap()
+            .prepare_close_without_checkpoint()
+            .expect("prepare_close_without_checkpoint");
         drop(store);
         let _ = reg.unregister(&ws);
 

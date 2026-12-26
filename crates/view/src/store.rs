@@ -2034,8 +2034,14 @@ impl Drop for SqlStore {
 
         // If the handle was fenced or detached (all targets), or the drawer
         // file was unlinked or replaced on disk (Unix), disable `DuckDB`'s
-        // implicit shutdown checkpoint as defense-in-depth.
-        self.disable_checkpoint_if_unowned();
+        // implicit shutdown checkpoint as defense-in-depth (`Drop` cannot
+        // refuse; any PRAGMA error is logged before `self.conn` drops).
+        if let Err(err) = self.disable_checkpoint_if_unowned() {
+            timing::say!(
+                "sql-cache: Drop could not disable shutdown checkpoint on unowned {}: {err}",
+                self.file.display()
+            );
+        }
 
         if let Some(hook) = self.before_close.take() {
             drop(hook);
@@ -3191,13 +3197,27 @@ impl SqlStore {
         }
     }
 
-    fn disable_checkpoint_if_unowned(&mut self) {
+    fn disable_checkpoint_if_unowned(&mut self) -> Result<(), ViewError> {
         if self.fencer.is_fenced()
             || self.fencer.is_detached()
             || !self.file_identity_matches_disk()
         {
             let _ = self.conn.execute_batch("ROLLBACK");
-            self.prepare_close_without_checkpoint();
+            if let Err(err) = self.prepare_close_without_checkpoint() {
+                self.clear_checkpoint_failed();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn note_defense_in_depth_disable_checkpoint(&mut self, op: &str) {
+        if let Err(err) = self.prepare_close_without_checkpoint() {
+            self.clear_checkpoint_failed();
+            timing::say!(
+                "sql-cache: {op} defense-in-depth disable_checkpoint failed on {}: {err}",
+                self.file.display()
+            );
         }
     }
 
@@ -3210,13 +3230,13 @@ impl SqlStore {
                 // re-promotion (and `Drop` still disables checkpoint if dropped
                 // while detached).
                 if self.fencer.is_fenced() {
-                    self.prepare_close_without_checkpoint();
+                    self.note_defense_in_depth_disable_checkpoint(op);
                 }
                 return Err(err);
             }
         };
         if !self.file_identity_matches_disk() {
-            self.prepare_close_without_checkpoint();
+            self.note_defense_in_depth_disable_checkpoint(op);
             return Err(policy_error(format!(
                 "{op}: sql cache file unlinked or replaced on disk"
             )));
@@ -3227,12 +3247,12 @@ impl SqlStore {
     fn verify_file_op_still_valid(&mut self, op: &str) -> Result<(), ViewError> {
         if let Err(err) = self.fencer.check_not_fenced_or_detached(op) {
             if self.fencer.is_fenced() {
-                self.prepare_close_without_checkpoint();
+                self.note_defense_in_depth_disable_checkpoint(op);
             }
             return Err(err);
         }
         if !self.file_identity_matches_disk() {
-            self.prepare_close_without_checkpoint();
+            self.note_defense_in_depth_disable_checkpoint(op);
             return Err(policy_error(format!(
                 "{op}: sql cache file unlinked or replaced on disk"
             )));
@@ -3255,7 +3275,13 @@ impl SqlStore {
             // Fenced or detached concurrently during reopen/recreate/swap: skip
             // implicit shutdown checkpoint on the unpublished replacement before drop.
             next.opened_file_id = SqlFileIdentity::new(None);
-            next.prepare_close_without_checkpoint();
+            if let Err(pragma_err) = next.prepare_close_without_checkpoint() {
+                timing::say!(
+                    "sql-cache: replace_instance could not disable shutdown checkpoint on \
+                     unpublished {}: {pragma_err}",
+                    next.file.display()
+                );
+            }
             return Err(err);
         }
         self.policy.read_gate.set_limit(next_limit);
@@ -3712,7 +3738,7 @@ impl SqlStore {
     /// / I/O failure if reopening the file fails.
     pub fn recover_retired(&mut self) -> Result<(), ViewError> {
         if self.fencer.is_fenced() {
-            self.prepare_close_without_checkpoint();
+            self.note_defense_in_depth_disable_checkpoint("sql cache reopen");
             return Err(policy_error(
                 "sql cache handle detached from registry; refusing reopen",
             ));
@@ -3736,7 +3762,7 @@ impl SqlStore {
                 "sql cache instance retired with outstanding reads; retry after they finish",
             ));
         }
-        self.disable_checkpoint_if_unowned();
+        self.disable_checkpoint_if_unowned()?;
         drop(std::mem::replace(
             &mut self.conn,
             Connection::open_in_memory()?,
@@ -3897,7 +3923,10 @@ impl SqlStore {
             // open together and any recreate/fence error leaves `self` cleanly
             // retired with no open file fd.
             InstancePolicy::retire(&self.policy, "sql cache domain change");
-            self.prepare_close_without_checkpoint();
+            if let Err(err) = self.prepare_close_without_checkpoint() {
+                self.clear_checkpoint_failed();
+                return Err(err);
+            }
             drop(std::mem::replace(
                 &mut self.conn,
                 Connection::open_in_memory()?,
@@ -5078,7 +5107,7 @@ impl SqlStore {
         // next sync reopens ([`SqlStore::recover_retired`]).
         self.detach_reader("a read on the sql cache is still open; the swap waits for it to end")?;
         InstancePolicy::retire(&self.policy, "history compaction swap");
-        self.disable_checkpoint_if_unowned();
+        self.disable_checkpoint_if_unowned()?;
         drop(std::mem::replace(
             &mut self.conn,
             Connection::open_in_memory()?,
@@ -8081,7 +8110,8 @@ pub(crate) mod tests {
                     "CREATE TABLE s2_wal_check (v BIGINT); INSERT INTO s2_wal_check VALUES (99);",
                 )
                 .expect("write s2 sentinel");
-            s2.prepare_close_without_checkpoint();
+            s2.prepare_close_without_checkpoint()
+                .expect("prepare_close_without_checkpoint");
         }
         assert!(
             wal_nonempty(&file),
@@ -8147,7 +8177,8 @@ pub(crate) mod tests {
                         "CREATE TABLE s2_recover_check (v BIGINT); INSERT INTO s2_recover_check VALUES (77);",
                     )
                     .expect("write s2 sentinel");
-                s2.prepare_close_without_checkpoint();
+                s2.prepare_close_without_checkpoint()
+                    .expect("prepare_close_without_checkpoint");
             }
             assert!(wal_nonempty(&file));
 
@@ -8255,7 +8286,8 @@ pub(crate) mod tests {
                     "CREATE TABLE s2_neighbour_check (v BIGINT); INSERT INTO s2_neighbour_check VALUES (55);",
                 )
                 .expect("write s2 sentinel");
-            s2.prepare_close_without_checkpoint();
+            s2.prepare_close_without_checkpoint()
+                .expect("prepare_close_without_checkpoint");
         }
 
         assert!(
