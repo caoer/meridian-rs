@@ -2226,7 +2226,6 @@ impl WorkspaceFeed {
             return BarrierAttempt::Seen;
         }
         match waited {
-            Err(_) => BarrierAttempt::Unproven,
             Ok(false) => {
                 if collapse_on_timeout {
                     s.collapse(RescanCause::CookieTimeout);
@@ -2235,7 +2234,7 @@ impl WorkspaceFeed {
                 }
                 BarrierAttempt::TimedOut
             }
-            Ok(true) => BarrierAttempt::Unproven,
+            Err(_) | Ok(true) => BarrierAttempt::Unproven,
         }
     }
 

@@ -293,11 +293,10 @@ impl Reading {
         let ws_base_before = if before_seen {
             match registry.base_walk_with_barrier(ws, &domain, barrier_before, false) {
                 Ok(Some(b)) if b.complete => Some(b),
-                Ok(_) => None,
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
                     return Err(crate::server::warm_err_to_wire(&e));
                 }
-                Err(_) => None,
+                Ok(_) | Err(_) => None,
             }
         } else {
             None
@@ -305,11 +304,10 @@ impl Reading {
         let ws_fallback_before = if before_seen {
             match registry.exclusion_index_with_barrier(ws, &domain, barrier_before, false) {
                 Ok(Some(fb)) if fb.complete() => Some(fb),
-                Ok(_) => None,
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
                     return Err(crate::server::warm_err_to_wire(&e));
                 }
-                Err(_) => None,
+                Ok(_) | Err(_) => None,
             }
         } else {
             None
@@ -501,11 +499,10 @@ impl Reading {
             let ws_base_after = if after_seen && ws_base_before.is_some() {
                 match registry.base_walk_with_barrier(ws, &domain, barrier_after, false) {
                     Ok(Some(b)) => Some(b),
-                    Ok(None) => None,
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
                         return Err(crate::server::warm_err_to_wire(&e));
                     }
-                    Err(_) => None,
+                    Ok(None) | Err(_) => None,
                 }
             } else {
                 None
@@ -513,11 +510,10 @@ impl Reading {
             let ws_fallback_after = if after_seen && ws_fallback_before.is_some() {
                 match registry.exclusion_index_with_barrier(ws, &domain, barrier_after, false) {
                     Ok(Some(fb)) => Some(fb),
-                    Ok(None) => None,
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
                         return Err(crate::server::warm_err_to_wire(&e));
                     }
-                    Err(_) => None,
+                    Ok(None) | Err(_) => None,
                 }
             } else {
                 None

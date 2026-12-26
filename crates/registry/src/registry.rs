@@ -1019,6 +1019,12 @@ impl<T> PlaneFlights<T> {
         wait_phase: &'static str,
         snapshot: bool,
     ) -> Option<PlaneFlightEntry<'_, T>> {
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let existing = {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = live.get(workspace).cloned() {
@@ -1043,12 +1049,6 @@ impl<T> PlaneFlights<T> {
             }
         };
         let existing = existing.expect("checked Some above");
-        struct WaiterGuard<'a>(&'a AtomicUsize);
-        impl Drop for WaiterGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
         existing.waiters.fetch_add(1, Ordering::AcqRel);
         let _waiter = WaiterGuard(&existing.waiters);
         #[cfg(test)]
@@ -10053,6 +10053,51 @@ impl Registry {
         }
     }
 
+    fn execute_exclusion_plan(
+        &self,
+        workspace: &Path,
+        root: &fs::WorkspaceRoot,
+        domain: &fs::domain::Domain,
+        feed: &Arc<feed::WorkspaceFeed>,
+        pause: bool,
+    ) -> io::Result<(u64, Arc<fs::domain::FallbackIndex>)> {
+        #[cfg(not(test))]
+        let _ = pause;
+        match feed.plan_exclusion_index(domain) {
+            feed::PlanePlan::Reuse {
+                epoch,
+                value: index,
+            } => Ok((epoch, index)),
+            feed::PlanePlan::Patch {
+                epoch,
+                base,
+                dirty,
+                removed_prefixes,
+            } => {
+                #[cfg(test)]
+                if pause {
+                    park_at(&self.pause_in_exclusion_walk, workspace);
+                }
+                fs::caller::check()?;
+                let patch = timing::op::phase("exclusion.patch");
+                let patched = base
+                    .patch(root, domain, &dirty, &removed_prefixes)
+                    .map(Arc::new);
+                patch.stop();
+                feed.commit_exclusion_patch(epoch, domain.clone(), &base, patched.clone());
+                Ok((epoch, patched.unwrap_or(base)))
+            }
+            feed::PlanePlan::FullWalk { epoch } => {
+                #[cfg(test)]
+                if pause {
+                    park_at(&self.pause_in_exclusion_walk, workspace);
+                }
+                let index = self.walk_exclusion(workspace, root, domain, Some(feed), Some(epoch))?;
+                Ok((epoch, index))
+            }
+        }
+    }
+
     pub(crate) fn exclusion_index_with_barrier(
         &self,
         workspace: &Path,
@@ -10088,52 +10133,10 @@ impl Registry {
                 PlaneFlightEntry::Gone(gone) => return Err(gone),
                 PlaneFlightEntry::Lead(guard) => {
                     let _wanted = guard.while_waited_on();
-                    return match feed.plan_exclusion_index(domain) {
-                        feed::PlanePlan::Reuse {
-                            epoch,
-                            value: index,
-                        } => {
-                            guard.finish(epoch, Arc::clone(&index));
-                            Ok(Some(index))
-                        }
-                        feed::PlanePlan::Patch {
-                            epoch,
-                            base,
-                            dirty,
-                            removed_prefixes,
-                        } => {
-                            #[cfg(test)]
-                            park_at(&self.pause_in_exclusion_walk, workspace);
-                            fs::caller::check()?;
-                            let patch = timing::op::phase("exclusion.patch");
-                            let patched = base
-                                .patch(&root, domain, &dirty, &removed_prefixes)
-                                .map(Arc::new);
-                            patch.stop();
-                            feed.commit_exclusion_patch(
-                                epoch,
-                                domain.clone(),
-                                &base,
-                                patched.clone(),
-                            );
-                            let result = patched.unwrap_or(base);
-                            guard.finish(epoch, Arc::clone(&result));
-                            Ok(Some(result))
-                        }
-                        feed::PlanePlan::FullWalk { epoch } => {
-                            #[cfg(test)]
-                            park_at(&self.pause_in_exclusion_walk, workspace);
-                            let index = self.walk_exclusion(
-                                workspace,
-                                &root,
-                                domain,
-                                Some(&feed),
-                                Some(epoch),
-                            )?;
-                            guard.finish(epoch, Arc::clone(&index));
-                            Ok(Some(index))
-                        }
-                    };
+                    let (epoch, index) =
+                        self.execute_exclusion_plan(workspace, &root, domain, &feed, true)?;
+                    guard.finish(epoch, Arc::clone(&index));
+                    return Ok(Some(index));
                 }
                 PlaneFlightEntry::Waited {
                     domain: f_domain,
@@ -10144,27 +10147,8 @@ impl Registry {
                 PlaneFlightEntry::Waited { .. } => {}
             }
         }
-        match feed.plan_exclusion_index(domain) {
-            feed::PlanePlan::Reuse { value: index, .. } => Ok(Some(index)),
-            feed::PlanePlan::Patch {
-                epoch,
-                base,
-                dirty,
-                removed_prefixes,
-            } => {
-                fs::caller::check()?;
-                let patch = timing::op::phase("exclusion.patch");
-                let patched = base
-                    .patch(&root, domain, &dirty, &removed_prefixes)
-                    .map(Arc::new);
-                patch.stop();
-                feed.commit_exclusion_patch(epoch, domain.clone(), &base, patched.clone());
-                Ok(Some(patched.unwrap_or(base)))
-            }
-            feed::PlanePlan::FullWalk { epoch } => self
-                .walk_exclusion(workspace, &root, domain, Some(&feed), Some(epoch))
-                .map(Some),
-        }
+        let (_, index) = self.execute_exclusion_plan(workspace, &root, domain, &feed, false)?;
+        Ok(Some(index))
     }
 
     /// Pre-warm the feed-maintained `.base` snapshot and out-of-domain link

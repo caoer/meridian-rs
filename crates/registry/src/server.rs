@@ -4738,12 +4738,11 @@ fn dispatch_read(
             // advertise `needs_handover()` on an unprimed ring or stamp
             // `last_unsubscribed` (60 s frame retention) on drop, and never
             // block on `cycle_gate` or run a duplicate full-corpus snapshot.
-            let guard = match registry.subscribe_if_primed(ws) {
-                Some(guard) => guard,
-                None => {
-                    cold_gate_wire(registry, ws)?;
-                    registry.subscribe(ws)
-                }
+            let guard = if let Some(guard) = registry.subscribe_if_primed(ws) {
+                guard
+            } else {
+                cold_gate_wire(registry, ws)?;
+                registry.subscribe(ws)
             };
             let ring = Arc::clone(guard.ring());
             check_anchor(&ring)?;
