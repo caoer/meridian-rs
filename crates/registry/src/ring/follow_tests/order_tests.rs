@@ -3106,7 +3106,6 @@ fn pr716_r2_1_blind_rescope_absorbs_settled_v1_no_double_fire_or_dropped_revert(
             Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
             Vec::new(),
             &BTreeMap::new(),
-            None,
             &mut frame,
         );
         assert!(
@@ -3252,7 +3251,6 @@ def on_change(event):
             Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
             Vec::new(),
             &BTreeMap::new(),
-            None,
             &mut frame,
         );
         assert!(
@@ -3328,7 +3326,6 @@ fn pr716_r2_p2_non_rescoped_blind_absorbs_settled_v1_no_double_fire() {
         Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
         Vec::new(),
         &pre_commit,
-        None,
         &mut frame,
     );
     assert!(!world.ring.has_debt(), "non-rescoped blind clears debt");

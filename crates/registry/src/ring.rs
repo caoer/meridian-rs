@@ -3066,6 +3066,7 @@ impl WorkspaceRing {
     /// With evidence that is not this commit's, the leaves of the files the
     /// frame names are unknown at `root_after`, so the next outside change
     /// names those files again.
+    #[allow(clippy::too_many_lines)]
     fn record(
         &self,
         ws_root: &fs::WorkspaceRoot,
