@@ -24,7 +24,7 @@ use view::walk::{Direction, lock_pin_colors, walk};
 fn doc(path: &str, raw: &str) -> Arc<Document> {
     let mut d = model::build(raw.to_owned(), syntax::parse(raw));
     if let model::NodeKind::Document { path: p, .. } = &mut d.root.kind {
-        *p = path.to_owned();
+        path.clone_into(p);
     }
     Arc::new(d)
 }
@@ -215,6 +215,7 @@ fn without_secondary_prefix_duplicate_name_is_ambiguous_and_sibling_hits_older_c
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn secondary_prefix_yields_for_links_pins_backlinks_and_keeps_past_only_reachable() {
     let docs = duplicate_corpus(Some(
         "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n",

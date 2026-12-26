@@ -72,6 +72,7 @@ fn write(ws: &Path, rel: &str, body: &str) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn daemon_honors_secondary_prefix_across_links_pins_walk_and_sql() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("ws");
@@ -117,7 +118,7 @@ fn daemon_honors_secondary_prefix_across_links_pins_walk_and_sql() {
     );
 
     let server = RunningServer::start(test_config(&tmp)).unwrap();
-    let mut conn = Conn::open(server.socket());
+    let mut conn = Conn::open(server.socket_path());
     let hello = conn.hello_v3(&ws);
     assert!(hello["ok"].as_bool().unwrap(), "hello: {hello}");
 
@@ -216,5 +217,5 @@ fn daemon_honors_secondary_prefix_across_links_pins_walk_and_sql() {
     );
 
     drop(conn);
-    server.stop().unwrap();
+    drop(server);
 }
