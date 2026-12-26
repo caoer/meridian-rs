@@ -271,6 +271,20 @@ struct SqlOpenFlight {
     unregistered: AtomicBool,
 }
 
+/// Outcome of one non-blocking pre-open attempt for an existing SQL cache
+/// (`spawn_sql_preopen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqlPreopenOutcome {
+    /// Handle is open (already open or freshly opened).
+    Opened,
+    /// Transient `sql_stores` lock contention (`WouldBlock`); retry after a
+    /// brief pause while not shutting down.
+    RetryBusy,
+    /// Terminal skip for this pre-open pass (absent file, cold/unregistered,
+    /// open already in flight by a caller, budget full, cancelled, or error).
+    Skipped,
+}
+
 /// Error from [`Registry::sql_store_until`], distinguishing caller departure
 /// and wait-bound expiry from underlying `DuckDB` / I/O open failures.
 #[derive(Debug)]
@@ -573,6 +587,11 @@ pub struct Registry {
     /// sweep without sharing [`Self::floor_flights`] with linearizable
     /// read-plane `currency_floor_pass` sweeps.
     cold_fill_flights: WaveFlights<CacheKey, model::MerkleRoot>,
+    /// Single-flight coalescing for the pre-flock write-door cookie probe
+    /// (`door_observation_vouched_coalesced`) so concurrent writers on the
+    /// same workspace share one in-flight probe instead of writing N
+    /// uncoalesced cookie sentinels or fanning out to `RunDirect`.
+    door_probe_flights: DoorProbeFlights,
     /// Strictly-linearizable wave singleflight for `.base` walks when the
     /// cookie barrier is unproven or absent.
     base_unproven_flights: WaveFlights<fs::domain::Domain, Arc<fs::base::BaseSnapshot>>,
@@ -710,6 +729,11 @@ pub struct Registry {
     /// running the unlocked disk walk.
     #[cfg(test)]
     pub(crate) pause_in_floor_sweep: WorkspaceGate,
+    /// Test-only gate: the named workspace's `DETECT_FLOOR_CADENCE` backstop
+    /// pass announces itself and parks after releasing the memo mutex, before
+    /// running the unlocked stat walk (`fs::backstop_movers`).
+    #[cfg(test)]
+    pub(crate) pause_in_backstop: WorkspaceGate,
     /// Test-only gate: the named workspace's unlocked `feed::apply` parks
     /// between its off-lock disk read (or rebaseline rebuild) and its commit
     /// lock, while holding `feed.apply_gate` and with `Mutex<DomainCache>` free.
@@ -1040,6 +1064,105 @@ impl std::fmt::Debug for CacheKey {
 impl PartialEq for CacheKey {
     fn eq(&self, other: &Self) -> bool {
         self.0.ptr_eq(&other.0) && self.0.strong_count() > 0
+    }
+}
+
+/// Single-flight coalescer for best-effort pre-flock write-door cookie probes
+/// (`Registry::door_observation_vouched_coalesced`, PR #643 Row 8): concurrent
+/// callers on the same `(workspace, cache)` join the single active probe up to
+/// their own budget and receive its outcome without fanning out into
+/// uncoalesced probes or cascading short-budget retries.
+#[derive(Debug, Default)]
+struct DoorProbeFlights {
+    in_flight: Mutex<HashMap<PathBuf, Arc<DoorProbeSlot>>>,
+}
+
+#[derive(Debug)]
+struct DoorProbeSlot {
+    key: CacheKey,
+    state: Mutex<Option<bool>>,
+    done: Condvar,
+}
+
+struct DoorProbeGuard<'a> {
+    flights: &'a DoorProbeFlights,
+    workspace: PathBuf,
+    slot: Arc<DoorProbeSlot>,
+    finished: bool,
+}
+
+impl DoorProbeGuard<'_> {
+    fn finish(mut self, vouched: bool) {
+        self.finished = true;
+        self.complete(vouched);
+    }
+
+    fn complete(&self, vouched: bool) {
+        {
+            let mut map = self
+                .flights
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(&self.workspace)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                map.remove(&self.workspace);
+            }
+        }
+        let mut s = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *s = Some(vouched);
+        self.slot.done.notify_all();
+    }
+}
+
+impl Drop for DoorProbeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.complete(false);
+        }
+    }
+}
+
+impl DoorProbeFlights {
+    fn enter<'a>(
+        &'a self,
+        workspace: &Path,
+        key: CacheKey,
+    ) -> Result<DoorProbeGuard<'a>, Arc<DoorProbeSlot>> {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = map.get(workspace)
+            && existing.key == key
+        {
+            return Err(Arc::clone(existing));
+        }
+        let slot = Arc::new(DoorProbeSlot {
+            key,
+            state: Mutex::new(None),
+            done: Condvar::new(),
+        });
+        map.insert(workspace.to_path_buf(), Arc::clone(&slot));
+        Ok(DoorProbeGuard {
+            flights: self,
+            workspace: workspace.to_path_buf(),
+            slot,
+            finished: false,
+        })
+    }
+
+    fn remove(&self, workspace: &Path) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
     }
 }
 
@@ -2899,11 +3022,13 @@ enum RingResident {
     Live(Resident),
     RingReplaced,
     NotFound,
+    NotADirectory,
 }
 
 enum ColdPublish {
     Published,
     NotFound,
+    NotADirectory,
     Skipped,
 }
 
@@ -2976,6 +3101,7 @@ impl Registry {
             snapshot_samples: RwLock::new(HashMap::new()),
             floor_flights: WaveFlights::default(),
             cold_fill_flights: WaveFlights::default(),
+            door_probe_flights: DoorProbeFlights::default(),
             base_unproven_flights: WaveFlights::default(),
             exclusion_unproven_flights: WaveFlights::default(),
             // Dead on the in-process lane; `new_shared` (the daemon) binds it.
@@ -3016,6 +3142,8 @@ impl Registry {
             pause_in_exclusion_walk: Mutex::new(None),
             #[cfg(test)]
             pause_in_floor_sweep: Mutex::new(None),
+            #[cfg(test)]
+            pause_in_backstop: Mutex::new(None),
             #[cfg(test)]
             pause_in_feed_apply: Mutex::new(None),
             #[cfg(test)]
@@ -3679,6 +3807,61 @@ impl Registry {
             .collect()
     }
 
+    /// Bounded non-handover shutdown close of every open SQL cache before the
+    /// daemon releases its singleton flock (`stop-releases-singleton-first`).
+    ///
+    /// Cancels any in-flight opens, closes idle handles as they drain, and
+    /// returns `true` only once no open is in flight and every `SqlStore`
+    /// handle has been dropped (releasing every `DuckDB` OS file lock). Returns
+    /// `false` if any open or in-use handle remains past `deadline`, signaling
+    /// the caller to keep the singleton held until process exit.
+    pub(crate) fn close_sql_stores_for_stop(&self, deadline: Instant) -> bool {
+        loop {
+            let (done, dropped) = {
+                let mut stores = self
+                    .sql_stores
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let opening = self
+                    .sql_opening
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for flight in opening.values() {
+                    flight.cancelled.store(true, Ordering::Release);
+                }
+                let idle_keys: Vec<PathBuf> = stores
+                    .iter()
+                    .filter(|(_, handle)| Arc::strong_count(&handle.store) == 1)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                let removed: Vec<SqlHandle> = idle_keys
+                    .into_iter()
+                    .filter_map(|key| stores.remove(&key))
+                    .collect();
+                let done = opening.is_empty() && stores.is_empty();
+                (done, removed)
+            };
+            // Skip DuckDB's unbounded implicit shutdown checkpoint on dirty or
+            // checkpoint-failed stores while the socket is unlinked and the
+            // singleton flock is still held; the committed WAL stays intact on
+            // disk for the next daemon to replay.
+            for handle in &dropped {
+                let mut store = handle.store.lock().unwrap_or_else(PoisonError::into_inner);
+                if !store.is_clean_for_close() || store.checkpoint_failed() {
+                    store.prepare_close_without_checkpoint();
+                }
+            }
+            drop(dropped);
+            if done {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Close every open sql cache, so another process can open the files.
     /// `false`, closing nothing, while a query, open, or compaction holds one.
     #[cfg(test)]
@@ -4060,15 +4243,148 @@ impl Registry {
         }
     }
 
-    /// Take in registrations another daemon wrote to the state file since
-    /// this one loaded it: a successor does this when it takes over.
-    pub(crate) fn adopt_entries(&self, entries: Vec<WorkspaceEntry>) {
+    fn collect_resident_keys_outside(
+        &self,
+        is_kept: impl Fn(&PathBuf) -> bool,
+        out: &mut std::collections::HashSet<PathBuf>,
+    ) {
+        fn extend_outside<V>(
+            map: &HashMap<PathBuf, V>,
+            is_kept: &impl Fn(&PathBuf) -> bool,
+            out: &mut std::collections::HashSet<PathBuf>,
+        ) {
+            for key in map.keys() {
+                if !is_kept(key) {
+                    out.insert(key.clone());
+                }
+            }
+        }
+        extend_outside(
+            &self.engines.read().unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self.feeds.lock().unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .domain_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .served_mirrors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        #[cfg(unix)]
+        extend_outside(
+            &self
+                .memo_root_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self.modules.lock().unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .prewarm_signatures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .sql_stores
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+    }
+
+    /// Reconcile this successor's registration table with the outgoing daemon's
+    /// flushed state file at handover commit: prune workspaces unregistered
+    /// mid-handover (including workspaces warmed via `Offer::Warm` that never
+    /// entered `self.inner`, while preserving carried subscribed and
+    /// eviction-pinned rings), release their resident in-memory state, update
+    /// `last_use` and `registered_at` for surviving workspaces, and insert any
+    /// workspaces registered since this successor booted.
+    pub(crate) fn adopt_entries(
+        &self,
+        entries: Vec<WorkspaceEntry>,
+        protected_subscribed: &std::collections::HashSet<PathBuf>,
+    ) {
+        let incoming: HashMap<PathBuf, WorkspaceEntry> = entries
+            .into_iter()
+            .map(|entry| (entry.workspace.clone(), entry))
+            .collect();
+        let is_kept =
+            |key: &PathBuf| incoming.contains_key(key) || protected_subscribed.contains(key);
+        let mut candidate_removed: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
         {
             let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-            for entry in entries {
-                map.entry(entry.workspace.clone())
-                    .or_insert_with(|| Slot::new(entry));
+            map.retain(|key, _| {
+                if is_kept(key) {
+                    true
+                } else {
+                    candidate_removed.insert(key.clone());
+                    false
+                }
+            });
+            for (key, entry) in &incoming {
+                if let Some(slot) = map.get_mut(key) {
+                    slot.registered_at = entry.registered_at;
+                    slot.touch(entry.last_use);
+                } else {
+                    map.insert(key.clone(), Slot::new(entry.clone()));
+                }
             }
+        }
+        // Also prune workspaces warmed or primed during `Offer::Warm` /
+        // `refresh_subscribed_beside` that never entered `self.inner` and were
+        // unregistered before `Offer::Granted`.
+        self.collect_resident_keys_outside(is_kept, &mut candidate_removed);
+        let evicted = {
+            let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_ring_protected =
+                |ring: &crate::ring::WorkspaceRing| ring.is_eviction_pinned() || ring.awaited();
+            for (key, ring) in rings.iter() {
+                if !is_kept(key) && !is_ring_protected(ring) {
+                    candidate_removed.insert(key.clone());
+                }
+            }
+            let removed: Vec<PathBuf> = candidate_removed
+                .into_iter()
+                .filter(|key| !rings.get(key).is_some_and(|ring| is_ring_protected(ring)))
+                .collect();
+            if removed.is_empty() {
+                None
+            } else {
+                for key in &removed {
+                    rings.remove(key);
+                }
+                let (feeds, caches) = self.end_resident(&removed, true);
+                Some((removed, feeds, caches))
+            }
+        };
+        if let Some((removed, feeds, caches)) = evicted {
+            self.evict_with_resident(&removed, feeds, caches, false);
         }
         self.persist();
     }
@@ -5088,51 +5404,6 @@ impl Registry {
         }
     }
 
-    /// True iff `cache` is STILL the workspace's published memo (`Arc::ptr_eq`
-    /// in `domain_caches`) AND its recorded Unix `(dev, ino)` in
-    /// `memo_root_ids` is missing, `None`, or no longer matches `workspace` on
-    /// disk.
-    ///
-    /// Returns `false` when `cache` is an evicted/private memo (another `Arc`
-    /// is now published, or none is published): callers holding an evicted
-    /// handle never retire the newly published memo.
-    fn published_memo_root_replaced(
-        &self,
-        workspace: &Path,
-        cache: &Arc<Mutex<fs::DomainCache>>,
-    ) -> bool {
-        #[cfg(unix)]
-        {
-            let recorded = {
-                let caches = self
-                    .domain_caches
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if !caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache)) {
-                    return false;
-                }
-                let root_ids = self
-                    .memo_root_ids
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                match root_ids.get(workspace) {
-                    Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
-                    _ => None,
-                }
-            };
-            let current = feed::dir_identity(workspace).ok();
-            match (recorded, current) {
-                (Some(expected), Some(now)) => expected != now,
-                _ => true,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (workspace, cache);
-            false
-        }
-    }
-
     fn collapse_feed_root(feed: &feed::WorkspaceFeed) {
         #[cfg(unix)]
         feed.force_lose_root();
@@ -5720,12 +5991,37 @@ impl Registry {
     /// checkpoint), skips when another open is already in flight or the SQL
     /// open-cache budget is full, and re-checks budget + caller status at
     /// publish time.
-    pub(crate) fn preopen_sql_store_if_existing(&self, workspace: &Path) -> bool {
+    #[cfg(test)]
+    pub(crate) fn lock_sql_stores_for_test(&self) -> impl Drop + '_ {
+        self.sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Pre-open `workspace`'s SQL cache if an on-disk `sql.duckdb` already
+    /// exists, distinguishing transient `sql_stores` lock contention
+    /// (`RetryBusy`) from terminal skips (`Skipped`).
+    pub(crate) fn preopen_sql_store_outcome(&self, workspace: &Path) -> SqlPreopenOutcome {
         if fs::caller::check().is_err() {
-            return false;
+            return SqlPreopenOutcome::Skipped;
         }
-        self.sql_store_inner(workspace, &|| false, None, true)
-            .is_ok()
+        match self.sql_store_inner(workspace, &|| false, None, true) {
+            Ok(_) => SqlPreopenOutcome::Opened,
+            Err(SqlStoreError::View(view::ViewError::Io(err)))
+                if err.kind() == io::ErrorKind::WouldBlock =>
+            {
+                SqlPreopenOutcome::RetryBusy
+            }
+            Err(_) => SqlPreopenOutcome::Skipped,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preopen_sql_store_if_existing(&self, workspace: &Path) -> bool {
+        matches!(
+            self.preopen_sql_store_outcome(workspace),
+            SqlPreopenOutcome::Opened
+        )
     }
 
     pub(crate) fn sql_store_until(
@@ -5809,7 +6105,7 @@ impl Registry {
                 if let Some(existing) = opening.get(workspace) {
                     if require_registered_and_existing {
                         return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
-                            io::ErrorKind::WouldBlock,
+                            io::ErrorKind::AlreadyExists,
                             "sql preopen skipped: open already in flight",
                         ))));
                     }
@@ -5858,8 +6154,7 @@ impl Registry {
                     && let Some(budget) = budget
                     && stores.len() + opening.len() >= budget.open_caches
                 {
-                    return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
-                        io::ErrorKind::WouldBlock,
+                    return Err(SqlStoreError::View(view::ViewError::Io(io::Error::other(
                         "sql preopen skipped: sql cache open budget full",
                     ))));
                 }
@@ -6402,42 +6697,6 @@ impl Registry {
         stamps.stop();
     }
 
-    /// Take-and-apply the feed's pending set into `cache` serialized by
-    /// `feed.apply_gate` with all disk I/O off `Mutex<DomainCache>`, returning
-    /// the post-commit locked [`fs::MemoGuard`] plus any deferred
-    /// cleanup to drop after releasing the mutex.
-    ///
-    /// Strict lock order: `(optional write flock) -> feed.apply_gate -> Mutex<DomainCache> -> feed.state`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_self,
-            reason = "test build reads self.pause_in_feed_apply"
-        )
-    )]
-    fn apply_pending_and_lock<'a>(
-        &self,
-        workspace: &Path,
-        cache: &'a Arc<Mutex<fs::DomainCache>>,
-        feed: &feed::WorkspaceFeed,
-        budget: Option<Duration>,
-    ) -> io::Result<(
-        fs::MemoGuard<'a, fs::DomainCache>,
-        Option<feed::Applied>,
-        feed::ApplyCleanup,
-    )> {
-        apply_pending_and_lock_inner(
-            workspace,
-            cache,
-            feed,
-            budget,
-            ApplyMode::Full,
-            None,
-            #[cfg(test)]
-            Some(&self.pause_in_feed_apply),
-        )
-    }
-
     fn mark_retired_cache_untrusted(
         cache: &Arc<Mutex<fs::DomainCache>>,
         left: &dyn Fn() -> Option<Duration>,
@@ -6677,10 +6936,7 @@ impl Registry {
             };
             drop(removed);
         }
-        self.floor_flights.remove(workspace);
-        self.cold_fill_flights.remove(workspace);
-        self.base_unproven_flights.remove(workspace);
-        self.exclusion_unproven_flights.remove(workspace);
+        self.remove_wave_flights(workspace);
         self.snapshot_samples
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6771,8 +7027,13 @@ impl Registry {
             };
             drop(removed);
         }
+        self.remove_wave_flights(workspace);
+    }
+
+    fn remove_wave_flights(&self, workspace: &Path) {
         self.floor_flights.remove(workspace);
         self.cold_fill_flights.remove(workspace);
+        self.door_probe_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
     }
@@ -6911,32 +7172,6 @@ impl Registry {
         }
     }
 
-    fn retire_if_root_replaced(
-        &self,
-        workspace: &Path,
-        cache: &Arc<Mutex<fs::DomainCache>>,
-        feed: Option<&Arc<feed::WorkspaceFeed>>,
-    ) -> bool {
-        if let Some(feed) = feed {
-            let root_lost = feed.detect_root_lost();
-            let id_mismatch = !root_lost && self.published_memo_root_replaced(workspace, cache);
-            if root_lost || id_mismatch {
-                #[cfg(unix)]
-                if id_mismatch {
-                    feed.force_lose_root();
-                }
-                self.retire_lost_feed(workspace, feed, cache);
-                return true;
-            }
-            false
-        } else if self.published_memo_root_replaced(workspace, cache) {
-            self.retire_replaced_memo(workspace, cache);
-            true
-        } else {
-            false
-        }
-    }
-
     fn retired_root_outcome(workspace: &Path, attempt: usize) -> Option<RingMemo> {
         match std::fs::metadata(workspace) {
             Ok(meta) if meta.is_dir() => {
@@ -6961,11 +7196,12 @@ impl Registry {
     /// publishing into `feeds`/`domain_caches` so `Registry::unregister`
     /// racing `WorkspaceRing::prime` or `detect` never leaks a watcher or memo.
     ///
-    /// Mirrors [`Self::cache_within`]'s two-attempt retire-and-retry loop when
-    /// the workspace root is replaced on disk (both under a live feed and
-    /// under `FeedSlot::Failed`), and distinguishes a missing or non-directory
-    /// workspace root (`RingMemo::IoError`) from an unregistered/replaced ring
-    /// (`RingMemo::RingReplaced`).
+    /// Routes every published borrow through the unified `CheckedRoot` choke
+    /// points ([`Self::apply_pending_and_lock_checked`] for live feeds and
+    /// [`Self::lock_published_memo`] for `FeedSlot::Failed`), retiring and
+    /// retrying once on a replaced or concurrently detached cache and
+    /// distinguishing missing/non-directory roots (`RingMemo::IoError`) from
+    /// an unregistered/replaced ring (`RingMemo::RingReplaced`).
     pub(crate) fn domain_cache_for_ring(
         &self,
         workspace: &Path,
@@ -6982,13 +7218,13 @@ impl Registry {
                         format!("workspace root {} not found", workspace.display()),
                     ));
                 }
-            };
-            if self.retire_if_root_replaced(workspace, &cache, feed.as_ref()) {
-                if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
-                    return outcome;
+                RingResident::NotADirectory => {
+                    return RingMemo::IoError(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        format!("workspace root {} is not a directory", workspace.display()),
+                    ));
                 }
-                continue;
-            }
+            };
             let live_ring = {
                 let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
                 if !Self::ring_matches_prime(&rings, workspace, ring) {
@@ -6996,30 +7232,41 @@ impl Registry {
                 }
                 rings.get(workspace).cloned()
             };
-            let cleanup = if let Some(feed) = &feed {
-                let applying = timing::op::phase("memo.apply");
-                let (mut memo, _, cleanup) = self
-                    .apply_pending_and_lock(workspace, &cache, feed, None)
-                    .unwrap_or_else(|e| {
-                        unreachable!("an unbounded memo acquisition cannot expire: {e}")
-                    });
-                applying.stop();
-                Self::bind_memo_stamps(&mut memo, live_ring);
-                drop(memo);
-                cleanup
-            } else {
-                let mut memo = fs::lock_memo(&cache);
-                Self::bind_memo_stamps(&mut memo, live_ring);
-                feed::ApplyCleanup::default()
+            let checked = {
+                let locked = if let Some(feed) = &feed {
+                    let applying = timing::op::phase("memo.apply");
+                    let res = self.apply_pending_and_lock_checked(workspace, &cache, feed, None);
+                    applying.stop();
+                    res.map(|(memo, _, cleanup)| (memo, cleanup))
+                } else {
+                    self.lock_published_memo(workspace, &cache, None)
+                        .map(|memo| (memo, feed::ApplyCleanup::default()))
+                };
+                locked.ok().map(|(mut memo, cleanup)| {
+                    Self::bind_memo_stamps(&mut memo, live_ring);
+                    let checked = memo.into_checked();
+                    drop(cleanup);
+                    checked
+                })
             };
-            drop(cleanup);
-            if self.retire_if_root_replaced(workspace, &cache, feed.as_ref()) {
-                if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
-                    return outcome;
-                }
-                continue;
+            if let Some(checked) = checked
+                && self.is_published_prime_pair(workspace, ring, &cache)
+                && checked.still_matches(workspace)
+            {
+                return RingMemo::Live(cache);
             }
-            return RingMemo::Live(cache);
+            if !self.is_live_prime_ring(workspace, ring) {
+                return RingMemo::RingReplaced;
+            }
+            if let Some(feed) = &feed {
+                Self::collapse_feed_root(feed);
+                self.retire_lost_feed(workspace, feed, &cache);
+            } else {
+                self.retire_replaced_memo(workspace, &cache);
+            }
+            if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
+                return outcome;
+            }
         }
         unreachable!("loop returns on attempt 1")
     }
@@ -7069,6 +7316,7 @@ impl Registry {
                     return match outcome {
                         ColdPublish::Published => RingResident::Live(resident),
                         ColdPublish::NotFound => RingResident::NotFound,
+                        ColdPublish::NotADirectory => RingResident::NotADirectory,
                         ColdPublish::Skipped => RingResident::RingReplaced,
                     };
                 }
@@ -7374,11 +7622,17 @@ impl Registry {
         unreachable!("loop returns on attempt 1")
     }
 
-    fn path_not_found(path: &Path) -> bool {
-        matches!(
-            std::fs::metadata(path),
-            Err(e) if e.kind() == io::ErrorKind::NotFound
-        )
+    /// Classify a workspace root that must skip cold-entry watcher arm and
+    /// publish: `NotFound` (`rm -rf` gap) or `NotADirectory` (`Ok(meta)` where
+    /// `!meta.is_dir()`, e.g. workspace replaced by a regular file). Genuine
+    /// non-`NotFound` OS errors (`ENOTDIR` on a non-dir parent, `EACCES`)
+    /// return `None` so `FeedSlot::start` surfaces sticky `FeedSlot::Failed`.
+    fn cold_entry_unusable_root(workspace: &Path) -> Option<ColdPublish> {
+        match std::fs::metadata(workspace) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(ColdPublish::NotFound),
+            Ok(meta) if !meta.is_dir() => Some(ColdPublish::NotADirectory),
+            Ok(_) | Err(_) => None,
+        }
     }
 
     /// Arm the workspace's watcher during [`Self::enter_cold`] unless it
@@ -7431,14 +7685,15 @@ impl Registry {
         self.enter_cold_inner(leading, None).0
     }
 
-    fn enter_cold_not_found(
+    fn enter_cold_unusable(
         leading: Leading<'_>,
         cell: fs::stable::FeedGen,
+        reason: ColdPublish,
     ) -> (Resident, ColdPublish) {
         let outcome = if leading.entry.unregistered() {
             ColdPublish::Skipped
         } else {
-            ColdPublish::NotFound
+            reason
         };
         let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
         drop(leading);
@@ -7448,7 +7703,8 @@ impl Registry {
     /// [`Self::enter_cold`], publishing only while `ring_gate` (when given)
     /// is still the workspace's prime ring under `rings` → `cold_entries`.
     /// Returns whether this entry published its memo, found the workspace
-    /// absent (`NotFound`), or was skipped (cancelled or stale ring).
+    /// absent/non-directory (`NotFound` / `NotADirectory`), or was skipped
+    /// (cancelled or stale ring).
     fn enter_cold_inner(
         &self,
         leading: Leading<'_>,
@@ -7457,18 +7713,22 @@ impl Registry {
         let workspace = leading.workspace;
         let cell = fs::stable::FeedGen::default();
         // Pre-check before `FeedSlot::start`: if the workspace directory is
-        // absent (`NotFound`, e.g. mid `rm -rf`/`mkdir` gap), skip arming the
-        // watcher (so `cookie_dir_ready` never resurrects it) and publish
-        // nothing. Genuine non-`NotFound` OS errors (`ENOTDIR`, `EACCES`)
-        // proceed to `FeedSlot::start` so sticky `FeedSlot::Failed` surfaces
-        // on the residency door.
-        if Self::path_not_found(workspace) {
-            return Self::enter_cold_not_found(leading, cell);
+        // absent (`NotFound`, e.g. mid `rm -rf`/`mkdir` gap) or replaced by a
+        // regular file (`NotADirectory`), skip arming the watcher (so
+        // `cookie_dir_ready` never resurrects it and inotify never watches a
+        // file) and publish nothing. Genuine non-`NotFound` OS errors
+        // (`ENOTDIR` on a non-dir parent, `EACCES`) proceed to
+        // `FeedSlot::start` so sticky `FeedSlot::Failed` surfaces on the
+        // residency door.
+        if let Some(reason) = Self::cold_entry_unusable_root(workspace) {
+            return Self::enter_cold_unusable(leading, cell, reason);
         }
         let mut slot = match self.start_cold_feed(workspace, &cell) {
             ColdFeedStart::Slot(slot) => Some(slot),
             ColdFeedStart::AlreadyFailed => None,
-            ColdFeedStart::NotFound => return Self::enter_cold_not_found(leading, cell),
+            ColdFeedStart::NotFound => {
+                return Self::enter_cold_unusable(leading, cell, ColdPublish::NotFound);
+            }
         };
         // A restore that discards, or finds no file, yields the empty memo
         // the cold path always started from.
@@ -7485,12 +7745,15 @@ impl Registry {
         };
         let mirror = memo.served_mirror();
         let cache = Arc::new(Mutex::new(memo));
-        // Publish genuine `FeedSlot::Failed` errors (e.g. ENOTDIR, EACCES,
-        // watch limit, injected failure) so residency surfaces the cause;
-        // otherwise skip publish if the workspace vanished (`NotFound`) during
-        // restore so we never publish a dead watcher or `root_id = None` memo.
-        let skip_publish_missing =
-            !matches!(slot, Some(FeedSlot::Failed(_))) && Self::path_not_found(workspace);
+        // Publish genuine `FeedSlot::Failed` errors (e.g. ENOTDIR on parent,
+        // EACCES, watch limit, injected failure) so residency surfaces the
+        // cause; otherwise skip publish if the workspace vanished (`NotFound`)
+        // or became a non-directory (`NotADirectory`) during restore.
+        let unusable_publish = if matches!(slot, Some(FeedSlot::Failed(_))) {
+            None
+        } else {
+            Self::cold_entry_unusable_root(workspace)
+        };
         let mut feed = None;
         let mut replaced = None;
         let outcome;
@@ -7505,7 +7768,7 @@ impl Registry {
                 (Some(ring), Some(rings)) => Self::ring_matches_prime(rings, workspace, ring),
                 _ => true,
             };
-            if !leading.entry.cancelled() && !skip_publish_missing && ring_ok {
+            if !leading.entry.cancelled() && unusable_publish.is_none() && ring_ok {
                 let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut caches = self
                     .domain_caches
@@ -7544,8 +7807,8 @@ impl Registry {
                 }
             } else if !ring_ok || leading.entry.unregistered() {
                 outcome = ColdPublish::Skipped;
-            } else if skip_publish_missing {
-                outcome = ColdPublish::NotFound;
+            } else if let Some(reason) = unusable_publish {
+                outcome = reason;
             } else {
                 outcome = ColdPublish::Skipped;
             }
@@ -8206,6 +8469,8 @@ impl Registry {
         let Some(snapshot) = snapshot else {
             return Ok(0);
         };
+        #[cfg(test)]
+        park_at(&self.pause_in_backstop, workspace);
         if !fs::domain::Scope::load(&root).is_ok_and(|scope| scope == *snapshot.scope()) {
             feed.rescan(feed::RescanCause::VouchFailure);
             return Ok(0);
@@ -8866,6 +9131,52 @@ impl Registry {
         }
     }
 
+    /// Coalesced pre-flock write-door cookie probe (PR #643 Row 8): routes
+    /// concurrent `write_door_pair`/`write_door_memo` callers on the same
+    /// `(workspace, cache)` through [`Self::door_probe_flights`] so a burst of
+    /// writers shares one active probe without fanning out into uncoalesced
+    /// cookies or short-budget cascades.
+    pub(crate) fn door_observation_vouched_coalesced(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Duration,
+    ) -> bool {
+        if budget.is_zero() {
+            return false;
+        }
+        let key = CacheKey(Arc::downgrade(cache));
+        match self.door_probe_flights.enter(workspace, key) {
+            Ok(guard) => {
+                let vouched = self
+                    .door_observation_vouched(workspace, cache, budget)
+                    .is_some();
+                guard.finish(vouched);
+                vouched
+            }
+            Err(slot) => {
+                let deadline = Instant::now() + budget;
+                let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
+                while state.is_none() {
+                    if fs::caller::check().is_err() {
+                        return false;
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    let step = left.min(Duration::from_millis(50));
+                    state = slot
+                        .done
+                        .wait_timeout(state, step)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                state.unwrap_or(false)
+            }
+        }
+    }
+
     /// Like [`Self::door_observation_vouched`], distinguishing a sighted
     /// cookie whose unwatched-directory look hit `budget` from an unproven
     /// stream. When only the look timed out, pending watched-directory events
@@ -8919,16 +9230,20 @@ impl Registry {
                 if self.require_published_cache_root(workspace, cache).is_err() {
                     return VouchedProbe::Unproven;
                 }
-                if let Ok((memo, _, cleanup)) = self.apply_pending_and_lock_checked(
-                    workspace,
-                    cache,
-                    &feed,
-                    Some(Duration::ZERO),
-                ) {
+                let seeded = if let Ok((mut memo, _, cleanup)) = self
+                    .apply_pending_and_lock_checked(workspace, cache, &feed, Some(Duration::ZERO))
+                {
+                    let ok = memo.overlay_root().is_ok() && memo.overlay_scope().is_ok();
                     drop(memo);
                     drop(cleanup);
-                }
-                if self.require_published_cache_root(workspace, cache).is_err() {
+                    ok
+                } else {
+                    self.lock_published_memo(workspace, cache, Some(Duration::ZERO))
+                        .is_ok_and(|mut memo| {
+                            memo.overlay_root().is_ok() && memo.overlay_scope().is_ok()
+                        })
+                };
+                if !seeded || self.require_published_cache_root(workspace, cache).is_err() {
                     VouchedProbe::Unproven
                 } else {
                     VouchedProbe::LookTimedOut
@@ -10318,10 +10633,7 @@ impl Registry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
-        self.floor_flights.remove(&key);
-        self.cold_fill_flights.remove(&key);
-        self.base_unproven_flights.remove(&key);
-        self.exclusion_unproven_flights.remove(&key);
+        self.remove_wave_flights(&key);
         // Kernel-stream release (the feed's Drop) and corpus drops run outside
         // every map lock.
         drop(feed);
@@ -10936,10 +11248,7 @@ impl Registry {
             }
         }
         for key in victims {
-            self.floor_flights.remove(key);
-            self.cold_fill_flights.remove(key);
-            self.base_unproven_flights.remove(key);
-            self.exclusion_unproven_flights.remove(key);
+            self.remove_wave_flights(key);
         }
         drop(caches);
         drop(feeds);
@@ -19362,6 +19671,215 @@ mod engine_tests {
         assert!(
             matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
             "cancel_post_warm must skip post-warm base_walk"
+        );
+    }
+
+    /// PR #693 R1/R2 (`adopt-entries P1`): `adopt_entries` must prune workspaces
+    /// unregistered mid-handover (dropping their resident in-memory state too),
+    /// update `last_use` / `registered_at` from the outgoing daemon's flushed
+    /// `state.json`, and insert newly registered workspaces.
+    #[test]
+    fn adopt_entries_prunes_unregistered_evicts_resident_and_updates_last_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_keep_dir = dir.path().join("ws-keep");
+        let ws_drop_dir = dir.path().join("ws-drop");
+        let ws_new_dir = dir.path().join("ws-new");
+        fs::create_dir_all(&ws_keep_dir).unwrap();
+        fs::create_dir_all(&ws_drop_dir).unwrap();
+        fs::create_dir_all(&ws_new_dir).unwrap();
+        fs::write(ws_keep_dir.join("a.md"), "# Keep\n").unwrap();
+        fs::write(ws_drop_dir.join("a.md"), "# Drop\n").unwrap();
+        fs::write(ws_new_dir.join("a.md"), "# New\n").unwrap();
+        let ws_keep = workspace::canonicalize(&ws_keep_dir).unwrap();
+        let ws_drop = workspace::canonicalize(&ws_drop_dir).unwrap();
+        let ws_new = workspace::canonicalize(&ws_new_dir).unwrap();
+
+        let state_path = dir.path().join("state.json");
+        let initial = vec![
+            WorkspaceEntry {
+                workspace: ws_keep.clone(),
+                registered_at: 100,
+                last_use: 100,
+            },
+            WorkspaceEntry {
+                workspace: ws_drop.clone(),
+                registered_at: 100,
+                last_use: 100,
+            },
+        ];
+        crate::state::StateStore::new(state_path.clone())
+            .save(&initial)
+            .unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(state_path.clone()),
+            dir.path().join("cache"),
+            initial,
+        );
+        reg.warm_or_build(&ws_keep).unwrap();
+        reg.warm_or_build(&ws_drop).unwrap();
+        assert!(reg.engines.read().unwrap().contains_key(&ws_drop));
+
+        let flushed = vec![
+            WorkspaceEntry {
+                workspace: ws_keep.clone(),
+                registered_at: 100,
+                last_use: 500,
+            },
+            WorkspaceEntry {
+                workspace: ws_new.clone(),
+                registered_at: 600,
+                last_use: 600,
+            },
+        ];
+        reg.adopt_entries(flushed, &std::collections::HashSet::new());
+
+        let entries = reg.entries();
+        assert!(
+            !entries.iter().any(|e| e.workspace == ws_drop),
+            "adopt_entries must prune workspaces unregistered mid-handover: {entries:?}"
+        );
+        assert!(
+            !reg.engines.read().unwrap().contains_key(&ws_drop),
+            "pruned workspace's resident engine must be released"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.workspace == ws_keep)
+                .unwrap()
+                .last_use,
+            500,
+            "adopt_entries must update last_use from flushed state.json"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.workspace == ws_new)
+                .unwrap()
+                .last_use,
+            600,
+            "adopt_entries must insert newly registered workspace"
+        );
+
+        let on_disk = crate::state::StateStore::new(state_path).load();
+        assert!(
+            !on_disk.iter().any(|e| e.workspace == ws_drop),
+            "persisted state.json must not resurrect unregistered workspace"
+        );
+        assert_eq!(
+            on_disk
+                .iter()
+                .find(|e| e.workspace == ws_keep)
+                .unwrap()
+                .last_use,
+            500,
+            "persisted state.json must carry updated last_use"
+        );
+        assert!(on_disk.iter().any(|e| e.workspace == ws_new));
+    }
+
+    /// PR #702 R1 P1 #1 & #2 + P2:
+    /// - A workspace warmed via `Offer::Warm` that never entered `self.inner`
+    ///   and is absent from flushed `state.json` must have its resident state
+    ///   (engine, ring, feed, memo, etc.) evicted by `adopt_entries`.
+    /// - A carried subscribed workspace (in `protected_subscribed`) or a ring
+    ///   already marked eviction-pinned (`mark_handover_pending`) must NOT be
+    ///   evicted even if omitted from `state.json`.
+    /// - `StateStore::try_load` returns `None` on `NotFound` so a missing state
+    ///   file never wipes warmed registrations.
+    #[test]
+    fn adopt_entries_evicts_warmed_unregistered_preserves_subscribed_and_try_load_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_warmed_only_dir = dir.path().join("ws-warmed-only");
+        let ws_subscribed_dir = dir.path().join("ws-subscribed");
+        let ws_pinned_dir = dir.path().join("ws-pinned");
+        for p in [&ws_warmed_only_dir, &ws_subscribed_dir, &ws_pinned_dir] {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("a.md"), "# Doc\n").unwrap();
+        }
+        let ws_warmed_only = workspace::canonicalize(&ws_warmed_only_dir).unwrap();
+        let ws_subscribed = workspace::canonicalize(&ws_subscribed_dir).unwrap();
+        let ws_pinned = workspace::canonicalize(&ws_pinned_dir).unwrap();
+
+        let missing_state = dir.path().join("missing-state.json");
+        assert!(
+            crate::state::StateStore::new(missing_state.clone())
+                .try_load()
+                .is_none(),
+            "StateStore::try_load must return None on NotFound"
+        );
+        assert!(
+            crate::state::StateStore::new(missing_state)
+                .load()
+                .is_empty(),
+            "StateStore::load still maps NotFound to empty Vec"
+        );
+
+        let state_path = dir.path().join("state.json");
+        let reg = Registry::new(
+            crate::state::StateStore::new(state_path),
+            dir.path().join("cache"),
+            Vec::new(),
+        );
+        // Simulate Offer::Warm priming: resident state exists, never entered `inner`.
+        reg.warm_or_build(&ws_warmed_only).unwrap();
+        let _ = reg.ring(&ws_warmed_only);
+        reg.warm_or_build(&ws_subscribed).unwrap();
+        let _ = reg.ring(&ws_subscribed);
+        reg.warm_or_build(&ws_pinned).unwrap();
+        let pinned_ring = reg.ring(&ws_pinned);
+        pinned_ring.pin_door();
+        pinned_ring.mark_handover_pending();
+
+        assert!(reg.engines.read().unwrap().contains_key(&ws_warmed_only));
+        assert!(reg.rings.lock().unwrap().contains_key(&ws_warmed_only));
+        assert!(
+            reg.domain_caches
+                .lock()
+                .unwrap()
+                .contains_key(&ws_warmed_only)
+        );
+
+        let mut protected = std::collections::HashSet::new();
+        protected.insert(ws_subscribed.clone());
+        reg.adopt_entries(Vec::new(), &protected);
+
+        assert!(
+            !reg.engines.read().unwrap().contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace engine must be evicted"
+        );
+        assert!(
+            !reg.rings.lock().unwrap().contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace ring must be evicted"
+        );
+        assert!(
+            !reg.domain_caches
+                .lock()
+                .unwrap()
+                .contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace memo must be evicted"
+        );
+        assert!(
+            !reg.feeds.lock().unwrap().contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace feed must be evicted"
+        );
+
+        assert!(
+            reg.rings.lock().unwrap().contains_key(&ws_subscribed),
+            "carried subscribed workspace ring must survive adopt_entries"
+        );
+        assert!(
+            reg.engines.read().unwrap().contains_key(&ws_subscribed),
+            "carried subscribed workspace engine must survive adopt_entries"
+        );
+        assert!(
+            reg.rings.lock().unwrap().contains_key(&ws_pinned),
+            "eviction-pinned ring must survive adopt_entries"
+        );
+        assert!(
+            reg.rings.lock().unwrap()[&ws_pinned].is_eviction_pinned(),
+            "eviction-pinned ring must keep its pin"
         );
     }
 }

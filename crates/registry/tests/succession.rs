@@ -1517,3 +1517,73 @@ fn successor_preopens_existing_sql_store_after_takeover_and_skips_workspaces_wit
     old.shutdown();
     new.shutdown();
 }
+
+/// Separate-OS-process helper for
+/// [`non_handover_stop_closes_sql_stores_before_releasing_singleton`]: POSIX
+/// `fcntl` advisory locks (used by `DuckDB`) are per-process, so only a child
+/// process catches a `Conflicting lock` left open across `release_singleton`.
+#[test]
+fn stop_releases_singleton_after_closing_sql_stores_helper() {
+    let Some(path) = std::env::var_os("MERIDIAN_TEST_OPEN_SQL_PATH") else {
+        return;
+    };
+    let store = view::store::SqlStore::open(Path::new(&path))
+        .expect("child process must open sql.duckdb without DuckDB Conflicting lock");
+    drop(store);
+}
+
+/// Row 6 (`stop-releases-singleton-first P1`): on a non-handover `stop()`,
+/// `RunningServer` must drain foreground SQL reads / `sql_compact` and close
+/// `self.registry`'s `sql_stores` BEFORE releasing the singleton flock, so a
+/// separate OS process taking over right after `release_singleton` (inside
+/// `before_exit`, before `old` drops) never hits a `DuckDB` `Conflicting lock`.
+#[test]
+fn non_handover_stop_closes_sql_stores_before_releasing_singleton() {
+    let tmp = TempDir::new().unwrap();
+    let ws_dir = tmp.path().join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+    fs::write(ws_dir.join("a.md"), "# A\n").unwrap();
+    let ws = fs::canonicalize(&ws_dir).unwrap();
+    let cfg = test_config(&tmp, "old");
+    let socket = cfg.socket_path.clone();
+    let cache_root = cfg.cache_root.clone();
+    let reg_dir = cfg.state_path.parent().unwrap().to_path_buf();
+
+    let old = RunningServer::start(cfg).unwrap();
+    let mut c1 = Conn::open(&socket);
+    assert_eq!(c1.hello(&ws), "old");
+    c1.toc_until_warm();
+    let sql_res = c1.call(&json!({"op": "sql", "query": "SELECT count(*) FROM record"}));
+    assert_eq!(sql_res["ok"], json!(true), "{sql_res}");
+    drop(c1);
+
+    let sql_file = cache::drawer_dir(&cache_root, &ws).join(view::store::SQL_CACHE_FILENAME);
+    assert!(sql_file.is_file(), "sql.duckdb exists before stop");
+
+    let mut checked = false;
+    old.stop_process(|| {
+        // Singleton must already be released here.
+        let lock = cache::DrawerLock::try_acquire(&reg_dir)
+            .unwrap()
+            .expect("singleton flock must be released in before_exit");
+        // Separate OS process opening sql.duckdb must NOT hit Conflicting lock.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stop_releases_singleton_after_closing_sql_stores_helper",
+                "--nocapture",
+            ])
+            .env("MERIDIAN_TEST_OPEN_SQL_PATH", &sql_file)
+            .output()
+            .expect("spawn child process to probe DuckDB lock");
+        assert!(
+            output.status.success(),
+            "child process failed to open sql.duckdb after release_singleton:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        drop(lock);
+        checked = true;
+    });
+    assert!(checked, "before_exit closure ran");
+}

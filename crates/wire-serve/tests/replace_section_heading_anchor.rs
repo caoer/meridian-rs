@@ -217,3 +217,127 @@ fn heading_id_echo_in_any_order_leaves_each_id_once() {
         );
     }
 }
+
+/// One door's answer to `replace_section(path, body)` on `rec`: the file's
+/// bytes after the edit, or the refusal's teaching.
+type Door = Result<String, String>;
+
+/// The `check_write` candidate's bytes, or its rebuild refusal.
+fn candidate_door(rec: &str, path: &[&str], body: &str) -> Door {
+    let prev = wire_serve::check_write::build_doc(rec);
+    wire_serve::check_write::candidate(
+        &prev,
+        &[CheckWriteEdit {
+            op: "replace_section".into(),
+            at: path.iter().map(|h| seg(h)).collect(),
+            find: String::new(),
+            body: body.into(),
+            rev: "rev".into(),
+            all: false,
+        }],
+    )
+    .map(|d| d.raw.to_string())
+    .map_err(|e| format!("{}: {}", e.code, e.message))
+}
+
+/// The splice's committed bytes, or its refusal.
+fn splice_door(rec: &str, path: &[&str], body: &str) -> Door {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("page.md"), rec).expect("seed");
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    let doc = fs::load(&root, std::path::Path::new("page.md")).expect("load");
+    let at = model::Ref::Hpath(
+        path.iter()
+            .map(|h| model::HpathSeg {
+                h: (*h).into(),
+                n: None,
+            })
+            .collect(),
+    );
+    let rev = model::resolve(&doc, &at).expect("resolves").node_rev.0;
+    splice(
+        &root,
+        None,
+        &SpliceArgs {
+            premises: Vec::new(),
+            id: None,
+            origin: wire_serve::guard::Origin::InProcess,
+            path: wire::Path("page.md".into()),
+            actor: Some("w1234567".into()),
+            now: Some("2026-07-25T09:00:00Z".into()),
+            receipt: None,
+            if_root: None,
+            dry: false,
+            force: false,
+            edits: Vec::new(),
+            plan_edits: vec![PlanEdit::ReplaceSection {
+                hpath: path.iter().map(|h| seg(h)).collect(),
+                body: body.into(),
+                rev: Some(rev),
+            }],
+            pin: None,
+            fields: BTreeMap::default(),
+        },
+        &[],
+        None,
+    )
+    .map(|_| std::fs::read_to_string(dir.path().join("page.md")).expect("read"))
+    .map_err(|e| e.message.unwrap_or_default())
+}
+
+/// Review R2: the `check_write` candidate and the splice lower one
+/// `replace_section` the same way — the candidate's bytes are the bytes the
+/// splice commits, and a payload that escapes refuses in both with the same
+/// teaching.
+#[test]
+fn check_write_candidate_and_splice_commit_the_same_bytes() {
+    const ANCHORED: &str = "# Top\n\n## Answer\n^answer\n\nold\n\n## Next\n\nn\n";
+    const PLAIN: &str = "# Top\n\n## Answer\n\nold\n\n## Next\n\nn\n";
+    const AT_EOF: &str = "# Top\n\n## Answer";
+    const TWO_IDS: &str = "# Top\n\n## Answer\n^a\n^b\n\nold\n";
+    let path = ["Top", "Answer"];
+    let mut disagree = Vec::new();
+    for (rec, body) in [
+        // R2 P1-a: the first content line keeps its indentation.
+        (ANCHORED, "    ```yaml\n    k: v\n"),
+        (ANCHORED, "    # Answer\n"),
+        (ANCHORED, "  - sub-item\n"),
+        // R2 P1-b (i): a heading echo indented 1 to 3 spaces is an echo.
+        (ANCHORED, " ## Answer\n^answer\n\nnew body\n"),
+        // R1: the heading's id kept, its echo dropped.
+        (ANCHORED, "## Answer\n^answer\n\n- item\n"),
+        (ANCHORED, ""),
+        (TWO_IDS, "^b\n^a\n\nnew\n"),
+        (TWO_IDS, "^a\n\n^b\n\nnew\n"),
+        (TWO_IDS, "^other\n^a\nnew\n"),
+        // R2 P1-b (ii): the echo compares the raw heading text.
+        (PLAIN, "## Answer ^fake\n\nnew\n"),
+        // R2 P2-a: the blank line under the heading.
+        (PLAIN, "^foo\n"),
+        (PLAIN, "## Answer\n\nnew\n"),
+        (PLAIN, "### Sub\n\nx\n"),
+        (PLAIN, "# Other\n\nx\n"),
+        // R2 P3: an unterminated heading line at end of file.
+        (AT_EOF, "new\n"),
+        (AT_EOF, ""),
+    ] {
+        let cand = candidate_door(rec, &path, body);
+        let spliced = splice_door(rec, &path, body);
+        let same = match (&cand, &spliced) {
+            (Ok(c), Ok(s)) => c == s,
+            (Err(c), Err(s)) => c.strip_prefix("E_PAYLOAD_ESCAPES_SECTION: ") == Some(s.as_str()),
+            _ => false,
+        };
+        if !same {
+            disagree.push(format!(
+                "rec {rec:?} body {body:?}\n candidate: {cand:?}\n splice:    {spliced:?}"
+            ));
+        }
+    }
+    assert!(
+        disagree.is_empty(),
+        "the doors disagree on {} case(s):\n{}",
+        disagree.len(),
+        disagree.join("\n")
+    );
+}
