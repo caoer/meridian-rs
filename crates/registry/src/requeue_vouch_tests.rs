@@ -1123,7 +1123,7 @@ fn retry_near_expiry_budget_defers_as_requeued_without_missed_event_loss() {
             removed_prefixes,
         } => {
             assert_eq!(paths, vec![PathBuf::from("notes/other.md")]);
-            assert!(removed_prefixes.is_empty());
+            assert_eq!(removed_prefixes, Vec::<PathBuf>::new());
         }
         other => panic!("expected deferred notes/other.md in feed, got {other:?}"),
     }
