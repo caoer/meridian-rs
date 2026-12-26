@@ -306,9 +306,10 @@ pub(crate) fn serve(
                 break committed_read(registry, ws, peer_pid)?;
             };
             let retry_if_resident_newer = !snapshot && attempt + 1 < MAX_SYNC_RETRIES;
-            // The append runs to its end (`docs/wire-contract.md` § A.11);
-            // the statement after it asks for its caller itself.
-            let _finish = fs::caller::hold();
+            // `try_with_appender` leaves the cookie barrier and secondary-plane
+            // walks cancellable and holds `fs::caller::hold()` only across the
+            // DuckDB append (`docs/wire-contract.md` § A.11); the statement
+            // after it asks for its caller itself.
             let opened = try_with_appender(
                 registry,
                 ws,
@@ -374,23 +375,19 @@ pub(crate) fn warm_and_open_read(
             .warm_generation(ws)
             .map_err(|e| crate::server::warm_err_to_wire(&e))?;
         let retry_if_resident_newer = attempt + 1 < MAX_SYNC_RETRIES;
-        let outcome = {
-            // The append is everyone's and runs to its end, as `sql`'s does.
-            let _finish = fs::caller::hold();
-            with_appender(registry, ws, &engine, |append, complete| {
-                sync_and_open_read_checked(
-                    registry,
-                    ws,
-                    append,
-                    caller_left,
-                    peer_pid,
-                    false,
-                    complete,
-                    engine.generation_seq(),
-                    retry_if_resident_newer,
-                )
-            })?
-        };
+        let outcome = with_appender(registry, ws, &engine, |append, complete| {
+            sync_and_open_read_checked(
+                registry,
+                ws,
+                append,
+                caller_left,
+                peer_pid,
+                false,
+                complete,
+                engine.generation_seq(),
+                retry_if_resident_newer,
+            )
+        })?;
         match outcome {
             SyncReadOutcome::Ready(held) => return Ok(Some((engine, *held))),
             SyncReadOutcome::CallerLeft => return Ok(None),
@@ -540,36 +537,32 @@ pub(crate) fn warm_and_open_read_for_middleware_until(
             .warm_generation_until(ws, deadline)
             .map_err(|e| crate::server::warm_err_to_wire(&e))?;
         let retry_if_resident_newer = attempt + 1 < MAX_SYNC_RETRIES;
-        let outcome = {
-            // The append is everyone's and runs to its end, as `sql`'s does.
-            let _finish = fs::caller::hold();
-            try_with_appender_until(
-                registry,
-                ws,
-                &engine,
-                AppenderOptions {
-                    snapshot: false,
-                    require_base_walk: true,
-                    sample_recording: SampleRecording::Record,
+        let outcome = try_with_appender_until(
+            registry,
+            ws,
+            &engine,
+            AppenderOptions {
+                snapshot: false,
+                require_base_walk: true,
+                sample_recording: SampleRecording::Record,
+                deadline,
+            },
+            |append, complete| {
+                sync_and_open_read_checked_with_wait(
+                    registry,
+                    ws,
+                    append,
+                    &|| false,
+                    None,
+                    false,
+                    complete,
                     deadline,
-                },
-                |append, complete| {
-                    sync_and_open_read_checked_with_wait(
-                        registry,
-                        ws,
-                        append,
-                        &|| false,
-                        None,
-                        false,
-                        complete,
-                        deadline,
-                        engine.generation_seq(),
-                        retry_if_resident_newer,
-                    )
-                },
-            )?
-            .expect("entry reads wait for both walks")
-        };
+                    engine.generation_seq(),
+                    retry_if_resident_newer,
+                )
+            },
+        )?
+        .expect("entry reads wait for both walks");
         match outcome {
             SyncReadOutcome::Ready(held) => return Ok((engine, held.read)),
             SyncReadOutcome::CallerLeft => {
@@ -1060,6 +1053,73 @@ fn try_with_appender<T>(
     )
 }
 
+type SecondaryPlanes = (
+    Option<std::sync::Arc<fs::base::BaseSnapshot>>,
+    std::sync::Arc<fs::domain::FallbackIndex>,
+);
+
+fn prepare_secondary_planes(
+    registry: &Registry,
+    ws: &Path,
+    domain: &fs::domain::Domain,
+    barrier: Option<crate::feed::CookieOutcome>,
+    snapshot: bool,
+    require_base_walk: bool,
+) -> Result<Option<SecondaryPlanes>, Box<ErrorBody>> {
+    // The `.base` plane's own walk, under the SAME domain (`base-projection.md`
+    // §3). A walk that fails hands the build no members: the append then leaves
+    // every base row where it is and the stamp says NOT ASKED — an absent walk
+    // must never read as an empty one, or the next append would tombstone every
+    // member the workspace still has.
+    let base_span = timing::op::phase("sql.base_walk");
+    let Some(walk_res) = registry
+        .base_walk_with_barrier(ws, domain, barrier, snapshot)
+        .transpose()
+    else {
+        base_span.stop_as("sql.base_walk.busy");
+        return Ok(None);
+    };
+    let walk = match walk_res {
+        Ok(w) => Some(w),
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => {
+            base_span.stop_as("sql.base_walk.cancelled");
+            return Err(crate::server::warm_err_to_wire(&err));
+        }
+        Err(err) if require_base_walk => {
+            base_span.stop_as("sql.base_walk.err");
+            let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            e.message = Some(format!(
+                "cannot walk the base plane: {err} — nothing was committed; transient, retry"
+            ));
+            return Err(Box::new(e));
+        }
+        Err(_) => None,
+    };
+    base_span.stop();
+
+    // The out-of-domain link fallback index (`base-projection.md` §7), cached
+    // and patched incrementally outside the `SqlStore` mutex so `append_batched`
+    // never holds the store lock across a tree walk.
+    let exclusion_span = timing::op::phase("sql.exclusion");
+    let Some(fallback_res) = registry
+        .exclusion_index_with_barrier(ws, domain, barrier, snapshot)
+        .transpose()
+    else {
+        exclusion_span.stop_as("sql.exclusion.busy");
+        return Ok(None);
+    };
+    let fallback_index = match fallback_res {
+        Ok(idx) => idx,
+        Err(err) => {
+            exclusion_span.stop_as("sql.exclusion.cancelled");
+            return Err(crate::server::warm_err_to_wire(&err));
+        }
+    };
+    exclusion_span.stop();
+
+    Ok(Some((walk, fallback_index)))
+}
+
 fn try_with_appender_until<T>(
     registry: &Registry,
     ws: &Path,
@@ -1116,6 +1176,9 @@ fn try_with_appender_until<T>(
     // stream, so it must not put the whole workspace in doubt.
     let full = barrier_timeout == crate::registry::DOOR_COOKIE_TIMEOUT;
     let barrier = registry.cookie_barrier_as(ws, barrier_timeout, full);
+    if let Err(err) = fs::caller::check() {
+        return Err(crate::server::warm_err_to_wire(&err));
+    }
     if deadline.is_some_and(|end| Instant::now() >= end) {
         let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
         e.message =
@@ -1123,44 +1186,11 @@ fn try_with_appender_until<T>(
         return Err(Box::new(e));
     }
 
-    // The `.base` plane's own walk, under the SAME domain (`base-projection.md`
-    // §3). A walk that fails hands the build no members: the append then leaves
-    // every base row where it is and the stamp says NOT ASKED — an absent walk
-    // must never read as an empty one, or the next append would tombstone every
-    // member the workspace still has.
-    let base_span = timing::op::phase("sql.base_walk");
-    let Some(walk_res) = registry
-        .base_walk_with_barrier(ws, &domain, barrier, snapshot)
-        .transpose()
+    let Some((walk, fallback_index)) =
+        prepare_secondary_planes(registry, ws, &domain, barrier, snapshot, require_base_walk)?
     else {
-        base_span.stop_as("sql.base_walk.busy");
         return Ok(None);
     };
-    let walk = match walk_res {
-        Ok(w) => Some(w),
-        Err(err) if require_base_walk => {
-            base_span.stop_as("sql.base_walk.err");
-            let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
-            e.message = Some(format!(
-                "cannot walk the base plane: {err} — nothing was committed; transient, retry"
-            ));
-            return Err(Box::new(e));
-        }
-        Err(_) => None,
-    };
-    base_span.stop();
-
-    // The out-of-domain link fallback index (`base-projection.md` §7), cached
-    // and patched incrementally outside the `SqlStore` mutex so `append_batched`
-    // never holds the store lock across a tree walk.
-    let exclusion_span = timing::op::phase("sql.exclusion");
-    let Some(fallback_index) =
-        registry.exclusion_index_with_barrier(ws, &domain, barrier, snapshot)
-    else {
-        exclusion_span.stop_as("sql.exclusion.busy");
-        return Ok(None);
-    };
-    exclusion_span.stop();
 
     let probe = fs::domain::LinkTargetProbe::with_fallback_index(&root, &domain, fallback_index);
     let exclusion = |target: &str| {
@@ -1198,6 +1228,11 @@ fn try_with_appender_until<T>(
         }
         Ok(res)
     };
+    // The DuckDB append is everyone's and runs to its end once both
+    // secondary-plane walks have finished (`docs/wire-contract.md` § A.11);
+    // keeping the hold scoped here leaves the cookie barrier and both walks
+    // above cancellable when the caller leaves or the engine stops.
+    let _finish = fs::caller::hold();
     body(&mut append, walk.as_ref().is_some_and(|w| w.complete)).map(Some)
 }
 
