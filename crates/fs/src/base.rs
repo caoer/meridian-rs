@@ -85,16 +85,19 @@ pub fn base_snapshot_from(
     kept: &Listings,
 ) -> io::Result<(BaseSnapshot, u64)> {
     let span = timing::op::phase("base.snapshot");
-    let found = crate::walk_extension(root, domain, "base", kept);
-    let mut members: Vec<BaseMember> = found
-        .rels
-        .iter()
-        .filter_map(|rel| {
-            let path = rel.to_str()?.to_owned();
-            let bytes = std::fs::read(root.0.join(rel)).map_err(|e| e.to_string());
-            Some(BaseMember { path, bytes })
-        })
-        .collect();
+    let found = crate::walk_extension(root, domain, "base", kept)?;
+    let mut members: Vec<BaseMember> = Vec::with_capacity(found.rels.len());
+    for rel in &found.rels {
+        crate::caller::check()?;
+        let Some(path) = rel.to_str() else {
+            continue;
+        };
+        let bytes = std::fs::read(root.0.join(rel)).map_err(|e| e.to_string());
+        members.push(BaseMember {
+            path: path.to_owned(),
+            bytes,
+        });
+    }
     // The walk sorts by path component; members are searched by string.
     members.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 

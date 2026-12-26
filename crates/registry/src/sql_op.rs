@@ -1084,6 +1084,10 @@ fn try_with_appender_until<T>(
     };
     let walk = match walk_res {
         Ok(w) => Some(w),
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => {
+            base_span.stop_as("sql.base_walk.cancelled");
+            return Err(crate::server::warm_err_to_wire(&err));
+        }
         Err(err) if require_base_walk => {
             base_span.stop_as("sql.base_walk.err");
             let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
@@ -1100,11 +1104,19 @@ fn try_with_appender_until<T>(
     // and patched incrementally outside the `SqlStore` mutex so `append_batched`
     // never holds the store lock across a tree walk.
     let exclusion_span = timing::op::phase("sql.exclusion");
-    let Some(fallback_index) =
-        registry.exclusion_index_with_barrier(ws, &domain, barrier, snapshot)
+    let Some(fallback_res) = registry
+        .exclusion_index_with_barrier(ws, &domain, barrier, snapshot)
+        .transpose()
     else {
         exclusion_span.stop_as("sql.exclusion.busy");
         return Ok(None);
+    };
+    let fallback_index = match fallback_res {
+        Ok(idx) => idx,
+        Err(err) => {
+            exclusion_span.stop_as("sql.exclusion.cancelled");
+            return Err(crate::server::warm_err_to_wire(&err));
+        }
     };
     exclusion_span.stop();
 

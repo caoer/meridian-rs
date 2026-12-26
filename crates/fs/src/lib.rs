@@ -935,7 +935,7 @@ pub(crate) fn walk_extension(
     domain: &domain::Domain,
     ext: &str,
     kept: &Listings,
-) -> listing::Found {
+) -> io::Result<listing::Found> {
     let scan = listing::scan_tree(
         &kept.prior(),
         &root.0,
@@ -960,14 +960,14 @@ pub(crate) fn walk_extension(
             }
             (members, subdirs)
         },
-    );
+    )?;
     let mut rels: Vec<PathBuf> = scan.found.into_iter().flat_map(|(_, m)| m).collect();
     rels.sort();
-    listing::Found {
+    Ok(listing::Found {
         rels,
         complete: scan.err.is_none(),
         enumerated: scan.enumerated,
-    }
+    })
 }
 
 /// Whether [`walk_extension`] takes this entry of a directory it walks.
@@ -3732,7 +3732,7 @@ impl DomainCache {
         let scan = listing::scan_tree(&prior, root, posture, |rel, entries| {
             let (files, subdirs, offenders) = classify(entries, rel, domain, law);
             ((files, offenders), subdirs)
-        });
+        })?;
         if let Some(err) = scan.err {
             return Err(err);
         }
@@ -13541,7 +13541,8 @@ mod observe_moving_tests {
                 }
                 let dirs = entries.iter().filter(|e| e.is_dir);
                 ((), dirs.map(|e| rel.join(&e.name)).collect())
-            });
+            })
+            .unwrap();
             let strict = posture == listing::Posture::Strict;
             assert_eq!(scan.err.is_some(), strict);
             let listed = |dir| scan.dirs.iter().any(|(rel, _)| rel == Path::new(dir));

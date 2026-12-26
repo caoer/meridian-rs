@@ -18,7 +18,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -810,7 +810,8 @@ struct ColdBuilds {
     /// Background `drawer-rebuild` threads currently running post-publish
     /// secondary-plane pre-warm (`prewarm_sql_planes`). Not consulted by
     /// `cold_gate` (so reads and `sub` unblock immediately when the drawer
-    /// publishes), but waited on by `drain_cold_builds` and `cold_builds_idle`.
+    /// publishes) and excluded from `cold_builds_idle` (so handover is never
+    /// starved), but waited on by `drain_cold_builds`.
     post_warm: usize,
     /// The last background rebuild failure per workspace. Served (and
     /// cleared) by the next cold read as `io_error{cause}` — warming never
@@ -910,6 +911,7 @@ enum PlaneFlightOutcome<T> {
 struct PlaneInFlight<T> {
     domain: fs::domain::Domain,
     result: Mutex<PlaneFlightOutcome<T>>,
+    waiters: AtomicUsize,
     done: Condvar,
 }
 
@@ -919,6 +921,8 @@ enum PlaneFlightEntry<'a, T> {
         domain: fs::domain::Domain,
         result: Option<(u64, Arc<T>)>,
     },
+    /// Nobody waits for this caller's work any more: it left the wait.
+    Gone(io::Error),
 }
 
 struct PlaneFlightGuard<'a, T> {
@@ -926,6 +930,16 @@ struct PlaneFlightGuard<'a, T> {
     workspace: PathBuf,
     slot: Arc<PlaneInFlight<T>>,
     finished: bool,
+}
+
+impl<T: Send + Sync + 'static> PlaneFlightGuard<'_, T> {
+    /// Keep a shared flight running across the leader's own caller leaving
+    /// (`Gone::Left`) while another caller waits on it; `Gone::Stopping` still
+    /// aborts immediately and drops the guard as `Failed` so waiters wake.
+    fn while_waited_on(&self) -> fs::caller::WhileWanted {
+        let slot = Arc::clone(&self.slot);
+        fs::caller::while_wanted(move || slot.waiters.load(Ordering::Acquire) > 0)
+    }
 }
 
 impl<T> PlaneFlightGuard<'_, T> {
@@ -1007,6 +1021,7 @@ impl<T> PlaneFlights<T> {
                 let slot = Arc::new(PlaneInFlight {
                     domain: domain.clone(),
                     result: Mutex::new(PlaneFlightOutcome::Running),
+                    waiters: AtomicUsize::new(0),
                     done: Condvar::new(),
                 });
                 live.insert(workspace.to_path_buf(), Arc::clone(&slot));
@@ -1019,24 +1034,40 @@ impl<T> PlaneFlights<T> {
             }
         };
         let existing = existing.expect("checked Some above");
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        existing.waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter = WaiterGuard(&existing.waiters);
         #[cfg(test)]
         self.waits.fetch_add(1, Ordering::SeqCst);
         let waiting = timing::op::phase(wait_phase);
-        let result = {
+        let (result, gone) = {
             let guard = existing
                 .result
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let guard = existing
-                .done
-                .wait_while(guard, |res| matches!(res, PlaneFlightOutcome::Running))
-                .unwrap_or_else(PoisonError::into_inner);
-            match &*guard {
-                PlaneFlightOutcome::Ready(epoch, val) => Some((*epoch, Arc::clone(val))),
-                PlaneFlightOutcome::Running | PlaneFlightOutcome::Failed => None,
+            let (guard, waited) = fs::caller::wait_while(&existing.done, guard, |res| {
+                matches!(res, PlaneFlightOutcome::Running)
+            });
+            match waited {
+                Err(gone) => (None, Some(gone)),
+                Ok(()) => (
+                    match &*guard {
+                        PlaneFlightOutcome::Ready(epoch, val) => Some((*epoch, Arc::clone(val))),
+                        PlaneFlightOutcome::Running | PlaneFlightOutcome::Failed => None,
+                    },
+                    None,
+                ),
             }
         };
         waiting.stop();
+        if let Some(gone) = gone {
+            return Some(PlaneFlightEntry::Gone(gone));
+        }
         Some(PlaneFlightEntry::Waited {
             domain: existing.domain.clone(),
             result,
@@ -3549,7 +3580,7 @@ impl Registry {
                     // full-tree walks inline. No-op when `sql.duckdb` is absent;
                     // cancelled promptly via `fs::caller::watch` on shutdown/retire.
                     let reg_watch = Arc::clone(self);
-                    let _watch = fs::caller::watch(move || {
+                    let _watch = fs::caller::watch_flag(move || {
                         reg_watch
                             .should_cancel_post_warm()
                             .then_some(fs::caller::Gone::Stopping)
@@ -3661,14 +3692,14 @@ impl Registry {
         cold_idle && batch_idle
     }
 
-    /// Whether `workspace` already holds a primed watch ring (read without
-    /// creating a ring or taking a subscriber claim).
-    pub(crate) fn has_primed_ring(&self, workspace: &Path) -> bool {
-        let ring = {
-            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
-            rings.get(workspace).cloned()
-        };
-        ring.is_some_and(|ring| ring.watch_root().is_some())
+    /// Take a live subscription claim on `workspace`'s ring ONLY if it already
+    /// holds a primed watch ring, atomically under the `rings` map lock so the
+    /// reaper cannot evict the ring between the primed check and the claim.
+    #[must_use]
+    pub fn subscribe_if_primed(&self, workspace: &Path) -> Option<crate::ring::SubGuard> {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        let ring = rings.get(workspace)?;
+        ring.watch_root().is_some().then(|| ring.subscribe())
     }
 
     /// Cancel optional post-warm SQL plane pre-warming on detached
@@ -9575,6 +9606,10 @@ impl Registry {
     }
 
     /// [`Self::walk_base`] for the link fallback index.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::ConnectionAborted`] when caller/stop cancellation
+    /// ended the walk (never commits a truncated index to `feed`).
     fn walk_exclusion(
         &self,
         workspace: &Path,
@@ -9582,15 +9617,15 @@ impl Registry {
         domain: &fs::domain::Domain,
         feed: Option<&Arc<feed::WorkspaceFeed>>,
         epoch: Option<u64>,
-    ) -> Arc<fs::domain::FallbackIndex> {
+    ) -> io::Result<Arc<fs::domain::FallbackIndex>> {
         let epoch = epoch.or_else(|| feed.map(|f| f.exclusion_epoch()));
         let kept = self.plane_listings(workspace, root, feed);
-        let (index, ignored, listed) = fs::domain::build_fallback_index_from(root, domain, &kept);
+        let (index, ignored, listed) = fs::domain::build_fallback_index_from(root, domain, &kept)?;
         let index = Arc::new(index);
         if let (Some(feed), Some(epoch)) = (feed, epoch) {
             feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index), ignored, listed);
         }
-        index
+        Ok(index)
     }
 
     /// [`Self::base_walk`] against a pre-taken [`Self::cookie_barrier`]
@@ -9618,6 +9653,7 @@ impl Registry {
             WaveEntry::Adopted(walk) => Ok(Some(walk)),
             WaveEntry::Gone(gone) => Err(gone),
             WaveEntry::Lead(guard) => {
+                let _wanted = guard.while_waited_on();
                 #[cfg(test)]
                 park_at(&self.pause_in_base_walk, workspace);
                 let walk = self.walk_base(workspace, root, domain, feed, None)?;
@@ -9656,7 +9692,9 @@ impl Registry {
                 return Ok(None);
             };
             match entry {
+                PlaneFlightEntry::Gone(gone) => return Err(gone),
                 PlaneFlightEntry::Lead(guard) => {
+                    let _wanted = guard.while_waited_on();
                     return match feed.plan_base_walk(domain) {
                         feed::PlanePlan::Reuse { epoch, value: walk } => {
                             guard.finish(epoch, Arc::clone(&walk));
@@ -9670,6 +9708,7 @@ impl Registry {
                         } => {
                             #[cfg(test)]
                             park_at(&self.pause_in_base_walk, workspace);
+                            fs::caller::check()?;
                             let patch = timing::op::phase("base.walk.patch");
                             let patched = fs::base::patch_base_snapshot(
                                 &root,
@@ -9712,6 +9751,7 @@ impl Registry {
                 dirty,
                 removed_prefixes,
             } => {
+                fs::caller::check()?;
                 let patch = timing::op::phase("base.walk.patch");
                 let patched =
                     fs::base::patch_base_snapshot(&root, domain, &base, &dirty, &removed_prefixes)
@@ -9739,29 +9779,30 @@ impl Registry {
         domain: &fs::domain::Domain,
         feed: Option<&Arc<feed::WorkspaceFeed>>,
         snapshot: bool,
-    ) -> Option<Arc<fs::domain::FallbackIndex>> {
-        // No error to end with, so this wait is not left.
-        let _finish = fs::caller::hold();
-        Some(
-            match self.exclusion_unproven_flights.enter(
-                workspace,
-                domain.clone(),
-                "exclusion.flight.wait",
-                snapshot,
-            )? {
-                WaveEntry::Adopted(index) => index,
-                WaveEntry::Lead(guard) => {
-                    #[cfg(test)]
-                    park_at(&self.pause_in_exclusion_walk, workspace);
-                    let index = self.walk_exclusion(workspace, root, domain, feed, None);
-                    guard.finish(Arc::clone(&index));
-                    index
-                }
-                WaveEntry::RunDirect | WaveEntry::Gone(_) => {
-                    self.walk_exclusion(workspace, root, domain, feed, None)
-                }
-            },
-        )
+    ) -> io::Result<Option<Arc<fs::domain::FallbackIndex>>> {
+        let Some(entry) = self.exclusion_unproven_flights.enter(
+            workspace,
+            domain.clone(),
+            "exclusion.flight.wait",
+            snapshot,
+        ) else {
+            return Ok(None);
+        };
+        match entry {
+            WaveEntry::Adopted(index) => Ok(Some(index)),
+            WaveEntry::Gone(gone) => Err(gone),
+            WaveEntry::Lead(guard) => {
+                let _wanted = guard.while_waited_on();
+                #[cfg(test)]
+                park_at(&self.pause_in_exclusion_walk, workspace);
+                let index = self.walk_exclusion(workspace, root, domain, feed, None)?;
+                guard.finish(Arc::clone(&index));
+                Ok(Some(index))
+            }
+            WaveEntry::RunDirect => self
+                .walk_exclusion(workspace, root, domain, feed, None)
+                .map(Some),
+        }
     }
 
     pub(crate) fn exclusion_index_with_barrier(
@@ -9770,7 +9811,7 @@ impl Registry {
         domain: &fs::domain::Domain,
         barrier: Option<feed::CookieOutcome>,
         snapshot: bool,
-    ) -> Option<Arc<fs::domain::FallbackIndex>> {
+    ) -> io::Result<Option<Arc<fs::domain::FallbackIndex>>> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
         let feed = self.live_feed(workspace);
         if feed.is_none() || barrier != Some(feed::CookieOutcome::Seen) {
@@ -9787,22 +9828,25 @@ impl Registry {
         let min_epoch = feed.exclusion_epoch();
         for _ in 0..2 {
             if let feed::PlanePlan::Reuse { value: index, .. } = feed.plan_exclusion_index(domain) {
-                return Some(index);
+                return Ok(Some(index));
             }
-            match self.exclusion_flights.enter(
-                workspace,
-                domain,
-                "exclusion.flight.wait",
-                snapshot,
-            )? {
+            let Some(entry) =
+                self.exclusion_flights
+                    .enter(workspace, domain, "exclusion.flight.wait", snapshot)
+            else {
+                return Ok(None);
+            };
+            match entry {
+                PlaneFlightEntry::Gone(gone) => return Err(gone),
                 PlaneFlightEntry::Lead(guard) => {
-                    return Some(match feed.plan_exclusion_index(domain) {
+                    let _wanted = guard.while_waited_on();
+                    return match feed.plan_exclusion_index(domain) {
                         feed::PlanePlan::Reuse {
                             epoch,
                             value: index,
                         } => {
                             guard.finish(epoch, Arc::clone(&index));
-                            index
+                            Ok(Some(index))
                         }
                         feed::PlanePlan::Patch {
                             epoch,
@@ -9812,6 +9856,7 @@ impl Registry {
                         } => {
                             #[cfg(test)]
                             park_at(&self.pause_in_exclusion_walk, workspace);
+                            fs::caller::check()?;
                             let patch = timing::op::phase("exclusion.patch");
                             let patched = base
                                 .patch(&root, domain, &dirty, &removed_prefixes)
@@ -9825,7 +9870,7 @@ impl Registry {
                             );
                             let result = patched.unwrap_or(base);
                             guard.finish(epoch, Arc::clone(&result));
-                            result
+                            Ok(Some(result))
                         }
                         feed::PlanePlan::FullWalk { epoch } => {
                             #[cfg(test)]
@@ -9836,41 +9881,42 @@ impl Registry {
                                 domain,
                                 Some(&feed),
                                 Some(epoch),
-                            );
+                            )?;
                             guard.finish(epoch, Arc::clone(&index));
-                            index
+                            Ok(Some(index))
                         }
-                    });
+                    };
                 }
                 PlaneFlightEntry::Waited {
                     domain: f_domain,
                     result: Some((f_epoch, index)),
                 } if f_domain == *domain && f_epoch >= min_epoch => {
-                    return Some(index);
+                    return Ok(Some(index));
                 }
                 PlaneFlightEntry::Waited { .. } => {}
             }
         }
-        Some(match feed.plan_exclusion_index(domain) {
-            feed::PlanePlan::Reuse { value: index, .. } => index,
+        match feed.plan_exclusion_index(domain) {
+            feed::PlanePlan::Reuse { value: index, .. } => Ok(Some(index)),
             feed::PlanePlan::Patch {
                 epoch,
                 base,
                 dirty,
                 removed_prefixes,
             } => {
+                fs::caller::check()?;
                 let patch = timing::op::phase("exclusion.patch");
                 let patched = base
                     .patch(&root, domain, &dirty, &removed_prefixes)
                     .map(Arc::new);
                 patch.stop();
                 feed.commit_exclusion_patch(epoch, domain.clone(), &base, patched.clone());
-                patched.unwrap_or(base)
+                Ok(Some(patched.unwrap_or(base)))
             }
-            feed::PlanePlan::FullWalk { epoch } => {
-                self.walk_exclusion(workspace, &root, domain, Some(&feed), Some(epoch))
-            }
-        })
+            feed::PlanePlan::FullWalk { epoch } => self
+                .walk_exclusion(workspace, &root, domain, Some(&feed), Some(epoch))
+                .map(Some),
+        }
     }
 
     /// Pre-warm the feed-maintained `.base` snapshot and out-of-domain link
@@ -14730,6 +14776,7 @@ mod engine_tests {
                 .expect("a waiting walk");
             let index = reg
                 .exclusion_index_with_barrier(&canonical, &domain, barrier, false)
+                .unwrap()
                 .expect("a waiting walk");
             (at, base, index)
         };
@@ -16866,12 +16913,14 @@ mod engine_tests {
         let excl_leader = std::thread::spawn(move || {
             r1.exclusion_index_with_barrier(&c1, &d1, unproven, false)
                 .unwrap()
+                .unwrap()
         });
         arrived_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("exclusion leader paused");
         assert!(
             reg.exclusion_index_with_barrier(&canonical, &domain, unproven, true)
+                .unwrap()
                 .is_none()
         );
 
@@ -16883,6 +16932,7 @@ mod engine_tests {
                 let d = domain.clone();
                 std::thread::spawn(move || {
                     r.exclusion_index_with_barrier(&c, &d, unproven, false)
+                        .unwrap()
                         .unwrap()
                 })
             })
@@ -19719,6 +19769,89 @@ mod engine_tests {
             matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
             "succession::grant commit must cancel in-flight post-warm walk before it commits"
         );
+    }
+
+    #[test]
+    fn cancelled_post_warm_shared_flight_lets_live_waiter_retry_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_shared_flight");
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *cold.pause_in_base_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(Instant::now() < deadline, "cold_gate never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("post-warm leader parked in base_walk");
+
+        // Live SQL caller joins the post-warm flight as a waiter.
+        let r_wait = Arc::clone(&cold);
+        let c_wait = can.clone();
+        let d_wait = dom.clone();
+        let waiter = std::thread::spawn(move || {
+            let _hold = ::fs::caller::hold();
+            r_wait
+                .base_walk_with_barrier(&c_wait, &d_wait, Some(feed::CookieOutcome::Seen), false)
+                .unwrap()
+                .expect("live waiting sql caller must succeed")
+        });
+        let wait_join = Instant::now() + Duration::from_secs(5);
+        while cold.base_flight_waits() == 0 {
+            assert!(Instant::now() < wait_join, "sql waiter never joined flight");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Cancel post-warm and release: leader aborts as Failed without
+        // committing a partial snapshot; live waiter retries and finishes full.
+        cold.cancel_post_warm();
+        let _ = release_tx.send(());
+        let walk = waiter.join().unwrap();
+        assert!(walk.complete, "retried waiter must observe complete walk");
+        assert_eq!(walk.members.len(), 8, "all 8 .base members must be present");
+        assert!(cold.drain_cold_builds(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn subscribe_if_primed_atomic_check_and_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws_sub_primed");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let can = workspace::canonicalize(&ws).unwrap();
+        let reg = registry_in(dir.path());
+        reg.register(&can);
+
+        // Cold/unprimed: returns None without creating a ring or taking a claim.
+        assert!(reg.subscribe_if_primed(&can).is_none());
+        assert!(!reg.rings.lock().unwrap().contains_key(&can));
+
+        // Unprimed ring present: still None.
+        let _ = reg.ring(&can);
+        assert!(reg.subscribe_if_primed(&can).is_none());
+
+        // Primed ring: returns Some(SubGuard) atomically, preventing reap.
+        reg.warm_or_build(&can).unwrap();
+        let root = ::fs::WorkspaceRoot(can.clone());
+        reg.ring(&can).prime(&root, &reg).unwrap();
+        let guard = reg
+            .subscribe_if_primed(&can)
+            .expect("primed ring must yield SubGuard atomically");
+        assert!(guard.ring().watch_root().is_some());
+        assert!(guard.ring().has_subscribers());
+        drop(guard);
     }
 
     /// PR #693 R1/R2 (`adopt-entries P1`): `adopt_entries` must prune workspaces

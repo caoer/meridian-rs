@@ -1355,7 +1355,7 @@ fn warm_beside(
         let tx = tx.clone();
         let stopping = Arc::clone(&cancel);
         handles.push(thread::spawn(move || {
-            let _watch = fs::caller::watch(move || {
+            let _watch = fs::caller::watch_flag(move || {
                 stopping
                     .load(Ordering::SeqCst)
                     .then_some(fs::caller::Gone::Stopping)
@@ -4655,26 +4655,21 @@ fn dispatch_read(
             if cursor.is_some() {
                 check_anchor(&registry.ring(ws))?;
             }
-            // On an unprimed cold workspace, enter the §3.2 cold gate BEFORE
-            // taking `SubGuard` (`registry.subscribe(ws)`): while the drawer
-            // warms, refused `corpus_warming` callers never advertise
-            // `needs_handover()` on an unprimed ring or stamp
+            // On an already-primed workspace, claim `SubGuard` atomically under
+            // the `rings` lock so the reaper cannot evict the ring between the
+            // primed check and the claim. On an unprimed cold workspace, enter
+            // the §3.2 cold gate BEFORE taking `SubGuard` (`registry.subscribe`):
+            // while the drawer warms, refused `corpus_warming` callers never
+            // advertise `needs_handover()` on an unprimed ring or stamp
             // `last_unsubscribed` (60 s frame retention) on drop, and never
             // block on `cycle_gate` or run a duplicate full-corpus snapshot.
-            if !registry.has_primed_ring(ws) {
-                cold_gate_wire(registry, ws)?;
-            }
-            // The claim is taken HERE, at fetch, under the rings map lock
-            // (`Registry::subscribe`) — linearized against the reaper's
-            // decide-and-remove, so from this line the workspace is
-            // reaper-exempt (U20b) and the ring cannot be orphaned under the
-            // prime below or before the ack renders. Subscribing in
-            // `push_loop` instead left a window between the acked `sub` and
-            // the loop's own subscribe that the reaper could win (CI run
-            // 31276217830, deterministic on the 2-core runner); a bare
-            // fetch-then-claim left the same window one level down. A refused
-            // `sub` drops the guard on return — the transient claim releases.
-            let guard = registry.subscribe(ws);
+            let guard = match registry.subscribe_if_primed(ws) {
+                Some(guard) => guard,
+                None => {
+                    cold_gate_wire(registry, ws)?;
+                    registry.subscribe(ws)
+                }
+            };
             let ring = Arc::clone(guard.ring());
             check_anchor(&ring)?;
             // Prime before ack: first reconcile adopts baseline silently;

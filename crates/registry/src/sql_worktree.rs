@@ -219,7 +219,10 @@ impl Reading {
         } else {
             let base = fs::base::base_snapshot_under(&root, &domain)
                 .map_err(|e| io_error(format!("cannot walk the base plane: {e}")))?;
-            let fallback = Arc::new(fs::domain::build_fallback_index(&root, &domain));
+            let fallback = Arc::new(
+                fs::domain::try_build_fallback_index(&root, &domain)
+                    .map_err(|e| crate::server::warm_err_to_wire(&e))?,
+            );
             (base, fallback)
         };
         let gone = gone(&engine, &snapshot.leaves).len();
@@ -285,18 +288,26 @@ impl Reading {
         let barrier_before = registry.cookie_barrier(ws, crate::registry::DOOR_COOKIE_TIMEOUT);
         let before_seen = barrier_before == Some(crate::feed::CookieOutcome::Seen);
         let ws_base_before = if before_seen {
-            registry
-                .base_walk_with_barrier(ws, &domain, barrier_before, false)
-                .transpose()
-                .and_then(Result::ok)
-                .filter(|b| b.complete)
+            match registry.base_walk_with_barrier(ws, &domain, barrier_before, false) {
+                Ok(Some(b)) if b.complete => Some(b),
+                Ok(_) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                    return Err(crate::server::warm_err_to_wire(&e));
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };
         let ws_fallback_before = if before_seen {
-            registry
-                .exclusion_index_with_barrier(ws, &domain, barrier_before, false)
-                .filter(|fb| fb.complete())
+            match registry.exclusion_index_with_barrier(ws, &domain, barrier_before, false) {
+                Ok(Some(fb)) if fb.complete() => Some(fb),
+                Ok(_) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                    return Err(crate::server::warm_err_to_wire(&e));
+                }
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -481,15 +492,26 @@ impl Reading {
             };
             let after_seen = barrier_after == Some(crate::feed::CookieOutcome::Seen);
             let ws_base_after = if after_seen && ws_base_before.is_some() {
-                registry
-                    .base_walk_with_barrier(ws, &domain, barrier_after, false)
-                    .transpose()
-                    .and_then(Result::ok)
+                match registry.base_walk_with_barrier(ws, &domain, barrier_after, false) {
+                    Ok(Some(b)) => Some(b),
+                    Ok(None) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                        return Err(crate::server::warm_err_to_wire(&e));
+                    }
+                    Err(_) => None,
+                }
             } else {
                 None
             };
             let ws_fallback_after = if after_seen && ws_fallback_before.is_some() {
-                registry.exclusion_index_with_barrier(ws, &domain, barrier_after, false)
+                match registry.exclusion_index_with_barrier(ws, &domain, barrier_after, false) {
+                    Ok(Some(fb)) => Some(fb),
+                    Ok(None) => None,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                        return Err(crate::server::warm_err_to_wire(&e));
+                    }
+                    Err(_) => None,
+                }
             } else {
                 None
             };
@@ -545,7 +567,10 @@ impl Reading {
                     .patch(&worktree_root, &domain, &fb_dirty, &fb_removed)
                     .map_or_else(|| Arc::clone(ws_fb), Arc::new)
             } else {
-                Arc::new(fs::domain::build_fallback_index(&worktree_root, &domain))
+                Arc::new(
+                    fs::domain::try_build_fallback_index(&worktree_root, &domain)
+                        .map_err(|e| crate::server::warm_err_to_wire(&e))?,
+                )
             };
             (base, fallback_index, patched_base, patched_fallback)
         };
