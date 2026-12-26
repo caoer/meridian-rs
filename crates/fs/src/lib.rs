@@ -6788,7 +6788,23 @@ where
     let failed = AtomicBool::new(false);
     let asker = caller::asker();
 
+    struct AbortOnDrop<'a> {
+        armed: bool,
+        failed: &'a AtomicBool,
+    }
+    impl Drop for AbortOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.failed.store(true, Ordering::Release);
+            }
+        }
+    }
+
     let mut rows: Vec<(usize, io::Result<PublishedMover<Slot>>)> = std::thread::scope(|scope| {
+        let mut spawner_guard = AbortOnDrop {
+            armed: true,
+            failed: &failed,
+        };
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let next = &next;
@@ -6796,6 +6812,10 @@ where
                 let asker = &asker;
                 let publish = &publish;
                 scope.spawn(move || {
+                    let mut worker_guard = AbortOnDrop {
+                        armed: true,
+                        failed,
+                    };
                     let mut local = Vec::new();
                     while !failed.load(Ordering::Acquire) {
                         let at = next.fetch_add(1, Ordering::Relaxed);
@@ -6834,10 +6854,12 @@ where
                         }
                         local.push((at, res));
                     }
+                    worker_guard.armed = false;
                     local
                 })
             })
             .collect();
+        spawner_guard.armed = false;
         let mut all = Vec::with_capacity(work.len());
         for handle in handles {
             match handle.join() {

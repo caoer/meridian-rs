@@ -255,6 +255,14 @@ pub(crate) fn adopt(
     let asker = fs::caller::asker();
 
     let (scanned, mut worker_items) = std::thread::scope(|scope| {
+        // Arm before spawning workers so a panic in `scope.spawn`,
+        // `scan_raw_batches`, or `asker.check()` aborts the queue before
+        // `std::thread::scope` joins already-spawned workers parked in `pop()`.
+        let mut reader_guard = WorkerDrop {
+            armed: true,
+            aborted: &aborted,
+            queue: &queue,
+        };
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let queue = &queue;
@@ -410,6 +418,7 @@ pub(crate) fn adopt(
         );
         // Signal EOF so workers finish draining and exit.
         queue.finish_reader();
+        reader_guard.armed = false;
 
         let mut merged = Vec::with_capacity(wanted.len());
         for handle in handles {
