@@ -10092,7 +10092,8 @@ impl Registry {
                 if pause {
                     park_at(&self.pause_in_exclusion_walk, workspace);
                 }
-                let index = self.walk_exclusion(workspace, root, domain, Some(feed), Some(epoch))?;
+                let index =
+                    self.walk_exclusion(workspace, root, domain, Some(feed), Some(epoch))?;
                 Ok((epoch, index))
             }
         }
