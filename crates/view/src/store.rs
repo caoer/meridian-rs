@@ -1857,7 +1857,7 @@ struct RetirementInfo {
 #[derive(Default)]
 struct ReadGateState {
     /// `Some(1)` on a limited store whose `hist.body_text` carries oversized
-    /// row groups (`sql_thread_memory_for(max_rg) > SQL_THREAD_MEMORY`),
+    /// row groups (`max_rg > SQL_OVERSIZED_BODY_RG_BYTES`, i.e. `> 32 MiB`),
     /// serializing executing statements so concurrent client threads cannot
     /// stack ZSTD decompression buffers past `L / 2`. `None` on clean or
     /// unlimited stores.
@@ -2407,8 +2407,17 @@ const SQL_ROW_GROUP_SIZE: u64 = 2048;
 /// The `memory_limit` each SQL thread is given on a clean cache (merkle-spec
 /// §6.4, the SQL memory policy): a cache under L runs at most ⌊L / this⌋
 /// threads when no `hist.body_text` row group needs more decompression
-/// headroom.
-pub const SQL_THREAD_MEMORY: u64 = 64 << 20;
+/// headroom. 128 MiB/thread bounds a 512 MiB cache (16 GiB desk) to 4 threads,
+/// matching `MALLOC_ARENA_MAX = 4` and eliminating 4-concurrent spill/arena
+/// blowup without increasing `memory_limit` or changing `ROW_GROUP_SIZE`.
+pub const SQL_THREAD_MEMORY: u64 = 128 << 20;
+
+/// Uncompressed `hist.body_text` row-group threshold above which concurrent
+/// statement execution serializes to 1 active read on a limited store
+/// (`> 32 MiB`, where `DuckDB` 2.0 ZSTD decompression allocates `>= 64 MiB`
+/// per scanning thread so `C` concurrent readers could otherwise stack past
+/// `L / 2` under `L = 256 MiB`).
+const SQL_OVERSIZED_BODY_RG_BYTES: u64 = 32 << 20;
 
 /// The per-thread `memory_limit` floor required to scan a `hist.body_text` row
 /// group of `max_body_rg_bytes` uncompressed bytes without running out of memory.
@@ -2420,7 +2429,7 @@ pub const SQL_THREAD_MEMORY: u64 = 64 << 20;
 /// at or below `L / 2` whenever `L >= 2 * next_pow2(max_body_rg_bytes)` (with
 /// bloated caches serializing concurrent statement execution), leaving the
 /// other half of `memory_limit` for join hash tables and buffer-pool pages,
-/// while clean/compacted caches (`max_body_rg_bytes <= 32 MiB`) stay at
+/// while clean/compacted caches (`max_body_rg_bytes <= 64 MiB`) stay at
 /// [`SQL_THREAD_MEMORY`].
 #[must_use]
 pub fn sql_thread_memory_for(max_body_rg_bytes: u64) -> u64 {
@@ -2444,8 +2453,8 @@ pub fn headroom_exceeds_limit(memory_limit: Option<u64>, max_body_rg_bytes: u64)
 }
 
 /// Whether concurrent statement execution is serialized to 1 active read on a
-/// limited store (`M > 64 MiB`, i.e. any physical `hist.body_text` row group
-/// `> 32 MiB`).
+/// limited store (any physical `hist.body_text` row group `> 32 MiB`, i.e.
+/// `2 * next_pow2(max_body_rg_bytes) > 64 MiB`).
 ///
 /// Keeping execution concurrency at `1` lets each single query retain its full
 /// intra-query parallelism `T = floor(L / M)` within `L / 2` decompression
@@ -2458,7 +2467,7 @@ pub fn headroom_exceeds_limit(memory_limit: Option<u64>, max_body_rg_bytes: u64)
 /// shrinks or compaction runs; swap and handover drain still wake queued reads
 /// immediately so only the executing read bounds drain latency.
 fn should_serialize_reads(memory_limit: Option<u64>, max_body_rg_bytes: u64) -> bool {
-    memory_limit.is_some() && sql_thread_memory_for(max_body_rg_bytes) > SQL_THREAD_MEMORY
+    memory_limit.is_some() && max_body_rg_bytes > SQL_OVERSIZED_BODY_RG_BYTES
 }
 
 fn warn_if_headroom_exceeds_limit(file: &Path, memory_limit: Option<u64>, max_body_rg_bytes: u64) {
@@ -7822,14 +7831,16 @@ mod config_scope_tests {
         assert_eq!(next_caller_sees(&store0, "async_threads"), "1");
     }
 
-    /// A store under L runs ⌊L / 64 MiB⌋ threads at most, never more than the
+    /// A store under L runs ⌊L / 128 MiB⌋ threads at most, never more than the
     /// process may run on, and a caller's `SET threads` lasts only that call
     /// (merkle-spec §6.4, the SQL memory policy).
     #[test]
     fn a_limited_store_runs_its_thread_count_past_a_callers_set() {
         let parallelism = std::thread::available_parallelism()
             .map_or(1, |n| u64::try_from(n.get()).expect("usize fits u64"));
-        assert_eq!(sql_threads(Some(256 << 20)), parallelism.min(4));
+        assert_eq!(sql_threads(Some(256 << 20)), parallelism.min(2));
+        assert_eq!(sql_threads(Some(512 << 20)), parallelism.min(4));
+        assert_eq!(sql_threads(Some(1 << 30)), parallelism.min(8));
         assert_eq!(
             sql_threads(Some(1 << 20)),
             1,
@@ -7837,7 +7848,7 @@ mod config_scope_tests {
         );
         assert_eq!(sql_threads(None), parallelism);
         let dir = tempfile::tempdir().expect("tmpdir");
-        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(512 << 20)).expect("open");
         sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
         let steady = parallelism.min(4).to_string();
         assert_eq!(next_caller_sees(&store, "threads"), steady);
@@ -7862,11 +7873,16 @@ mod config_scope_tests {
     fn sql_threads_for_scales_down_with_oversized_body_text_row_groups() {
         let p = std::thread::available_parallelism()
             .map_or(1, |n| u64::try_from(n.get()).expect("usize fits u64"));
-        // Clean and compacted caches (<= 32 MiB row groups) keep 64 MiB/thread.
-        assert_eq!(sql_thread_memory_for(0), 64 << 20);
-        assert_eq!(sql_thread_memory_for(17 << 20), 64 << 20);
-        assert_eq!(sql_thread_memory_for(32 << 20), 64 << 20);
-        assert_eq!(sql_threads_for(Some(1 << 30), 17 << 20), p.min(16));
+        // Clean and compacted caches (<= 64 MiB row groups) keep 128 MiB/thread.
+        assert_eq!(sql_thread_memory_for(0), 128 << 20);
+        assert_eq!(sql_thread_memory_for(17 << 20), 128 << 20);
+        assert_eq!(sql_thread_memory_for(32 << 20), 128 << 20);
+        assert_eq!(sql_thread_memory_for(64 << 20), 128 << 20);
+        assert_eq!(sql_threads_for(Some(512 << 20), 17 << 20), p.min(4));
+        assert_eq!(sql_threads_for(Some(1 << 30), 17 << 20), p.min(8));
+        // Read serialization still engages above 32 MiB (64 MiB ZSTD buffer).
+        assert!(!should_serialize_reads(Some(256 << 20), 32 << 20));
+        assert!(should_serialize_reads(Some(256 << 20), 33 << 20));
         // 72 MiB -> 128 MiB ZSTD decompression -> 256 MiB/thread headroom.
         assert_eq!(sql_thread_memory_for(72 << 20), 256 << 20);
         assert_eq!(sql_threads_for(Some(256 << 20), 72 << 20), 1);
