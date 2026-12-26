@@ -587,6 +587,11 @@ pub struct Registry {
     /// sweep without sharing [`Self::floor_flights`] with linearizable
     /// read-plane `currency_floor_pass` sweeps.
     cold_fill_flights: WaveFlights<CacheKey, model::MerkleRoot>,
+    /// Single-flight coalescing for the pre-flock write-door cookie probe
+    /// (`door_observation_vouched_coalesced`) so concurrent writers on the
+    /// same workspace share one in-flight probe instead of writing N
+    /// uncoalesced cookie sentinels or fanning out to `RunDirect`.
+    door_probe_flights: DoorProbeFlights,
     /// Strictly-linearizable wave singleflight for `.base` walks when the
     /// cookie barrier is unproven or absent.
     base_unproven_flights: WaveFlights<fs::domain::Domain, Arc<fs::base::BaseSnapshot>>,
@@ -1090,6 +1095,105 @@ impl std::fmt::Debug for CacheKey {
 impl PartialEq for CacheKey {
     fn eq(&self, other: &Self) -> bool {
         self.0.ptr_eq(&other.0) && self.0.strong_count() > 0
+    }
+}
+
+/// Single-flight coalescer for best-effort pre-flock write-door cookie probes
+/// (`Registry::door_observation_vouched_coalesced`, PR #643 Row 8): concurrent
+/// callers on the same `(workspace, cache)` join the single active probe up to
+/// their own budget and receive its outcome without fanning out into
+/// uncoalesced probes or cascading short-budget retries.
+#[derive(Debug, Default)]
+struct DoorProbeFlights {
+    in_flight: Mutex<HashMap<PathBuf, Arc<DoorProbeSlot>>>,
+}
+
+#[derive(Debug)]
+struct DoorProbeSlot {
+    key: CacheKey,
+    state: Mutex<Option<bool>>,
+    done: Condvar,
+}
+
+struct DoorProbeGuard<'a> {
+    flights: &'a DoorProbeFlights,
+    workspace: PathBuf,
+    slot: Arc<DoorProbeSlot>,
+    finished: bool,
+}
+
+impl DoorProbeGuard<'_> {
+    fn finish(mut self, vouched: bool) {
+        self.finished = true;
+        self.complete(vouched);
+    }
+
+    fn complete(&self, vouched: bool) {
+        {
+            let mut map = self
+                .flights
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(&self.workspace)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                map.remove(&self.workspace);
+            }
+        }
+        let mut s = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *s = Some(vouched);
+        self.slot.done.notify_all();
+    }
+}
+
+impl Drop for DoorProbeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.complete(false);
+        }
+    }
+}
+
+impl DoorProbeFlights {
+    fn enter<'a>(
+        &'a self,
+        workspace: &Path,
+        key: CacheKey,
+    ) -> Result<DoorProbeGuard<'a>, Arc<DoorProbeSlot>> {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = map.get(workspace)
+            && existing.key == key
+        {
+            return Err(Arc::clone(existing));
+        }
+        let slot = Arc::new(DoorProbeSlot {
+            key,
+            state: Mutex::new(None),
+            done: Condvar::new(),
+        });
+        map.insert(workspace.to_path_buf(), Arc::clone(&slot));
+        Ok(DoorProbeGuard {
+            flights: self,
+            workspace: workspace.to_path_buf(),
+            slot,
+            finished: false,
+        })
+    }
+
+    fn remove(&self, workspace: &Path) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
     }
 }
 
@@ -3028,6 +3132,7 @@ impl Registry {
             snapshot_samples: RwLock::new(HashMap::new()),
             floor_flights: WaveFlights::default(),
             cold_fill_flights: WaveFlights::default(),
+            door_probe_flights: DoorProbeFlights::default(),
             base_unproven_flights: WaveFlights::default(),
             exclusion_unproven_flights: WaveFlights::default(),
             // Dead on the in-process lane; `new_shared` (the daemon) binds it.
@@ -6807,10 +6912,7 @@ impl Registry {
             };
             drop(removed);
         }
-        self.floor_flights.remove(workspace);
-        self.cold_fill_flights.remove(workspace);
-        self.base_unproven_flights.remove(workspace);
-        self.exclusion_unproven_flights.remove(workspace);
+        self.remove_wave_flights(workspace);
         self.snapshot_samples
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6901,8 +7003,13 @@ impl Registry {
             };
             drop(removed);
         }
+        self.remove_wave_flights(workspace);
+    }
+
+    fn remove_wave_flights(&self, workspace: &Path) {
         self.floor_flights.remove(workspace);
         self.cold_fill_flights.remove(workspace);
+        self.door_probe_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
     }
@@ -9000,6 +9107,52 @@ impl Registry {
         }
     }
 
+    /// Coalesced pre-flock write-door cookie probe (PR #643 Row 8): routes
+    /// concurrent `write_door_pair`/`write_door_memo` callers on the same
+    /// `(workspace, cache)` through [`Self::door_probe_flights`] so a burst of
+    /// writers shares one active probe without fanning out into uncoalesced
+    /// cookies or short-budget cascades.
+    pub(crate) fn door_observation_vouched_coalesced(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Duration,
+    ) -> bool {
+        if budget.is_zero() {
+            return false;
+        }
+        let key = CacheKey(Arc::downgrade(cache));
+        match self.door_probe_flights.enter(workspace, key) {
+            Ok(guard) => {
+                let vouched = self
+                    .door_observation_vouched(workspace, cache, budget)
+                    .is_some();
+                guard.finish(vouched);
+                vouched
+            }
+            Err(slot) => {
+                let deadline = Instant::now() + budget;
+                let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
+                while state.is_none() {
+                    if fs::caller::check().is_err() {
+                        return false;
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    let step = left.min(Duration::from_millis(50));
+                    state = slot
+                        .done
+                        .wait_timeout(state, step)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                state.unwrap_or(false)
+            }
+        }
+    }
+
     /// Like [`Self::door_observation_vouched`], distinguishing a sighted
     /// cookie whose unwatched-directory look hit `budget` from an unproven
     /// stream. When only the look timed out, pending watched-directory events
@@ -10471,10 +10624,7 @@ impl Registry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
-        self.floor_flights.remove(&key);
-        self.cold_fill_flights.remove(&key);
-        self.base_unproven_flights.remove(&key);
-        self.exclusion_unproven_flights.remove(&key);
+        self.remove_wave_flights(&key);
         // Kernel-stream release (the feed's Drop) and corpus drops run outside
         // every map lock.
         drop(feed);
@@ -11089,10 +11239,7 @@ impl Registry {
             }
         }
         for key in victims {
-            self.floor_flights.remove(key);
-            self.cold_fill_flights.remove(key);
-            self.base_unproven_flights.remove(key);
-            self.exclusion_unproven_flights.remove(key);
+            self.remove_wave_flights(key);
         }
         drop(caches);
         drop(feeds);

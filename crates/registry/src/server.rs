@@ -5021,7 +5021,8 @@ pub(crate) fn write_door_pair(
     // them, without a bound: not a write's to pay.
     let feed = registry.feed_of(ws, &cache);
     if feed.is_some_and(|feed| feed.incomplete_watch_count() == 0) {
-        let _ = registry.door_observation_vouched(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
+        let _ =
+            registry.door_observation_vouched_coalesced(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
     }
     Ok((ring, cache))
 }
@@ -5044,7 +5045,8 @@ pub(crate) fn write_door_memo(
     // them, without a bound: not a write's to pay.
     let feed = registry.feed_of(ws, &cache);
     if feed.is_some_and(|feed| feed.incomplete_watch_count() == 0) {
-        let _ = registry.door_observation_vouched(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
+        let _ =
+            registry.door_observation_vouched_coalesced(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
     }
     Ok(cache)
 }
