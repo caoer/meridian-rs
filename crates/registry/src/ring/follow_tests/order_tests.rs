@@ -6142,10 +6142,11 @@ fn pr742_r2_p2_2_handover_write_lock_concurrent_r2_republication_returns_busy() 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn pr751_r2_p1_prime_debits_door_observation_queueing_waits_and_p2_wouldblock_retire() {
-    // Sub-case 1: attempt 0 queues ~100ms inside `door_observation` (contended
-    // `Mutex<DomainCache>`) out of a 140ms `prime_budget`, then hits a held
-    // `.meridian/write.lock` -> `WriteLock::acquire_within` must wait only the
-    // remaining ~40ms (< 100ms), NOT a fresh 140ms.
+    // Sub-case 1: attempt 0 queues ~100ms inside `door_observation`'s
+    // `apply_pending_and_lock_timed` (`Mutex<DomainCache>` commit lock) out of
+    // a 140ms `prime_budget`, then hits a held `.meridian/write.lock` ->
+    // `WriteLock::acquire_within` must wait only the remaining ~40ms (< 100ms),
+    // NOT a fresh 140ms.
     {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws-obs-debit-lock");
@@ -6158,19 +6159,46 @@ fn pr751_r2_p1_prime_debits_door_observation_queueing_waits_and_p2_wouldblock_re
         let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
         let cache = registry.domain_cache(&ws_root.0);
         let _ = observe(&registry, &ws_root, &cache);
+        let (_, live_feed) = registry.published_memo(&ws_root.0).unwrap();
+        let live_feed = live_feed.expect("live feed");
 
         let mut ring = WorkspaceRing::new(&ws_root);
         ring.prime_budget = Duration::from_millis(140);
         let ring = Arc::new(ring);
         let _sub = ring.subscribe();
 
+        // Park once in `domain_cache_for_ring`'s `apply_pending_and_lock_checked`,
+        // then re-arm + mark dirty so the second park lands strictly inside
+        // `door_observation_with_wait`'s `apply_paths_unlocked_inner` right
+        // before its commit `lock_within_timed`.
+        let (apply1_tx, apply1_rx) = std::sync::mpsc::channel();
+        let (rel1_tx, rel1_rx) = std::sync::mpsc::channel();
+        *registry.pause_in_feed_apply.lock().unwrap() =
+            Some((ws_root.0.clone(), apply1_tx, rel1_rx));
+        live_feed.note_dirty([Path::new("a.md")]);
+
         let (snap_announced, snap_resume) = ring.pause_next_prime_snapshot();
         let (res, flock_wait) = std::thread::scope(|scope| {
             let ring_ref = &ring;
             let ws_ref = &ws_root;
             let reg_ref = &registry;
-            let memo_guard = cache.lock().unwrap();
             let handle = scope.spawn(move || ring_ref.prime(ws_ref, reg_ref));
+
+            apply1_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("domain_cache_for_ring parked in apply_paths_unlocked_inner");
+            let (apply2_tx, apply2_rx) = std::sync::mpsc::channel();
+            let (rel2_tx, rel2_rx) = std::sync::mpsc::channel();
+            *reg_ref.pause_in_feed_apply.lock().unwrap() =
+                Some((ws_ref.0.clone(), apply2_tx, rel2_rx));
+            live_feed.note_dirty([Path::new("a.md")]);
+            rel1_tx.send(()).unwrap();
+
+            apply2_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("door_observation parked in apply_paths_unlocked_inner");
+            let memo_guard = cache.lock().unwrap();
+            rel2_tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(100));
             drop(memo_guard);
 
@@ -6197,8 +6225,9 @@ fn pr751_r2_p1_prime_debits_door_observation_queueing_waits_and_p2_wouldblock_re
     }
 
     // Sub-case 2: attempt 0 queues >= prime_budget (130ms > 100ms) inside
-    // `door_observation`, then hits `PrimeRaced` under an uncontended flock ->
-    // `wait_remaining` is exhausted (0), so Attempt 1 must NOT run.
+    // `door_observation`'s `door_floor_sweep` commit lock, then hits
+    // `PrimeRaced` under an uncontended flock -> `wait_remaining` is exhausted
+    // (0), so Attempt 1 must NOT run.
     {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws-obs-exhaust-retry");
@@ -6210,13 +6239,18 @@ fn pr751_r2_p1_prime_debits_door_observation_queueing_waits_and_p2_wouldblock_re
         config.state_path = dir.path().join("state.json");
         let registry = crate::in_process_registry(&config).unwrap();
         let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        // Cold memo forces `door_observation` into `door_floor_sweep`.
         let cache = registry.domain_cache(&ws_root.0);
-        let _ = observe(&registry, &ws_root, &cache);
 
         let mut ring = WorkspaceRing::new(&ws_root);
         ring.prime_budget = Duration::from_millis(100);
         let ring = Arc::new(ring);
         let _sub = ring.subscribe();
+
+        let (sweep_arrived_tx, sweep_arrived_rx) = std::sync::mpsc::channel();
+        let (sweep_release_tx, sweep_release_rx) = std::sync::mpsc::channel();
+        *registry.pause_in_floor_sweep.lock().unwrap() =
+            Some((ws_root.0.clone(), sweep_arrived_tx, sweep_release_rx));
 
         let (snap_announced, snap_resume) = ring.pause_next_prime_snapshot();
         let (memo_announce, memo_announced) = std::sync::mpsc::channel();
@@ -6227,8 +6261,13 @@ fn pr751_r2_p1_prime_debits_door_observation_queueing_waits_and_p2_wouldblock_re
             let ring_ref = &ring;
             let ws_ref = &ws_root;
             let reg_ref = &registry;
-            let memo_guard = cache.lock().unwrap();
             let handle = scope.spawn(move || ring_ref.prime(ws_ref, reg_ref));
+
+            sweep_arrived_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("attempt 0 parked before door_floor_sweep commit lock");
+            let memo_guard = cache.lock().unwrap();
+            sweep_release_tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(130));
             drop(memo_guard);
 
