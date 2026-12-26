@@ -1946,6 +1946,197 @@ fn deleted_workspace_detect_returns_not_found_and_honors_cadence() {
     );
 }
 
+/// PR #697 R1 P1 #1: under `FeedSlot::Failed`, if another thread replaces the
+/// workspace root and retires `old_cache` via `retire_replaced_memo` while
+/// `domain_cache_for_ring` is borrowing `old_cache`, `domain_cache_for_ring`
+/// must never bind `live_ring` stamps onto or return the detached `old_cache`;
+/// routing through `lock_published_memo` detects detachment/replacement and
+/// retries onto the newly published memo.
+#[cfg(unix)]
+#[test]
+fn feed_slot_failed_concurrent_retire_does_not_return_detached_memo_from_domain_cache_for_ring() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "ring-failed-concurrent-retire");
+    reg.fail_feed(&ws);
+    let old_cache = reg.domain_cache(&ws);
+    let sub = reg.subscribe(&ws);
+
+    let returned = std::thread::scope(|s| {
+        let guard = old_cache.lock().unwrap();
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let ring_ref = sub.ring();
+        let handle = s.spawn(move || reg_ref.domain_cache_for_ring(ws_ref, ring_ref));
+        // Let the worker pass resident_memo_for_ring and park on old_cache's mutex.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let old_id = feed::dir_identity(&ws).unwrap();
+        std::fs::rename(&ws, home.path().join("ring-failed-concurrent-retire-old")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
+        std::fs::write(ws.join("a.md"), "# A concurrently retired\n").unwrap();
+        reg.retire_replaced_memo(&ws, &old_cache);
+        drop(guard);
+
+        handle.join().unwrap()
+    });
+
+    let returned_cache = match returned {
+        RingMemo::Live(cache) => cache,
+        other => panic!("expected RingMemo::Live on fresh memo after retry, got {other:?}"),
+    };
+    assert!(
+        !Arc::ptr_eq(&returned_cache, &old_cache),
+        "domain_cache_for_ring must never return a concurrently retired FeedSlot::Failed memo"
+    );
+    assert!(
+        old_cache.lock().unwrap().stamp_instance().is_none(),
+        "domain_cache_for_ring must not bind live_ring stamps onto a detached memo"
+    );
+    assert!(
+        reg.is_published_prime_pair(&ws, sub.ring(), &returned_cache),
+        "returned memo must be the live published prime pair"
+    );
+}
+
+/// PR #697 R1 P1 #2: when a workspace root is replaced by a regular file,
+/// both tick 1 (retiring the warm memo) AND tick 2+ (cold `enter_cold_inner`)
+/// must return `IoError` (`NotADirectory`) without arming a watcher on the
+/// regular file or persisting sticky `FeedSlot::Failed`, while stamping
+/// `last_detect` so the 250 ms `DETECT_CADENCE` throttles subsequent ticks.
+#[test]
+fn workspace_replaced_by_regular_file_returns_not_a_directory_on_every_tick() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "replaced-by-file");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    sub.ring().prime(&root, &reg).unwrap();
+
+    std::fs::remove_dir_all(&ws).unwrap();
+    std::fs::write(&ws, b"not a directory").unwrap();
+
+    // Tick 1 (retires warm memo/feed):
+    sub.ring().expire_detect_clocks_for_test();
+    let err1 = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect_err("tick 1 detect on regular-file workspace must return IoError");
+    assert_eq!(err1.code, wire::ErrorCode::IoError);
+    assert!(sub.ring().has_last_detect_for_test());
+    assert!(!sub.ring().detect(&root, &reg).unwrap());
+
+    // Tick 2 (cold enter_cold_inner): must NOT publish a live watcher or sticky Failed.
+    sub.ring().expire_detect_cadence_for_test();
+    let err2 = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect_err("tick 2 detect on regular-file workspace must return IoError");
+    assert_eq!(err2.code, wire::ErrorCode::IoError);
+    assert!(
+        sub.ring().has_last_detect_for_test(),
+        "tick 2 regular-file detect must stamp last_detect to preserve 250ms cadence"
+    );
+    assert!(
+        !reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "enter_cold_inner must not publish a memo for a regular-file workspace root"
+    );
+    assert!(
+        !reg.feeds.lock().unwrap().contains_key(&ws),
+        "enter_cold_inner must not arm a watcher or persist FeedSlot::Failed on a regular-file root"
+    );
+    assert!(!sub.ring().detect(&root, &reg).unwrap());
+}
+
+/// Steady `WorkspaceRing::cycle` (`ring.rs:1635-1791`): any post-borrow I/O or
+/// config error during steady `!was_unprimed` `detect` must still stamp
+/// `last_detect` so the 250 ms `DETECT_CADENCE` throttles retries instead of
+/// hot-looping every 50 ms `PUSH_TICK`.
+#[test]
+fn steady_detect_post_borrow_error_stamps_last_detect() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "steady-post-borrow-err");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    sub.ring().prime(&root, &reg).unwrap();
+
+    // Replacing meridian/domain.md with a directory makes Scope::load fail with
+    // EISDIR after domain_cache_for_ring succeeds.
+    std::fs::create_dir_all(ws.join("meridian/domain.md")).unwrap();
+
+    sub.ring().expire_detect_clocks_for_test();
+    let err = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect_err("unreadable meridian/domain.md must return IoError");
+    assert_eq!(err.code, wire::ErrorCode::IoError);
+    assert!(
+        sub.ring().has_last_detect_for_test(),
+        "post-borrow error in steady detect must stamp last_detect"
+    );
+    assert!(
+        !sub.ring()
+            .detect(&root, &reg)
+            .expect("follow-up detect within DETECT_CADENCE must be throttled"),
+        "throttled tick emits nothing"
+    );
+}
+
+/// PR #695 + PR #697 interaction (`ring.rs:2069` / `registry.rs:8913`): when
+/// `invalidate_for_reobserve` clears `scope_seen` on a published memo and an
+/// unwatched-directory probe times out (`ProbeOutcome::LookTimedOut`),
+/// `door_observation_probe` must return `VouchedProbe::Unproven` (never
+/// `LookTimedOut` on an unseeded memo) so steady `detect` returns `Ok(false)`
+/// and stamps `last_detect` instead of failing `baseline_at_memo` every tick.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn look_timed_out_on_unseeded_memo_after_invalidate_for_reobserve_does_not_error() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "look-timed-out-unseeded");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    sub.ring().prime(&root, &reg).unwrap();
+
+    let (cache, feed) = reg.published_memo(&ws).unwrap();
+    let feed = feed.expect("live feed");
+    feed.set_fail_adds_max_watches(true);
+    std::fs::create_dir(ws.join("late")).unwrap();
+    std::fs::write(ws.join("late/x.md"), "# Late\n").unwrap();
+    let deadline = Instant::now() + ANSWERS_WITHIN;
+    while feed.incomplete_watch_count() == 0 {
+        assert!(Instant::now() < deadline, "watch refusal never recorded");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for i in 0..6 {
+        std::fs::create_dir(ws.join(format!("late/d{i}"))).unwrap();
+        std::fs::write(ws.join(format!("late/d{i}/m.md")), "# M\n").unwrap();
+    }
+
+    // Clear scope_seen as PR #695's invalidate_for_reobserve does on rollback,
+    // and force the unwatched look past DOOR_COOKIE_TIMEOUT (2s).
+    cache
+        .lock()
+        .unwrap()
+        .invalidate_for_reobserve(&[Path::new("a.md")]);
+    feed.set_look_dir_delay(Some(Duration::from_millis(450)));
+
+    sub.ring().expire_detect_cadence_for_test();
+    let res = sub.ring().detect(&root, &reg);
+    feed.set_look_dir_delay(None);
+
+    let told = res.expect(
+        "LookTimedOut on an unseeded memo must degrade to Unproven/Ok(false), not IoError from baseline_at_memo",
+    );
+    assert!(!told);
+    assert!(
+        sub.ring().has_last_detect_for_test(),
+        "steady detect must stamp last_detect"
+    );
+}
+
 /// PR #643 Row 8: concurrent `write_door_pair` callers on the same workspace
 /// must coalesce their pre-flock 100 ms `door_observation_vouched` probe
 /// instead of each writing its own cookie sentinel and stalling independently.

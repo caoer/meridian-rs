@@ -1735,13 +1735,22 @@ impl RunningServer {
                     conns,
                     subscribed,
                 } => {
-                    finish_adopted_rings(&registry, &subscribed, &targets.unprimable_subscribed);
-                    let entries = StateStore::new(config.state_path.clone())
-                        .load()
-                        .into_iter()
-                        .filter(|e| e.workspace.is_dir())
+                    let protected_subscribed: std::collections::HashSet<PathBuf> = subscribed
+                        .iter()
+                        .filter(|e| {
+                            e.workspace.is_dir()
+                                && !targets.unprimable_subscribed.contains(&e.workspace)
+                        })
+                        .map(|e| e.workspace.clone())
                         .collect();
-                    registry.adopt_entries(entries);
+                    if let Some(entries) = StateStore::new(config.state_path.clone()).try_load() {
+                        let entries = entries
+                            .into_iter()
+                            .filter(|e| e.workspace.is_dir())
+                            .collect();
+                        registry.adopt_entries(entries, &protected_subscribed);
+                    }
+                    finish_adopted_rings(&registry, &subscribed, &targets.unprimable_subscribed);
                     let preopen_sql = select_sql_preopen_targets(&registry, &warm, &subscribed);
                     timing::say!(
                         "registry: took over from the serving daemon ({} workspace(s) warm, {} connection(s) carried)",
@@ -2684,7 +2693,11 @@ fn select_sql_preopen_targets(
     let mut seen = std::collections::HashSet::new();
     let mut targets: Vec<PathBuf> = warm
         .iter()
-        .filter(|ws| seen.insert((*ws).clone()) && registry.has_sql_cache_file(ws))
+        .filter(|ws| {
+            last_use.contains_key(*ws)
+                && seen.insert((*ws).clone())
+                && registry.has_sql_cache_file(ws)
+        })
         .cloned()
         .collect();
     targets.sort_by(|a, b| {
@@ -2771,18 +2784,34 @@ fn spawn_sql_preopen(
                 .then_some(fs::caller::Gone::Stopping)
         });
         for ws in targets {
-            let _pass = loop {
-                if shutdown.load(Ordering::SeqCst) {
-                    return;
+            loop {
+                let pass = loop {
+                    if shutdown.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(pass) = succession.background_pass() {
+                        break pass;
+                    }
+                    thread::sleep(PREWARM_TICK);
+                };
+                let span = timing::op::phase("warm.sql_preopen");
+                let outcome = registry.preopen_sql_store_outcome(&ws);
+                span.stop();
+                match outcome {
+                    crate::registry::SqlPreopenOutcome::RetryBusy => {
+                        // Release the background pass before sleeping so a
+                        // concurrent handover or shutdown is never held up by
+                        // transient `sql_stores` lock contention.
+                        drop(pass);
+                        if shutdown.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    crate::registry::SqlPreopenOutcome::Opened
+                    | crate::registry::SqlPreopenOutcome::Skipped => break,
                 }
-                if let Some(pass) = succession.background_pass() {
-                    break pass;
-                }
-                thread::sleep(PREWARM_TICK);
-            };
-            let span = timing::op::phase("warm.sql_preopen");
-            let _ = registry.preopen_sql_store_if_existing(&ws);
-            span.stop();
+            }
         }
     });
     SqlPreopenTask { handle, done }
@@ -10269,5 +10298,84 @@ mod read_during_batch_apply_tests {
         );
         drop(old_dir_pin);
         server.shutdown();
+    }
+
+    /// `spawn_sql_preopen` must retry on transient `sql_stores` lock contention
+    /// (`WouldBlock`) while not shutting down, instead of permanently dropping
+    /// the workspace on a single collision with `open_sql_workspaces()` or a
+    /// foreground `sql` call — and must exit promptly if `shutdown` fires while
+    /// the lock remains held.
+    #[test]
+    fn spawn_sql_preopen_retries_on_sql_stores_lock_busy_and_exits_on_shutdown() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::for_cache_root(tmp.path().join("cache"));
+        cfg.socket_path = tmp.path().join("registry.sock");
+        cfg.state_path = tmp.path().join("state.json");
+        let dir = super::prepare_dirs(&cfg).unwrap();
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(&ws_dir).unwrap();
+
+        let reg = Arc::new(crate::Registry::new(
+            crate::state::StateStore::new(cfg.state_path.clone()),
+            cfg.cache_root.clone(),
+            Vec::new(),
+        ));
+        reg.register(&ws);
+        reg.warm_or_build(&ws).unwrap();
+        // Seed on-disk sql.duckdb and close the idle handle.
+        drop(reg.sql_store(&ws).unwrap());
+        assert_eq!(reg.close_idle_sql_stores(), 1);
+        assert!(reg.open_sql_store(&ws).is_none());
+
+        let listener = UnixListener::bind(&cfg.socket_path).unwrap();
+        let lock = cache::DrawerLock::try_acquire(&dir)
+            .unwrap()
+            .expect("singleton lock");
+        let succession = Arc::new(crate::succession::Succession::new(listener, lock));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // Hold `sql_stores` across task start so the first preopen attempt is
+        // guaranteed to hit `WouldBlock`.
+        let held_lock = reg.lock_sql_stores_for_test();
+        let task = super::spawn_sql_preopen(
+            Arc::clone(&reg),
+            Arc::clone(&shutdown),
+            Arc::clone(&succession),
+            vec![ws.clone()],
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        drop(held_lock);
+
+        assert!(
+            task.join_bounded(Duration::from_secs(5)),
+            "preopen task must complete after sql_stores lock is released"
+        );
+        assert!(
+            reg.open_sql_store(&ws).is_some(),
+            "spawn_sql_preopen must retry after WouldBlock and open the store"
+        );
+
+        // Now verify shutdown exits promptly even if `sql_stores` stays held.
+        assert_eq!(reg.close_idle_sql_stores(), 1);
+        let held_lock = reg.lock_sql_stores_for_test();
+        let task2 = super::spawn_sql_preopen(
+            Arc::clone(&reg),
+            Arc::clone(&shutdown),
+            Arc::clone(&succession),
+            vec![ws],
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        shutdown.store(true, Ordering::SeqCst);
+        assert!(
+            task2.join_bounded(Duration::from_secs(2)),
+            "spawn_sql_preopen must exit promptly on shutdown even while sql_stores is held"
+        );
+        drop(held_lock);
     }
 }
