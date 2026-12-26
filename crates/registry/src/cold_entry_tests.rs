@@ -1081,7 +1081,10 @@ fn unregister_during_cold_prime_entry_leaks_no_watcher_or_memo() {
         "must not leak a watcher into feeds"
     );
     assert!(
-        reg.domain_cache_for_ring(&ws, sub.ring()).is_none(),
+        matches!(
+            reg.domain_cache_for_ring(&ws, sub.ring()),
+            RingMemo::RingReplaced
+        ),
         "post-unregister domain_cache_for_ring must refuse without starting cold entry"
     );
     assert!(!reg.domain_caches.lock().unwrap().contains_key(&ws));
@@ -1815,16 +1818,13 @@ fn replaced_root_with_live_feed_retires_and_rearms_in_domain_cache_for_ring() {
     );
 }
 
-/// PR #634 R4 P1 #3: a deleted workspace (`NotFound`) must be distinguished
-/// from an unregistered or replaced ring in `resident_memo_for_ring` and
-/// `domain_cache_for_ring`:
-/// - `WorkspaceRing::prime` returns `IoError` (not retryable `WorkspaceBusy`)
-///   without resurrecting the directory;
-/// - `WorkspaceRing::detect` returns `IoError` AND stamps `last_detect` so the
-///   250 ms `DETECT_CADENCE` throttles subsequent ticks while leaving
-///   `last_floor` unanchored for immediate recovery once recreated.
+/// PR #634 R4 P1 #3 (prime): a deleted workspace (`NotFound`) must be
+/// distinguished from an unregistered or replaced ring in
+/// `resident_memo_for_ring` and `domain_cache_for_ring` so
+/// `WorkspaceRing::prime` returns `IoError` (not retryable `WorkspaceBusy`)
+/// without resurrecting the directory.
 #[test]
-fn deleted_workspace_returns_not_found_on_prime_and_honors_detect_cadence() {
+fn deleted_workspace_returns_not_found_on_prime() {
     // Part A: cold prime on a deleted workspace returns IoError (NotFound), not WorkspaceBusy.
     {
         let home = tempfile::tempdir().unwrap();
@@ -1874,71 +1874,74 @@ fn deleted_workspace_returns_not_found_on_prime_and_honors_detect_cadence() {
         assert!(!reg.domain_caches.lock().unwrap().contains_key(&ws));
         assert!(!reg.feeds.lock().unwrap().contains_key(&ws));
     }
+}
 
-    // Part C: steady detect on deleted workspace returns IoError, stamps last_detect
-    // so DETECT_CADENCE throttles immediate follow-up ticks, and recovers on recreate.
-    {
-        let home = tempfile::tempdir().unwrap();
-        let reg = registry_in(home.path());
-        let ws = workspace(&reg, home.path(), "deleted-steady-detect");
-        let root = fs::WorkspaceRoot(ws.clone());
-        let sub = reg.subscribe(&ws);
-        let (_baseline, seq0) = sub.ring().prime(&root, &reg).unwrap();
-        std::fs::remove_dir_all(&ws).unwrap();
+/// PR #634 R4 P1 #3 (detect): steady `WorkspaceRing::detect` on a deleted
+/// workspace returns `IoError` AND stamps `last_detect` so the 250 ms
+/// `DETECT_CADENCE` throttles subsequent ticks, while leaving `last_floor`
+/// unanchored so recreation recovers on the next cadence tick.
+#[test]
+fn deleted_workspace_detect_returns_not_found_and_honors_cadence() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "deleted-steady-detect");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    let (_baseline, seq0) = sub.ring().prime(&root, &reg).unwrap();
+    std::fs::remove_dir_all(&ws).unwrap();
 
-        // First detect after deletion (retires the published memo/feed):
-        sub.ring().expire_detect_clocks_for_test();
-        let err1 = sub
-            .ring()
+    // First detect after deletion (retires the published memo/feed):
+    sub.ring().expire_detect_clocks_for_test();
+    let err1 = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect_err("detect on deleted workspace must return IoError");
+    assert_eq!(err1.code, wire::ErrorCode::IoError);
+    assert!(
+        sub.ring().has_last_detect_for_test(),
+        "detect on deleted workspace must stamp last_detect"
+    );
+    assert!(
+        !sub.ring()
             .detect(&root, &reg)
-            .expect_err("detect on deleted workspace must return IoError");
-        assert_eq!(err1.code, wire::ErrorCode::IoError);
-        assert!(
-            sub.ring().has_last_detect_for_test(),
-            "detect on deleted workspace must stamp last_detect"
-        );
-        assert!(
-            !sub.ring()
-                .detect(&root, &reg)
-                .expect("follow-up detect within DETECT_CADENCE must be throttled"),
-            "throttled tick emits nothing"
-        );
+            .expect("follow-up detect within DETECT_CADENCE must be throttled"),
+        "throttled tick emits nothing"
+    );
 
-        // Second detect after cadence expires (already retired -> enter_cold_inner NotFound):
-        sub.ring().expire_detect_cadence_for_test();
-        let err2 = sub
-            .ring()
+    // Second detect after cadence expires (already retired -> enter_cold_inner NotFound):
+    sub.ring().expire_detect_cadence_for_test();
+    let err2 = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect_err("detect on already-retired deleted workspace must return IoError");
+    assert_eq!(err2.code, wire::ErrorCode::IoError);
+    assert!(
+        sub.ring().has_last_detect_for_test(),
+        "cold NotFound detect must also stamp last_detect to preserve 250ms cadence"
+    );
+    assert!(
+        !sub.ring()
             .detect(&root, &reg)
-            .expect_err("detect on already-retired deleted workspace must return IoError");
-        assert_eq!(err2.code, wire::ErrorCode::IoError);
-        assert!(
-            sub.ring().has_last_detect_for_test(),
-            "cold NotFound detect must also stamp last_detect to preserve 250ms cadence"
-        );
-        assert!(
-            !sub.ring()
-                .detect(&root, &reg)
-                .expect("follow-up detect after cold NotFound must be throttled"),
-            "throttled tick emits nothing"
-        );
+            .expect("follow-up detect after cold NotFound must be throttled"),
+        "throttled tick emits nothing"
+    );
 
-        // Recreation recovers on the very next cadence tick because last_floor was not anchored.
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("a.md"), "# A recreated after delete\n").unwrap();
-        let expected_recreated = fs::domain_snapshot(&root).unwrap().1;
-        sub.ring().expire_detect_cadence_for_test();
-        let told = sub
-            .ring()
-            .detect(&root, &reg)
-            .expect("detect after workspace recreation must recover");
-        assert!(
-            told,
-            "recreated workspace must floor and emit delta immediately once cadence expires"
-        );
-        let frames = sub.ring().frames_after(seq0);
-        assert_eq!(
-            frames.last().map(|f| f.delta.root_after.0.as_str()),
-            Some(expected_recreated.0.as_str())
-        );
-    }
+    // Recreation recovers on the very next cadence tick because last_floor was not anchored.
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A recreated after delete\n").unwrap();
+    let expected_recreated = fs::domain_snapshot(&root).unwrap().1;
+    sub.ring().expire_detect_cadence_for_test();
+    let told = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect("detect after workspace recreation must recover");
+    assert!(
+        told,
+        "recreated workspace must floor and emit delta immediately once cadence expires"
+    );
+    let frames = sub.ring().frames_after(seq0);
+    assert_eq!(
+        frames.last().map(|f| f.delta.root_after.0.as_str()),
+        Some(expected_recreated.0.as_str())
+    );
 }
