@@ -2354,7 +2354,7 @@ fn apply_paths_unlocked_inner<'a>(
             if skip_on_pending_loss && memo.pending_losses() > 0 {
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
-            if memo.defer_feed_absorb() {
+            if memo.overlay_scope().is_ok() && memo.defer_feed_absorb() {
                 return Ok((
                     memo,
                     Some(feed::Applied::DeferredForSweep),
@@ -2378,7 +2378,7 @@ fn apply_paths_unlocked_inner<'a>(
                 "workspace root replaced before paths apply commit",
             ));
         }
-        if memo.defer_feed_absorb() {
+        if memo.overlay_scope().is_ok() && memo.defer_feed_absorb() {
             feed::abort_paths_apply(&mut memo, out);
             return Ok((
                 memo,
@@ -8133,6 +8133,7 @@ impl Registry {
         // never fall back to holding `Mutex<DomainCache>` across a full-corpus
         // `memo.root(ws_root)` walk, which stalls concurrent readers, write
         // doors, and seat lookups behind `memo.wait`.
+        let mut defer_absorb: Option<fs::DeferFeedAbsorbGuard> = None;
         for attempt in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
             let checked = self.published_sweep_root(&ws_root.0, cache)?;
             let lock_memo = || -> io::Result<fs::MemoGuard<'_, fs::DomainCache>> {
@@ -8147,7 +8148,7 @@ impl Registry {
                 }
             };
             let scope = fs::domain::Scope::load(ws_root)?;
-            let (prep, _defer_absorb) = {
+            let prep = {
                 let mut memo = lock_memo()?;
                 if let Some(expected) = checked.as_ref()
                     && !expected.still_matches(&ws_root.0)
@@ -8159,8 +8160,10 @@ impl Registry {
                         "workspace root replaced before floor sweep prepare",
                     ));
                 }
-                let defer_absorb = (attempt >= 1).then(|| memo.begin_defer_feed_absorb());
-                (memo.prepare_root_sweep(ws_root, scope), defer_absorb)
+                if attempt >= 1 {
+                    defer_absorb.get_or_insert_with(|| memo.begin_defer_feed_absorb());
+                }
+                memo.prepare_root_sweep(ws_root, scope)
             };
             let output = match prep.run_retaining(ws_root) {
                 Ok(output) => output,
@@ -8214,6 +8217,7 @@ impl Registry {
             }
             let (commit, cleanup) = memo.try_commit_root_sweep_deferred(output)?;
             if let fs::SweepCommit::Committed(root) = commit {
+                drop(defer_absorb.take());
                 let answer = then(&mut memo);
                 let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
                 drop(memo);
@@ -8325,8 +8329,6 @@ impl Registry {
             (None, _) | (_, None) => None,
             _ => Some(feed::CookieOutcome::Unproven),
         };
-        const MAX_DEFERRED_FOR_SWEEP_WAITS: usize = 4;
-        let mut defer_waits = 0usize;
         let trigger = loop {
             let root_check = self.require_published_cache_root(workspace, &cache);
             if root_check.is_err() {
@@ -8383,14 +8385,11 @@ impl Registry {
                 let waiter = memo.defer_feed_absorb_waiter();
                 drop(memo);
                 drop(cleanup);
-                if defer_waits >= MAX_DEFERRED_FOR_SWEEP_WAITS {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "feed absorb deferred for retrying floor sweep",
-                    ));
+                if let Err(e) = waiter.wait_until_resumed(deadline) {
+                    let (_, refused) = FloorTrigger::Collapse.currency();
+                    floor_span.stop_as(refused);
+                    return Err(e);
                 }
-                defer_waits += 1;
-                waiter.wait_until_resumed(deadline)?;
                 continue;
             }
             Self::bind_memo_stamps(&mut memo, ring);
@@ -9138,29 +9137,50 @@ impl Registry {
         // and re-acquired under the remaining lock budget so concurrent
         // readers, reconciles, and write doors are never starved behind it.
         let lock_wait_started = Instant::now();
+        let wait_deadline = lock_wait_started + timeout;
         let (mut memo, applied, cleanup) = if let Some(feed) = &feed {
-            match apply_pending_and_lock_inner(
-                workspace,
-                cache,
-                feed,
-                Some(timeout),
-                ApplyMode::SkipOnSweepFloor {
-                    cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
-                },
-                checked_root.as_ref(),
-                #[cfg(test)]
-                Some(&self.pause_in_feed_apply),
-            ) {
-                Ok(res) => res,
-                Err(e) => {
-                    if let Some(err) = self.retire_replaced_door_cache(workspace, cache, Some(feed))
-                    {
-                        let (_, refused) = FloorTrigger::Collapse.door();
-                        floor_span.stop_as(refused);
-                        return Err(err);
-                    }
+            loop {
+                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
                     floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                    return Err(e);
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "feed absorb deferred for retrying floor sweep",
+                    ));
+                }
+                match apply_pending_and_lock_inner(
+                    workspace,
+                    cache,
+                    feed,
+                    Some(rem),
+                    ApplyMode::SkipOnSweepFloor {
+                        cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
+                    },
+                    checked_root.as_ref(),
+                    #[cfg(test)]
+                    Some(&self.pause_in_feed_apply),
+                ) {
+                    Ok((memo, Some(feed::Applied::DeferredForSweep), cleanup)) => {
+                        let waiter = memo.defer_feed_absorb_waiter();
+                        drop(memo);
+                        drop(cleanup);
+                        if let Err(e) = waiter.wait_until_resumed(Some(wait_deadline)) {
+                            floor_span.stop_as(DOOR_LOCK_CONTENDED);
+                            return Err(e);
+                        }
+                    }
+                    Ok(res) => break res,
+                    Err(e) => {
+                        if let Some(err) =
+                            self.retire_replaced_door_cache(workspace, cache, Some(feed))
+                        {
+                            let (_, refused) = FloorTrigger::Collapse.door();
+                            floor_span.stop_as(refused);
+                            return Err(err);
+                        }
+                        floor_span.stop_as(DOOR_LOCK_CONTENDED);
+                        return Err(e);
+                    }
                 }
             }
         } else {
@@ -9186,15 +9206,6 @@ impl Registry {
             }
         };
         let lock_wait_elapsed = lock_wait_started.elapsed();
-        if matches!(applied, Some(feed::Applied::DeferredForSweep)) {
-            drop(memo);
-            drop(cleanup);
-            floor_span.stop_as(DOOR_LOCK_CONTENDED);
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "feed absorb deferred for retrying floor sweep",
-            ));
-        }
         let root_lost = feed.as_ref().is_some_and(|feed| feed.detect_root_lost());
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         let (vouched_root, trigger) = if root_lost {
@@ -9256,6 +9267,7 @@ impl Registry {
         let (completed, refused) = trigger.door();
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
         let mut remaining = commit_budget;
+        let mut defer_absorb: Option<fs::DeferFeedAbsorbGuard> = None;
         for attempt in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
             let checked = match self.published_sweep_root(&ws_root.0, cache) {
                 Ok(checked) => checked,
@@ -9291,7 +9303,9 @@ impl Registry {
                     "workspace root replaced before door floor sweep prepare",
                 ));
             }
-            let _defer_absorb = (attempt >= 1).then(|| memo.begin_defer_feed_absorb());
+            if attempt >= 1 {
+                defer_absorb.get_or_insert_with(|| memo.begin_defer_feed_absorb());
+            }
             let prep = memo.prepare_root_sweep(&ws_root, scope);
             drop(memo);
             let output = match prep.run_retaining(&ws_root) {
@@ -9346,6 +9360,7 @@ impl Registry {
             remaining = remaining.saturating_sub(wait_started.elapsed());
             match committed {
                 Ok((fs::SweepCommit::Committed(root), cleanup)) => {
+                    drop(defer_absorb.take());
                     drop(cleanup);
                     if let Err(gone) = fs::caller::check() {
                         floor_span.stop_as(refused);
@@ -20995,12 +21010,21 @@ mod engine_tests {
         let defer_guard = cache.lock().unwrap().begin_defer_feed_absorb();
         fs::write(canonical.join("a.md"), "# A v2\n").unwrap();
 
-        // (1) Healthy door_observation must refuse with WouldBlock without
+        // (1) Healthy door_observation waits within its timeout budget rather
+        // than returning in 0 ms, and returns WouldBlock on expiry without
         // launching an uncoalesced door_floor_sweep.
+        let door_t0 = Instant::now();
         let door_err = reg
-            .door_observation_as(&canonical, &cache, Duration::from_secs(2), true)
-            .expect_err("door_observation under defer_feed_absorb must return WouldBlock");
+            .door_observation_as(&canonical, &cache, Duration::from_millis(80), true)
+            .expect_err(
+                "door_observation under defer_feed_absorb must return WouldBlock on expiry",
+            );
         assert_eq!(door_err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            door_t0.elapsed() >= Duration::from_millis(40),
+            "door_observation must wait within its timeout budget, returned in {:?}",
+            door_t0.elapsed()
+        );
         assert_eq!(
             cache.lock().unwrap().sweeps(),
             sweeps_before,
@@ -21024,8 +21048,8 @@ mod engine_tests {
             "deadline currency_pass must not launch a floor sweep on DeferredForSweep"
         );
 
-        // (3) Unbounded currency_refresh waits for the guard to drop and then
-        // vouches on the fast path with zero extra sweeps, observing # A v2.
+        // (3) Both door_observation and unbounded currency_refresh wait for the
+        // guard to drop and vouch on the fast path with zero extra sweeps.
         let expected_v2 = ::fs::domain_snapshot(&::fs::WorkspaceRoot(canonical.clone()))
             .unwrap()
             .1;
@@ -21033,16 +21057,24 @@ mod engine_tests {
         let c_bg = canonical.clone();
         let handle =
             std::thread::spawn(move || r_bg.currency_refresh(&c_bg, Duration::from_secs(5)));
+        let r_door = Arc::clone(&reg);
+        let c_door = canonical.clone();
+        let cache_door = Arc::clone(&cache);
+        let door_handle = std::thread::spawn(move || {
+            r_door.door_observation_as(&c_door, &cache_door, Duration::from_secs(5), true)
+        });
         std::thread::sleep(Duration::from_millis(60));
         drop(defer_guard);
 
         let (root_after, vouched) = handle.join().unwrap().unwrap();
         assert_eq!(root_after, expected_v2);
         assert!(vouched, "unbounded refresh should vouch once guard drops");
+        let door_root = door_handle.join().unwrap().unwrap();
+        assert_eq!(door_root, expected_v2);
         assert_eq!(
             cache.lock().unwrap().sweeps(),
             sweeps_before,
-            "unbounded refresh must not launch a floor sweep after DeferredForSweep"
+            "refresh and door_observation must not launch floor sweeps after DeferredForSweep"
         );
     }
 }

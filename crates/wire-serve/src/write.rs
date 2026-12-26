@@ -249,6 +249,7 @@ impl Drop for SqlHeadCheckGuard<'_, '_> {
 
 /// One covered target's bytes and leaf digest read under the memo lock so
 /// `world_guard`, `premise_guard`, and set-member validation share one read.
+#[derive(Debug)]
 struct LiveLeaf {
     bytes: Vec<u8>,
     digest: [u8; 32],
@@ -8389,7 +8390,9 @@ fn absorb_live_leaf(
     };
     let live_digest = live.as_ref().map(|leaf| leaf.digest);
     let recorded = memo.leaf_digest(rel);
-    if live_digest != recorded && memo.overlay_scope().is_ok() {
+    let in_domain =
+        recorded.is_some() || memo.overlay_scope().is_ok_and(|s| s.domain.contains(rel));
+    if in_domain && live_digest != recorded && memo.overlay_scope().is_ok() {
         if memo.defer_feed_absorb() {
             return Err(door_memo_refusal(&std::io::Error::new(
                 ErrorKind::WouldBlock,
@@ -16502,10 +16505,14 @@ mod preverified_premise_tests {
 
         let _defer = cache.begin_defer_feed_absorb();
 
-        // Unchanged bytes on disk still pass both doors cleanly.
+        // Unchanged bytes and out-of-scope files still pass cleanly.
         let same = super::absorb_live_leaf(&root, &mut cache, &Path("a.md".into()))
             .expect("unchanged live leaf must pass while defer_feed_absorb is active");
         assert!(same.is_some());
+        std::fs::write(dir.path().join("notes.canvas"), "{}\n").unwrap();
+        let out_of_scope = super::absorb_live_leaf(&root, &mut cache, &Path("notes.canvas".into()))
+            .expect("out-of-scope file must pass while defer_feed_absorb is active");
+        assert!(out_of_scope.is_some());
         let same_map = super::take_in_live(&root, &mut cache, ["a.md"])
             .expect("unchanged take_in_live must pass while defer_feed_absorb is active");
         assert_eq!(

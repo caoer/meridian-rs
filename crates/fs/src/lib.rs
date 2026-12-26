@@ -4867,6 +4867,7 @@ impl DomainCache {
     ) {
         self.adopt_overlay_journal(old);
         self.served_mirror = Arc::clone(&old.served_mirror);
+        self.active_floor_sweeps = Arc::clone(&old.active_floor_sweeps);
         self.defer_feed_absorb = Arc::clone(&old.defer_feed_absorb);
         if preserved_concurrent {
             self.served = None;
@@ -17665,11 +17666,21 @@ mod stable_trust_tests {
         assert!(!cache.sweep_in_flight());
         assert!(!cache.floor_sweep_in_flight());
 
-        let scope = domain::Scope::load(&root).unwrap();
+        let scope = crate::domain::Scope::load(&root).unwrap();
         let prep = cache.prepare_root_sweep(&root, scope);
         assert!(cache.sweep_in_flight());
         assert!(cache.floor_sweep_in_flight());
+
+        // R5 P1: adopt_from_rebaseline must carry active_floor_sweeps so
+        // floor_sweep_in_flight stays true across a rebaseline swap.
+        let mut rebuilt = DomainCache::new();
+        rebuilt.adopt_from_rebaseline(&mut cache, ObservationOrder::now(), false);
+        assert!(
+            rebuilt.floor_sweep_in_flight(),
+            "adopt_from_rebaseline must preserve active_floor_sweeps"
+        );
         drop(prep);
+        assert!(!rebuilt.floor_sweep_in_flight());
         assert!(!cache.sweep_in_flight());
         assert!(!cache.floor_sweep_in_flight());
     }
