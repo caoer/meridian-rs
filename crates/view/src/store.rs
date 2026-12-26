@@ -9986,7 +9986,7 @@ mod column_miss_tests {
     fn prepare_close_without_checkpoint_returns_err_when_configuration_locked() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let file = tmp_store(&dir);
-        let mut store = open_settled(&file).expect("open");
+        let mut store = SqlStore::open(&file).expect("open");
         sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
         assert!(wal_nonempty(&file), "synced store must have non-empty WAL");
 
