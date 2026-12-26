@@ -991,3 +991,75 @@ fn a_wide_guard_vouch_returns_not_applicable_when_feed_degraded_with_unwatched_d
         "degraded feed must not write a cookie or walk unwatched dirs under write.lock"
     );
 }
+
+/// PR #694 R3 P1 #2: `enter_unlisted_bounded` must refuse an unwatched diff
+/// exceeding `max_dirty` (or `DIRTY_CAP`) under `sync.state` without collapsing
+/// `s.doubt`, noting a loss, or dropping `unwatched.looked`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn enter_unlisted_bounded_refuses_over_cap_without_collapsing_or_dropping_looked() {
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+
+    feed.set_fail_adds_max_watches(true);
+    let late = root.0.join("late");
+    std::fs::create_dir(&late).unwrap();
+    for i in 0..8 {
+        std::fs::write(
+            late.join(format!("u{i:02}.md")),
+            format!("# U{i}\n\nbody\n"),
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while feed.incomplete_watch_count() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(feed.incomplete_watch_count() >= 1);
+    assert_eq!(
+        feed.cookie_barrier(&root.0, DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    assert!(
+        feed.has_unwatched_looked(),
+        "cookie_barrier must queue unwatched.looked for late/"
+    );
+
+    let mut memo = cache.lock().unwrap();
+    let losses_before = memo.pending_losses();
+    let err = feed
+        .enter_unlisted_bounded(&mut memo, true, Some(4))
+        .expect_err("8 differing unwatched files must refuse against max_dirty=4");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(
+        memo.pending_losses(),
+        losses_before,
+        "refused enter_unlisted_bounded must not note_loss"
+    );
+    assert!(
+        !feed.in_doubt(),
+        "refused enter_unlisted_bounded must not collapse feed into doubt"
+    );
+    assert!(
+        feed.has_unwatched_looked(),
+        "refused enter_unlisted_bounded must restore unwatched.looked intact"
+    );
+    // Subsequent unbounded enter_unlisted still sees and enters all 8 files.
+    let looked = feed.enter_unlisted(&mut memo);
+    assert!(!looked.is_empty());
+    let pending = feed.take();
+    assert!(
+        matches!(
+            &pending,
+            crate::feed::Pending::Paths(paths) | crate::feed::Pending::Updates { paths, .. }
+                if paths.len() >= 8
+        ),
+        "expected >=8 paths after unbounded enter_unlisted, got {pending:?}"
+    );
+}

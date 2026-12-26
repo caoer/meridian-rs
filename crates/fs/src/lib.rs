@@ -7200,12 +7200,22 @@ impl WriteLock {
     /// that must observe under the flock rather than skip (a subscribe's
     /// priming); every other caller keeps the non-blocking try.
     ///
+    /// Creates `.meridian` single-level only (never `create_dir_all`), so
+    /// acquiring against a moved or deleted workspace root returns
+    /// [`io::ErrorKind::NotFound`] and never resurrects the missing root as a
+    /// ghost directory.
+    ///
     /// # Errors
     /// [`io::ErrorKind::WouldBlock`] when the lock stayed held for the whole
-    /// `budget`; any other failure [`acquire`](Self::acquire) names, at once.
+    /// `budget`; [`io::ErrorKind::NotFound`] when the workspace root does not
+    /// exist; any other failure [`acquire`](Self::acquire) names, at once.
     pub fn acquire_within(root: &WorkspaceRoot, budget: std::time::Duration) -> io::Result<Self> {
         let dir = root.0.join(".meridian");
-        fs::create_dir_all(&dir)?;
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(err) => return Err(err),
+        }
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -12314,6 +12324,31 @@ mod tests {
         );
         drop(held);
         drop(super::WriteLock::acquire(&root).expect("released lock is re-acquirable"));
+    }
+
+    /// `write-lock-recreates-root` P1 (`HEAD=d188a061`): calling
+    /// `WriteLock::acquire_within` against a moved or deleted workspace root
+    /// must create `.meridian` single-level only, returning `NotFound` and
+    /// creating nothing (never resurrecting the missing root as a ghost
+    /// directory with `.meridian/write.lock`).
+    #[test]
+    fn write_lock_acquire_missing_root_returns_not_found_and_creates_nothing() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("moved-away-ws");
+        assert!(!missing.exists());
+
+        let root = WorkspaceRoot(missing.clone());
+        let err = super::WriteLock::acquire_within(&root, std::time::Duration::from_millis(50))
+            .expect_err("acquire_within on a missing root must fail with NotFound");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::NotFound,
+            "expected NotFound on missing root, got {err:?}"
+        );
+        assert!(
+            !missing.exists(),
+            "acquire_within must NOT recreate a missing workspace root as a ghost directory"
+        );
     }
 
     /// Seam contract: a REPLACING receipt span (non-empty) is misuse of the
