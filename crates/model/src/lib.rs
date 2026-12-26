@@ -29,6 +29,7 @@ pub mod delta;
 pub mod fingerprint;
 pub mod generation;
 pub mod gotext;
+pub mod heading_anchor;
 pub use generation::GenerationMap;
 pub mod scalar;
 pub mod selector;

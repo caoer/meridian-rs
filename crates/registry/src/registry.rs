@@ -267,6 +267,21 @@ struct SqlOpenFlight {
     unregistered: AtomicBool,
 }
 
+/// Error from [`Registry::sql_store_until`], distinguishing caller departure
+/// and wait-bound expiry from underlying `DuckDB` / I/O open failures.
+#[derive(Debug)]
+pub(crate) enum SqlStoreError {
+    CallerLeft,
+    TimedOut,
+    View(view::ViewError),
+}
+
+impl From<view::ViewError> for SqlStoreError {
+    fn from(err: view::ViewError) -> Self {
+        Self::View(err)
+    }
+}
+
 impl SqlOpenFlight {
     fn wait(&self) {
         let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
@@ -278,13 +293,28 @@ impl SqlOpenFlight {
         }
     }
 
-    fn wait_for_caller(&self) -> io::Result<FlightOutcome> {
+    fn wait_for_caller(
+        &self,
+        caller_left: &(dyn Fn() -> bool + Sync),
+        deadline: Option<Instant>,
+    ) -> Result<FlightOutcome, SqlStoreError> {
         let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
         while matches!(*outcome, FlightOutcome::Pending) {
-            fs::caller::check()?;
+            if caller_left() || fs::caller::check().is_err() {
+                return Err(SqlStoreError::CallerLeft);
+            }
+            let step = match deadline {
+                Some(end) => {
+                    let Some(rem) = end.checked_duration_since(Instant::now()) else {
+                        return Err(SqlStoreError::TimedOut);
+                    };
+                    rem.min(Duration::from_millis(25))
+                }
+                None => Duration::from_millis(25),
+            };
             let (guard, _) = self
                 .cv
-                .wait_timeout(outcome, Duration::from_millis(25))
+                .wait_timeout(outcome, step)
                 .unwrap_or_else(PoisonError::into_inner);
             outcome = guard;
         }
@@ -5178,20 +5208,129 @@ impl Registry {
     ///
     /// # Errors
     /// The file cannot be opened or initialised ([`view::store::SqlStore::open`]).
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn sql_store(
         &self,
         workspace: &Path,
     ) -> Result<Arc<Mutex<view::store::SqlStore>>, view::ViewError> {
+        self.sql_store_until(workspace, &|| false, None)
+            .map_err(|err| match err {
+                SqlStoreError::CallerLeft => view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "caller departed while waiting for sql store open",
+                )),
+                SqlStoreError::TimedOut => view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for sql store open",
+                )),
+                SqlStoreError::View(err) => err,
+            })
+    }
+
+    /// Maximum open `DuckDB` SQL caches admitted by the configured SQL budget.
+    pub(crate) fn sql_budget_max_open(&self) -> Option<usize> {
+        self.sql_budget.map(|budget| budget.open_caches)
+    }
+
+    /// Whether `workspace`'s drawer already has an on-disk `sql.duckdb` file.
+    pub(crate) fn has_sql_cache_file(&self, workspace: &Path) -> bool {
+        cache::drawer_dir(&self.cache_root, workspace)
+            .join(view::store::SQL_CACHE_FILENAME)
+            .is_file()
+    }
+
+    /// Cancel every in-flight [`SqlOpenFlight`] (used during daemon stop so a
+    /// late `sql_preopen` open drops its `DuckDB` handles immediately without
+    /// publishing into `sql_stores`).
+    pub(crate) fn cancel_in_flight_sql_opens(&self) {
+        let _stores = self
+            .sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let opening = self
+            .sql_opening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for flight in opening.values() {
+            flight.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    /// Best-effort post-takeover pre-open of an already-existing `sql.duckdb`
+    /// cache for a registered, warm workspace (`tasks/first-sql-after-takeover-slow`).
+    ///
+    /// Checks `has_sql_cache_file` before taking locks, then linearizes
+    /// registration and residency with `unregister` and `evict_with_resident`
+    /// under `inner.read() -> engines.read() -> sql_stores.try_lock() ->
+    /// sql_opening.lock()` (skipping on `sql_stores` contention so global
+    /// `RwLock`s are never pinned behind a synchronous `DuckDB` close or
+    /// checkpoint), skips when another open is already in flight or the SQL
+    /// open-cache budget is full, and re-checks budget + caller status at
+    /// publish time.
+    pub(crate) fn preopen_sql_store_if_existing(&self, workspace: &Path) -> bool {
+        if fs::caller::check().is_err() {
+            return false;
+        }
+        self.sql_store_inner(workspace, &|| false, None, true)
+            .is_ok()
+    }
+
+    pub(crate) fn sql_store_until(
+        &self,
+        workspace: &Path,
+        caller_left: &(dyn Fn() -> bool + Sync),
+        deadline: Option<Instant>,
+    ) -> Result<Arc<Mutex<view::store::SqlStore>>, SqlStoreError> {
+        self.sql_store_inner(workspace, caller_left, deadline, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sql_store_inner(
+        &self,
+        workspace: &Path,
+        caller_left: &(dyn Fn() -> bool + Sync),
+        deadline: Option<Instant>,
+        require_registered_and_existing: bool,
+    ) -> Result<Arc<Mutex<view::store::SqlStore>>, SqlStoreError> {
         let budget = self.sql_budget;
         loop {
+            if require_registered_and_existing && !self.has_sql_cache_file(workspace) {
+                return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "sql preopen skipped: sql.duckdb absent",
+                ))));
+            }
             let tick = self.sql_clock.fetch_add(1, Ordering::Relaxed);
             let flight = {
+                let reg_guard = require_registered_and_existing
+                    .then(|| self.inner.read().unwrap_or_else(PoisonError::into_inner));
+                let eng_guard = require_registered_and_existing
+                    .then(|| self.engines.read().unwrap_or_else(PoisonError::into_inner));
+                if let (Some(map), Some(engines)) = (&reg_guard, &eng_guard)
+                    && (!map.contains_key(workspace) || !engines.contains_key(workspace))
+                {
+                    return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "sql preopen skipped: workspace unregistered or cold",
+                    ))));
+                }
                 let map_lock_span = timing::op::phase("sql.store.map_lock");
-                let mut stores = self
-                    .sql_stores
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut stores = if require_registered_and_existing {
+                    match self.sql_stores.try_lock() {
+                        Ok(guard) => guard,
+                        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            map_lock_span.stop();
+                            return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "sql preopen skipped: sql_stores busy",
+                            ))));
+                        }
+                    }
+                } else {
+                    self.sql_stores
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                };
                 map_lock_span.stop();
                 // A hit's handle is taken first: its count is then above one,
                 // so the close below passes over it.
@@ -5204,47 +5343,85 @@ impl Registry {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(store) = hit {
+                    let opening_len = opening.len();
+                    drop(opening);
+                    drop(eng_guard);
+                    drop(reg_guard);
                     if let Some(budget) = budget {
-                        Self::evict_idle_sql_stores(&mut stores, budget, opening.len());
+                        Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
                     }
                     return Ok(store);
                 }
                 if let Some(existing) = opening.get(workspace) {
+                    if require_registered_and_existing {
+                        return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "sql preopen skipped: open already in flight",
+                        ))));
+                    }
                     let wait_flight = Arc::clone(existing);
                     drop(opening);
                     drop(stores);
+                    drop(eng_guard);
+                    drop(reg_guard);
                     let wait_span = timing::op::phase("sql.store.open_wait");
-                    let wait_outcome =
-                        wait_flight.wait_for_caller().map_err(view::ViewError::Io)?;
+                    let wait_outcome = wait_flight.wait_for_caller(caller_left, deadline)?;
                     wait_span.stop();
                     match wait_outcome {
-                        FlightOutcome::Succeeded => continue,
-                        FlightOutcome::Cancelled { unregistered: true } => {
-                            return Err(view::ViewError::Io(io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "sql store open cancelled: workspace unregistered",
-                            )));
-                        }
-                        FlightOutcome::Cancelled {
+                        FlightOutcome::Succeeded
+                        | FlightOutcome::Cancelled {
                             unregistered: false,
                         } => {
-                            fs::caller::check().map_err(view::ViewError::Io)?;
+                            if caller_left() || fs::caller::check().is_err() {
+                                return Err(SqlStoreError::CallerLeft);
+                            }
+                            if deadline.is_some_and(|end| Instant::now() >= end) {
+                                return Err(SqlStoreError::TimedOut);
+                            }
                             continue;
                         }
+                        FlightOutcome::Cancelled { unregistered: true } => {
+                            return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "sql store open cancelled: workspace unregistered",
+                            ))));
+                        }
                         FlightOutcome::Failed(msg) => {
-                            return Err(view::ViewError::Io(io::Error::other(msg)));
+                            return Err(SqlStoreError::View(view::ViewError::Io(
+                                io::Error::other(msg),
+                            )));
                         }
                         FlightOutcome::Pending => unreachable!("wait_for_caller returned pending"),
                     }
                 }
-                if let Some(budget) = budget {
-                    // Close LRU idle caches under `sql_stores` before spawning
-                    // the open: the closed instance is gone before anyone can
-                    // reattach its file, so no file gets two instances.
-                    Self::evict_idle_sql_stores(&mut stores, budget, opening.len() + 1);
+                if caller_left() || fs::caller::check().is_err() {
+                    return Err(SqlStoreError::CallerLeft);
+                }
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    return Err(SqlStoreError::TimedOut);
+                }
+                if require_registered_and_existing
+                    && let Some(budget) = budget
+                    && stores.len() + opening.len() >= budget.open_caches
+                {
+                    return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "sql preopen skipped: sql cache open budget full",
+                    ))));
                 }
                 let flight = Arc::new(SqlOpenFlight::default());
                 opening.insert(workspace.to_path_buf(), Arc::clone(&flight));
+                let opening_len = opening.len();
+                drop(opening);
+                drop(eng_guard);
+                drop(reg_guard);
+                if let Some(budget) = budget {
+                    // Close LRU idle caches under `sql_stores` (with `sql_opening`
+                    // released so DuckDB teardown never blocks unrelated opens)
+                    // before spawning the open: the closed instance is gone before
+                    // anyone can reattach its file, so no file gets two instances.
+                    Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
+                }
                 flight
             };
 
@@ -5278,7 +5455,7 @@ impl Registry {
                 Ok(pair) => pair,
                 Err(err) => {
                     finish_guard.outcome = Some(FlightOutcome::Failed(err.to_string()));
-                    return Err(err);
+                    return Err(SqlStoreError::View(err));
                 }
             };
 
@@ -5292,7 +5469,11 @@ impl Registry {
                     .sql_opening
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if flight.cancelled.load(Ordering::Acquire) {
+                if flight.cancelled.load(Ordering::Acquire)
+                    || (require_registered_and_existing
+                        && (fs::caller::check().is_err()
+                            || budget.is_some_and(|b| stores.len() >= b.open_caches)))
+                {
                     None
                 } else {
                     let (snapshots, store) = pending.take().expect("pending handle present");
@@ -5320,19 +5501,44 @@ impl Registry {
             }
             // Cancelled while opening (evict/reap/unregister): drop DuckDB
             // handles BEFORE removing `flight` from `sql_opening` and waking
-            // waiters / `unregister`, so no second in-process instance can
-            // ATTACH the file and `unregister` never races a live handle.
-            let unregistered = flight.unregistered.load(Ordering::Acquire);
+            // waiters / `unregister`, then read `unregistered` under the same
+            // `sql_opening` lock that removes `flight` so any `unregister` that
+            // observed `flight` in `sql_opening` has already stored
+            // `unregistered = true`.
             drop(pending);
-            finish_guard.outcome = Some(FlightOutcome::Cancelled { unregistered });
-            drop(finish_guard);
+            let unregistered = {
+                let mut opening = self
+                    .sql_opening
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if opening
+                    .get(workspace)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+                {
+                    opening.remove(workspace);
+                }
+                flight.unregistered.load(Ordering::Acquire)
+            };
+            finish_guard.finished = true;
+            flight.finish(FlightOutcome::Cancelled { unregistered });
             if unregistered {
-                return Err(view::ViewError::Io(io::Error::new(
+                return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "sql store open cancelled: workspace unregistered",
-                )));
+                ))));
             }
-            fs::caller::check().map_err(view::ViewError::Io)?;
+            if require_registered_and_existing {
+                return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "sql preopen cancelled by eviction or reap",
+                ))));
+            }
+            if caller_left() || fs::caller::check().is_err() {
+                return Err(SqlStoreError::CallerLeft);
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(SqlStoreError::TimedOut);
+            }
         }
     }
 
@@ -5356,7 +5562,8 @@ impl Registry {
 
     /// The workspaces with an open sql cache: what a history compaction looks
     /// over ([`crate::sql_compact`]).
-    pub(crate) fn open_sql_workspaces(&self) -> Vec<PathBuf> {
+    #[must_use]
+    pub fn open_sql_workspaces(&self) -> Vec<PathBuf> {
         self.sql_stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -8764,6 +8971,42 @@ impl Registry {
         })
     }
 
+    /// Pre-warm the feed-maintained `.base` snapshot and out-of-domain link
+    /// fallback index beside a serving resident during succession
+    /// (`tasks/first-sql-after-takeover-slow`).
+    ///
+    /// Runs only for workspaces with a live feed and an existing on-disk
+    /// `sql.duckdb` cache (never opens `DuckDB` before handover), using a
+    /// non-doubting cookie probe so a slow desk cannot trip §6.7 holdoff.
+    /// Latency only: errors are ignored so succession never fails on it.
+    pub(crate) fn prewarm_sql_planes(&self, workspace: &Path) {
+        if fs::caller::check().is_err() || self.live_feed(workspace).is_none() {
+            return;
+        }
+        let sql_path =
+            cache::drawer_dir(&self.cache_root, workspace).join(view::store::SQL_CACHE_FILENAME);
+        if !sql_path.is_file() {
+            return;
+        }
+        let root = fs::WorkspaceRoot(workspace.to_path_buf());
+        let Ok(domain) = fs::domain::Domain::load(&root) else {
+            return;
+        };
+        let barrier = self.cookie_barrier_as(workspace, DOOR_COOKIE_TIMEOUT, false);
+        if barrier != Some(feed::CookieOutcome::Seen) || fs::caller::check().is_err() {
+            return;
+        }
+        let base_span = timing::op::phase("warm.base_walk");
+        let _ = self.base_walk_with_barrier(workspace, &domain, barrier, false);
+        base_span.stop();
+        if fs::caller::check().is_err() {
+            return;
+        }
+        let excl_span = timing::op::phase("warm.exclusion");
+        let _ = self.exclusion_index_with_barrier(workspace, &domain, barrier, false);
+        excl_span.stop();
+    }
+
     #[cfg(test)]
     pub(crate) fn base_flight_waits(&self) -> u64 {
         self.base_flights.waits.load(Ordering::SeqCst)
@@ -9468,14 +9711,18 @@ impl Registry {
                 .sql_stores
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let opening = self
-                .sql_opening
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for key in &candidates {
-                if let Some(flight) = opening.get(key) {
-                    flight.cancelled.store(true, Ordering::Release);
+            {
+                let opening = self
+                    .sql_opening
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for key in &candidates {
+                    if let Some(flight) = opening.get(key) {
+                        flight.cancelled.store(true, Ordering::Release);
+                    }
                 }
+            }
+            for key in &candidates {
                 if stores.remove(key).is_some() {
                     demoted.insert(key.clone());
                 }
@@ -17511,6 +17758,198 @@ mod engine_tests {
                 feed::Pending::All(feed::RescanCause::InstanceChange)
             ),
             "Pending::All(InstanceChange) must remain requeued for an unlocked pass"
+        );
+    }
+
+    #[test]
+    fn preopen_sql_store_skips_cold_workspace_and_respects_open_cache_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_a = dir.path().join("ws-a");
+        let ws_b = dir.path().join("ws-b");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws_a.join("a.md"), "# A\n").unwrap();
+        fs::write(ws_b.join("b.md"), "# B\n").unwrap();
+        let canon_a = workspace::canonicalize(&ws_a).unwrap();
+        let canon_b = workspace::canonicalize(&ws_b).unwrap();
+
+        // Seed on-disk sql.duckdb for both workspaces and close them.
+        {
+            let seed = Registry::new(
+                crate::state::StateStore::new(dir.path().join("seed-state.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            seed.register(&canon_a);
+            seed.register(&canon_b);
+            let _ = seed.sql_store(&canon_a).unwrap();
+            let _ = seed.sql_store(&canon_b).unwrap();
+            assert!(seed.close_sql_stores());
+        }
+
+        let mut reg = Registry::new(
+            crate::state::StateStore::new(dir.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        );
+        reg.sql_budget = Some(crate::residency::SqlBudget {
+            open_caches: 1,
+            cache_limit: 64 << 20,
+            append_cap: 128 << 20,
+        });
+        reg.register(&canon_a);
+        reg.register(&canon_b);
+
+        // 1. Registered + on-disk sql.duckdb, but cold (not in `engines`) -> skip.
+        assert!(
+            !reg.preopen_sql_store_if_existing(&canon_a),
+            "preopen must skip workspaces not resident in self.engines"
+        );
+        assert_eq!(reg.open_sql_workspaces(), Vec::<PathBuf>::new());
+
+        // 2. Warm both workspaces, open A, then preopen B with budget=1 -> skip
+        //    without evicting A.
+        reg.warm_or_build(&canon_a).unwrap();
+        reg.warm_or_build(&canon_b).unwrap();
+        assert!(
+            reg.preopen_sql_store_if_existing(&canon_a),
+            "warm registered workspace under budget must preopen"
+        );
+        assert!(
+            !reg.preopen_sql_store_if_existing(&canon_b),
+            "preopen must not evict an open cache or overshoot open_caches budget"
+        );
+        assert_eq!(reg.open_sql_workspaces(), vec![canon_a]);
+    }
+
+    #[test]
+    fn cancel_in_flight_sql_opens_prevents_preopen_from_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canon = workspace::canonicalize(&ws).unwrap();
+
+        {
+            let seed = Registry::new(
+                crate::state::StateStore::new(dir.path().join("seed-state.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            seed.register(&canon);
+            let _ = seed.sql_store(&canon).unwrap();
+            assert!(seed.close_sql_stores());
+        }
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(dir.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        ));
+        reg.register(&canon);
+        reg.warm_or_build(&canon).unwrap();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_sql_open.lock().unwrap() = Some((canon.clone(), arrived_tx, release_rx));
+
+        let reg_bg = Arc::clone(&reg);
+        let canon_bg = canon.clone();
+        let handle = std::thread::spawn(move || reg_bg.preopen_sql_store_if_existing(&canon_bg));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("preopen parked in sql_store_inner");
+
+        reg.cancel_in_flight_sql_opens();
+        release_tx.send(()).unwrap();
+        assert!(
+            !handle.join().unwrap(),
+            "cancelled in-flight preopen must return false without publishing"
+        );
+        assert_eq!(reg.open_sql_workspaces(), Vec::<PathBuf>::new());
+    }
+
+    /// `prewarm_sql_planes` skips workspaces without an on-disk `sql.duckdb`,
+    /// and when `sql.duckdb` exists populates both feed-maintained secondary
+    /// planes (`.base` snapshot and out-of-domain link fallback index) so the
+    /// first post-takeover `sql` call hits `PlanePlan::Reuse` without walking.
+    #[test]
+    fn prewarm_sql_planes_populates_base_and_exclusion_when_sql_cache_exists_and_skips_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            ws.join("notes.base"),
+            "views:\n  - type: table\n    name: all\n",
+        )
+        .unwrap();
+        fs::write(ws.join("extra.txt"), "non-markdown\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let root = ::fs::WorkspaceRoot(canonical.clone());
+        let domain = ::fs::domain::Domain::load(&root).unwrap();
+
+        // 1. Without an on-disk `sql.duckdb`, `prewarm_sql_planes` must be a no-op.
+        let reg1 = Registry::new(
+            crate::state::StateStore::new(dir.path().join("state1.json")),
+            cache_dir.clone(),
+            Vec::new(),
+        );
+        reg1.register(&canonical);
+        reg1.warm_or_build(&canonical).unwrap();
+        reg1.prewarm_sql_planes(&canonical);
+        let feed1 = reg1.live_feed(&canonical).expect("live feed after warm");
+        assert!(
+            matches!(
+                feed1.plan_base_walk(&domain),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "prewarm_sql_planes must skip base walk when sql.duckdb does not exist"
+        );
+        assert!(
+            matches!(
+                feed1.plan_exclusion_index(&domain),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "prewarm_sql_planes must skip exclusion walk when sql.duckdb does not exist"
+        );
+
+        // Create `sql.duckdb` on disk and close it (simulating prior daemon).
+        let _ = reg1.sql_store(&canonical).unwrap();
+        assert!(reg1.close_sql_stores());
+        drop(reg1);
+
+        // 2. On a fresh successor registry sharing `cache_dir`, `prewarm_sql_planes`
+        //    must populate both planes to `PlanePlan::Reuse` before any `sql` call.
+        let reg2 = Registry::new(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+        );
+        reg2.register(&canonical);
+        reg2.warm_or_build(&canonical).unwrap();
+        reg2.prewarm_sql_planes(&canonical);
+        let feed2 = reg2.live_feed(&canonical).expect("live feed on successor");
+        assert!(
+            matches!(feed2.plan_base_walk(&domain), feed::PlanePlan::Reuse { .. }),
+            "prewarm_sql_planes must leave base_walk in PlanePlan::Reuse"
+        );
+        assert!(
+            matches!(
+                feed2.plan_exclusion_index(&domain),
+                feed::PlanePlan::Reuse { .. }
+            ),
+            "prewarm_sql_planes must leave exclusion_index in PlanePlan::Reuse"
+        );
+        assert!(
+            reg2.open_sql_workspaces().is_empty(),
+            "prewarm_sql_planes must never open DuckDB before handover"
         );
     }
 }

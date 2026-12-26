@@ -1183,7 +1183,9 @@ fn lower_match(
 /// contained body then composes with the § A.3 hygiene boundaries — one
 /// blank line under the section's own heading, one before a following
 /// heading, a bare terminator at EOF (an empty body keeps the boundary blank
-/// alone). `Put{content}` + `if_node_rev`.
+/// alone). `Put{content}` + `if_node_rev`. Own-line `^id` lines flush under
+/// the heading are the heading's id and stay where they are, above the
+/// composed body (§ A.3, the heading's own block id).
 ///
 /// At a `^id` block target the op keeps its face meaning — the payload is the
 /// CONTENT, the address is preserved by construction (`lower_replace_block`):
@@ -1221,10 +1223,25 @@ fn lower_replace_section(
     let (cs, e) = content_span_of(node);
     let raw = doc.raw.as_bytes();
     let followed = e < raw.len();
-    let payload = normalize_payload(body);
-    let mut text = String::with_capacity(payload.len() + 3);
+    // The heading's own block id: own-line `^id` lines flush under the heading
+    // line are its address, not the body — kept byte-exact, and their echo in
+    // the payload's leading run of anchor lines (a read serves them as content)
+    // dropped in any order or subset. A blank line composed above them would
+    // detach the id from the heading.
+    let (kept, ids) = model::heading_anchor::heading_anchor_run(&doc.raw, cs, e);
+    let mut payload = normalize_payload(body);
+    if !ids.is_empty() {
+        payload = normalize_payload(&model::heading_anchor::strip_heading_anchor_echo(
+            &payload, &ids,
+        ));
+    }
+    let mut text = String::with_capacity(kept - cs + payload.len() + 3);
     // A bare, unterminated heading line needs its own terminator first.
     if cs == e && cs > 0 && raw[cs - 1] != b'\n' {
+        text.push('\n');
+    }
+    text.push_str(&doc.raw[cs..kept]);
+    if kept > cs && !text.ends_with('\n') {
         text.push('\n');
     }
     if !payload.is_empty() {
@@ -1966,6 +1983,153 @@ mod tests {
         let e = lowered("# Notes\n");
         let (_, text) = put_text(&e);
         assert_eq!(text, "", "echo-only payload lowers to the empty write");
+    }
+
+    /// Lower one `replace_section` on `title` and splice its `Put{content}`
+    /// into `raw` the way the kernel applies it: the heading line stays, the
+    /// bytes after its terminator through the section end are the text.
+    fn replace_section_applied(raw: &str, path: &[&str], body: &str) -> String {
+        let e = lower1(
+            raw,
+            PlanEdit::ReplaceSection {
+                hpath: path
+                    .iter()
+                    .map(|h| HpathSeg {
+                        h: (*h).into(),
+                        n: None,
+                    })
+                    .collect(),
+                body: body.into(),
+                rev: Some("cafebabecafebabe".into()),
+            },
+        )
+        .expect("lowers");
+        let (at, text) = put_text(&e);
+        assert_eq!(*at, PutAt::Content);
+        let d = doc(raw);
+        let span = model::resolve(
+            &d,
+            &model::Ref::Hpath(
+                path.iter()
+                    .map(|h| model::HpathSeg {
+                        h: (*h).into(),
+                        n: None,
+                    })
+                    .collect(),
+            ),
+        )
+        .expect("section resolves")
+        .span;
+        let cs = model::content_span(find_section(&d.root, span.start), raw.as_bytes());
+        format!("{}{text}{}", &raw[..cs.start], &raw[cs.end..])
+    }
+
+    fn find_section(node: &model::Node, start: usize) -> &model::Node {
+        if matches!(node.kind, model::NodeKind::Section { .. }) && node.span.start == start {
+            return node;
+        }
+        node.children
+            .iter()
+            .find_map(|c| {
+                (c.span.start <= start && start < c.span.end).then(|| find_section(c, start))
+            })
+            .expect("section node")
+    }
+
+    /// The span `^id` resolves to on the mint plane (the node the id keys).
+    fn anchor_host(raw: &str, id: &str) -> std::ops::Range<usize> {
+        model::resolve(&doc(raw), &model::Ref::Anchor(id.into()))
+            .expect("anchor resolves")
+            .span
+    }
+
+    /// (a) A block anchor on the line directly under the heading is the
+    /// heading's own id: `replace_section` keeps it there, flush under the
+    /// heading, whether the caller's body omits the anchor line or echoes it
+    /// back the way a read served it, and the id still keys the section.
+    #[test]
+    fn replace_section_keeps_anchor_directly_under_heading() {
+        let raw = "# Roster\n\n## Standing context\n^standing-context\n\n- first bullet\n\n## Gates\n\ng\n";
+        let before_host = anchor_host(raw, "standing-context");
+        for body in [
+            "- new bullet\n",
+            "^standing-context\n\n- new bullet\n",
+            "## Standing context\n^standing-context\n\n- new bullet\n",
+        ] {
+            let after = replace_section_applied(raw, &["Roster", "Standing context"], body);
+            assert_eq!(
+                after,
+                "# Roster\n\n## Standing context\n^standing-context\n\n- new bullet\n\n## Gates\n\ng\n",
+                "body {body:?}: heading through anchor line unchanged, no blank between them"
+            );
+            let host = anchor_host(&after, "standing-context");
+            assert_eq!(
+                host.start, before_host.start,
+                "body {body:?}: ^standing-context keys the same heading after the write"
+            );
+        }
+    }
+
+    /// (b) An anchor already separated from its heading by a blank line is
+    /// body content, as the caller sends it: kept as found, not attached.
+    #[test]
+    fn replace_section_keeps_detached_anchor_as_found() {
+        let raw = "# Roster\n\n## Standing context\n\n^standing-context\n\n- first bullet\n";
+        let after = replace_section_applied(
+            raw,
+            &["Roster", "Standing context"],
+            "^standing-context\n\n- new bullet\n",
+        );
+        assert_eq!(
+            after,
+            "# Roster\n\n## Standing context\n\n^standing-context\n\n- new bullet\n"
+        );
+    }
+
+    /// (c) No anchor under the heading: the § A.3 composition as before.
+    #[test]
+    fn replace_section_without_anchor_unchanged() {
+        let raw = "# Roster\n\n## Standing context\n\n- first bullet\n\n## Gates\n\ng\n";
+        let after = replace_section_applied(raw, &["Roster", "Standing context"], "- new bullet\n");
+        assert_eq!(
+            after,
+            "# Roster\n\n## Standing context\n\n- new bullet\n\n## Gates\n\ng\n"
+        );
+    }
+
+    /// (d) The echo of the heading's own ids is dropped over the payload's
+    /// leading run of anchor lines in any order, subset or blank separation, so
+    /// each id stays once and keys the heading; an id the heading does not
+    /// carry stays as body.
+    #[test]
+    fn replace_section_strips_heading_id_echo_in_any_order() {
+        let raw = "# P\n\n## S\n^a\n^b\n\nold\n\n## T\n\nt\n";
+        let host = anchor_host(raw, "a");
+        for (body, want) in [
+            ("^b\n\nbody\n", "## S\n^a\n^b\n\nbody\n"),
+            ("^b\n^a\n\nbody\n", "## S\n^a\n^b\n\nbody\n"),
+            ("^a\n\n^b\n\nbody\n", "## S\n^a\n^b\n\nbody\n"),
+            ("^a\n^b\n\nbody\n", "## S\n^a\n^b\n\nbody\n"),
+            ("^other\n^b\nbody\n", "## S\n^a\n^b\n\n^other\nbody\n"),
+        ] {
+            let after = replace_section_applied(raw, &["P", "S"], body);
+            assert_eq!(
+                after,
+                format!("# P\n\n{want}\n## T\n\nt\n"),
+                "body {body:?}"
+            );
+            for id in ["a", "b"] {
+                assert_eq!(
+                    anchor_host(&after, id).start,
+                    host.start,
+                    "body {body:?}: ^{id} resolves once, to ## S"
+                );
+            }
+        }
+        let raw = "# P\n\n## S\n^a\n\nold\n";
+        let after = replace_section_applied(raw, &["P", "S"], "^other\n^a\nbody\n");
+        assert_eq!(after, "# P\n\n## S\n^a\n\n^other\nbody\n");
+        assert_eq!(anchor_host(&after, "a").start, anchor_host(raw, "a").start);
     }
 
     /// Property dance: ONE edit per key, each on its OWN `fm_key` — existing as
