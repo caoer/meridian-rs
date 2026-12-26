@@ -629,18 +629,32 @@ engine-side.
   (2) `state.root_id = Some(I2)` commits ONLY inside the same `state_to_push` /
   `state` critical section that advances or verifies `state.watch` onto an `R2`
   observation across `WorkspaceRing::settle`, `cycle_locked(Work::Tell)`,
-  `prepare_unvouchable_unquiesced`, and `sync_baseline_silent` (and priming in
-  `prime_beside`, `cycle_locked(Work::Prime)`, and `reconcile_seen` stamps
-  `state.root_id` strictly from a `CheckedRoot` minted by `lock_published_memo`,
-  never falling back to live-disk `dir_identity`). Steady-state `drain_inner`
-  enforces `RingState::root_id` against live disk even when `checked == None`
-  (`drain_counted`/`drain`), never draining `R1` holes or debt off `R2`'s disk.
+  `prepare_unvouchable_unquiesced`, `cycle_inner`, and `sync_baseline_silent`
+  (every quiet adoption arm verifies `state.watch.stands_at(&memo_root, &memo_scope)`
+  under that same `state` lock; `WorkspaceRing::settle` returns `Err(WouldBlock)`
+  if `state.watch.root().is_some()` and `state.root_id` cannot be adopted onto
+  `checked.root_id()`; `sync_baseline_silent` falls through to the slow path
+  when `!disk_matches_ring_root`; priming in `prime_beside` and
+  `cycle_locked(Work::Prime)` stamps `state.root_id` strictly from a
+  `CheckedRoot` minted by `lock_published_memo`, never falling back to live-disk
+  `dir_identity`; `reconcile_seen` refuses unprimed or mismatched rings and
+  re-verifies `matches_checked` after its off-lock disk walk before publishing).
+  Steady-state `drain_inner` (`checked == None`) pins `snapshotted_root_id` /
+  `behind_root_id` (`is_some()`) when reading a hole or `behind` and enforces
+  BOTH `state.root_id == pinned` and live disk identity before `watch::fill`,
+  debt frame emission, `clear_debt`, or `watch::absorb`, never draining `R1`
+  holes or debt off `R2`'s disk or into an adopted `R2` ring.
   Across Unix flocks on distinct directory inodes (`L1` on `R1.old` vs `L2` on
-  `R2`), `RootRing::advance` drops frames with `seq <= evicted` or
-  `seq <= entries.back().seq()`, `RootRing::trim` keeps `evicted` monotone, and
-  `WorkspaceRing::record` checks both seq monotonicity and the door's captured
-  `root_id` against `state.root_id` so a late `R1` door neither corrupts
-  `RootRing` nor rewinds `WatchState` back onto `R1`. `cache_within(apply_feed=true)` never returns an unapplied `Trusted`
+  `R2`), `RootRing::advance` drops frames with `seq <= evicted`,
+  `RootRing::trim` keeps `evicted` monotone, `WorkspaceRing::advance` enforces
+  `seq_at_or_above` before `WatchState::follow_blind` and `RootRing::advance`,
+  `RingSink::opening` captures `door_root_id` and threads it into
+  `RingSink::committed`, and `WorkspaceRing::record` enforces `seq_at_or_above`,
+  fails closed on Unix when `state.watch.root().is_some()` and
+  `door_root_id.is_none() || door_root_id != state.root_id`, and verifies live
+  disk `dir_identity(&ws_root.0) == door_root_id` so a late `R1` door neither
+  corrupts `RootRing` nor rewinds `WatchState` back onto `R1` (including during
+  Phase 1 before `R2` adopts `state.root_id`). `cache_within(apply_feed=true)` never returns an unapplied `Trusted`
   detached cache with `applied == None` (whether from concurrent eviction or
   unregister, a rival `FeedSlot::Failed` retirement, or mid-apply detachment):
   it locks the cache (propagating lock timeouts or caller-gone errors rather
