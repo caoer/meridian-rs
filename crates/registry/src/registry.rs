@@ -9268,20 +9268,44 @@ impl Registry {
                 if self.require_published_cache_root(workspace, cache).is_err() {
                     return VouchedProbe::Unproven;
                 }
-                let seeded = if let Ok((mut memo, _, cleanup)) = self
-                    .apply_pending_and_lock_checked(workspace, cache, &feed, Some(Duration::ZERO))
-                {
-                    let ok = memo.overlay_root().is_ok() && memo.overlay_scope().is_ok();
-                    drop(memo);
-                    drop(cleanup);
-                    ok
-                } else {
-                    self.lock_published_memo(workspace, cache, Some(Duration::ZERO))
-                        .is_ok_and(|mut memo| {
-                            memo.overlay_root().is_ok() && memo.overlay_scope().is_ok()
-                        })
+                let seeded = match self.apply_pending_and_lock_checked(
+                    workspace,
+                    cache,
+                    &feed,
+                    Some(Duration::ZERO),
+                ) {
+                    Ok((memo, _, cleanup)) => {
+                        let ok = memo.overlay_scope().is_ok();
+                        drop(memo);
+                        drop(cleanup);
+                        Some(ok)
+                    }
+                    Err(_) => self
+                        .lock_published_memo(workspace, cache, Some(Duration::ZERO))
+                        .ok()
+                        .map(|memo| memo.overlay_scope().is_ok()),
                 };
-                if !seeded || self.require_published_cache_root(workspace, cache).is_err() {
+                // If both zero-budget locks were contended, fall back to the
+                // lock-free `served_mirrors` snapshot (cleared to `None` by
+                // `invalidate_for_reobserve`) rather than folding contention
+                // `WouldBlock` on an already-seeded memo into `Unproven`.
+                // Clone the `Arc` before reading so `served_mirrors` is never
+                // held across `RwLock::read` (PR #725 R1 P3).
+                let is_seeded = seeded.unwrap_or_else(|| {
+                    let mirror = self
+                        .served_mirrors
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(workspace)
+                        .cloned();
+                    mirror.is_some_and(|mirror| {
+                        mirror
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .is_some()
+                    })
+                });
+                if !is_seeded || self.require_published_cache_root(workspace, cache).is_err() {
                     VouchedProbe::Unproven
                 } else {
                     VouchedProbe::LookTimedOut

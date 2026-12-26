@@ -2315,3 +2315,76 @@ fn offlock_r11_row5_enter_unlisted_dropped_lock_does_not_hide_file_from_inflight
     );
     b.server.shutdown();
 }
+
+/// PR #714 R1 P1 #1 (`registry.rs:8978-8995`): when `feed.cookie_probe_outcome`
+/// hits `ProbeOutcome::LookTimedOut` while a concurrent reader/writer briefly
+/// holds `Mutex<DomainCache>`, `door_observation_probe` must NOT fold
+/// zero-budget `WouldBlock` contention into `VouchedProbe::Unproven`.
+#[test]
+fn remove_look_timeout_under_memo_contention_switches_off_vouching_after_one_stall() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut b = bench();
+    for i in 0..6 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    write(&b.ws, "a/two.md", "# T\n\ntwo\n");
+    let read_ans = b.conn.call(&json!({"op": "read", "path": "a/two.md"}));
+    assert_eq!(read_ans["ok"], true, "{read_ans}");
+    let toc_rev = read_ans["body"]["file_rev"].as_str().unwrap().to_owned();
+    let (cache, _) = b.server.registry.published_memo(&b.ws).unwrap();
+
+    // 6 dirs * 80 ms = 480 ms > DETECT_CADENCE (250 ms) => LookTimedOut under write.lock.
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(80)));
+    let args = wire_serve::write::RemoveArgs {
+        id: None,
+        path: wire::Path("a/two.md".to_owned()),
+        actor: None,
+        now: None,
+        if_root: None,
+        if_file_rev: Some(wire::NodeRev(toc_rev)),
+        dry: false,
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut holder: Option<std::thread::JoinHandle<()>> = None;
+
+    let res = crate::remove_op::serve_inner_until(
+        &b.server.registry,
+        &b.ws,
+        &args,
+        Some(Instant::now() + Duration::from_secs(12)),
+        |attempt, _| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some(h) = holder.take() {
+                h.join().unwrap();
+            }
+            if attempt == 0 {
+                let cache_clone = Arc::clone(&cache);
+                holder = Some(std::thread::spawn(move || {
+                    // Let `write_door_pair`, `follow_feed`, and `WriteLock::acquire`
+                    // enter the 250 ms delayed look without stealing `.meridian/write.lock`,
+                    // then hold `Mutex<DomainCache>` across the `LookTimedOut` return so
+                    // zero-budget lock attempts in `door_observation_probe` hit `WouldBlock`.
+                    std::thread::sleep(Duration::from_millis(80));
+                    let _guard = cache_clone.lock().unwrap();
+                    std::thread::sleep(Duration::from_millis(280));
+                }));
+            }
+        },
+    );
+    if let Some(h) = holder.take() {
+        h.join().unwrap();
+    }
+    b.feed.set_look_dir_delay(None);
+
+    let total_attempts = attempts.load(Ordering::SeqCst);
+    eprintln!("MEASURE remove_look_timeout_under_memo_contention: attempts={total_attempts}");
+    res.expect("remove should succeed once attempt 1 switches off vouching");
+    assert!(
+        total_attempts <= 2,
+        "LookTimedOut under Mutex<DomainCache> contention must set saw_look_timeout on attempt 0 \
+         so attempt 1 switches to off-lock refreshed() (got attempts={total_attempts})"
+    );
+    b.server.shutdown();
+}

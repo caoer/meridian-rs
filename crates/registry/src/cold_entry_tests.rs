@@ -2233,3 +2233,50 @@ fn dir_identity_and_enter_cold_reject_regular_file_even_under_feed_slot_failed()
         "must not persist sticky FeedSlot::Failed for regular-file workspace root"
     );
 }
+
+/// PR #714 R1 P1 #1: on `ProbeOutcome::LookTimedOut`, brief `Mutex<DomainCache>`
+/// contention during the zero-budget lock check must not fold `WouldBlock` on
+/// an already-seeded memo into `VouchedProbe::Unproven`; the lock-free
+/// `served_mirrors` fallback preserves `VouchedProbe::LookTimedOut`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn look_timed_out_under_brief_memo_contention_preserves_look_timed_out_for_seeded_memo() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "look-timed-out-contended");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    sub.ring().prime(&root, &reg).unwrap();
+
+    let (cache, feed) = reg.published_memo(&ws).unwrap();
+    let feed = feed.expect("live feed");
+    feed.set_fail_adds_max_watches(true);
+    std::fs::create_dir(ws.join("late")).unwrap();
+    std::fs::write(ws.join("late/x.md"), "# Late\n").unwrap();
+    let deadline = Instant::now() + ANSWERS_WITHIN;
+    while feed.incomplete_watch_count() == 0 {
+        assert!(Instant::now() < deadline, "watch refusal never recorded");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for i in 0..6 {
+        std::fs::create_dir(ws.join(format!("late/d{i}"))).unwrap();
+        std::fs::write(ws.join(format!("late/d{i}/m.md")), "# M\n").unwrap();
+    }
+
+    feed.set_look_dir_delay(Some(Duration::from_millis(450)));
+    let probe = std::thread::scope(|s| {
+        let _held = cache.lock().unwrap();
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let cache_ref = &cache;
+        s.spawn(move || reg_ref.door_observation_probe(ws_ref, cache_ref, DOOR_COOKIE_TIMEOUT))
+            .join()
+            .unwrap()
+    });
+    feed.set_look_dir_delay(None);
+
+    assert!(
+        matches!(probe, VouchedProbe::LookTimedOut),
+        "brief Mutex<DomainCache> contention on an already-seeded memo must preserve VouchedProbe::LookTimedOut, got {probe:?}"
+    );
+}
