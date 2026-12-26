@@ -3045,9 +3045,6 @@ pub(crate) struct PreparedRings {
 pub(crate) enum SqlCloseRefused {
     /// At least one open cache is still held by an active query or compaction.
     InUse,
-    /// At least one open cache is retired or has uncheckpointed writes / a
-    /// non-empty WAL and must be checkpointed outside `quiesce`.
-    Dirty,
 }
 
 /// Lock `store` before `deadline`, polling with short sleeps so pre-handover
@@ -3975,11 +3972,11 @@ impl Registry {
 
     /// Quiesced SQL close for succession (`docs/wire-contract.md` §A.3):
     /// close open sql caches ONLY when no open is in flight and every open
-    /// cache is idle (`strong_count == 1`) AND either known clean
-    /// (`is_clean_for_close`) or marked checkpoint-failed (`checkpoint_failed`,
-    /// closed with `PRAGMA disable_checkpoint_on_shutdown` so the intact WAL is
-    /// left for the successor), so closing under `quiesce` never triggers a
-    /// blocking `DuckDB` checkpoint. Closes nothing on `Err`.
+    /// cache is idle (`strong_count == 1`). Any cache that is dirty or marked
+    /// `checkpoint_failed` is closed with `PRAGMA disable_checkpoint_on_shutdown`
+    /// so closing under `quiesce` never triggers a blocking `DuckDB` checkpoint
+    /// and leaves the intact WAL on disk for the successor to replay (the same
+    /// rule [`Self::close_sql_stores_for_stop`] uses). Closes nothing on `Err`.
     pub(crate) fn close_clean_sql_stores(&self) -> Result<(), SqlCloseRefused> {
         let mut stores = self
             .sql_stores
@@ -3996,19 +3993,20 @@ impl Registry {
             if Arc::strong_count(&handle.store) > 1 {
                 return Err(SqlCloseRefused::InUse);
             }
-            let Ok(guard) = handle.store.try_lock() else {
+            if handle.store.try_lock().is_err() {
                 return Err(SqlCloseRefused::InUse);
-            };
-            if !guard.is_clean_for_close() && !guard.checkpoint_failed() {
-                return Err(SqlCloseRefused::Dirty);
             }
         }
-        for handle in stores.values() {
+        for (ws, handle) in &*stores {
             if let Ok(mut guard) = handle.store.try_lock()
-                && !guard.is_clean_for_close()
-                && guard.checkpoint_failed()
+                && (!guard.is_clean_for_close() || guard.checkpoint_failed())
             {
+                let wal_bytes = guard.wal_bytes();
                 guard.prepare_close_without_checkpoint();
+                timing::say!(
+                    "registry: quiesced sql close skipped checkpoint on {} (wal_bytes={wal_bytes})",
+                    ws.display()
+                );
             }
         }
         stores.clear();
