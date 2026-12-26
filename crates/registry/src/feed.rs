@@ -10026,7 +10026,7 @@ mod tests {
         let config_rel = PathBuf::from(fs::domain::DOMAIN_CONFIG_PATH);
 
         // Case A: foreign edit widens ignore rules between check_config_off_lock and member loop.
-        let (case_a_applied, case_a_currency, case_a_leaf_changed, case_a_scope_changed) = {
+        let (edit_applied, edit_currency, edit_leaf_changed, edit_scope_changed) = {
             let dir = tempfile::tempdir().unwrap();
             let root = fs::WorkspaceRoot(dir.path().to_path_buf());
             let config_abs = dir.path().join(&config_rel);
@@ -10065,7 +10065,7 @@ mod tests {
         };
 
         // Case B: foreign removal of meridian/domain.md between echo check and member loop.
-        let (case_b_applied, case_b_currency, case_b_removed, case_b_scope_still_ignored) = {
+        let (remove_applied, remove_currency, remove_absent, remove_scope_unchanged) = {
             let dir = tempfile::tempdir().unwrap();
             let root = fs::WorkspaceRoot(dir.path().to_path_buf());
             let config_abs = dir.path().join(&config_rel);
@@ -10097,21 +10097,21 @@ mod tests {
             (applied, cache.guard_currency(), removed, scope_same)
         };
 
-        assert_eq!(case_a_applied, Applied::Sweep(RescanCause::DomainConfig));
+        assert_eq!(edit_applied, Applied::Sweep(RescanCause::DomainConfig));
         assert!(matches!(
-            case_a_currency,
+            edit_currency,
             fs::stable::GuardCurrency::Untrusted { .. }
         ));
-        assert!(!case_a_leaf_changed);
-        assert!(!case_a_scope_changed);
+        assert!(!edit_leaf_changed);
+        assert!(!edit_scope_changed);
 
-        assert_eq!(case_b_applied, Applied::Sweep(RescanCause::DomainConfig));
+        assert_eq!(remove_applied, Applied::Sweep(RescanCause::DomainConfig));
         assert!(matches!(
-            case_b_currency,
+            remove_currency,
             fs::stable::GuardCurrency::Untrusted { .. }
         ));
-        assert!(!case_b_removed);
-        assert!(case_b_scope_still_ignored);
+        assert!(!remove_absent);
+        assert!(remove_scope_unchanged);
     }
 
     /// Synchronous `feed::apply` counterpart to Row 6: a TOCTOU edit or removal
