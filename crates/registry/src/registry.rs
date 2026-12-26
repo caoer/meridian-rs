@@ -8304,17 +8304,7 @@ impl Registry {
             let output = match prep.run_retaining(ws_root) {
                 Ok(output) => output,
                 Err((err, partial)) => {
-                    if let Some(partial) = partial {
-                        let _hold = fs::caller::hold();
-                        if let Ok(mut memo) =
-                            fs::lock_within(cache, Some(Duration::from_millis(50)))
-                            && checked
-                                .as_ref()
-                                .is_none_or(|expected| expected.still_matches(&ws_root.0))
-                        {
-                            memo.retain_unobserved_reads(partial);
-                        }
-                    }
+                    Self::retain_floor_sweep_partial(ws_root, cache, checked.as_ref(), partial);
                     return Err(err);
                 }
             };
@@ -8324,19 +8314,12 @@ impl Registry {
                 Ok(memo) => memo,
                 Err(err) => {
                     if fs::is_caller_left(&err) {
-                        let _hold = fs::caller::hold();
-                        if let Ok(mut memo) =
-                            fs::lock_within(cache, Some(Duration::from_millis(50)))
-                            && checked
-                                .as_ref()
-                                .is_none_or(|expected| expected.still_matches(&ws_root.0))
-                            && let Ok((fs::SweepCommit::Committed(_), cleanup)) =
-                                memo.try_commit_root_sweep_deferred(output)
-                        {
-                            self.observations.fetch_add(1, Ordering::SeqCst);
-                            drop(memo);
-                            drop(cleanup);
-                        }
+                        self.try_commit_abandoned_floor_sweep(
+                            ws_root,
+                            cache,
+                            checked.as_ref(),
+                            output,
+                        );
                     }
                     return Err(err);
                 }
@@ -8374,6 +8357,41 @@ impl Registry {
             "the workspace's floor sweep baseline kept moving under concurrent mutations; \
              transient — retry",
         ))
+    }
+
+    fn retain_floor_sweep_partial(
+        ws_root: &fs::WorkspaceRoot,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        checked: Option<&CheckedRoot>,
+        partial: Option<fs::PartialSweep>,
+    ) {
+        if let Some(partial) = partial {
+            let _hold = fs::caller::hold();
+            if let Ok(mut memo) = fs::lock_within(cache, Some(Duration::from_millis(50)))
+                && checked.is_none_or(|expected| expected.still_matches(&ws_root.0))
+            {
+                memo.retain_unobserved_reads(partial);
+            }
+        }
+    }
+
+    fn try_commit_abandoned_floor_sweep(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        checked: Option<&CheckedRoot>,
+        output: fs::RootSweepOutput,
+    ) {
+        let _hold = fs::caller::hold();
+        if let Ok(mut memo) = fs::lock_within(cache, Some(Duration::from_millis(50)))
+            && checked.is_none_or(|expected| expected.still_matches(&ws_root.0))
+            && let Ok((fs::SweepCommit::Committed(_), cleanup)) =
+                memo.try_commit_root_sweep_deferred(output)
+        {
+            self.observations.fetch_add(1, Ordering::SeqCst);
+            drop(memo);
+            drop(cleanup);
+        }
     }
 
     /// If the workspace root was replaced (live feed lost its root or an

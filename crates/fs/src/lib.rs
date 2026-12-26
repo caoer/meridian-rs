@@ -17734,20 +17734,18 @@ mod stable_trust_tests {
             "sibling sweep observe_seq bounce must not set retry_from_feed_overlap"
         );
 
-        // (2) Feed-overlap retry: sweep prepares, a feed absorb of a newer leaf
-        // lands while sweep runs on stale bytes -> plan_sweep_skip returns None
-        // -> Retry with `retry_from_feed_overlap == true`.
+        // (2) Feed-overlap retry: sweep prepares, an overlapping feed absorb
+        // (started before the sweep finishes) lands while the sweep runs on
+        // stale bytes -> plan_sweep_skip returns None -> Retry with
+        // `retry_from_feed_overlap == true`.
         let scope3 = crate::domain::Scope::load(&root).unwrap();
         let prep3 = cache.prepare_root_sweep(&root, scope3);
+        let absorb_started = crate::ObservationOrder::now();
         let out3 = prep3.run(&root).unwrap();
         let v2 = b"# A v2\n";
         std::fs::write(dir.path().join("a.md"), v2).unwrap();
         cache
-            .absorb_leaf_at(
-                std::path::Path::new("a.md"),
-                model::leaf_digest(v2),
-                crate::ObservationOrder::now(),
-            )
+            .absorb_leaf_at(Path::new("a.md"), model::leaf_digest(v2), absorb_started)
             .unwrap();
         let (c3, cl3) = cache.try_commit_root_sweep_deferred(out3).unwrap();
         assert!(matches!(c3, crate::SweepCommit::Retry));
