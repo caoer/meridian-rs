@@ -3754,9 +3754,13 @@ fn pr716_r2_1_blind_rescope_absorbs_settled_v1_no_double_fire_or_dropped_revert(
             Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
             Vec::new(),
             &BTreeMap::new(),
+            None,
             &mut frame,
         );
-        assert!(!world.ring.has_debt(), "blind rescope clears evaluated debt");
+        assert!(
+            !world.ring.has_debt(),
+            "blind rescope clears evaluated debt"
+        );
 
         // Ordinary outside edit v1 -> v2 on untouched staying_path (still status: review).
         let review_v2 = format!("{review_body}\nextra body line\n");
@@ -3896,9 +3900,13 @@ def on_change(event):
             Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
             Vec::new(),
             &BTreeMap::new(),
+            None,
             &mut frame,
         );
-        assert!(!world.ring.has_debt(), "blind rescope clears evaluated debt");
+        assert!(
+            !world.ring.has_debt(),
+            "blind rescope clears evaluated debt"
+        );
 
         // Ordinary outside revert v1 (review) -> v0 (todo) on untouched staying_path.
         std::fs::write(world.root.0.join(staying_path), card("todo")).unwrap();
@@ -3968,6 +3976,7 @@ fn pr716_r2_p2_non_rescoped_blind_absorbs_settled_v1_no_double_fire() {
         Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
         Vec::new(),
         &pre_commit,
+        None,
         &mut frame,
     );
     assert!(!world.ring.has_debt(), "non-rescoped blind clears debt");
