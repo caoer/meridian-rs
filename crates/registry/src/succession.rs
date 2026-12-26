@@ -1354,7 +1354,12 @@ mod tests {
                 })
             });
             let stream = asked(&listener);
-            drop(listener);
+            // Shut down, not only closed: a child another test is forking right
+            // now holds a copy of the listener until its exec, and a connect
+            // would still be taken by it.
+            UnixStream::from(OwnedFd::from(listener))
+                .shutdown(std::net::Shutdown::Both)
+                .unwrap();
             drop(stream);
             asking.join().unwrap().unwrap()
         });
