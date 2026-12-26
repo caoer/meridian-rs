@@ -1012,15 +1012,21 @@ impl WorkspaceRing {
             "flock.hold.handover",
             "pre-handover hole drain",
         )?;
-        let told = self.drain_within(ws_root, None, true, deadline)?;
+        let outcome = self.drain_within_outcome(ws_root, None, true, deadline)?;
         let state = self.state();
-        if !state.holes.is_empty() || state.watch.has_debt() {
+        if !state.holes.is_empty() || outcome.retryable_debt_fault {
             return Err(Self::busy_err(
-                "dirty workspace retained untold holes or unsettled hook debt during \
+                "dirty workspace retained untold holes or retryable unsettled hook debt during \
                  pre-handover hole drain",
             ));
         }
-        Ok(told)
+        if state.watch.has_debt() {
+            return Err(io_error_body(&std::io::Error::other(
+                "skipped_io workspace retained unreadable or disk-moved hook debt during \
+                 pre-handover hole drain",
+            )));
+        }
+        Ok(outcome.told)
     }
 
     /// Quiesced settle for a subscribed workspace that already ran
@@ -1352,9 +1358,11 @@ impl WorkspaceRing {
             let mut state = self.state_to_push();
             let at_before = state.watch.root() == Some(&frame.delta.root_before);
             let retired = at_before.then(|| {
-                state
-                    .watch
-                    .follow_blind(&frame.delta.files, &frame.delta.root_after)
+                state.watch.follow_blind(
+                    &frame.delta.files,
+                    frame.rescope.is_some(),
+                    &frame.delta.root_after,
+                )
             });
             state.ring.advance(frame);
             retired
@@ -1867,7 +1875,7 @@ impl WorkspaceRing {
     /// `ready` is a change this cycle staged before a door numbered the same
     /// one: its bytes were read before the door's commit.
     fn drain(&self, ws_root: &fs::WorkspaceRoot, ready: Option<Staged>, flocked: bool) -> bool {
-        self.drain_inner(ws_root, ready, flocked, None, None)
+        self.drain_inner(ws_root, ready, flocked, None, None).told
     }
 
     fn drain_within(
@@ -1877,11 +1885,23 @@ impl WorkspaceRing {
         flocked: bool,
         deadline: Instant,
     ) -> Result<bool, Box<ErrorBody>> {
-        let told = self.drain_inner(ws_root, ready, flocked, None, Some(deadline));
+        Ok(self
+            .drain_within_outcome(ws_root, ready, flocked, deadline)?
+            .told)
+    }
+
+    fn drain_within_outcome(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        ready: Option<Staged>,
+        flocked: bool,
+        deadline: Instant,
+    ) -> Result<DrainOutcome, Box<ErrorBody>> {
+        let outcome = self.drain_inner(ws_root, ready, flocked, None, Some(deadline));
         if Instant::now() >= deadline && self.has_untold_or_debt() {
             return Err(Self::busy_err("pre-handover hole drain exceeded deadline"));
         }
-        Ok(told)
+        Ok(outcome)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1892,7 +1912,7 @@ impl WorkspaceRing {
         flocked: bool,
         waited: Option<&mut Option<u64>>,
     ) -> bool {
-        self.drain_inner(ws_root, ready, flocked, waited, None)
+        self.drain_inner(ws_root, ready, flocked, waited, None).told
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1903,8 +1923,9 @@ impl WorkspaceRing {
         flocked: bool,
         mut waited: Option<&mut Option<u64>>,
         deadline: Option<Instant>,
-    ) -> bool {
+    ) -> DrainOutcome {
         let mut told = false;
+        let mut retryable_debt_fault = false;
         loop {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
@@ -2091,7 +2112,10 @@ impl WorkspaceRing {
         // While a place is open its file's old body stays the lagging one: the
         // step that moves the file next takes the open change to the hooks.
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            return told;
+            return DrainOutcome {
+                told,
+                retryable_debt_fault,
+            };
         }
         let behind = {
             let state = self.state();
@@ -2125,7 +2149,9 @@ impl WorkspaceRing {
                         timing::say!(
                             "registry: drain debt before pin_bytes failed for {path}: {e}"
                         );
-                        if !is_retryable_pin_error(&e) {
+                        if is_retryable_pin_error(&e) {
+                            retryable_debt_fault = true;
+                        } else {
                             clear_without_effects.push(path.clone());
                         }
                         continue;
@@ -2136,7 +2162,9 @@ impl WorkspaceRing {
                     Ok(None) => continue,
                     Err(e) => {
                         timing::say!("registry: drain debt after pin_bytes failed for {path}: {e}");
-                        if !is_retryable_pin_error(&e) {
+                        if is_retryable_pin_error(&e) {
+                            retryable_debt_fault = true;
+                        } else {
                             clear_without_effects.push(path.clone());
                         }
                         continue;
@@ -2158,6 +2186,9 @@ impl WorkspaceRing {
                 None
             };
             let can_emit_frame = flocked || debt_flock.is_some();
+            if needs_frame && !can_emit_frame {
+                retryable_debt_fault = true;
+            }
             let retired = {
                 let mut state = self.state_to_push();
                 let mut debt_retired = wire_serve::watch::Retired::default();
@@ -2212,7 +2243,10 @@ impl WorkspaceRing {
             drop(debt_flock);
             drop(retired);
         }
-        told
+        DrainOutcome {
+            told,
+            retryable_debt_fault,
+        }
     }
 
     /// Does the baseline stand on the memo's root and scope as they are now?
@@ -2549,7 +2583,10 @@ impl WorkspaceRing {
         let record_moves = match &evidence {
             Some((Ok(moved), _)) => RecordMoves::Journal(moved),
             Some((Err(leaves), _)) => RecordMoves::Whole(leaves),
-            None => RecordMoves::Blind(&frame.delta.files),
+            None => RecordMoves::Blind {
+                files: &frame.delta.files,
+                rescoped: frame.rescope.is_some(),
+            },
         };
         let RecordDebtPeek {
             at_before: at_before_peek,
@@ -2624,7 +2661,11 @@ impl WorkspaceRing {
                         .watch
                         .follow_written(ws_root, moved, written_prepared, &scope, &onto)
                 }
-                None => state.watch.follow_blind(&frame.delta.files, &onto),
+                None => state.watch.follow_blind(
+                    &frame.delta.files,
+                    frame.rescope.is_some(),
+                    &onto,
+                ),
             });
             break (debt_retired, follow_retired, all_debt_handles);
         };
@@ -2680,10 +2721,10 @@ impl WorkspaceRing {
         let step = {
             let (mut state, has_reader) = self.state_to_push_with_reader();
             let Some(step) = state.watch.step(seen) else {
-                if state.watch.root() == Some(&seen.root) {
-                    state.watch.take_scope(&seen.scope);
-                }
-                return (false, None);
+                let retired = (state.watch.root() == Some(&seen.root))
+                    .then(|| state.watch.take_scope(&seen.scope));
+                drop(state);
+                return (false, retired);
             };
             if !has_reader {
                 let RingState {
@@ -2734,10 +2775,10 @@ impl WorkspaceRing {
         let step = {
             let (mut state, has_reader) = self.state_to_push_with_reader();
             let Some(step) = state.watch.step_moved(root_after, scope, moves) else {
-                if state.watch.root() == Some(root_after) {
-                    state.watch.take_scope(scope);
-                }
-                return (false, None);
+                let retired = (state.watch.root() == Some(root_after))
+                    .then(|| state.watch.take_scope(scope));
+                drop(state);
+                return (false, retired);
             };
             if !has_reader {
                 let RingState {
@@ -2903,10 +2944,11 @@ impl WorkspaceRing {
         match behind {
             None => {}
             Some(SettleBehind::ScopeOnly { root, scope }) => {
-                let mut state = self.state();
-                if state.watch.root() == Some(&root) {
-                    state.watch.take_scope(&scope);
-                }
+                let retired = {
+                    let mut state = self.state();
+                    (state.watch.root() == Some(&root)).then(|| state.watch.take_scope(&scope))
+                };
+                drop(retired);
             }
             Some(SettleBehind::Moved { root, scope, moves }) => {
                 #[cfg(test)]
@@ -3561,11 +3603,19 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
     }
 }
 
+struct DrainOutcome {
+    told: bool,
+    retryable_debt_fault: bool,
+}
+
 #[derive(Clone, Copy)]
 enum RecordMoves<'a> {
     Journal(&'a BTreeMap<String, Option<[u8; 32]>>),
     Whole(&'a BTreeMap<String, [u8; 32]>),
-    Blind(&'a [wire::DeltaFile]),
+    Blind {
+        files: &'a [wire::DeltaFile],
+        rescoped: bool,
+    },
 }
 
 #[derive(Default)]
@@ -3639,24 +3689,37 @@ fn collect_record_debt_targets(
                 }
             }
         }
-        RecordMoves::Blind(files) => {
-            let Some(scope) = watch.scope() else {
-                return RecordDebtTargets::default();
-            };
-            let blind_paths: BTreeSet<&str> = files
-                .iter()
-                .flat_map(|file| {
-                    std::iter::once(file.path.0.as_str())
-                        .chain(file.from_path.as_ref().map(|p| p.0.as_str()))
-                })
-                .filter(|path| scope.domain.contains(std::path::Path::new(path)))
-                .collect();
-            for path in watch.live_debt_paths() {
-                if evaluated.contains(path) || holes.iter().any(|hole| hole.step.moves_path(path)) {
-                    continue;
-                }
-                if blind_paths.contains(path) {
+        RecordMoves::Blind { files, rescoped } => {
+            if rescoped {
+                for path in watch.live_debt_paths() {
+                    if evaluated.contains(path)
+                        || holes.iter().any(|hole| hole.step.moves_path(path))
+                    {
+                        continue;
+                    }
                     target_paths.push(path.to_owned());
+                }
+            } else {
+                let Some(scope) = watch.scope() else {
+                    return RecordDebtTargets::default();
+                };
+                let blind_paths: BTreeSet<&str> = files
+                    .iter()
+                    .flat_map(|file| {
+                        std::iter::once(file.path.0.as_str())
+                            .chain(file.from_path.as_ref().map(|p| p.0.as_str()))
+                    })
+                    .filter(|path| scope.domain.contains(std::path::Path::new(path)))
+                    .collect();
+                for path in watch.live_debt_paths() {
+                    if evaluated.contains(path)
+                        || holes.iter().any(|hole| hole.step.moves_path(path))
+                    {
+                        continue;
+                    }
+                    if blind_paths.contains(path) {
+                        target_paths.push(path.to_owned());
+                    }
                 }
             }
         }
