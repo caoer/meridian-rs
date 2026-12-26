@@ -646,15 +646,18 @@ engine-side.
   `!disk_matches_ring_root`; priming in `prime_beside` and
   `cycle_locked(Work::Prime)` stamps `state.root_id` strictly from a
   `CheckedRoot` minted by `lock_published_memo`, never falling back to live-disk
-  `dir_identity`; `reconcile_seen` handles unprimed `Work::Prime` mover-race
-  fallbacks by capturing the full disk baseline off `state_to_push` and
-  re-verifying `checked.still_matches` under `state_to_push` AFTER the walk
-  before installing the baseline and stamping `state.root_id`, while refusing
-  already-primed mismatched rings and re-verifying `matches_checked` after its
-  off-lock mover disk walk before publishing; handover
-  `acquire_handover_write_lock` maps `NotFound` or an invalid published root
-  from `WriteLock::acquire_within` to `WorkspaceBusy` after retiring/collapsing
-  any live feed so handover never commits unflushed across a root swap gap).
+  `dir_identity`; on a mover race or root swap in `cycle_locked(Work::Prime)`
+  where `wire_serve::watch::prime` leaves the watch unprimed, `cycle_locked`
+  drops `.meridian/write.lock` immediately and returns `Locked::PrimeRaced` or
+  `Locked::StalePair` so `cycle_unless` re-observes and re-captures
+  `PrimeSnapshot` off-lock (never walking the full corpus under
+  `.meridian/write.lock`, and treating a swap-gap `NotFound` as retryable
+  `WorkspaceBusy`); `reconcile_seen` refuses unprimed or mismatched rings and
+  re-verifies `matches_checked` after its off-lock mover disk walk before
+  publishing; handover `acquire_handover_write_lock` and `map_prep_obs_err`
+  map `NotFound` or an invalid published root to `WorkspaceBusy` after
+  retiring/collapsing any live feed so handover never commits unflushed across
+  a root swap gap).
   Steady-state `drain_inner` (`checked == None`) pins `snapshotted_root_id` /
   `behind_root_id` (`is_some()`) when reading a hole or `behind` and enforces
   BOTH `state.root_id == pinned` and live disk identity before `watch::fill`,

@@ -4620,11 +4620,11 @@ fn pr713_r2_p2_1_sync_baseline_silent_fast_path_updates_root_id_on_unobserved_r2
         .expect("flush_detect must succeed after sync_baseline_silent fast path");
 }
 
-/// PR #713 R2 P2 #2 + PR #732 R1 P1 #1 (`ring.rs:3931`):
-/// `reconcile_seen` must refuse unprimed rings when `!checked.still_matches`
-/// (stale root), succeed on unprimed rings when `checked.still_matches` holds
-/// (stamping verified `state.root_id`), and always reject already-primed
-/// mismatched `state.root_id` (`I1 != I2`).
+/// PR #713 R2 P2 #2 (`ring.rs:3931`):
+/// `reconcile_seen` must refuse unprimed rings and mismatched `state.root_id`
+/// (never priming without `PrimeSnapshot` or walking the corpus under
+/// `.meridian/write.lock`, and never reconciling `R2` onto an `I1` watch
+/// without abandoning `I1` state).
 #[cfg(unix)]
 #[test]
 fn pr713_r2_p2_2_reconcile_seen_rejects_unprimed_and_mismatched_root() {
@@ -4639,8 +4639,7 @@ fn pr713_r2_p2_2_reconcile_seen_rejects_unprimed_and_mismatched_root() {
     let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
     let ring = registry.ring(&ws_root.0);
 
-    // Part A1: unprimed ring with a STALE CheckedRoot (!checked.still_matches)
-    // must NOT be primed via reconcile_seen.
+    // Part A: unprimed ring must NOT be primed via reconcile_seen.
     let cache_r1 = registry.domain_cache(&ws_root.0);
     let _ = observe(&registry, &ws_root, &cache_r1);
     let (seen_r1, checked_r1) = {
@@ -4651,42 +4650,18 @@ fn pr713_r2_p2_2_reconcile_seen_rejects_unprimed_and_mismatched_root() {
         let raw = raw_observation_at(&guard, Root(root.0)).unwrap();
         (into_observation(raw), guard.into_checked())
     };
-    let moved_a = ws_root.0.with_file_name("ws-r2-p2-2-part-a-old");
-    std::fs::rename(&ws_root.0, &moved_a).unwrap();
-    std::fs::create_dir_all(&ws_root.0).unwrap();
-    std::fs::write(ws_root.0.join("a.md"), body("a.md", 1)).unwrap();
     let _ = ring
         .reconcile_seen(&ws_root, &seen_r1, &checked_r1)
         .unwrap();
     assert!(
         ring.watch_root().is_none() && ring.state().root_id.is_none(),
-        "reconcile_seen must not prime an unprimed ring when !checked.still_matches"
+        "reconcile_seen must not prime an unprimed ring without PrimeSnapshot"
     );
-
-    // Part A2: unprimed ring with a VALID CheckedRoot (checked.still_matches)
-    // primes cleanly and stamps verified root_id (Work::Prime mover-race fallback).
-    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
-    let cache_r1b = registry.domain_cache(&ws_root.0);
-    let _ = observe(&registry, &ws_root, &cache_r1b);
-    let (seen_r1b, checked_r1b) = {
-        let mut guard = registry
-            .lock_published_memo(&ws_root.0, &cache_r1b, None)
-            .unwrap();
-        let root = guard.overlay_root().unwrap();
-        let raw = raw_observation_at(&guard, Root(root.0)).unwrap();
-        (into_observation(raw), guard.into_checked())
-    };
-    let told = ring
-        .reconcile_seen(&ws_root, &seen_r1b, &checked_r1b)
-        .unwrap();
-    assert!(
-        !told && ring.watch_root().is_some() && ring.state().root_id == checked_r1b.root_id(),
-        "reconcile_seen must prime an unprimed ring when checked.still_matches holds"
-    );
-    let root_r1 = ring.watch_root().unwrap();
 
     // Part B: primed on R1 (I1), then disk replaced to R2 (I2) with new content:
     // reconcile_seen with CheckedRoot(I2) must NOT reconcile onto an I1 watch.
+    let _sub = registry.subscribe(&ws_root.0);
+    let (root_r1, _) = ring.prime(&ws_root, &registry).unwrap();
     let moved = ws_root.0.with_file_name("ws-r2-p2-2-old");
     std::fs::rename(&ws_root.0, &moved).unwrap();
     std::fs::create_dir_all(&ws_root.0).unwrap();
@@ -5193,4 +5168,334 @@ fn pr733_r1_p1_handover_write_lock_notfound_returns_busy_and_collapses_feed() {
         live_feed.root_lost(),
         "acquire_handover_write_lock NotFound must collapse the live feed"
     );
+}
+
+/// PR #742 R1 P1 #1 (`ring.rs:4000-4001` under `write_lock` at `:3576`):
+/// On an ordinary mover race during `WorkspaceRing::prime()`, the fallback
+/// MUST drop `.meridian/write.lock` before re-capturing a `PrimeSnapshot`
+/// off-lock (never running a full-corpus walk while holding `write.lock`).
+#[test]
+fn pr742_r1_p1_1_prime_mover_race_does_not_hold_write_lock_for_corpus_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+
+    let (snap1_announced, snap1_resume) = ring.pause_next_prime_snapshot();
+    let (memo_announce, memo_announced) = std::sync::mpsc::channel();
+    let (memo_resume, memo_resumed) = std::sync::mpsc::channel();
+    *ring.pause_after_memo_observation.lock().unwrap() = Some((memo_announce, memo_resumed));
+
+    let (prime_res, fallback_off_lock) = std::thread::scope(|scope| {
+        let ring_ref = &ring;
+        let ws_ref = &ws_root;
+        let reg_ref = &registry;
+        let handle = scope.spawn(move || ring_ref.prime(ws_ref, reg_ref));
+
+        // Attempt 0 snapshot has a.md = v0; move disk+memo to v1.
+        snap1_announced
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        std::fs::write(ws_ref.0.join("a.md"), body("a.md", 1)).unwrap();
+        let cache = reg_ref.domain_cache(&ws_ref.0);
+        let _ = observe(reg_ref, ws_ref, &cache);
+        snap1_resume.send(()).unwrap();
+
+        // Inside cycle_locked(Work::Prime), seen has v1; edit disk to v2 so
+        // wire_serve::watch::prime's read_verified returns Ok(false).
+        memo_announced
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        std::fs::write(ws_ref.0.join("a.md"), body("a.md", 2)).unwrap();
+        // Arm a second pause_next_prime_snapshot: if the fallback drops
+        // write.lock and retries off-lock, snap2_announced MUST fire AND
+        // fs::WriteLock::acquire(&ws_root) MUST succeed while parked there.
+        let (snap2_announced, snap2_resume) = ring_ref.pause_next_prime_snapshot();
+        memo_resume.send(()).unwrap();
+
+        let off_lock = match snap2_announced.recv_timeout(Duration::from_secs(3)) {
+            Ok(()) => {
+                let lock_free = fs::WriteLock::acquire(ws_ref).is_ok();
+                snap2_resume.send(()).unwrap();
+                lock_free
+            }
+            Err(_) => false,
+        };
+        (handle.join().unwrap(), off_lock)
+    });
+
+    assert!(
+        fallback_off_lock,
+        "Work::Prime mover-race fallback must drop .meridian/write.lock and re-capture \
+         PrimeSnapshot off-lock (never walk the full corpus under write.lock)"
+    );
+    let (primed_root, _) = prime_res.expect("prime() must succeed on off-lock retry");
+    assert_eq!(ring.watch_root(), Some(primed_root));
+}
+
+/// PR #742 R1 P1 #2 (`ring.rs:3576,:3995-4015`):
+/// A root swap `R1 -> R2` landing after `pause_after_memo_observation` during
+/// `Work::Prime` must return `Locked::StalePair` so `cycle_unless` retries on
+/// `R2` (never returning `Locked::Done` with an unprimed watch), and a swap gap
+/// (`NotFound`) must return retryable `WorkspaceBusy` (never hard `IoError`).
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr742_r1_p1_2_prime_mover_race_retries_on_root_swap_and_swap_gap() {
+    // Part A: R1 -> R2 lands right before wire_serve::watch::prime runs read_verified.
+    // cycle_locked must return StalePair so cycle_unless retries on R2 and primes I2.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        let ring = registry.ring(&ws_root.0);
+        let _sub = registry.subscribe(&ws_root.0);
+
+        let (snap_announced, snap_resume) = ring.pause_next_prime_snapshot();
+        let (memo_announce, memo_announced) = std::sync::mpsc::channel();
+        let (memo_resume, memo_resumed) = std::sync::mpsc::channel();
+        *ring.pause_after_memo_observation.lock().unwrap() = Some((memo_announce, memo_resumed));
+
+        let (prime_res, i2) = std::thread::scope(|scope| {
+            let ring_ref = &ring;
+            let ws_ref = &ws_root;
+            let reg_ref = &registry;
+            let handle = scope.spawn(move || ring_ref.prime(ws_ref, reg_ref));
+
+            snap_announced
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            std::fs::write(ws_ref.0.join("a.md"), body("a.md", 1)).unwrap();
+            let cache = reg_ref.domain_cache(&ws_ref.0);
+            let _ = observe(reg_ref, ws_ref, &cache);
+            snap_resume.send(()).unwrap();
+
+            memo_announced
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let moved = ws_ref.0.with_file_name("ws-pr742-r1-p1-2a-old");
+            std::fs::rename(&ws_ref.0, &moved).unwrap();
+            std::fs::create_dir_all(&ws_ref.0).unwrap();
+            std::fs::write(ws_ref.0.join("a.md"), body("a.md", 2)).unwrap();
+            let i2 = crate::feed::dir_identity(&ws_ref.0).ok();
+            memo_resume.send(()).unwrap();
+
+            (handle.join().unwrap(), i2)
+        });
+
+        let (primed_root, _) = prime_res.expect(
+            "prime() must retry via Locked::StalePair when R1->R2 lands during Work::Prime",
+        );
+        assert_eq!(ring.watch_root(), Some(primed_root));
+        assert_eq!(ring.state().root_id, i2);
+    }
+
+    // Part B: workspace enters rename swap gap (absent on disk) right before
+    // wire_serve::watch::prime runs read_verified -> must return WorkspaceBusy,
+    // never hard IoError.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        let ring = registry.ring(&ws_root.0);
+        let _sub = registry.subscribe(&ws_root.0);
+
+        let (snap_announced, snap_resume) = ring.pause_next_prime_snapshot();
+        let (memo_announce, memo_announced) = std::sync::mpsc::channel();
+        let (memo_resume, memo_resumed) = std::sync::mpsc::channel();
+        *ring.pause_after_memo_observation.lock().unwrap() = Some((memo_announce, memo_resumed));
+
+        let prime_res = std::thread::scope(|scope| {
+            let ring_ref = &ring;
+            let ws_ref = &ws_root;
+            let reg_ref = &registry;
+            let handle = scope.spawn(move || ring_ref.prime(ws_ref, reg_ref));
+
+            snap_announced
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            std::fs::write(ws_ref.0.join("a.md"), body("a.md", 1)).unwrap();
+            let cache = reg_ref.domain_cache(&ws_ref.0);
+            let _ = observe(reg_ref, ws_ref, &cache);
+            snap_resume.send(()).unwrap();
+
+            memo_announced
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let moved = ws_ref.0.with_file_name("ws-pr742-r1-p1-2b-old");
+            std::fs::rename(&ws_ref.0, &moved).unwrap();
+            memo_resume.send(()).unwrap();
+
+            handle.join().unwrap()
+        });
+
+        let err = prime_res.expect_err("prime() during swap gap must fail");
+        assert_eq!(
+            err.code,
+            ErrorCode::WorkspaceBusy,
+            "prime() hitting swap gap must return retryable WorkspaceBusy, never IoError; got {err:?}"
+        );
+    }
+}
+
+/// PR #742 R1 older sibling P1 (`ring.rs:920-933`):
+/// `map_prep_obs_err` must map `ErrorKind::NotFound` (root swap gap) to
+/// `ErrorCode::WorkspaceBusy` and collapse/retire the live feed so
+/// `prepare_subscribed_rings_unquiesced` / `flush_subscribed_rings` refuse
+/// handover rather than swallowing `IoError` and committing unflushed.
+#[cfg(unix)]
+#[test]
+fn pr742_r1_older_p1_map_prep_obs_err_notfound_returns_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    ring.prime(&ws_root, &registry).unwrap();
+
+    let (cache, live_feed) = registry.published_memo(&ws_root.0).unwrap();
+    let live_feed = live_feed.expect("live feed");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    live_feed.set_drop_root_self(true);
+
+    // Park flush_detect_prewalked inside existing_patched_cache_within on `cache`,
+    // then move `ws` away (swap gap) so apply_pending_and_lock returns NotFound
+    // into `map_prep_obs_err`.
+    let res = std::thread::scope(|scope| {
+        let cache_guard = cache.lock().unwrap();
+        let ring_ref = &ring;
+        let ws_ref = &ws_root;
+        let reg_ref = &registry;
+        let handle = scope.spawn(move || {
+            ring_ref.flush_detect_prewalked(ws_ref, reg_ref, Duration::from_secs(2))
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        let moved = ws_ref.0.with_file_name("ws-pr742-r1-older-p1-old");
+        std::fs::rename(&ws_ref.0, &moved).unwrap();
+        drop(cache_guard);
+        handle.join().unwrap()
+    });
+
+    let err = res.expect_err("flush_detect_prewalked during swap gap must fail");
+    assert_eq!(
+        err.code,
+        ErrorCode::WorkspaceBusy,
+        "map_prep_obs_err must map NotFound to WorkspaceBusy (not IoError that handover swallows); \
+         got {err:?}"
+    );
+    assert!(
+        live_feed.root_lost(),
+        "map_prep_obs_err on NotFound must collapse the live feed"
+    );
+
+    // Direct check of map_prep_obs_err(NotFound) itself (maps NotFound -> WorkspaceBusy).
+    let direct = WorkspaceRing::map_prep_obs_err(
+        &ws_root,
+        &registry,
+        &std::io::Error::from(std::io::ErrorKind::NotFound),
+    );
+    assert_eq!(
+        direct.code,
+        ErrorCode::WorkspaceBusy,
+        "map_prep_obs_err(NotFound) must map to WorkspaceBusy; got {direct:?}"
+    );
+}
+
+/// Ignored benchmark for PR #742 R1 P1 #1 (`f504c076` 350k-tree flock-hold ask):
+/// Measures `.meridian/write.lock` hold duration during a 1-file mover race in
+/// `WorkspaceRing::prime()` on the tree named by `MRD_BENCH_350K_DIR`.
+#[test]
+#[ignore = "350k-tree flock-hold measurement; run with MRD_BENCH_350K_DIR=<path>"]
+fn bench_prime_mover_race_flock_hold_350k() {
+    let ws_path = std::path::PathBuf::from(
+        std::env::var("MRD_BENCH_350K_DIR").expect("MRD_BENCH_350K_DIR must be set"),
+    );
+    let cache_dir = tempfile::tempdir().unwrap();
+    let mut config = crate::Config::for_cache_root(cache_dir.path().join("cache"));
+    config.socket_path = cache_dir.path().join("daemon.sock");
+    config.state_path = cache_dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws_path).unwrap());
+    let target_file = ws_root.0.join("d000/f0000.md");
+    std::fs::write(&target_file, "# v0\n").unwrap();
+
+    // Pre-warm the published memo so we isolate the Work::Prime mover-race flock hold.
+    let cache = registry.domain_cache(&ws_root.0);
+    let t_warm = Instant::now();
+    let _ = observe(&registry, &ws_root, &cache);
+    eprintln!(
+        "BENCH_WARM_MS={:.1}",
+        t_warm.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    let (snap_announced, snap_resume) = ring.pause_next_prime_snapshot();
+    let (memo_announce, memo_announced) = std::sync::mpsc::channel();
+    let (memo_resume, memo_resumed) = std::sync::mpsc::channel();
+    *ring.pause_after_memo_observation.lock().unwrap() = Some((memo_announce, memo_resumed));
+
+    let (prime_res, writer_wait_ms, phases) = std::thread::scope(|scope| {
+        let ring_ref = &ring;
+        let ws_ref = &ws_root;
+        let reg_ref = &registry;
+        let handle = scope.spawn(move || {
+            let ledger = timing::op::begin();
+            let res = ring_ref.prime(ws_ref, reg_ref);
+            (res, ledger.render())
+        });
+
+        snap_announced
+            .recv_timeout(Duration::from_secs(300))
+            .unwrap();
+        std::fs::write(&target_file, "# v1\n").unwrap();
+        let _ = observe(reg_ref, ws_ref, &cache);
+        snap_resume.send(()).unwrap();
+
+        memo_announced
+            .recv_timeout(Duration::from_secs(300))
+            .unwrap();
+        std::fs::write(&target_file, "# v2\n").unwrap();
+        let t_lock_wait = Instant::now();
+        memo_resume.send(()).unwrap();
+        // Measure how long a concurrent writer blocks on .meridian/write.lock
+        // after wire_serve::watch::prime hits the 1-file mover race.
+        let lock = fs::WriteLock::acquire_within(ws_ref, Duration::from_secs(600))
+            .expect("concurrent writer acquires write.lock");
+        let wait_ms = t_lock_wait.elapsed().as_secs_f64() * 1000.0;
+        drop(lock);
+
+        let (res, phases) = handle.join().unwrap();
+        (res, wait_ms, phases)
+    });
+
+    eprintln!("BENCH_PRIME_OK={}", prime_res.is_ok());
+    eprintln!("BENCH_WRITER_FLOCK_WAIT_MS={writer_wait_ms:.2}");
+    eprintln!("BENCH_PHASES={phases}");
+    prime_res.expect("prime() must succeed");
 }
