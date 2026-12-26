@@ -1898,6 +1898,23 @@ impl fmt::Debug for SqlCloseHook {
     }
 }
 
+/// Tracks whether an open/recreate call actually unlinked or created `&self.file`
+/// so a failed `recover_retired` / domain-version `recreate` / `swap_in` updates
+/// `opened_file_id` and `unlinked_by_self` from the step that actually succeeded
+/// (capturing the new inode while `conn` holds the `DuckDB` lock) and never
+/// adopts a foreign lock-holder's inode on a pre-mutation failure.
+#[derive(Debug, Clone, Copy)]
+enum ReopenPathState {
+    /// `&self.file` was neither unlinked nor created by this call.
+    Unchanged,
+    /// This call unlinked the old inode at `&self.file` and has not created
+    /// and locked a replacement file.
+    Unlinked,
+    /// This call created (and held the `DuckDB` lock on) a replacement file
+    /// whose `(dev, ino)` was captured under that lock.
+    Created(Option<(u64, u64)>),
+}
+
 fn sql_file_identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -3189,11 +3206,20 @@ impl SqlStore {
         }
     }
 
-    fn sync_identity_after_failed_reopen(&mut self) {
-        if !self.fencer.is_fenced() && !self.fencer.is_detached() {
-            let disk = sql_file_identity(&self.file);
-            self.opened_file_id.set(disk);
-            self.unlinked_by_self = disk.is_none();
+    fn apply_reopen_path_state(&mut self, state: ReopenPathState) {
+        if self.fencer.is_fenced() || self.fencer.is_detached() {
+            return;
+        }
+        match state {
+            ReopenPathState::Unchanged => {}
+            ReopenPathState::Unlinked => {
+                self.opened_file_id.set(None);
+                self.unlinked_by_self = true;
+            }
+            ReopenPathState::Created(id) => {
+                self.opened_file_id.set(id);
+                self.unlinked_by_self = id.is_none();
+            }
         }
     }
 
@@ -3369,6 +3395,21 @@ impl SqlStore {
         memory_limit: Option<u64>,
         max_threads: Option<u64>,
     ) -> Result<SqlStore, ViewError> {
+        let mut path_state = ReopenPathState::Unchanged;
+        Self::open_limited_with_max_threads_tracked(
+            file,
+            memory_limit,
+            max_threads,
+            &mut path_state,
+        )
+    }
+
+    fn open_limited_with_max_threads_tracked(
+        file: &Path,
+        memory_limit: Option<u64>,
+        max_threads: Option<u64>,
+        path_state: &mut ReopenPathState,
+    ) -> Result<SqlStore, ViewError> {
         let max_threads = max_threads.map(|cap| cap.max(1));
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent).map_err(ViewError::Io)?;
@@ -3379,6 +3420,9 @@ impl SqlStore {
         let conn = match open_sql_cache(file) {
             Ok(conn) => {
                 attach_span.stop();
+                if fresh {
+                    *path_state = ReopenPathState::Created(sql_file_identity(file));
+                }
                 conn
             }
             // Unopenable and absent-lock: a torn/corrupt file. The DuckDB
@@ -3389,7 +3433,7 @@ impl SqlStore {
                 if is_lock_error(&e) || is_memory_limit_error(&e) {
                     return Err(ViewError::Duckdb(e));
                 }
-                return Self::recreate(file, memory_limit, max_threads);
+                return Self::recreate_tracked(file, memory_limit, max_threads, path_state);
             }
         };
         let schema_span = timing::op::phase("sql.open.schema");
@@ -3451,7 +3495,7 @@ impl SqlStore {
             }
         }
         drop(store);
-        Self::recreate(file, memory_limit, max_threads)
+        Self::recreate_tracked(file, memory_limit, max_threads, path_state)
     }
 
     /// Resolve `hist.body_text`'s row-group geometry at open: O(1) lookup from
@@ -3579,9 +3623,42 @@ impl SqlStore {
         memory_limit: Option<u64>,
         max_threads: Option<u64>,
     ) -> Result<SqlStore, ViewError> {
-        let _ = std::fs::remove_file(file);
+        let mut path_state = ReopenPathState::Unchanged;
+        Self::recreate_tracked(file, memory_limit, max_threads, &mut path_state)
+    }
+
+    fn recreate_tracked(
+        file: &Path,
+        memory_limit: Option<u64>,
+        max_threads: Option<u64>,
+        path_state: &mut ReopenPathState,
+    ) -> Result<SqlStore, ViewError> {
+        match std::fs::remove_file(file) {
+            Ok(()) => {
+                *path_state = ReopenPathState::Unlinked;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ViewError::Io(e)),
+        }
         let _ = std::fs::remove_file(wal_path(file));
-        let conn = open_sql_cache(file)?;
+        let conn = match open_sql_cache(file) {
+            Ok(conn) => {
+                *path_state = ReopenPathState::Created(sql_file_identity(file));
+                conn
+            }
+            Err(e) => {
+                // Keep `Unlinked` on a `Conflicting lock` error so a racing
+                // foreign lock-holder's inode is never adopted. On non-lock
+                // failures (e.g. a partial file left on disk), record the
+                // created inode if present.
+                if !is_lock_error(&e)
+                    && let Some(id) = sql_file_identity(file)
+                {
+                    *path_state = ReopenPathState::Created(Some(id));
+                }
+                return Err(ViewError::Duckdb(e));
+            }
+        };
         init_cache_schema(&conn)?;
         let mut store = Self::adopt_base(conn, file, memory_limit, max_threads, true)?;
         store.body_text_rg_state = BodyTextRgState::Persisted;
@@ -3768,19 +3845,16 @@ impl SqlStore {
             Connection::open_in_memory()?,
         ));
         self.verify_file_op_still_valid("sql cache reopen")?;
-        match Self::open_limited_with_max_threads(&self.file, self.memory_limit, self.max_threads) {
+        let mut path_state = ReopenPathState::Unchanged;
+        match Self::open_limited_with_max_threads_tracked(
+            &self.file,
+            self.memory_limit,
+            self.max_threads,
+            &mut path_state,
+        ) {
             Ok(next) => self.replace_instance(next),
             Err(err) => {
-                // `open_limited_with_max_threads` never unlinks `&self.file` on
-                // pre-recreate lock or memory-limit errors; only refresh
-                // `opened_file_id` when the failure could have reached
-                // `Self::recreate`.
-                if !matches!(
-                    err,
-                    ViewError::Duckdb(ref e) if is_lock_error(e) || is_memory_limit_error(e)
-                ) {
-                    self.sync_identity_after_failed_reopen();
-                }
+                self.apply_reopen_path_state(path_state);
                 Err(err)
             }
         }
@@ -3932,10 +4006,16 @@ impl SqlStore {
                 Connection::open_in_memory()?,
             ));
             self.verify_file_op_still_valid("sql cache domain recreate")?;
-            match Self::recreate(&self.file, self.memory_limit, self.max_threads) {
+            let mut path_state = ReopenPathState::Unchanged;
+            match Self::recreate_tracked(
+                &self.file,
+                self.memory_limit,
+                self.max_threads,
+                &mut path_state,
+            ) {
                 Ok(next) => self.replace_instance(next)?,
                 Err(err) => {
-                    self.sync_identity_after_failed_reopen();
+                    self.apply_reopen_path_state(path_state);
                     return Err(err);
                 }
             }
@@ -5126,13 +5206,20 @@ impl SqlStore {
             )));
         }
         std::fs::rename(built, &self.file).map_err(ViewError::Io)?;
-        match Self::open_limited_with_max_threads(&self.file, self.memory_limit, self.max_threads) {
+        let mut path_state = ReopenPathState::Created(sql_file_identity(&self.file));
+        match Self::open_limited_with_max_threads_tracked(
+            &self.file,
+            self.memory_limit,
+            self.max_threads,
+            &mut path_state,
+        ) {
             Ok(next) => self.replace_instance(next),
             Err(err) => {
-                // `rename` already installed `built` at `&self.file`; update
-                // `opened_file_id` while still owned so a subsequent
-                // `recover_retired()` recognizes the renamed file.
-                self.sync_identity_after_failed_reopen();
+                // `rename` already installed `built` at `&self.file`; apply the
+                // tracked path state (`Created` or any subsequent recreate
+                // transition) while still owned so a subsequent `recover_retired`
+                // recognizes the renamed file without adopting foreign inodes.
+                self.apply_reopen_path_state(path_state);
                 Err(err)
             }
         }
@@ -8368,6 +8455,102 @@ pub(crate) mod tests {
             store.pin().expect("pin").map(|p| p.fingerprint).as_deref(),
             Some("b3b:v2")
         );
+    }
+
+    /// PR #701 R7 P1 (`store.rs:3752`): when `recover_retired` enters
+    /// `Self::recreate` (after unlinking the old inode) and `Self::recreate`
+    /// fails with a memory-limit error, `opened_file_id` must still refresh to
+    /// the recreated path instead of wedging subsequent `recover_retired` calls
+    /// with `Busy`.
+    #[test]
+    fn recover_retired_recreate_oom_does_not_wedge_opened_file_id() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let docs = fixture_v1();
+
+        let mut store = SqlStore::open(&file).expect("open");
+        sync_ambient(&mut store, &docs, "b3b:v1");
+        let old_id = store.file_identity().get();
+        #[cfg(unix)]
+        let _pin_old_inode = std::fs::File::open(&file).expect("pin old inode");
+
+        // Drop `hist.pin` so `open_limited_with_max_threads` classifies the
+        // file as `OpenSchema::Recreate` and enters `Self::recreate`, then fail
+        // inside `Self::recreate` -> `adopt_base` with a 1-byte `memory_limit`.
+        store
+            .connection()
+            .execute_batch("DROP TABLE hist.pin; CHECKPOINT;")
+            .expect("drop hist.pin to trigger recreate");
+        InstancePolicy::retire(&store.policy, "test retire before corrupt recreate");
+        store.memory_limit = Some(1);
+        let err = store
+            .recover_retired()
+            .expect_err("recreate under 1-byte memory_limit must fail");
+        assert!(
+            err.is_memory_limit(),
+            "expected DuckDB memory_limit error, got {err}"
+        );
+        #[cfg(unix)]
+        assert_ne!(
+            sql_file_identity(&file),
+            old_id,
+            "Self::recreate unlinked old_id before failing with memory_limit"
+        );
+
+        store.memory_limit = None;
+        store
+            .recover_retired()
+            .expect("recover_retired must not wedge after OOM inside Self::recreate");
+    }
+
+    /// PR #750 R1 P1 (`store.rs:3366,3777`): when `open_limited_with_max_threads_tracked`
+    /// fails with a pre-open lock error or `remove_file` fails with non-`NotFound`,
+    /// `ReopenPathState` stays `Unchanged` / `Unlinked` and never adopts a foreign
+    /// inode.
+    #[test]
+    fn reopen_path_state_never_adopts_foreign_inode_on_pre_open_error() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let docs = fixture_v1();
+
+        let mut store = SqlStore::open(&file).expect("open");
+        sync_ambient(&mut store, &docs, "b3b:v1");
+        let old_id = store.file_identity().get();
+        #[cfg(unix)]
+        let _pin_old_inode = std::fs::File::open(&file).expect("pin old inode");
+
+        // Simulate a retired store whose own previous recreate left it in
+        // `Unlinked` (`opened_file_id = None, unlinked_by_self = true`).
+        InstancePolicy::retire(&store.policy, "test retire");
+        store.apply_reopen_path_state(ReopenPathState::Unlinked);
+        assert!(store.unlinked_by_self);
+        assert_eq!(store.file_identity().get(), None);
+
+        // Now a foreign owner replaces the file on disk (`I_foreign != old_id`).
+        std::fs::remove_file(&file).expect("unlink old");
+        let _ = std::fs::remove_file(wal_path(&file));
+        let foreign = SqlStore::open(&file).expect("open foreign");
+        let foreign_id = foreign.file_identity().get();
+        #[cfg(unix)]
+        assert_ne!(foreign_id, old_id);
+        drop(foreign);
+
+        // `recover_retired()` must refuse because `disk` is `Some(I_foreign)`
+        // (not `None`), leaving `opened_file_id = None` and NOT adopting `I_foreign`.
+        assert!(
+            matches!(store.recover_retired(), Err(ViewError::Busy(_))),
+            "unlinked_by_self store must refuse when a foreign inode stands at &self.file"
+        );
+        assert_eq!(
+            store.file_identity().get(),
+            None,
+            "refused recover_retired must never adopt foreign inode"
+        );
+        // Also verify `ReopenPathState::Unchanged` leaves identity untouched.
+        store.apply_reopen_path_state(ReopenPathState::Unchanged);
+        assert_eq!(store.file_identity().get(), None);
+        assert!(store.unlinked_by_self);
+        let _ = foreign_id;
     }
 }
 
