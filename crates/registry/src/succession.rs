@@ -947,6 +947,10 @@ pub(crate) fn grant(
         return adopted.map(|_| Granted::Kept);
     }
     succession.handed.store(true, Ordering::SeqCst);
+    // Cancel any optional post-warm SQL plane walks immediately on handover
+    // commit so the departing resident stops touching disk beside the
+    // successor and `drain_cold_builds` finishes promptly during shutdown.
+    registry.cancel_post_warm();
     // The lock leaves with its descriptor: closing this copy unlocks nothing.
     if let Some(lock) = singleton.take() {
         drop(lock.into_held());

@@ -612,8 +612,42 @@ engine-side.
   distinguishing still-published replaced caches from evicted private handles),
   and handover `drain_checked`/`publish_staged_checked`/`reconcile_seen_checked`
   (checking `require_published_prime_root` before every drain including
-  `flush_drain_only` and verifying `CheckedRoot::still_matches` inside
-  `state_to_push` before mutating ring/watch).
+  `flush_drain_only` and verifying `CheckedRoot::still_matches` and
+  `CheckedRoot::matches_ring_root` against the ring's primed Unix `(dev, ino)`
+  `RingState::root_id` inside `state_to_push` before mutating ring/watch, so a
+  concurrent warm on a replacement root `R2` can never pair an `R1` ring and
+  its `holes`/`debt` with `CheckedRoot(R2)` or drain `R1` debt off `R2`'s disk).
+  On an already-replaced root (`R1 -> R2`), two-phase transition separates
+  abandoning dead `R1` state from adopting `R2`: (1) abandoning unrecoverable
+  `R1` open holes (`RootRing::skip_unread` so subscribers see an
+  `OutsideHistory` resync gap) and `watch.debt` (`WatchState::clear_all_debt`,
+  preserving `debt ⊆ behind` and retiring handles off-lock) runs ONLY while
+  holding `.meridian/write.lock` AND `ring.state` (`state_to_push`), keeping
+  `state.root_id` at `Some(I1)` until `state.watch` itself settles or reconciles
+  onto `R2` so `probe_subscribed_vouch` (which checks `ring.root_id_matches(&checked)`
+  against the primed ring) never answers `Vouched` while `watch` still holds `R1`;
+  (2) `state.root_id = Some(I2)` commits ONLY inside the same `state_to_push` /
+  `state` critical section that advances or verifies `state.watch` onto an `R2`
+  observation across `WorkspaceRing::settle`, `cycle_locked(Work::Tell)`,
+  `prepare_unvouchable_unquiesced`, and `sync_baseline_silent` (and priming in
+  `prime_beside`, `cycle_locked(Work::Prime)`, and `reconcile_seen` stamps
+  `state.root_id` strictly from a `CheckedRoot` minted by `lock_published_memo`,
+  never falling back to live-disk `dir_identity`). Steady-state `drain_inner`
+  enforces `RingState::root_id` against live disk even when `checked == None`
+  (`drain_counted`/`drain`), never draining `R1` holes or debt off `R2`'s disk.
+  Across Unix flocks on distinct directory inodes (`L1` on `R1.old` vs `L2` on
+  `R2`), `RootRing::advance` drops frames with `seq <= evicted` or
+  `seq <= entries.back().seq()`, `RootRing::trim` keeps `evicted` monotone, and
+  `WorkspaceRing::record` checks both seq monotonicity and the door's captured
+  `root_id` against `state.root_id` so a late `R1` door neither corrupts
+  `RootRing` nor rewinds `WatchState` back onto `R1`. `cache_within(apply_feed=true)` never returns an unapplied `Trusted`
+  detached cache with `applied == None` (whether from concurrent eviction or
+  unregister, a rival `FeedSlot::Failed` retirement, or mid-apply detachment):
+  it locks the cache (propagating lock timeouts or caller-gone errors rather
+  than swallowing them in `mark_retired_cache_untrusted`), marks it untrusted,
+  unbinds stale stamps, and reports `Some(Applied::Sweep(MissedEvent))`, while
+  `vouched_quiet` / `vouched_quiet_within` / `vouched_quiet_under` re-verify
+  `CheckedRoot` under `Mutex<DomainCache>` before answering quiet.
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
@@ -939,7 +973,13 @@ engine-side.
   and cross-thread `ObservationOrder`;
   commit skips any path concurrently overlaid by a write door (preserving the
   newer overlay and re-queuing the path for verification on the next pass, on
-  both `Pending::Paths` and `Rung::Rebaseline`),
+  both `Pending::Paths` and `Rung::Rebaseline`); on `Pending::Paths`, whenever
+  any path is skipped into `requeue_dirty`, commit skips
+  `note_concurrent_prefix_window` and returns `Applied::Requeued`
+  (`collapses_doubt() == true`, restoring any drained unwatched looks) so no
+  caller (`currency_refresh`, `door_observation*`, `vouched_quiet*`,
+  `lock_current`, or quiesced `NonCollapsing` borrow) can vouch the stale
+  overlay root as current or admit a guarded write on a stale `if_root`,
   retries on a concurrent floor sweep or membership change, and rolls any
   uncommitted taken pending set back into the feed before releasing the apply
   gate if a bounded commit lock expires.
@@ -1282,7 +1322,21 @@ watch state's baseline map (`WatchState::heap_bytes`). The memo's stamp
 clock closure is its own allocation (the registry builds one per binding);
 what the closure captures is its owner's. Owners share `Arc` allocations
 across generations, so these censuses take one `residency::census::Seen` and
-count each shared allocation once. `Seen` keys an allocation by address and
+count each shared allocation once (or, for `GenerationMap` trees inside the
+host floor census, cache each immutable page's isolated subtree byte total on
+the page, tag each cold-built map with a lineage id inherited only on clone so
+disjoint cold rebuilds short-circuit directly to the cached isolated total in
+O(1), skip `prior` key lookups whenever a map's value sizer returns `0`, and
+diff same-lineage live generations of the same workspace against earlier ones
+by skipping shared `Arc` subtrees via `contains_page` and shared value `Arc`s
+at the same key up to a per-census detached-leaf budget before falling back
+only on additional detached leaves (never shared branch subtrees) to cached
+`subtree_bytes` as a conservative upper bound that never under-charges,
+producing the exact same total in O(1) when unchanged and O(|touched| log N)
+after an incremental publish while keeping cold rebuilds and bulk edits bounded;
+`Watcher` likewise maintains its baseline entries' byte sum incrementally across
+`replace` and `advance` so `Watcher::heap_bytes` is O(1)). `Seen` keys an
+allocation by address and
 holds a clone of every `Arc` it counts until the census ends, so a census
 that walks owners one at a time — upgrade, count, drop — cannot meet a freed
 allocation's address reused by a new one and skip it. std does not expose a
@@ -2405,8 +2459,11 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   each `push_loop` dedicated to draining `frames_for`, checking peer liveness
   and idle deadlines, and flushing frames to the socket so committed `put`
   deltas deliver without waiting for a `DETECT_FLOOR_CADENCE` backstop pass.
-  The detect worker installs `fs::caller::watch` against daemon shutdown and
-  handover quiesce (so unlocked `backstop_movers` walks abort promptly), exits
+  The detect worker installs a per-pass `fs::caller::watch` around each
+  `detect_unless` invocation against daemon shutdown, handover quiesce, and
+  `!has_subscribers()` (so an abandoned handover never latches `Gone::Stopping`
+  across `resume_all`, unlocked `backstop_movers` walks abort promptly, and an
+  unsubscribed worker exits without acquiring `.meridian/write.lock`), exits
   when `has_subscribers()` drops to zero, and is drained boundedly by daemon
   teardown. A flock still held at the budget
   refuses the `sub` `workspace_busy` and leaves the watch unprimed; the
