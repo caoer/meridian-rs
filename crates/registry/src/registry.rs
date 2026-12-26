@@ -14806,16 +14806,16 @@ mod engine_tests {
     }
 
     /// With a host of budget B the registry keeps at most
-    /// max(1, (B/4) / 256 MiB) SQL caches open, closing the least recently
-    /// used one's handle, and each runs under 256 MiB (merkle-spec §6.4, the
-    /// SQL memory policy). B = 2 GiB: two caches.
+    /// max(1, (B/4) / L) SQL caches open, closing the least recently
+    /// used one's handle, and each runs under L = clamp(B/16, 512 MiB, 2 GiB)
+    /// (merkle-spec §6.4, the SQL memory policy). B = 4 GiB: two caches of 512 MiB.
     #[test]
     fn a_host_bounds_the_open_sql_caches_and_closes_the_least_recently_used() {
         let home = tempfile::tempdir().unwrap();
         let cache_root = home.path().join("cache");
         fs::create_dir_all(&cache_root).unwrap();
         let host = Arc::new(crate::residency::Host::new(
-            crate::residency::controller::Controller::new(2 << 30),
+            crate::residency::controller::Controller::new(4 << 30),
             crate::raw_store::RawStore::new(&home.path().join("backing")).unwrap(),
         ));
         let reg = Registry::new(
@@ -14840,11 +14840,11 @@ mod engine_tests {
                 "the least recently used one is closed"
             );
         }
-        assert_eq!(sql_memory_limit(&reg, &ws[2]), "256.0 MiB");
+        assert_eq!(sql_memory_limit(&reg, &ws[2]), "512.0 MiB");
     }
 
     /// A separate body-cache cap on the residency controller does not shrink
-    /// the `DuckDB` SQL pool: each cache still sizes L = clamp(B/32, 256 MiB,
+    /// the `DuckDB` SQL pool: each cache still sizes L = clamp(B/16, 512 MiB,
     /// 2 GiB) from the host budget B (`MRD_RESIDENCY_HOST_BYTES`) (merkle-spec
     /// §6.4).
     #[test]
@@ -14852,7 +14852,7 @@ mod engine_tests {
         let home = tempfile::tempdir().unwrap();
         let cache_root = home.path().join("cache");
         fs::create_dir_all(&cache_root).unwrap();
-        let host_budget: usize = 32 << 30;
+        let host_budget: usize = 16 << 30;
         let body_cap: usize = 256 << 20;
         let host = Arc::new(crate::residency::Host::new(
             crate::residency::controller::Controller::with_body_cap(host_budget, body_cap),
@@ -14891,7 +14891,7 @@ mod engine_tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(setting, expected_setting, "DuckDB pool stays B/32 (1 GiB)");
+        assert_eq!(setting, expected_setting, "DuckDB pool stays B/16 (1 GiB)");
     }
 
     /// Without a host B is the machine's physical memory: each SQL cache
@@ -14950,7 +14950,7 @@ mod engine_tests {
         let cache_root = home.path().join("cache");
         fs::create_dir_all(&cache_root).unwrap();
         let host = Arc::new(crate::residency::Host::new(
-            crate::residency::controller::Controller::new(2 << 30),
+            crate::residency::controller::Controller::new(4 << 30),
             crate::raw_store::RawStore::new(&home.path().join("backing")).unwrap(),
         ));
         let reg = Registry::new(
@@ -14987,7 +14987,7 @@ mod engine_tests {
         let cache_root = home.join("cache");
         fs::create_dir_all(&cache_root).unwrap();
         let host = Arc::new(crate::residency::Host::new(
-            crate::residency::controller::Controller::new(2 << 30),
+            crate::residency::controller::Controller::new(4 << 30),
             crate::raw_store::RawStore::new(&home.join("backing")).unwrap(),
         ));
         Registry::new(
@@ -15178,7 +15178,7 @@ mod engine_tests {
         let cache_root = home.path().join("cache");
         fs::create_dir_all(&cache_root).unwrap();
         let host = Arc::new(crate::residency::Host::new(
-            crate::residency::controller::Controller::new(2 << 30),
+            crate::residency::controller::Controller::new(4 << 30),
             crate::raw_store::RawStore::new(&home.path().join("backing")).unwrap(),
         ));
         let reg = Registry::new(

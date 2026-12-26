@@ -54,10 +54,11 @@ pub(crate) const COMPACT_DIR: &str = "sql-compact";
 /// free for foreground hooks and queries while cutting per-thread buffers.
 pub(crate) const COMPACT_MAX_THREADS: u64 = 2;
 
-/// Steady `memory_limit` ceiling for a background compaction build (512 MiB).
-/// Cold builds spill cleanly to `sql-compact/sql-spill` at 1–2 threads, so
-/// running a second full `L` (1.4–2 GiB) instance beside the live cache
-/// unnecessarily inflates peak RSS/swap on busy hosts.
+/// Steady `memory_limit` floor and ceiling for a background compaction build
+/// (256 MiB–512 MiB). Cold builds spill cleanly to `sql-compact/sql-spill` at
+/// 1–2 threads, so running a second full `L` (1.4–2 GiB) instance beside the
+/// live cache unnecessarily inflates peak RSS/swap on busy hosts.
+pub(crate) const COMPACT_MEMORY_LIMIT_MIN: u64 = 256 << 20;
 pub(crate) const COMPACT_MEMORY_LIMIT_MAX: u64 = 512 << 20;
 
 /// Escalation ceiling for a background compaction build (1–2 GiB).
@@ -66,13 +67,13 @@ const COMPACT_APPEND_CAP_MAX: u64 = 2 << 30;
 
 /// Steady `memory_limit` for a background compaction build, derived from the
 /// workspace's steady cache limit `L`: `L / 2` clamped between
-/// [`crate::residency::SQL_CACHE_LIMIT`] (256 MiB) and
+/// [`COMPACT_MEMORY_LIMIT_MIN`] (256 MiB) and
 /// [`COMPACT_MEMORY_LIMIT_MAX`] (512 MiB), never above `L` itself.
 #[must_use]
 pub(crate) fn compact_memory_limit(steady_limit: Option<u64>) -> Option<u64> {
     steady_limit.map(|steady| {
         (steady / 2)
-            .clamp(crate::residency::SQL_CACHE_LIMIT, COMPACT_MEMORY_LIMIT_MAX)
+            .clamp(COMPACT_MEMORY_LIMIT_MIN, COMPACT_MEMORY_LIMIT_MAX)
             .min(steady)
     })
 }
@@ -89,7 +90,7 @@ pub(crate) fn compact_append_cap(
     compact_limit: Option<u64>,
 ) -> Option<u64> {
     match (steady_limit, compact_limit) {
-        (Some(steady), Some(compact)) if steady >= crate::residency::SQL_CACHE_LIMIT => Some(
+        (Some(steady), Some(compact)) if steady >= COMPACT_MEMORY_LIMIT_MIN => Some(
             steady
                 .saturating_mul(2)
                 .clamp(COMPACT_APPEND_CAP_MIN, COMPACT_APPEND_CAP_MAX)
@@ -2016,28 +2017,28 @@ mod tests {
     fn compact_limits_bound_memory_and_escalation_across_host_sizes() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        // 8 GiB host (L = 256 MiB): compact starts at 256 MiB, escalates to at most 1 GiB.
+        // L = 256 MiB (compact floor): compact starts at 256 MiB, escalates to at most 1 GiB.
         assert_eq!(compact_memory_limit(Some(256 * MIB)), Some(256 * MIB));
         assert_eq!(
             compact_append_cap(Some(256 * MIB), Some(256 * MIB)),
             Some(GIB)
         );
-        // 16 GiB host (L = 512 MiB): compact starts at 256 MiB, escalates to at most 1 GiB.
+        // 6-8 GiB host (L = 512 MiB): compact starts at 256 MiB, escalates to at most 1 GiB.
         assert_eq!(compact_memory_limit(Some(512 * MIB)), Some(256 * MIB));
         assert_eq!(
             compact_append_cap(Some(512 * MIB), Some(256 * MIB)),
             Some(GIB)
         );
-        // 32 GiB / 47 GiB / 64+ GiB hosts: compact starts at 512 MiB, escalates to at most 2 GiB.
+        // 16 GiB (L = 1 GiB) / 32+ GiB (L = 2 GiB): compact starts at 512 MiB, cap 2 GiB.
         assert_eq!(compact_memory_limit(Some(GIB)), Some(512 * MIB));
         assert_eq!(
             compact_append_cap(Some(GIB), Some(512 * MIB)),
             Some(2 * GIB)
         );
-        let yul_l = (47 * GIB) / 32;
-        assert_eq!(compact_memory_limit(Some(yul_l)), Some(512 * MIB));
+        let mid_l = 1504 * MIB;
+        assert_eq!(compact_memory_limit(Some(mid_l)), Some(512 * MIB));
         assert_eq!(
-            compact_append_cap(Some(yul_l), Some(512 * MIB)),
+            compact_append_cap(Some(mid_l), Some(512 * MIB)),
             Some(2 * GIB)
         );
         assert_eq!(compact_memory_limit(Some(2 * GIB)), Some(512 * MIB));
@@ -2045,7 +2046,7 @@ mod tests {
             compact_append_cap(Some(2 * GIB), Some(512 * MIB)),
             Some(2 * GIB)
         );
-        // Synthetic small limit below SQL_CACHE_LIMIT never raises above steady.
+        // Synthetic small limit below COMPACT_MEMORY_LIMIT_MIN never raises above steady.
         assert_eq!(compact_memory_limit(Some(64 * MIB)), Some(64 * MIB));
         assert_eq!(
             compact_append_cap(Some(64 * MIB), Some(64 * MIB)),

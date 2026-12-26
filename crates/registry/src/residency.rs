@@ -250,11 +250,11 @@ pub struct SqlBudget {
 }
 
 /// The floor of the steady per-cache `memory_limit` L (merkle-spec §6.4,
-/// the SQL memory policy): L is B/32 held between this and
+/// the SQL memory policy): L is B/16 held between this and
 /// [`SQL_CACHE_LIMIT_MAX`]. An append's need grows with the store, its
 /// history and the thread count (232 / 312 MiB median / max on an 82k-page
 /// root), so an append L refuses escalates ([`SqlEscalation`]).
-pub const SQL_CACHE_LIMIT: u64 = 256 << 20;
+pub const SQL_CACHE_LIMIT: u64 = 512 << 20;
 
 /// The ceiling of the steady per-cache `memory_limit` L (merkle-spec §6.4).
 pub const SQL_CACHE_LIMIT_MAX: u64 = 2 << 30;
@@ -285,7 +285,7 @@ impl SqlBudget {
     #[must_use]
     pub fn for_budget(budget: usize) -> Option<Self> {
         let budget = u64::try_from(budget).unwrap_or(u64::MAX);
-        let cache_limit = (budget / 32).clamp(SQL_CACHE_LIMIT, SQL_CACHE_LIMIT_MAX);
+        let cache_limit = (budget / 16).clamp(SQL_CACHE_LIMIT, SQL_CACHE_LIMIT_MAX);
         (budget != 0).then(|| Self {
             cache_limit,
             open_caches: usize::try_from(budget / 4 / cache_limit)
