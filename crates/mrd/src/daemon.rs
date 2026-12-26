@@ -31,10 +31,6 @@ static SIGNALLED: AtomicBool = AtomicBool::new(false);
 /// a nonexistent path to force the spawn-impossible degrade.
 const DAEMON_BIN_ENV: &str = "MERIDIAN_DAEMON_BIN";
 
-/// The extension of the detached daemon's voice file, beside the socket and the
-/// pidfile that already key off the same stem ([`voice_path`]).
-const VOICE_EXTENSION: &str = "log";
-
 /// How much of the lane's new region [`voice_since`] may quote. The region can
 /// be a whole timing firehose; a daemon's dying words are at its END.
 const VOICE_QUOTE_BYTES: u64 = 4096;
@@ -155,9 +151,10 @@ fn tune_allocator() {
 pub(crate) fn run(successor: bool) -> Result<(), Fail> {
     timing::enable_say_timestamps();
     tune_allocator();
-    raise_open_file_limit();
     let mut config = Config::resolve()
         .map_err(|e| Fail::tool(format!("cannot resolve the daemon layout: {e}")))?;
+    maybe_mirror_legacy_runtime_voice(&config);
+    raise_open_file_limit();
     // Only this crate can read the baked sha (`build.rs` bakes it into this crate's
     // compilation environment), so the host hands it to the registry. The `unknown`
     // fallback rides through verbatim: publishing an identity, even an unnamed one,
@@ -286,16 +283,66 @@ pub(crate) fn spawn_detached() -> io::Result<u32> {
     command.spawn().map(|child| child.id())
 }
 
-/// Where a detached daemon speaks: beside the socket, `<socket-stem>.log` — the
-/// same per-cache-root keying the pidfile already uses (`<socket-stem>.pid`), so
-/// client and daemon derive it from one function and always agree.
+/// Where a detached daemon speaks: `<cache-root>/registry/daemon.log`, inside
+/// the persistent registry directory beside `state.json` and `socket`. Keeping
+/// it under the cache root rather than beside the socket under
+/// `$XDG_RUNTIME_DIR/mrd/` (a tmpfs on Linux) lets the log survive a reboot and
+/// keeps client and daemon on one path regardless of `XDG_RUNTIME_DIR`.
 ///
 /// # Errors
 ///
 /// Returns [`io::ErrorKind::NotFound`] when no cache root resolves — the same
 /// condition that leaves the client with no socket to dial.
 pub(crate) fn voice_path() -> io::Result<PathBuf> {
-    Ok(registry::default_socket_path()?.with_extension(VOICE_EXTENSION))
+    registry::default_voice_path()
+}
+
+/// When an older supervisor (such as a pre-migration `ccc-statusd`) attached
+/// stderr to the legacy runtime-directory log (`<socket-stem>.log`, which sits
+/// on tmpfs on Linux), mirror [`timing::say!`] lines into
+/// `<cache-root>/registry/daemon.log` too so operational lines survive a reboot
+/// while the supervisor's own tail of the runtime file keeps working.
+///
+/// No-op when stderr is already the persistent log, a terminal, a pipe, or any
+/// caller-chosen file (e.g. a test harness capturing stderr).
+fn maybe_mirror_legacy_runtime_voice(config: &Config) {
+    let legacy = config.socket_path.with_extension("log");
+    let persistent = registry::voice_path_for_cache_root(&config.cache_root);
+    if legacy == persistent {
+        return;
+    }
+    if !stderr_is_same_file(&legacy) || stderr_is_same_file(&persistent) {
+        return;
+    }
+    let opened = persistent
+        .parent()
+        .map_or(Ok(()), prepare_voice_dir)
+        .and_then(|()| OpenOptions::new().create(true).append(true).open(&persistent));
+    match opened {
+        Ok(file) => timing::set_say_mirror(file),
+        Err(error) => timing::say!(
+            "cannot open persistent daemon log `{}` ({error}) — continuing on stderr only",
+            persistent.display()
+        ),
+    }
+}
+
+/// Whether process stderr (fd 2) points at the same inode as `path`.
+fn stderr_is_same_file(path: &Path) -> bool {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(path_meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    // SAFETY: STDERR_FILENO is an open descriptor for the process's lifetime,
+    // and ManuallyDrop ensures this handle never closes it.
+    let stderr =
+        std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(libc::STDERR_FILENO) });
+    let Ok(stderr_meta) = stderr.metadata() else {
+        return false;
+    };
+    stderr_meta.dev() == path_meta.dev() && stderr_meta.ino() == path_meta.ino()
 }
 
 /// How many bytes the lane already holds — the mark a caller takes BEFORE
