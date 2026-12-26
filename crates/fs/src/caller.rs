@@ -568,7 +568,7 @@ mod tests {
         let _watch = super::watch_every(Duration::from_millis(5), move || {
             (started.elapsed() >= Duration::from_millis(20)).then_some(Gone::Stopping)
         });
-        let (_, res) = super::wait_timeout_while(
+        let (_guard, res) = super::wait_timeout_while(
             &signal,
             state.lock().unwrap(),
             Instant::now() + Duration::from_secs(2),
@@ -583,7 +583,7 @@ mod tests {
 
         // Under `hold()`, wait_timeout_while ignores cancellation and waits for deadline.
         let _hold = hold();
-        let (_, res) = super::wait_timeout_while(
+        let (_guard, res) = super::wait_timeout_while(
             &signal,
             state.lock().unwrap(),
             Instant::now() + Duration::from_millis(25),
