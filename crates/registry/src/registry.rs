@@ -17952,4 +17952,106 @@ mod engine_tests {
             "prewarm_sql_planes must never open DuckDB before handover"
         );
     }
+
+    /// Cold-boot `cold_gate` background `drawer-rebuild` pre-warms `base_walk`
+    /// and `exclusion_index` after publishing the engine when an on-disk
+    /// `sql.duckdb` already exists, and skips them when none exists.
+    #[test]
+    fn cold_gate_drawer_rebuild_prewarms_sql_planes_when_sql_cache_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_with_sql = dir.path().join("ws_with_sql");
+        let ws_no_sql = dir.path().join("ws_no_sql");
+        let cache_dir = dir.path().join("cache");
+        for ws in [&ws_with_sql, &ws_no_sql] {
+            fs::create_dir_all(ws).unwrap();
+            fs::write(ws.join("a.md"), "# A\n").unwrap();
+            fs::write(
+                ws.join("notes.base"),
+                "views:\n  - type: table\n    name: all\n",
+            )
+            .unwrap();
+            fs::write(ws.join("extra.txt"), "non-markdown\n").unwrap();
+        }
+        fs::create_dir_all(&cache_dir).unwrap();
+        let can_sql = workspace::canonicalize(&ws_with_sql).unwrap();
+        let can_no_sql = workspace::canonicalize(&ws_no_sql).unwrap();
+        let dom_sql = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can_sql.clone())).unwrap();
+        let dom_no_sql =
+            ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can_no_sql.clone())).unwrap();
+
+        // Seed on-disk `sql.duckdb` for `ws_with_sql` only, then shut down prior registry.
+        {
+            let prior = Registry::new(
+                crate::state::StateStore::new(dir.path().join("state1.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            prior.register(&can_sql);
+            prior.warm_or_build(&can_sql).unwrap();
+            let _ = prior.sql_store(&can_sql).unwrap();
+            assert!(prior.close_sql_stores());
+        }
+
+        // Fresh cold-boot registry with `myself` wired (background `drawer-rebuild`).
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can_sql);
+        cold.register(&can_no_sql);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for ws in [&can_sql, &can_no_sql] {
+            while cold.cold_gate(ws).unwrap() != ColdGate::Serve {
+                assert!(Instant::now() < deadline, "cold_gate never served");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(
+            cold.drain_cold_builds(Duration::from_secs(10)),
+            "post-warm sql planes must finish inside drain_cold_builds"
+        );
+
+        let feed_sql = cold
+            .live_feed(&can_sql)
+            .expect("live feed after cold_gate rebuild");
+        assert!(
+            matches!(
+                feed_sql.plan_base_walk(&dom_sql),
+                feed::PlanePlan::Reuse { .. }
+            ),
+            "cold_gate drawer-rebuild must pre-warm base_walk when sql.duckdb exists"
+        );
+        assert!(
+            matches!(
+                feed_sql.plan_exclusion_index(&dom_sql),
+                feed::PlanePlan::Reuse { .. }
+            ),
+            "cold_gate drawer-rebuild must pre-warm exclusion_index when sql.duckdb exists"
+        );
+        assert!(
+            cold.open_sql_workspaces().is_empty(),
+            "drawer-rebuild post-warm must not open DuckDB"
+        );
+
+        let feed_no_sql = cold
+            .live_feed(&can_no_sql)
+            .expect("live feed for workspace without sql.duckdb");
+        assert!(
+            matches!(
+                feed_no_sql.plan_base_walk(&dom_no_sql),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cold_gate drawer-rebuild must skip base_walk when sql.duckdb is absent"
+        );
+        assert!(
+            matches!(
+                feed_no_sql.plan_exclusion_index(&dom_no_sql),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cold_gate drawer-rebuild must skip exclusion_index when sql.duckdb is absent"
+        );
+    }
 }
