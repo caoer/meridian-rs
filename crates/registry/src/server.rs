@@ -1549,6 +1549,12 @@ pub struct RunningServer {
     reaper: Option<JoinHandle<()>>,
     prewarm: Option<JoinHandle<()>>,
     sql_preopen: Option<SqlPreopenTask>,
+    /// True when `stop_serving` timed out waiting for `sql_preopen` during a
+    /// non-handover stop: `stop()` keeps the singleton flock held and
+    /// `stop_process()` exits via `_exit(0)` so the kernel closes the flock
+    /// and any detached `DuckDB` file handles atomically without running C++
+    /// atexit destructors under the live `DuckDB` thread.
+    sql_preopen_detached: bool,
     saver: Option<JoinHandle<()>>,
     registry: Arc<Registry>,
     socket_path: PathBuf,
@@ -1922,6 +1928,7 @@ impl RunningServer {
             reaper: Some(reaper),
             prewarm: Some(prewarm),
             sql_preopen,
+            sql_preopen_detached: false,
             saver: Some(saver),
             registry,
             socket_path: config.socket_path,
@@ -1999,7 +2006,7 @@ impl RunningServer {
         // is settled after the stop.
         self.stop();
         before_exit();
-        if !self.handed_over() {
+        if !self.handed_over() && !self.sql_preopen_detached {
             return;
         }
         self.registry.abort_residency_store();
@@ -2024,7 +2031,9 @@ impl RunningServer {
         self.succession.close_listener();
         self.shutdown.store(true, Ordering::SeqCst);
         self.stop_serving();
-        self.succession.release_singleton();
+        if !self.sql_preopen_detached {
+            self.succession.release_singleton();
+        }
     }
 
     /// Wait for in-flight commits across all served workspaces BEFORE removing
@@ -2130,10 +2139,12 @@ impl RunningServer {
         if let Some(handle) = self.prewarm.take() {
             let _ = handle.join();
         }
-        if let Some(task) = self.sql_preopen.take()
-            && !task.join_bounded(self.drain_cold_builds)
-        {
-            timing::say!("registry: shutdown while sql pre-open is still in flight");
+        if let Some(task) = self.sql_preopen.take() {
+            self.registry.cancel_in_flight_sql_opens();
+            if !task.join_bounded(self.drain_cold_builds) {
+                self.sql_preopen_detached = true;
+                timing::say!("registry: shutdown while sql pre-open is still in flight");
+            }
         }
         if let Some(handle) = self.saver.take() {
             let _ = handle.join();
