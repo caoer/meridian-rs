@@ -162,12 +162,12 @@ pub(crate) fn log_refused_write(
     attached: Option<&Path>,
     meta: RefusedWriteMeta<'_>,
 ) {
+    // `WriteLock::acquire_within` records `LAST_BUSY_LOCK_HOLDER` on every
+    // `WouldBlock` and clears it on `Ok`, so `None` here means a non-flock
+    // `WorkspaceBusy` (memo wait, admission deadline, ctx.sql drift, etc.)
+    // and must render `lock_holder=none` rather than peeking an unrelated hold.
     let busy_holder = if error.code == ErrorCode::WorkspaceBusy {
-        fs::WriteLock::take_last_busy_holder().or_else(|| {
-            attached
-                .and_then(|ws| fs::WriteLock::holder(&fs::WorkspaceRoot(ws.to_path_buf())))
-                .map(|(holder, held)| fs::BusyLockHolder::InProcess { holder, held })
-        })
+        fs::WriteLock::take_last_busy_holder()
     } else {
         fs::WriteLock::clear_last_busy_holder();
         None
@@ -11742,5 +11742,52 @@ mod push_loop_floor_tests {
         );
 
         server.shutdown();
+    }
+
+    #[test]
+    fn refused_write_logs_lock_holder_none_for_non_flock_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+        let _unrelated_hold = fs::WriteLock::acquire(&ws_root)
+            .expect("acquire write.lock")
+            .timed("flock.hold.door");
+        fs::WriteLock::clear_last_busy_holder();
+
+        let err = wire::ErrorBody::new(wire::ErrorCode::WorkspaceBusy);
+        super::log_refused_write(
+            "splice",
+            "doc.md",
+            &err,
+            wire_serve::rev::Rev::V3,
+            Duration::from_millis(5),
+            Some(&ws),
+            super::RefusedWriteMeta::default(),
+        );
+
+        let ws_str = ws.display().to_string();
+        let matched = {
+            let lines = super::REFUSED_WRITE_LINES.lock().unwrap();
+            lines
+                .iter()
+                .rev()
+                .find(|line| line.contains(&ws_str) && line.contains("code=workspace_busy"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!("expected refused write line for {ws_str}, got: {lines:?}")
+                })
+        };
+        assert!(
+            matched.contains("lock_holder=none"),
+            "non-flock workspace_busy must log lock_holder=none even while another lock is held: \
+             {matched}"
+        );
+        assert!(
+            !matched.contains("lock_holder=door"),
+            "non-flock workspace_busy must not fabricate lock_holder=door: {matched}"
+        );
     }
 }

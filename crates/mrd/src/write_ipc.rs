@@ -37,7 +37,7 @@ const BUSY_HOLD_RETRY_CEIL: Duration = Duration::from_millis(500);
 /// `0` disables retrying for a pure single-attempt refusal.
 pub(crate) const BUSY_WAIT_ENV: &str = "MERIDIAN_BUSY_WAIT_MS";
 
-fn busy_wait_budget() -> Duration {
+pub(crate) fn busy_wait_budget() -> Duration {
     match std::env::var(BUSY_WAIT_ENV) {
         Ok(raw) => raw
             .trim()
@@ -186,7 +186,7 @@ pub(crate) fn call(door: &mut SocketDoor, request: &Value) -> Result<Value, Box<
     call_with_budget(door, request, busy_wait_budget())
 }
 
-fn call_with_budget(
+pub(crate) fn call_with_budget(
     door: &mut SocketDoor,
     request: &Value,
     budget: Duration,
@@ -205,11 +205,15 @@ fn call_with_budget(
                     return Err(err);
                 }
                 let spent = started.elapsed();
-                let wait = jittered_wait(&mut rng, backoff);
-                if spent.saturating_add(wait) > budget {
+                let Some(left) = budget.checked_sub(spent) else {
+                    annotate_busy_wait(&mut err, spent, attempts, budget);
+                    return Err(err);
+                };
+                if left.is_zero() {
                     annotate_busy_wait(&mut err, spent, attempts, budget);
                     return Err(err);
                 }
+                let wait = jittered_wait(&mut rng, backoff).min(left);
                 std::thread::sleep(wait);
                 let ceil = if started.elapsed() > DEFAULT_BUSY_WAIT {
                     BUSY_HOLD_RETRY_CEIL

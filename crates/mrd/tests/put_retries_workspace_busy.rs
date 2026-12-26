@@ -479,3 +479,62 @@ fn pin_rm_and_retire_mark_retry_past_busy_lock() {
         "retire mark must have marked guide.md: {guide_after}"
     );
 }
+
+/// Regression gate for PR #744 R1 P1: `mrd pin --refresh` on a multi-pin page
+/// shares ONE busy-retry budget across the entire refresh (and stops pass 0 on
+/// `workspace_busy`) instead of burning `N * budget` across all N rows.
+#[test]
+fn pin_refresh_shares_one_busy_budget_across_all_rows() {
+    let sb = sandbox();
+    let ws = sb.workspace();
+
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&ws)
+        .status()
+        .expect("git init");
+    assert!(git_init.success(), "git init");
+
+    let (mut daemon, _log_path) = sb.start_daemon_logged();
+    for idx in 0..6 {
+        let name = format!("t{idx}.md");
+        std::fs::write(ws.join(&name), format!("# T{idx}\n\nbody {idx}\n")).expect("target");
+        let pin = sb.run(
+            &ws,
+            &["pin", "doc.md", &format!("{name}#T{idx}")],
+            None,
+            &[],
+        );
+        assert_eq!(pin.status.code(), Some(0), "pin {name}: {}", stderr(&pin));
+    }
+
+    let _lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone())).expect("acquire write.lock");
+    let started = Instant::now();
+    let out = sb.run(
+        &ws,
+        &["pin", "--refresh", "doc.md"],
+        None,
+        &[("MERIDIAN_BUSY_WAIT_MS", "300")],
+    );
+    let elapsed = started.elapsed();
+    drop(_lock);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected refresh refusal under held write.lock: stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err_out = stderr(&out);
+    assert!(
+        err_out.contains("another meridian writer holds .meridian/write.lock"),
+        "expected workspace_busy refusal: {err_out}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "6-pin refresh with 300 ms budget must share one budget rather than multiplying N * budget (took {elapsed:?})"
+    );
+}

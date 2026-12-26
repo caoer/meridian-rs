@@ -188,6 +188,7 @@ pub(crate) fn serve_line_with_peer(
         token_count_endpoint,
         scope,
         guards,
+        peer_pid,
     };
     fs::WriteLock::clear_last_busy_holder();
     let result = serve(registry, ws, &request);
@@ -280,6 +281,8 @@ struct ScriptArgs {
     scope: Option<wire::Path>,
     /// §5.4 list — widening only.
     guards: Vec<wire::GuardEntry>,
+    /// Unix socket peer credentials for refused-write attribution.
+    peer_pid: Option<u32>,
 }
 
 /// The § A.7 literals-first refusal for an illegal `files[]` list, or `None`
@@ -549,6 +552,7 @@ fn live_serve(
             // Decode wall: effects ⇒ invocation present.
             invocation: request.invocation.clone().unwrap_or_default(),
             token_count_endpoint: request.token_count_endpoint.clone(),
+            peer_pid: request.peer_pid,
             run_seq: std::cell::Cell::new(0),
             reads_seen: std::cell::Cell::new(0),
             acts: std::cell::RefCell::new(Vec::new()),
@@ -624,6 +628,7 @@ struct LiveHost<'a> {
     /// The harness measuring endpoint (leg B) — the consumer daemon's own
     /// socket, dialed per `token_count()` call. None refuses "unbound".
     token_count_endpoint: Option<String>,
+    peer_pid: Option<u32>,
     run_seq: std::cell::Cell<u32>,
     reads_seen: std::cell::Cell<usize>,
     acts: std::cell::RefCell<Vec<(usize, effects::trace::TraceEntry)>>,
@@ -722,10 +727,32 @@ impl ScriptHost for LiveHost<'_> {
             pin: None,
             fields: std::collections::BTreeMap::default(),
         };
+        let put_started = Instant::now();
+        let actor_ref = (!self.actor.is_empty()).then_some(self.actor.as_str());
+        fs::WriteLock::clear_last_busy_holder();
         let (ring, cache) = self
             .registry
             .door_pair_within(&self.ws_path, None, true)
-            .map_err(|e| refuse(format!("put: {e}")))?;
+            .map_err(|e| {
+                let code = if e.kind() == std::io::ErrorKind::WouldBlock {
+                    ErrorCode::WorkspaceBusy
+                } else {
+                    ErrorCode::IoError
+                };
+                crate::server::log_refused_write(
+                    "script",
+                    path,
+                    &ErrorBody::new(code),
+                    Rev::V3,
+                    put_started.elapsed(),
+                    Some(&self.ws_path),
+                    crate::server::RefusedWriteMeta {
+                        peer_pid: self.peer_pid,
+                        actor: actor_ref,
+                    },
+                );
+                refuse(format!("put: {e}"))
+            })?;
         let plane = crate::ring::DoorPlane::published(self.registry, &self.ws, &ring, &cache);
         let observe = || plane.observe();
         let sql_world = crate::mw_sql::ResidentSql::new(self.registry, &self.ws_path, &cache);
@@ -741,7 +768,21 @@ impl ScriptHost for LiveHost<'_> {
                 feed: Some(&plane),
             }),
         )
-        .map_err(|e| refuse(format!("put: {}", error_text(&e))))?;
+        .map_err(|e| {
+            crate::server::log_refused_write(
+                "script",
+                path,
+                &e,
+                Rev::V3,
+                put_started.elapsed(),
+                Some(&self.ws_path),
+                crate::server::RefusedWriteMeta {
+                    peer_pid: self.peer_pid,
+                    actor: actor_ref,
+                },
+            );
+            refuse(format!("put: {}", error_text(&e)))
+        })?;
         // The sink recorded the frame inside the flock (`SeqSink::committed`);
         // the outcome's frame is data here, never re-advanced.
         let fingerprint_after = outcome
@@ -1059,10 +1100,32 @@ fn commit_premises(
 fn borrow_script_pair(
     registry: &Registry,
     ws: &Path,
+    paths: &[String],
+    request: &ScriptArgs,
 ) -> Result<crate::registry::DoorPair, CommitLeg> {
+    let started = Instant::now();
+    fs::WriteLock::clear_last_busy_holder();
     registry
         .door_pair_within(ws, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)
         .map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::WouldBlock {
+                ErrorCode::WorkspaceBusy
+            } else {
+                ErrorCode::IoError
+            };
+            let path = script_path_summary(paths);
+            crate::server::log_refused_write(
+                "script",
+                &path,
+                &ErrorBody::new(code),
+                Rev::V3,
+                started.elapsed(),
+                Some(ws),
+                crate::server::RefusedWriteMeta {
+                    peer_pid: request.peer_pid,
+                    actor: request.actor.as_deref().filter(|s| !s.is_empty()),
+                },
+            );
             if e.kind() == std::io::ErrorKind::WouldBlock {
                 CommitLeg::Refused(Refusal::minted(
                     Recovery::Retry,
@@ -1124,7 +1187,7 @@ fn commit(
     // program is free. The live-effects seam is a different decision — its
     // `run()` effects have already fired and cannot be re-run — and is carded
     // separately, not bounded here.
-    let (ring, cache) = match borrow_script_pair(registry, ws) {
+    let (ring, cache) = match borrow_script_pair(registry, ws, &paths, request) {
         Ok(pair) => pair,
         Err(leg) => return leg,
     };
@@ -1217,7 +1280,7 @@ fn commit(
                 commit_started.elapsed(),
                 Some(ws),
                 crate::server::RefusedWriteMeta {
-                    peer_pid: None,
+                    peer_pid: request.peer_pid,
                     actor: request.actor.as_deref().filter(|s| !s.is_empty()),
                 },
             );
@@ -2307,6 +2370,7 @@ mod tests {
             token_count_endpoint: None,
             scope: None,
             guards: Vec::new(),
+            peer_pid: None,
         }
     }
 
