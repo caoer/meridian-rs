@@ -353,7 +353,25 @@ under `.meridian/move-journal/` (written via temp file + `fsync` + atomic
 `rename` + directory sync, syncing newly created parent directories, read
 non-blocking without following symlinks and propagating non-absence I/O errors
 on the journal file, aborting before any write if the journal cannot be
-persisted); disambiguation-only rewrites commit ahead of rewrites that mint
+persisted); during this pre-commit write, uncommitted Run 2+ upgrades
+(including non-minting rewrites of already-journaled files) are staged in a
+separate per-entry `pending` transition (`{ pre, post, minted, retired }`)
+without mutating committed `(post, minted)`: on retry `read_move_journal`
+collapses `pending` into committed `(post, (minted - pending.retired) ∪
+pending.minted)` and classifies the file as confirmed when
+`live == pending.post`, discards `pending` cleanly when `live == post`
+(confirmed) or `live == pending.pre` (admitted outside-edited file untouched
+across a pre-commit crash, kept as `edited` against committed `minted`), treats
+explicit JSON `null` for `pending`, `pending.pre`, or `pending.retired` as
+absent and fails closed on a malformed `pending` field rather than silently
+dropping the entry, and
+on any other outside edit (`live ∉ {pre, post, pending.pre, pending.post}`)
+discards `pending` when `((minted - pending.retired) ∪ pending.minted) ==
+minted` (full map equality) and otherwise fails closed with an I/O refusal
+naming the path, journal file, and pending keys rather than guessing; on a
+caught partial failure, `sync_journal_after_failure` collapses only
+confirmed-committed (unrestored) entries and clears `pending`.
+Disambiguation-only rewrites commit ahead of rewrites that mint
 links to moved pages. Recovery never depends on OLD's POSIX inode, so atomic
 edits (`mrd put`, editor saves, or OLD self-rewrites) between interruption and
 retry never invalidate an active journal, nor does an intruder occupying NEW
@@ -371,7 +389,9 @@ post-image digest (or, after an outside edit away from both pre-image and
 post-image, when it carries no remaining unrewritten ambient link — excluding
 links matching its recorded minted pairs and intentionally kept `Decision::Keep`
 links — and no unrewritten rooted wikilink, `frontmatter_rooted` string,
-`meridian-lock` row, or `.canvas` `file` node targeting a moved page); in
+`meridian-lock` row, or `.canvas` `file` node targeting a moved page, where
+rooted wikilinks and `meridian-lock` `object:` rows whose mapped replacement
+already equals the current spelling are kept as already rewritten); in
 those paths, an ambient link matching a recorded minted `(link_key -> dest)`
 pair is kept untouched iff it still resolves cleanly to `dest` under the
 post-move index (via `resolve_linkpath` for path-bearing spellings and unique

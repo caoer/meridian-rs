@@ -1145,3 +1145,92 @@ fn ring_sink_opening_does_not_rewind_memo_to_stale_v1() {
         "RingSink::opening must not rewind memo from v2 back to stale v1"
     );
 }
+
+/// PR #708 R1 Older P1 #3 (`splice_pin_commit_only_lock`): when a same-root
+/// pin target already carries its anchor (`promotion == None`) and is edited
+/// outside with a silent feed, commit-instant `targets` must still include
+/// that target so `if_root` refuses `RootMismatch` instead of admitting.
+#[test]
+fn pin_mw_already_anchored_same_root_target_outside_edit_refuses_stale_if_root() {
+    let mut world = world();
+    arm_pin_side_rule(&mut world);
+    // Give `pins/target.md` an explicit anchor so `mint_pin` performs no promotion.
+    let target_rel = "pins/target.md";
+    std::fs::write(
+        world.root.0.join(target_rel),
+        "# Target\n\n## Source\n^src\n\nbody v1\n",
+    )
+    .unwrap();
+    world.fresh_ring();
+    world.ring.prime(&world.root, &world.registry).unwrap();
+    let before_root = Root(fs::domain_snapshot(&world.root).unwrap().1.0);
+
+    // Outside edit modifies `pins/target.md` (keeping `^src`), feed silent.
+    outside(
+        &world,
+        target_rel,
+        "# Target\n\n## Source\n^src\n\nbody v2 outside\n",
+    );
+    let target_fp = {
+        let dry_probe = SpliceArgs {
+            premises: Vec::new(),
+            id: None,
+            path: wire::Path(CARD.to_owned()),
+            origin: wire_serve::guard::Origin::InProcess,
+            actor: None,
+            now: None,
+            receipt: None,
+            if_root: None,
+            dry: true,
+            force: true,
+            edits: Vec::new(),
+            plan_edits: Vec::new(),
+            pin: Some(wire::PinSpec {
+                target: wire::Path(target_rel.to_owned()),
+                selector: wire::ReadSel::parse("^src"),
+                vibe: None,
+                fingerprint: None,
+                sec_rev: None,
+                retire: None,
+            }),
+            fields: BTreeMap::default(),
+        };
+        let out = wire_serve::write::splice(&world.root, None, &dry_probe, &[], None).unwrap();
+        let wire::ResponseBody::Splice { pin, .. } = out.body else {
+            panic!("expected splice body");
+        };
+        let fact = pin.expect("pin fact");
+        assert!(!fact.promoted, "anchor ^src already exists so no promotion");
+        fact.fingerprint
+    };
+
+    let guarded = SpliceArgs {
+        premises: Vec::new(),
+        id: None,
+        path: wire::Path(CARD.to_owned()),
+        origin: wire_serve::guard::Origin::Wire,
+        actor: Some(alice()),
+        now: None,
+        receipt: None,
+        if_root: Some(before_root),
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: wire::Path(target_rel.to_owned()),
+            selector: wire::ReadSel::parse("^src"),
+            vibe: None,
+            fingerprint: Some(target_fp),
+            sec_rev: None,
+            retire: None,
+        }),
+        fields: BTreeMap::default(),
+    };
+    let err = world
+        .door(|plane, supplied| {
+            wire_serve::write::splice(&world.root, Some(plane), &guarded, &[], Some(supplied))
+        })
+        .expect_err("already-anchored pin target edited outside must refuse stale if_root");
+    assert_eq!(err, ErrorCode::RootMismatch);
+}

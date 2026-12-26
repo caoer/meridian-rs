@@ -394,7 +394,19 @@ impl<'a> WriteCacheHandle<'a> {
         self.check_deadline()?;
         if !guards.is_empty() {
             let mut absorbed: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
-            for path in targets.iter().filter(|path| guards.cover(path)) {
+            // Always check a domain-config surface FIRST whenever it is among
+            // the write's targets — even under a folder-only premise whose own
+            // scope does not cover it (PR #708 R1 P1 #1 / R2) — so a foreign
+            // ignore-rule change never passes on stale membership.
+            for path in targets
+                .iter()
+                .filter(|path| is_domain_config_path(&path.0))
+                .chain(
+                    targets
+                        .iter()
+                        .filter(|path| !is_domain_config_path(&path.0) && guards.cover(path)),
+                )
+            {
                 if let Some(leaf) = absorb_live_leaf(root, &mut memo, path)? {
                     absorbed.insert(PathBuf::from(&path.0), leaf.digest);
                     if let Some(cap) = captured.as_deref_mut() {
@@ -664,7 +676,7 @@ fn settled_root<'p>(
         // links or error ahead of guards.
         let mut memo =
             fs::lock_within(&door.cache, Some(bound)).map_err(|e| door_memo_refusal(&e))?;
-        take_in_live(root, &mut memo, target_paths).map_err(|e| io_to_wire(&e))?
+        take_in_live(root, &mut memo, target_paths).map_err(|e| door_memo_refusal(&e))?
     };
     if let Some(sink) = seq {
         sink.overwriting(overwriting);
@@ -955,17 +967,19 @@ fn preflight_guard_grammar(
 /// refusal instead of a narrower target/CAS fault.
 fn check_guards_precedence(
     root: &fs::WorkspaceRoot,
+    seq: Option<&dyn crate::seq::SeqSink>,
     door: &WriteCacheHandle<'_>,
     guards: Guards<'_>,
+    targets: &[&Path],
 ) -> Result<(), Box<ErrorBody>> {
     if guards.is_empty() {
         return Ok(());
     }
     door.refresh(root, guards)?;
     let _flock = acquire_write_lock(root)?;
-    let root_before = observed_root(root, door)?;
+    let root_before = settled_root(root, seq, door, targets.iter().copied())?;
     world_guard(guards.if_root, &root_before)?;
-    drop(door.hold(root, guards, &[])?);
+    drop(door.hold(root, guards, targets)?);
     Ok(())
 }
 
@@ -1254,10 +1268,17 @@ pub fn splice_until(
 
     let mut doc = load_doc(root, &args.path)?;
     let receipt = args.receipt.as_ref().map(|addr| &addr.path);
-    let pinned = minting
-        .map(|spec| &spec.target)
-        .filter(|path| path_confined(root, path).is_ok());
-    let own = || std::iter::once(&args.path).chain(receipt).chain(pinned);
+    let pinned = minting.and_then(|spec| {
+        resolve_pin_target(root, &spec.target)
+            .ok()
+            .filter(|target| target.mount.is_none())
+            .map(|target| target.rel)
+    });
+    let own = || {
+        std::iter::once(&args.path)
+            .chain(receipt)
+            .chain(pinned.as_ref())
+    };
     let mut root_before = settled_root(root, seq, &door, own())?;
 
     // §5.1 order: the world guard first — so a stale plan refuses before any
@@ -1914,11 +1935,13 @@ fn splice_commit_only_lock(
     // retryable engine refusal (`workspace_busy`, `lock_timeout`,
     // `corpus_warming`, `corpus_race`) — doing so would take the write lock
     // after the deadline or contention already refused the attempt.
+    let receipt_path = args.receipt.as_ref().map(|addr| &addr.path);
+    let precedence_targets: Vec<&Path> = std::iter::once(&args.path).chain(receipt_path).collect();
     let with_guard_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
         if err.code.recovery() == wire::Recovery::Retry {
             return err;
         }
-        if let Err(wider) = check_guards_precedence(root, door, guards) {
+        if let Err(wider) = check_guards_precedence(root, seq, door, guards, &precedence_targets) {
             return wider;
         }
         err
@@ -3187,18 +3210,28 @@ fn splice_pin_commit_only_lock(
         if_root: args.if_root.as_ref(),
         premises: &args.premises,
     };
+    let minting = args.pin.as_ref().filter(|spec| spec.retire != Some(true));
+    let retiring = args.pin.as_ref().filter(|spec| spec.retire == Some(true));
+    let pinned_target = minting.and_then(|spec| {
+        resolve_pin_target(root, &spec.target)
+            .ok()
+            .filter(|target| target.mount.is_none())
+            .map(|target| target.rel)
+    });
+    let receipt_path = args.receipt.as_ref().map(|addr| &addr.path);
+    let precedence_targets: Vec<&Path> = std::iter::once(&args.path)
+        .chain(receipt_path)
+        .chain(pinned_target.as_ref())
+        .collect();
     let with_guard_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
         if err.code.recovery() == wire::Recovery::Retry {
             return err;
         }
-        if let Err(wider) = check_guards_precedence(root, door, guards) {
+        if let Err(wider) = check_guards_precedence(root, seq, door, guards, &precedence_targets) {
             return wider;
         }
         err
     };
-
-    let minting = args.pin.as_ref().filter(|spec| spec.retire != Some(true));
-    let retiring = args.pin.as_ref().filter(|spec| spec.retire == Some(true));
     let mut initial_law = Some(initial_armed_law);
 
     for attempt in 0..=MAX_MW_RETRIES {
@@ -3485,7 +3518,8 @@ fn splice_pin_commit_only_lock(
             1 + mw_entries.len()
                 + mw.births.len()
                 + usize::from(args.receipt.is_some())
-                + usize::from(promo_target_in_root.is_some()),
+                + usize::from(promo_target_in_root.is_some())
+                + usize::from(pinned_target.is_some()),
         );
         targets.push(&args.path);
         for entry in &mw_entries {
@@ -3499,6 +3533,11 @@ fn splice_pin_commit_only_lock(
         }
         if let Some(promo_path) = &promo_target_in_root {
             targets.push(promo_path);
+        }
+        if let Some(pinned_path) = &pinned_target
+            && promo_target_in_root.as_ref() != Some(pinned_path)
+        {
+            targets.push(pinned_path);
         }
 
         let root_before = settled_root(root, seq, door, targets.iter().copied())?;
@@ -5090,7 +5129,7 @@ pub fn create_until(
         if err.code.recovery() == wire::Recovery::Retry {
             return err;
         }
-        if let Err(wider) = check_guards_precedence(root, &door, guards) {
+        if let Err(wider) = check_guards_precedence(root, seq, &door, guards, &[&args.path]) {
             return wider;
         }
         err
@@ -5914,7 +5953,10 @@ pub fn lock_write_with_cache(
     };
     door.refuse_stale_root(guards)?;
     let with_world_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
-        if let Err(wider) = check_guards_precedence(root, &door, guards) {
+        if err.code.recovery() == wire::Recovery::Retry {
+            return err;
+        }
+        if let Err(wider) = check_guards_precedence(root, seq, &door, guards, &[&args.path]) {
             return wider;
         }
         err
@@ -8126,6 +8168,36 @@ pub fn relative_respelling(root: &fs::WorkspaceRoot, path: &str) -> Option<Strin
     fs::workspace_relative(root, path)
 }
 
+fn is_domain_config_path(path: &str) -> bool {
+    path == fs::domain::DOMAIN_CONFIG_PATH || path == fs::domain::CONFIG_FILE_NAME
+}
+
+/// Whether the live domain config on disk still states the same domain scope
+/// that `memo` currently holds. Uses [`fs::domain::Scope::load`] so regular
+/// files, symlinked `meridian/domain.md`, `mdfs_config.yaml`, and dual-config
+/// conflicts match [`fs::DomainCache::root`] identically without touching any
+/// corpus file beyond the two config surfaces. Propagates I/O, UTF-8, pipe, or
+/// dual-config errors from [`fs::domain::Scope::load`] directly rather than
+/// converting deterministic failures into retryable `WorkspaceBusy`.
+fn domain_config_scope_matches(
+    root: &fs::WorkspaceRoot,
+    memo: &fs::DomainCache,
+) -> std::io::Result<bool> {
+    let Ok(seen) = memo.overlay_scope() else {
+        return Ok(true);
+    };
+    let live_scope = fs::domain::Scope::load(root)?;
+    Ok(*seen == live_scope)
+}
+
+fn domain_config_moved_err() -> std::io::Error {
+    std::io::Error::new(
+        ErrorKind::WouldBlock,
+        "domain config rules changed outside ahead of the watcher — memo invalidated for \
+         off-lock re-observation; nothing was committed; transient, retry",
+    )
+}
+
 /// Read the live bytes of files a door is about to write INSIDE the caller's
 /// memo lock via [`fs::read_member_nofollow`], compare them with their leaves
 /// in the memo, and take in an outside edit, birth or removal the memo lacks.
@@ -8140,45 +8212,73 @@ pub fn relative_respelling(root: &fs::WorkspaceRoot, path: &str) -> Option<Strin
 /// unreadable files (`EACCES`, `EIO`) propagate their error without dropping
 /// the recorded leaf.
 ///
-/// Without memo effect on a memo that holds no observation yet (seeding it
-/// reads the disk), while still returning live regular-file bytes for
-/// `overwriting`. The domain config is left to the feed, which takes it in
-/// with the rules it states.
+/// Without effect on a memo that holds no observation yet (seeding it reads
+/// the disk) or on non-config paths excluded by `memo.overlay_scope()` with no
+/// recorded leaf. When `meridian/domain.md` is among `targets`, it is checked
+/// first; if its effective ignore rules or presence moved outside ahead of the
+/// watcher, the memo is invalidated in O(1) (`invalidate_for_reobserve`) and
+/// `WouldBlock` is returned so the caller releases locks and re-observes off
+/// `.meridian/write.lock` and `Mutex<DomainCache>`.
 ///
 /// # Errors
-/// Propagates non-absence/non-directory I/O errors from
+/// Propagates `WouldBlock` when `meridian/domain.md`'s effective scope moved
+/// outside, or non-absence/non-directory I/O errors from
 /// [`fs::read_member_nofollow`] or [`fs::DomainCache::absorb_leaf`]/`absorb_remove`.
 pub fn take_in_live<'a>(
     root: &fs::WorkspaceRoot,
     memo: &mut fs::DomainCache,
     targets: impl IntoIterator<Item = &'a str>,
 ) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
-    let seeded = memo.overlay_scope().is_ok();
-    let mut overwriting = BTreeMap::new();
+    if memo.overlay_scope().is_err() {
+        return Ok(BTreeMap::new());
+    }
+    let mut ordered: Vec<&'a str> = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut configs: Vec<&'a str> = Vec::new();
     for path in targets {
         if !seen.insert(path) {
             continue;
         }
+        if is_domain_config_path(path) {
+            configs.push(path);
+        } else {
+            ordered.push(path);
+        }
+    }
+    let ordered = configs.into_iter().chain(ordered);
+
+    let mut overwriting = BTreeMap::new();
+    for path in ordered {
         let rel = FsPath::new(path);
+        let is_domain_cfg = is_domain_config_path(path);
+        let known = memo.leaf_digest(rel);
+        if is_domain_cfg && !domain_config_scope_matches(root, memo)? {
+            memo.invalidate_for_reobserve(&[rel]);
+            return Err(domain_config_moved_err());
+        }
+        if !is_domain_cfg
+            && known.is_none()
+            && !memo
+                .overlay_scope()
+                .is_ok_and(|scope| scope.domain.contains(rel))
+        {
+            continue;
+        }
         let live = match fs::read_member_nofollow(&root.0, rel) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::IsADirectory => None,
             Err(e) => return Err(e),
         };
-        if seeded && path != fs::domain::DOMAIN_CONFIG_PATH {
-            let known = memo.leaf_digest(rel);
-            match live.as_deref() {
-                Some(bytes) => {
-                    let digest = model::leaf_digest(bytes);
-                    if known != Some(digest) {
-                        memo.absorb_leaf(rel, digest)?;
-                    }
+        match live.as_deref() {
+            Some(bytes) => {
+                let digest = model::leaf_digest(bytes);
+                if known != Some(digest) {
+                    memo.absorb_leaf(rel, digest)?;
                 }
-                None => {
-                    if known.is_some() {
-                        memo.absorb_remove(rel)?;
-                    }
+            }
+            None => {
+                if known.is_some() {
+                    memo.absorb_remove(rel)?;
                 }
             }
         }
@@ -8201,6 +8301,13 @@ fn absorb_live_leaf(
     path: &Path,
 ) -> Result<Option<LiveLeaf>, Box<ErrorBody>> {
     let rel = FsPath::new(&path.0);
+    if memo.overlay_scope().is_ok()
+        && is_domain_config_path(&path.0)
+        && !domain_config_scope_matches(root, memo).map_err(|e| io_to_wire(&e))?
+    {
+        memo.invalidate_for_reobserve(&[rel]);
+        return Err(door_memo_refusal(&domain_config_moved_err()));
+    }
     let live = match fs::read_member_nofollow(&root.0, rel) {
         Ok(Some(bytes)) => {
             let digest = model::leaf_digest(&bytes);
