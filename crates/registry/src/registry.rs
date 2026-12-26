@@ -1857,26 +1857,6 @@ pub(crate) enum ApplyMode {
     BoundedNonCollapsing,
 }
 
-fn bounded_refusal_reason(
-    pending: &feed::Pending,
-    refuse_collapse: bool,
-    bounded: bool,
-) -> Option<&'static str> {
-    match pending {
-        feed::Pending::All(_) if refuse_collapse => Some("collapsing feed event"),
-        feed::Pending::Paths(paths) if bounded && paths.len() > MAX_VOUCH_DIRTY_PATHS => {
-            Some("unbounded dirty paths")
-        }
-        feed::Pending::Updates {
-            paths,
-            removed_prefixes,
-        } if bounded && (!removed_prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS) => {
-            Some("unbounded dirty updates or removed prefixes")
-        }
-        _ => None,
-    }
-}
-
 /// Un-droppable, non-`Copy` proof that a published [`fs::DomainCache`] matched
 /// `workspace`'s recorded root identity at the borrow point, carrying the Unix
 /// `(dev, ino)` so every lock and commit point can re-verify
@@ -2026,7 +2006,7 @@ fn apply_pending_and_lock_inner<'a>(
     // commit so no concurrent voucher sees `Pending::Clean` and vouches an
     // older root before this apply commits.
     let _apply_guard = feed.lock_apply(left())?;
-    let (mut held_memo, looked, pending) = if feed.has_unwatched_looked() {
+    let (mut held_memo, looked, pending, watcher_paths) = if feed.has_unwatched_looked() {
         let mut memo = fs::lock_within(cache, left())?;
         if !check_apply_root(workspace, expected_root) {
             drop(memo);
@@ -2047,25 +2027,17 @@ fn apply_pending_and_lock_inner<'a>(
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
         }
-        // `enter_unlisted_bounded` checks `s.doubt`, `s.removed_prefixes`,
-        // `MAX_VOUCH_DIRTY_PATHS`, and `DIRTY_CAP` atomically under
-        // `sync.state` before draining `unwatched.looked` or inserting diffs,
-        // restoring `looked` intact on refusal so bounded/non-collapsing modes
-        // never overflow `s.dirty` or lose `looked`.
-        let looked = feed.enter_unlisted_bounded(
+        // `enter_unlisted_and_take_bounded` checks `s.doubt`,
+        // `s.removed_prefixes`, `MAX_VOUCH_DIRTY_PATHS`, and `DIRTY_CAP` AND
+        // takes `pending` atomically under ONE `sync.state` lock, keeping
+        // `watcher_paths` separate from synthetic unwatched diffs so refusals
+        // never overflow `s.dirty`, leak synthetic paths, or bump
+        // `unwatched.epoch`.
+        let (looked, pending, watcher_paths) = feed.enter_unlisted_and_take_bounded(
             &mut memo,
             refuse_collapse,
             bounded.then_some(MAX_VOUCH_DIRTY_PATHS),
         )?;
-        let pending = feed.take();
-        if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
-            feed.restore_unwatched_looked(looked);
-            feed.requeue_pending(pending);
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("refusing {reason} under bounded/quiesced apply"),
-            ));
-        }
         if pending == feed::Pending::Clean {
             if !check_apply_root(workspace, expected_root) {
                 feed.restore_unwatched_looked(looked);
@@ -2079,16 +2051,10 @@ fn apply_pending_and_lock_inner<'a>(
             looked.note_prefixes(&mut memo);
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
-        (Some(memo), looked, pending)
+        (Some(memo), looked, pending, watcher_paths)
     } else {
-        let pending = feed.take();
-        if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
-            feed.requeue_pending(pending);
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("refusing {reason} under bounded/quiesced apply"),
-            ));
-        }
+        let pending =
+            feed.take_bounded(refuse_collapse, bounded.then_some(MAX_VOUCH_DIRTY_PATHS))?;
         if pending == feed::Pending::Clean {
             let memo = fs::lock_within(cache, left())?;
             if !check_apply_root(workspace, expected_root) {
@@ -2107,7 +2073,16 @@ fn apply_pending_and_lock_inner<'a>(
             }
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
-        (None, feed::UnwatchedLooked::default(), pending)
+        let watcher_paths = match &pending {
+            feed::Pending::Paths(paths) | feed::Pending::Updates { paths, .. } => paths.clone(),
+            feed::Pending::Clean | feed::Pending::All(_) => Vec::new(),
+        };
+        (
+            None,
+            feed::UnwatchedLooked::default(),
+            pending,
+            watcher_paths,
+        )
     };
     let was_pending_all = matches!(pending, feed::Pending::All(_));
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
@@ -2164,6 +2139,7 @@ fn apply_pending_and_lock_inner<'a>(
             held_memo,
             feed,
             paths,
+            watcher_paths,
             Vec::new(),
             looked,
             was_pending_all,
@@ -2183,6 +2159,7 @@ fn apply_pending_and_lock_inner<'a>(
             held_memo,
             feed,
             paths,
+            watcher_paths,
             feed::dedup_sorted_prefixes(removed_prefixes),
             looked,
             was_pending_all,
@@ -2319,14 +2296,27 @@ enum RetryLookedOutcome {
     RefuseWouldBlock(&'static str),
 }
 
+fn filter_watcher_paths(paths: Vec<PathBuf>, watcher_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let watcher_set: BTreeSet<&Path> = watcher_paths.iter().map(PathBuf::as_path).collect();
+    paths
+        .into_iter()
+        .filter(|p| watcher_set.contains(p.as_path()))
+        .collect()
+}
+
 /// Re-diff drained unwatched listings against the updated `memo` and enforce
 /// `ApplyMode::BoundedNonCollapsing` / `ApplyMode::NonCollapsing` caps before
 /// retrying an unlocked paths apply.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal retry-merge helper sharing unlocked apply state"
+)]
 fn merge_looked_for_retry(
     feed: &feed::WorkspaceFeed,
     memo: &mut fs::DomainCache,
     looked: &mut feed::UnwatchedLooked,
     mut paths: Vec<PathBuf>,
+    watcher_paths: &[PathBuf],
     prefixes: Vec<PathBuf>,
     bounded: bool,
     refuse_collapse: bool,
@@ -2336,7 +2326,7 @@ fn merge_looked_for_retry(
             if bounded || refuse_collapse {
                 feed.restore_unwatched_looked(std::mem::take(looked));
                 feed.requeue_pending(feed::Pending::Updates {
-                    paths,
+                    paths: filter_watcher_paths(paths, watcher_paths),
                     removed_prefixes: prefixes,
                 });
                 return RetryLookedOutcome::RefuseWouldBlock(
@@ -2354,12 +2344,12 @@ fn merge_looked_for_retry(
                 merged.extend(extra);
                 if merged.len().saturating_add(prefixes.len()) > feed::DIRTY_CAP {
                     if bounded || refuse_collapse {
-                        // `restore_unwatched_looked` keeps `extra` derivable from
-                        // `looked`; requeuing only original `paths` + `prefixes`
-                        // avoids overflowing `DIRTY_CAP` inside `requeue_pending`.
+                        // `restore_unwatched_looked` keeps synthetic unwatched diffs
+                        // derivable from `looked`; requeuing only watcher-originated
+                        // paths + `prefixes` avoids overflowing `DIRTY_CAP`.
                         feed.restore_unwatched_looked(std::mem::take(looked));
                         feed.requeue_pending(feed::Pending::Updates {
-                            paths,
+                            paths: filter_watcher_paths(paths, watcher_paths),
                             removed_prefixes: prefixes,
                         });
                         return RetryLookedOutcome::RefuseWouldBlock(
@@ -2376,7 +2366,7 @@ fn merge_looked_for_retry(
                 if bounded && (!prefixes.is_empty() || merged.len() > MAX_VOUCH_DIRTY_PATHS) {
                     feed.restore_unwatched_looked(std::mem::take(looked));
                     feed.requeue_pending(feed::Pending::Updates {
-                        paths,
+                        paths: filter_watcher_paths(paths, watcher_paths),
                         removed_prefixes: prefixes,
                     });
                     return RetryLookedOutcome::RefuseWouldBlock(
@@ -2389,9 +2379,15 @@ fn merge_looked_for_retry(
         }
     }
     if bounded && (!prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS) {
+        let had_looked = !looked.is_empty();
         feed.restore_unwatched_looked(std::mem::take(looked));
+        let requeue_paths = if had_looked {
+            filter_watcher_paths(paths, watcher_paths)
+        } else {
+            paths
+        };
         feed.requeue_pending(feed::Pending::Updates {
-            paths,
+            paths: requeue_paths,
             removed_prefixes: prefixes,
         });
         return RetryLookedOutcome::RefuseWouldBlock(
@@ -2413,6 +2409,7 @@ fn apply_paths_unlocked_inner<'a>(
     mut held_memo: Option<fs::MemoGuard<'a, fs::DomainCache>>,
     feed: &feed::WorkspaceFeed,
     mut cur_paths: Vec<PathBuf>,
+    watcher_paths: Vec<PathBuf>,
     mut cur_prefixes: Vec<PathBuf>,
     mut looked: feed::UnwatchedLooked,
     was_pending_all: bool,
@@ -2435,8 +2432,11 @@ fn apply_paths_unlocked_inner<'a>(
     for attempt in 0..MAX_UNLOCKED_APPLY_ATTEMPTS {
         let mut rollback = PendingRollback {
             feed,
+            // Requeue ONLY watcher-originated `watcher_paths` alongside
+            // `looked`: synthetic unwatched diffs remain re-derivable from
+            // `looked` and must not be injected into `s.dirty` on rollback.
             pending: Some(feed::Pending::Updates {
-                paths: cur_paths.clone(),
+                paths: watcher_paths.clone(),
                 removed_prefixes: cur_prefixes.clone(),
             }),
             looked: std::mem::take(&mut looked),
@@ -2492,6 +2492,7 @@ fn apply_paths_unlocked_inner<'a>(
                     &mut memo,
                     &mut looked,
                     requeue_dirty,
+                    &watcher_paths,
                     requeue_prefixes,
                     bounded,
                     refuse_collapse,
@@ -2524,11 +2525,23 @@ fn apply_paths_unlocked_inner<'a>(
                     }
                     other => other,
                 };
-                if matches!(applied, feed::Applied::Members(_)) {
+                let requeue_dirty = if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
+                    requeue_dirty
                 } else if matches!(applied, feed::Applied::Requeued(_)) {
+                    let had_looked = !looked.is_empty();
                     feed.restore_unwatched_looked(looked);
-                }
+                    if had_looked {
+                        // Synthetic unwatched diffs stay re-derivable from the
+                        // restored `looked`; requeue only watcher-originated
+                        // paths so `s.dirty` cannot overflow `DIRTY_CAP`.
+                        filter_watcher_paths(requeue_dirty, &watcher_paths)
+                    } else {
+                        requeue_dirty
+                    }
+                } else {
+                    requeue_dirty
+                };
                 if !requeue_dirty.is_empty() || !requeue_prefixes.is_empty() {
                     feed.requeue_pending(feed::Pending::Updates {
                         paths: requeue_dirty,
@@ -2547,6 +2560,7 @@ fn apply_paths_unlocked_inner<'a>(
                     &mut memo,
                     &mut looked,
                     paths,
+                    &watcher_paths,
                     kept_prefixes,
                     bounded,
                     refuse_collapse,
@@ -2574,7 +2588,7 @@ fn apply_paths_unlocked_inner<'a>(
                 }
                 if !paths.is_empty() || !kept_prefixes.is_empty() {
                     feed.requeue_pending(feed::Pending::Updates {
-                        paths,
+                        paths: watcher_paths,
                         removed_prefixes: kept_prefixes,
                     });
                 }
@@ -2584,14 +2598,14 @@ fn apply_paths_unlocked_inner<'a>(
                 return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
             }
             feed::CommitPathsOutcome::Retry {
-                paths,
+                paths: _,
                 kept_prefixes,
             } => {
                 if !kept_prefixes.is_empty() && memo.sweep_in_flight() {
                     memo.feed_gen().note_loss("requeue-removed-prefix");
                 }
                 feed.requeue_pending(feed::Pending::Updates {
-                    paths,
+                    paths: watcher_paths,
                     removed_prefixes: kept_prefixes,
                 });
                 feed.restore_unwatched_looked(looked);
@@ -9757,7 +9771,9 @@ impl Registry {
         if feed.has_unwatched_looked() {
             return false;
         }
-        let pending = feed.take();
+        let Ok(pending) = feed.take_bounded(true, Some(MAX_VOUCH_DIRTY_PATHS)) else {
+            return false;
+        };
         let (memo, applied, cleanup) = match pending {
             feed::Pending::Clean => {
                 let Ok(memo) = self.lock_published_memo(workspace, cache, Some(left())) else {
@@ -9765,18 +9781,12 @@ impl Registry {
                 };
                 (memo.into_memo(), None, feed::ApplyCleanup::default())
             }
-            feed::Pending::All(cause) => {
-                // Never run Rung::Rebaseline (whole-tree walk) or Sweep under
-                // `.meridian/write.lock`; requeue intact and fall back.
-                feed.requeue_pending(feed::Pending::All(cause));
-                return false;
+            feed::Pending::All(_) => {
+                unreachable!("take_bounded(true, ..) refuses Pending::All")
             }
             feed::Pending::Paths(paths) => {
-                if paths.len() > MAX_VOUCH_DIRTY_PATHS {
-                    feed.requeue_pending(feed::Pending::Paths(paths));
-                    return false;
-                }
                 let root = fs::WorkspaceRoot(workspace.to_path_buf());
+                let watcher_paths = paths.clone();
                 let Ok(res) = apply_paths_unlocked_inner(
                     workspace,
                     &root,
@@ -9784,6 +9794,7 @@ impl Registry {
                     None,
                     &feed,
                     paths,
+                    watcher_paths,
                     Vec::new(),
                     feed::UnwatchedLooked::default(),
                     false,
@@ -9801,16 +9812,8 @@ impl Registry {
                 paths,
                 removed_prefixes,
             } => {
-                // Never expand removed_prefixes (up to 4,096 reads / 32,768 dir
-                // entries x 4 retries) or >MAX_VOUCH_DIRTY_PATHS under write.lock.
-                if !removed_prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS {
-                    feed.requeue_pending(feed::Pending::Updates {
-                        paths,
-                        removed_prefixes,
-                    });
-                    return false;
-                }
                 let root = fs::WorkspaceRoot(workspace.to_path_buf());
+                let watcher_paths = paths.clone();
                 let Ok(res) = apply_paths_unlocked_inner(
                     workspace,
                     &root,
@@ -9818,6 +9821,7 @@ impl Registry {
                     None,
                     &feed,
                     paths,
+                    watcher_paths,
                     removed_prefixes,
                     feed::UnwatchedLooked::default(),
                     false,
