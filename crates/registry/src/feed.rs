@@ -3857,22 +3857,16 @@ pub(crate) fn apply(
     // until a full observation absorbs it. The dropped dirty paths are covered
     // by that same observation.
     if paths.iter().any(|rel| rel == config_rel) || removed_hits_config {
-        let echo = fs::read_member_nofollow(&root.0, config_rel)
-            .ok()
-            .flatten()
-            .is_some_and(|bytes| {
-                cache.fold_at(config_rel)
-                    == Ok(fs::resident::ScopeFold::Value(model::leaf_digest(&bytes)))
-                    && std::str::from_utf8(&bytes).is_ok_and(|text| {
-                        cache
-                            .overlay_scope()
-                            .is_ok_and(|seen| *seen == fs::domain::Scope::markdown(text))
-                    })
-            });
-        if !echo {
+        if !is_sync_config_echo(root, cache, config_rel) {
             cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
             return Applied::Sweep(RescanCause::DomainConfig);
         }
+        #[cfg(test)]
+        TEST_AFTER_SYNC_CONFIG_ECHO.with(|cell| {
+            if let Some(hook) = cell.borrow_mut().take() {
+                hook();
+            }
+        });
         cache.note_concurrent_membership();
     }
     // Cold memo (no observation baseline yet): member overlays cannot land,
@@ -3900,7 +3894,44 @@ pub(crate) fn apply(
         Ok(paths) => paths,
         Err(early) => return early,
     };
+    if let Some(early) =
+        apply_member_paths(root, cache, config_rel, paths, apply_started, &mut applied)
+    {
+        return early;
+    }
+    // Only a take applied whole speaks for a directory: on every return above,
+    // a sweep that runs now keeps what it read there.
+    note_applied_prefixes(cache, &kept_prefixes, apply_started, mut_seq_before);
+    Applied::Members(applied)
+}
+
+fn apply_member_paths(
+    root: &fs::WorkspaceRoot,
+    cache: &mut fs::DomainCache,
+    config_rel: &Path,
+    paths: Vec<PathBuf>,
+    apply_started: fs::ObservationOrder,
+    applied: &mut u64,
+) -> Option<Applied> {
     for rel in paths {
+        if rel == config_rel {
+            // §6.7: never pass `meridian/domain.md` into `absorb_leaf` or
+            // `absorb_remove`. Any divergence, absence, or read error after
+            // the echo check escalates to `DomainConfig` with a noted loss.
+            let still_echo = fs::read_member_nofollow(&root.0, &rel)
+                .ok()
+                .flatten()
+                .is_some_and(|bytes| {
+                    cache.fold_at(&rel)
+                        == Ok(fs::resident::ScopeFold::Value(model::leaf_digest(&bytes)))
+                });
+            if still_echo {
+                cache.note_concurrent_path_at(&rel, apply_started);
+                continue;
+            }
+            cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
+            return Some(Applied::Sweep(RescanCause::DomainConfig));
+        }
         match fs::read_member_nofollow(&root.0, &rel) {
             Ok(Some(bytes)) => {
                 let digest = model::leaf_digest(&bytes);
@@ -3909,15 +3940,15 @@ pub(crate) fn apply(
                     continue; // unchanged — the engine's own write echoing back
                 }
                 match cache.absorb_leaf_at(&rel, digest, apply_started) {
-                    Ok(_) => applied += 1,
+                    Ok(_) => *applied += 1,
                     // No baseline: the memo is cold and the first observation
                     // reads everything — the rest of the take is moot.
-                    Err(_) => return Applied::Members(applied),
+                    Err(_) => return Some(Applied::Members(*applied)),
                 }
             }
             Ok(None) => match cache.absorb_remove_at(&rel, apply_started) {
-                Ok(_) => applied += 1,
-                Err(_) => return Applied::Members(applied),
+                Ok(_) => *applied += 1,
+                Err(_) => return Some(Applied::Members(*applied)),
             },
             // Unreadable ≠ absent: no digest can be derived and absence would
             // be a lie. The loss is noted, so no answer is vouched until a
@@ -3927,14 +3958,30 @@ pub(crate) fn apply(
                 cache
                     .feed_gen()
                     .note_loss(RescanCause::UnreadableMember.name());
-                return Applied::Sweep(RescanCause::UnreadableMember);
+                return Some(Applied::Sweep(RescanCause::UnreadableMember));
             }
         }
     }
-    // Only a take applied whole speaks for a directory: on every return above,
-    // a sweep that runs now keeps what it read there.
-    note_applied_prefixes(cache, &kept_prefixes, apply_started, mut_seq_before);
-    Applied::Members(applied)
+    None
+}
+
+fn is_sync_config_echo(
+    root: &fs::WorkspaceRoot,
+    cache: &fs::DomainCache,
+    config_rel: &Path,
+) -> bool {
+    fs::read_member_nofollow(&root.0, config_rel)
+        .ok()
+        .flatten()
+        .is_some_and(|bytes| {
+            cache.fold_at(config_rel)
+                == Ok(fs::resident::ScopeFold::Value(model::leaf_digest(&bytes)))
+                && std::str::from_utf8(&bytes).is_ok_and(|text| {
+                    cache
+                        .overlay_scope()
+                        .is_ok_and(|seen| *seen == fs::domain::Scope::markdown(text))
+                })
+        })
 }
 
 fn apply_rebaseline_sync(
@@ -4186,20 +4233,17 @@ pub(crate) fn read_paths_off_lock(
     let original_paths = paths.clone();
     let original_prefixes = kept_prefixes.clone();
 
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
     let config_check =
         check_config_off_lock(root, config_touched, config_fold, config_scope.as_ref());
+    #[cfg(test)]
+    TEST_AFTER_CONFIG_ECHO.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().take() {
+            hook();
+        }
+    });
     if matches!(config_check, OffLockConfigCheck::Mismatch) {
-        return OffLockPathsResult {
-            snap,
-            config_check,
-            prefix_escalation: None,
-            enumerated_surviving: true,
-            unreadable_path: None,
-            direct_removes: Vec::new(),
-            reads: Vec::new(),
-            original_paths,
-            original_prefixes,
-        };
+        return off_lock_config_mismatch(snap, original_paths, original_prefixes);
     }
 
     if !has_baseline {
@@ -4239,13 +4283,73 @@ pub(crate) fn read_paths_off_lock(
         }
     };
 
+    // §6.7: if a removed prefix covers `meridian/domain.md` after the echo
+    // check, escalate to `DomainConfig` instead of removing the config leaf
+    // under a superseded scope.
+    if direct_removes.iter().any(|rel| rel == config_rel) {
+        return off_lock_config_mismatch(snap, original_paths, original_prefixes);
+    }
+
+    let Ok((reads, unreadable_path)) = read_members_off_lock(
+        root,
+        config_rel,
+        &config_check,
+        leaves_snapshot.as_ref(),
+        expanded_paths,
+    ) else {
+        return off_lock_config_mismatch(snap, original_paths, original_prefixes);
+    };
+
+    OffLockPathsResult {
+        snap,
+        config_check,
+        prefix_escalation: None,
+        enumerated_surviving,
+        unreadable_path,
+        direct_removes,
+        reads,
+        original_paths,
+        original_prefixes,
+    }
+}
+
+fn read_members_off_lock(
+    root: &fs::WorkspaceRoot,
+    config_rel: &Path,
+    config_check: &OffLockConfigCheck,
+    leaves_snapshot: Option<&fs::LeafSnapshot>,
+    expanded_paths: Vec<PathBuf>,
+) -> Result<(Vec<(PathBuf, OffLockMemberRead)>, Option<PathBuf>), ()> {
     let mut reads = Vec::with_capacity(expanded_paths.len());
     let mut unreadable_path = None;
     for rel in expanded_paths {
+        if rel == config_rel {
+            // §6.7: never allow a TOCTOU edit or removal of `meridian/domain.md`
+            // between `check_config_off_lock` and the member-read loop to pass
+            // through as `Present`/`Absent` under the superseded scope.
+            match fs::read_member_nofollow(&root.0, &rel) {
+                Ok(Some(bytes)) => {
+                    let digest = model::leaf_digest(&bytes);
+                    if matches!(
+                        config_check,
+                        OffLockConfigCheck::Echo {
+                            digest: echo_digest,
+                            ..
+                        } if *echo_digest == digest
+                    ) {
+                        reads.push((rel, OffLockMemberRead::Echo(digest)));
+                    } else {
+                        return Err(());
+                    }
+                }
+                Ok(None) | Err(_) => return Err(()),
+            }
+            continue;
+        }
         match fs::read_member_nofollow(&root.0, &rel) {
             Ok(Some(bytes)) => {
                 let digest = model::leaf_digest(&bytes);
-                if leaves_snapshot.as_ref().and_then(|s| s.digest_of(&rel)) == Some(digest) {
+                if leaves_snapshot.and_then(|s| s.digest_of(&rel)) == Some(digest) {
                     reads.push((rel, OffLockMemberRead::Echo(digest)));
                 } else {
                     reads.push((rel, OffLockMemberRead::Present(digest)));
@@ -4258,15 +4362,22 @@ pub(crate) fn read_paths_off_lock(
             }
         }
     }
+    Ok((reads, unreadable_path))
+}
 
+fn off_lock_config_mismatch(
+    snap: fs::UnlockedApplySnap,
+    original_paths: Vec<PathBuf>,
+    original_prefixes: Vec<PathBuf>,
+) -> OffLockPathsResult {
     OffLockPathsResult {
         snap,
-        config_check,
+        config_check: OffLockConfigCheck::Mismatch,
         prefix_escalation: None,
-        enumerated_surviving,
-        unreadable_path,
-        direct_removes,
-        reads,
+        enumerated_surviving: true,
+        unreadable_path: None,
+        direct_removes: Vec::new(),
+        reads: Vec::new(),
         original_paths,
         original_prefixes,
     }
@@ -4431,22 +4542,17 @@ pub(crate) fn commit_paths_apply(
         {
             cache.feed_gen().note_loss("cold-sweep-concurrent-update");
         }
-        return CommitPathsOutcome::Done {
-            applied: Applied::Members(0),
-            requeue_dirty: Vec::new(),
-            requeue_prefixes: Vec::new(),
-        };
+        return done_paths_outcome(cache, 0, Vec::new(), Vec::new());
     }
 
     if let Some(cause) = out.prefix_escalation {
-        cache.feed_gen().note_loss(cause.name());
-        return CommitPathsOutcome::Done {
-            applied: Applied::Sweep(cause),
-            requeue_dirty: Vec::new(),
-            requeue_prefixes: Vec::new(),
-        };
+        return done_sweep_outcome(cache, cause, Vec::new(), Vec::new());
     }
 
+    // A floor sweep started after prepare while a surviving removed prefix was
+    // present, or a concurrent write door overlaid the unreadable path where
+    // `read_paths_off_lock` stopped: retry the whole batch before mutating the
+    // memo or bumping `membership_seq`.
     if (!out.enumerated_surviving && cache.sweep_in_flight())
         || out
             .unreadable_path
@@ -4456,10 +4562,16 @@ pub(crate) fn commit_paths_apply(
         return retry_paths_outcome(out.original_paths, out.original_prefixes);
     }
 
+    // All `Retry` and early-escalation checks have passed; bump membership_seq
+    // now (never before a `Retry` return) when a domain-config echo lands.
+    if matches!(out.config_check, OffLockConfigCheck::Echo { .. }) {
+        cache.note_concurrent_membership();
+    }
+
     let mut_seq_before = cache.mutation_seqs().2;
     let mut applied = 0u64;
     let mut requeue_dirty = Vec::new();
-    let complete = apply_commit_entries(
+    let entries_outcome = apply_commit_entries(
         cache,
         out.direct_removes,
         out.reads,
@@ -4470,23 +4582,28 @@ pub(crate) fn commit_paths_apply(
     );
     collect_prefix_requeues(skip.as_ref(), &out.original_prefixes, &mut requeue_dirty);
 
-    if !complete {
-        return done_paths_outcome(cache, applied, requeue_dirty, out.original_prefixes);
+    match entries_outcome {
+        ApplyEntriesOutcome::ColdBaseline => {
+            return done_paths_outcome(cache, applied, requeue_dirty, out.original_prefixes);
+        }
+        ApplyEntriesOutcome::DomainConfig => {
+            return done_sweep_outcome(
+                cache,
+                RescanCause::DomainConfig,
+                requeue_dirty,
+                out.original_prefixes,
+            );
+        }
+        ApplyEntriesOutcome::Complete => {}
     }
 
     if out.unreadable_path.is_some() {
-        cache
-            .feed_gen()
-            .note_loss(RescanCause::UnreadableMember.name());
-        return CommitPathsOutcome::Done {
-            applied: Applied::Sweep(RescanCause::UnreadableMember),
-            requeue_prefixes: if requeue_dirty.is_empty() {
-                Vec::new()
-            } else {
-                out.original_prefixes
-            },
+        return done_sweep_outcome(
+            cache,
+            RescanCause::UnreadableMember,
             requeue_dirty,
-        };
+            out.original_prefixes,
+        );
     }
 
     // Any skipped path leaves the overlay unverified against disk: do not note
@@ -4536,6 +4653,24 @@ fn collect_prefix_requeues(
     }
 }
 
+fn done_sweep_outcome(
+    cache: &fs::DomainCache,
+    cause: RescanCause,
+    requeue_dirty: Vec<PathBuf>,
+    original_prefixes: Vec<PathBuf>,
+) -> CommitPathsOutcome {
+    cache.feed_gen().note_loss(cause.name());
+    CommitPathsOutcome::Done {
+        applied: Applied::Sweep(cause),
+        requeue_prefixes: if requeue_dirty.is_empty() {
+            Vec::new()
+        } else {
+            original_prefixes
+        },
+        requeue_dirty,
+    }
+}
+
 fn done_paths_outcome(
     cache: &fs::DomainCache,
     applied: u64,
@@ -4559,8 +4694,15 @@ fn done_paths_outcome(
     }
 }
 
-/// Apply off-lock `direct_removes` and `reads` into `cache`, returning `false`
-/// early when `cache` has no observation baseline yet.
+enum ApplyEntriesOutcome {
+    Complete,
+    ColdBaseline,
+    DomainConfig,
+}
+
+/// Apply off-lock `direct_removes` and `reads` into `cache`. Never passes
+/// `meridian/domain.md` into `absorb_leaf` or `absorb_remove`, returning
+/// [`ApplyEntriesOutcome::DomainConfig`] on any config divergence or removal.
 fn apply_commit_entries(
     cache: &mut fs::DomainCache,
     direct_removes: Vec<PathBuf>,
@@ -4569,15 +4711,19 @@ fn apply_commit_entries(
     started_at: fs::ObservationOrder,
     applied: &mut u64,
     requeue_dirty: &mut Vec<PathBuf>,
-) -> bool {
+) -> ApplyEntriesOutcome {
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
     let had_direct_removes = !direct_removes.is_empty();
     for rel in direct_removes {
         if skip.is_some_and(|s| s.contains(&rel)) {
             requeue_dirty.push(rel);
             continue;
         }
+        if rel == config_rel {
+            return ApplyEntriesOutcome::DomainConfig;
+        }
         if cache.absorb_remove_at(&rel, started_at).is_err() {
-            return false;
+            return ApplyEntriesOutcome::ColdBaseline;
         }
         *applied += 1;
     }
@@ -4593,6 +4739,20 @@ fn apply_commit_entries(
             requeue_dirty.push(rel);
             continue;
         }
+        if rel == config_rel {
+            match read {
+                OffLockMemberRead::Echo(_) if fast_echo_skip => {}
+                OffLockMemberRead::Echo(digest) | OffLockMemberRead::Present(digest) => {
+                    if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
+                        cache.note_concurrent_path_at(&rel, started_at);
+                    } else {
+                        return ApplyEntriesOutcome::DomainConfig;
+                    }
+                }
+                OffLockMemberRead::Absent => return ApplyEntriesOutcome::DomainConfig,
+            }
+            continue;
+        }
         match read {
             OffLockMemberRead::Echo(_) if fast_echo_skip => {}
             OffLockMemberRead::Echo(digest) | OffLockMemberRead::Present(digest) => {
@@ -4601,19 +4761,19 @@ fn apply_commit_entries(
                     continue;
                 }
                 if cache.absorb_leaf_at(&rel, digest, started_at).is_err() {
-                    return false;
+                    return ApplyEntriesOutcome::ColdBaseline;
                 }
                 *applied += 1;
             }
             OffLockMemberRead::Absent => {
                 if cache.absorb_remove_at(&rel, started_at).is_err() {
-                    return false;
+                    return ApplyEntriesOutcome::ColdBaseline;
                 }
                 *applied += 1;
             }
         }
     }
-    true
+    ApplyEntriesOutcome::Complete
 }
 
 fn verify_commit_config(
@@ -4648,9 +4808,6 @@ fn verify_commit_config(
                     requeue_dirty: Vec::new(),
                     requeue_prefixes: Vec::new(),
                 });
-            }
-            if !matches!(diff, fs::UnlockedApplyDiff::Invalidated { .. }) {
-                cache.note_concurrent_membership();
             }
             None
         }
@@ -4834,7 +4991,12 @@ fn apply_removed_prefixes(
             return Err(Applied::Sweep(RescanCause::Overflow));
         }
     }
+    let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
     for rel in direct_removes {
+        if rel == config_rel {
+            cache.feed_gen().note_loss(RescanCause::DomainConfig.name());
+            return Err(Applied::Sweep(RescanCause::DomainConfig));
+        }
         match cache.absorb_remove_at(&rel, started_at) {
             Ok(_) => *applied += 1,
             Err(_) => return Err(Applied::Members(*applied)),
@@ -9853,4 +10015,190 @@ mod tests {
             "caller cancellation must never start cookie timeout holdoff"
         );
     }
+
+    /// Round 11 Row 6 (P1): a TOCTOU edit or removal of `meridian/domain.md`
+    /// between `check_config_off_lock` (Echo) and the member-read loop must
+    /// NOT land via `absorb_leaf` / `absorb_remove` while leaving `scope_seen`
+    /// stale and `GuardCurrency::Trusted`.
+    #[test]
+    fn offlock_r11_row6_domain_config_toctou_between_echo_and_member_read() {
+        let config_rel = PathBuf::from(fs::domain::DOMAIN_CONFIG_PATH);
+
+        // Case A: foreign edit widens ignore rules between check_config_off_lock and member loop.
+        let (case_a_applied, case_a_currency, case_a_leaf_changed, case_a_scope_changed) = {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+            let config_abs = dir.path().join(&config_rel);
+            std::fs::create_dir_all(config_abs.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(dir.path().join("drafts")).unwrap();
+            std::fs::write(&config_abs, "---\nignore:\n  - \"drafts/**\"\n---\n").unwrap();
+            std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+            std::fs::write(dir.path().join("drafts/secret.md"), "# Secret\n").unwrap();
+
+            let mut cache = fs::DomainCache::new();
+            cache.root(&root).unwrap();
+            let scope_before = cache.overlay_scope().unwrap().clone();
+            let leaf_before = cache.fold_at(&config_rel).unwrap();
+
+            let prep = prepare_paths_apply(&mut cache, vec![config_rel.clone()], Vec::new());
+            let config_abs_edit = config_abs.clone();
+            TEST_AFTER_CONFIG_ECHO.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    std::fs::write(&config_abs_edit, "# No ignores anymore\n").unwrap();
+                }));
+            });
+            let out = read_paths_off_lock(&root, prep);
+            let outcome = commit_paths_apply(&mut cache, out);
+            let applied = match outcome {
+                CommitPathsOutcome::Done { applied, .. } => applied,
+                CommitPathsOutcome::Retry { .. } => panic!("unexpected Retry"),
+            };
+            let leaf_after = cache.fold_at(&config_rel).unwrap();
+            let scope_after = cache.overlay_scope().unwrap().clone();
+            (
+                applied,
+                cache.guard_currency(),
+                leaf_after != leaf_before,
+                scope_after != scope_before,
+            )
+        };
+
+        // Case B: foreign removal of meridian/domain.md between echo check and member loop.
+        let (case_b_applied, case_b_currency, case_b_removed, case_b_scope_still_ignored) = {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+            let config_abs = dir.path().join(&config_rel);
+            std::fs::create_dir_all(config_abs.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(dir.path().join("drafts")).unwrap();
+            std::fs::write(&config_abs, "---\nignore:\n  - \"drafts/**\"\n---\n").unwrap();
+            std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+            std::fs::write(dir.path().join("drafts/secret.md"), "# Secret\n").unwrap();
+
+            let mut cache = fs::DomainCache::new();
+            cache.root(&root).unwrap();
+            let scope_before = cache.overlay_scope().unwrap().clone();
+
+            let prep = prepare_paths_apply(&mut cache, vec![config_rel.clone()], Vec::new());
+            let config_abs_rm = config_abs.clone();
+            TEST_AFTER_CONFIG_ECHO.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    std::fs::remove_file(&config_abs_rm).unwrap();
+                }));
+            });
+            let out = read_paths_off_lock(&root, prep);
+            let outcome = commit_paths_apply(&mut cache, out);
+            let applied = match outcome {
+                CommitPathsOutcome::Done { applied, .. } => applied,
+                CommitPathsOutcome::Retry { .. } => panic!("unexpected Retry"),
+            };
+            let removed = cache.fold_at(&config_rel) == Ok(fs::resident::ScopeFold::Absent);
+            let scope_same = cache.overlay_scope().ok() == Some(&scope_before);
+            (applied, cache.guard_currency(), removed, scope_same)
+        };
+
+        assert_eq!(case_a_applied, Applied::Sweep(RescanCause::DomainConfig));
+        assert!(matches!(
+            case_a_currency,
+            fs::stable::GuardCurrency::Untrusted
+        ));
+        assert!(!case_a_leaf_changed);
+        assert!(!case_a_scope_changed);
+
+        assert_eq!(case_b_applied, Applied::Sweep(RescanCause::DomainConfig));
+        assert!(matches!(
+            case_b_currency,
+            fs::stable::GuardCurrency::Untrusted
+        ));
+        assert!(!case_b_removed);
+        assert!(case_b_scope_still_ignored);
+    }
+
+    /// Synchronous `feed::apply` counterpart to Row 6: a TOCTOU edit or removal
+    /// of `meridian/domain.md` between the echo check and the member loop must
+    /// escalate to `DomainConfig` with `Untrusted` currency rather than landing
+    /// via `absorb_leaf` / `absorb_remove`.
+    #[test]
+    fn sync_apply_r11_row6_domain_config_toctou_between_echo_and_member_read() {
+        let config_rel = PathBuf::from(fs::domain::DOMAIN_CONFIG_PATH);
+
+        for remove in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+            let config_abs = dir.path().join(&config_rel);
+            std::fs::create_dir_all(config_abs.parent().unwrap()).unwrap();
+            std::fs::write(&config_abs, "---\nignore:\n  - \"drafts/**\"\n---\n").unwrap();
+            std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+
+            let mut cache = fs::DomainCache::new();
+            cache.root(&root).unwrap();
+            let leaf_before = cache.fold_at(&config_rel).unwrap();
+
+            let target = config_abs.clone();
+            TEST_AFTER_SYNC_CONFIG_ECHO.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    if remove {
+                        std::fs::remove_file(&target).unwrap();
+                    } else {
+                        std::fs::write(&target, "# No ignores anymore\n").unwrap();
+                    }
+                }));
+            });
+            let applied = apply(&root, &mut cache, Pending::Paths(vec![config_rel.clone()]));
+            assert_eq!(applied, Applied::Sweep(RescanCause::DomainConfig));
+            assert!(matches!(
+                cache.guard_currency(),
+                fs::stable::GuardCurrency::Untrusted
+            ));
+            assert_eq!(cache.fold_at(&config_rel).unwrap(), leaf_before);
+        }
+    }
+
+    /// `commit_paths_apply` must NOT bump `membership_seq` on a config echo
+    /// when a later check returns `CommitPathsOutcome::Retry` (e.g., surviving
+    /// removed prefix while a floor sweep is in flight).
+    #[test]
+    fn commit_paths_apply_config_echo_retry_does_not_bump_membership_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let config_rel = PathBuf::from(fs::domain::DOMAIN_CONFIG_PATH);
+        let config_abs = dir.path().join(&config_rel);
+        std::fs::create_dir_all(config_abs.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(&config_abs, "---\nignore: []\n---\n").unwrap();
+        std::fs::write(dir.path().join("sub/a.md"), "# A\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        cache.root(&root).unwrap();
+
+        let prep = prepare_paths_apply(
+            &mut cache,
+            vec![config_rel.clone()],
+            vec![PathBuf::from("sub")],
+        );
+        let out = read_paths_off_lock(&root, prep);
+        assert!(matches!(out.config_check, OffLockConfigCheck::Echo { .. }));
+        assert!(!out.enumerated_surviving);
+
+        // Start a floor sweep after prepare so commit_paths_apply hits the
+        // `!out.enumerated_surviving && cache.sweep_in_flight()` Retry check.
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let _sweep = cache.prepare_root_sweep(&root, scope);
+        let (_, membership_before, _) = cache.mutation_seqs();
+
+        let outcome = commit_paths_apply(&mut cache, out);
+        assert!(matches!(outcome, CommitPathsOutcome::Retry { .. }));
+        let (_, membership_after, _) = cache.mutation_seqs();
+        assert_eq!(
+            membership_after, membership_before,
+            "Retry return in commit_paths_apply must not bump membership_seq"
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AFTER_CONFIG_ECHO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+    static TEST_AFTER_SYNC_CONFIG_ECHO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
 }
