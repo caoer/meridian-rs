@@ -209,52 +209,116 @@ pub(crate) enum Posture {
 /// fail at once is the one nondeterminism, disclosed in the fuse ledger.
 /// Trees with no subdirectories never see a thread.
 ///
-/// `posture` says what a failure does to the walk.
+struct WalkShared<T> {
+    /// Rel dirs awaiting a scan.
+    todo: VecDeque<PathBuf>,
+    /// Scans in flight — with `todo`, the termination witness: the walk is
+    /// done when the queue is empty AND no worker holds one.
+    active: usize,
+    found: Vec<(PathBuf, T)>,
+    dirs: Vec<(PathBuf, DirSeen)>,
+    enumerated: u64,
+    err: Option<io::Error>,
+    /// Distinct from directory scan `err`: set when `asker.check()` ends the
+    /// walk (caller left or daemon stopping), including lenient walks.
+    cancelled: Option<io::Error>,
+}
+
+impl<T> WalkShared<T> {
+    fn take(
+        &mut self,
+        rel: PathBuf,
+        scan: DirScan,
+        took: T,
+        subdirs: Vec<PathBuf>,
+        posture: Posture,
+    ) {
+        self.enumerated += u64::from(scan.enumerated);
+        self.todo.extend(subdirs);
+        if let Some(err) = scan.err {
+            // The root itself gone is a failure whatever the posture.
+            let left = posture == Posture::Moving
+                && err.kind() == io::ErrorKind::NotFound
+                && !rel.as_os_str().is_empty();
+            if !left {
+                self.err.get_or_insert(err);
+            }
+        } else if let Some(key) = scan.key {
+            let (seen, entries) = (scan.seen, scan.entries);
+            self.dirs
+                .push((rel.clone(), DirSeen { key, seen, entries }));
+        }
+        self.found.push((rel, took));
+    }
+}
+
+fn scan_parallel<T: Send>(
+    walk: WalkShared<T>,
+    posture: Posture,
+    asker: &crate::caller::Asker,
+    scan_one: &(impl Fn(&Path) -> (DirScan, T, Vec<PathBuf>) + Sync),
+) -> WalkShared<T> {
+    let lenient = posture == Posture::Lenient;
+    let shared = Mutex::new(walk);
+    let idle = Condvar::new();
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let rel = {
+                        let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        loop {
+                            if s.cancelled.is_some() || (s.err.is_some() && !lenient) {
+                                return;
+                            }
+                            if let Some(rel) = s.todo.pop_front() {
+                                s.active += 1;
+                                break rel;
+                            }
+                            if s.active == 0 {
+                                return; // queue drained and nobody holds a scan
+                            }
+                            s = idle.wait(s).unwrap_or_else(PoisonError::into_inner);
+                        }
+                    };
+                    // Caller/stop cancellation aborts lenient walks too as a
+                    // distinct error so they never return truncated data.
+                    if let Err(gone) = asker.check() {
+                        let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        s.active -= 1;
+                        s.cancelled.get_or_insert(gone);
+                        idle.notify_all();
+                        return;
+                    }
+                    let (scan, took, subdirs) = scan_one(&rel);
+                    let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    s.active -= 1;
+                    if s.cancelled.is_none() {
+                        s.take(rel, scan, took, subdirs, posture);
+                    }
+                    // Every push can wake every sleeper: workers outnumber the
+                    // queue's contents at the fringe.
+                    idle.notify_all();
+                }
+            });
+        }
+    });
+    shared.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `posture` says what a failure does to the walk. Caller/stop cancellation
+/// (`crate::caller::check`) always aborts the walk and returns `Err`, even
+/// under [`Posture::Lenient`], so a cancelled walk never returns a truncated
+/// snapshot.
 pub(crate) fn scan_tree<T: Send>(
     prior: &Prior<'_>,
     root: &Path,
     posture: Posture,
     visit: impl Fn(&Path, &[DirEntryKind]) -> (T, Vec<PathBuf>) + Sync,
-) -> TreeScan<T> {
-    struct Shared<T> {
-        /// Rel dirs awaiting a scan.
-        todo: VecDeque<PathBuf>,
-        /// Scans in flight — with `todo`, the termination witness: the walk
-        /// is done when the queue is empty AND no worker holds one.
-        active: usize,
-        found: Vec<(PathBuf, T)>,
-        dirs: Vec<(PathBuf, DirSeen)>,
-        enumerated: u64,
-        err: Option<io::Error>,
-    }
-
-    impl<T> Shared<T> {
-        fn take(
-            &mut self,
-            rel: PathBuf,
-            scan: DirScan,
-            took: T,
-            subdirs: Vec<PathBuf>,
-            posture: Posture,
-        ) {
-            self.enumerated += u64::from(scan.enumerated);
-            self.todo.extend(subdirs);
-            if let Some(err) = scan.err {
-                // The root itself gone is a failure whatever the posture.
-                let left = posture == Posture::Moving
-                    && err.kind() == io::ErrorKind::NotFound
-                    && !rel.as_os_str().is_empty();
-                if !left {
-                    self.err.get_or_insert(err);
-                }
-            } else if let Some(key) = scan.key {
-                let (seen, entries) = (scan.seen, scan.entries);
-                self.dirs
-                    .push((rel.clone(), DirSeen { key, seen, entries }));
-            }
-            self.found.push((rel, took));
-        }
-    }
+) -> io::Result<TreeScan<T>> {
+    let asker = crate::caller::asker();
+    asker.check()?;
 
     let lenient = posture == Posture::Lenient;
     let scan_one = |rel: &Path| {
@@ -263,75 +327,36 @@ pub(crate) fn scan_tree<T: Send>(
         (scan, took, subdirs)
     };
 
-    let mut walk = Shared {
+    let mut walk = WalkShared {
         todo: VecDeque::new(),
         active: 0,
         found: Vec::new(),
         dirs: Vec::new(),
         enumerated: 0,
         err: None,
+        cancelled: None,
     };
     // The root's own scan runs serially — flat trees never see a thread.
     let (scan, took, subdirs) = scan_one(Path::new(""));
     walk.take(PathBuf::new(), scan, took, subdirs, posture);
 
     if !walk.todo.is_empty() && (lenient || walk.err.is_none()) {
-        let shared = Mutex::new(walk);
-        let idle = Condvar::new();
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
-        let asker = crate::caller::asker();
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    loop {
-                        let rel = {
-                            let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                            loop {
-                                if s.err.is_some() && !lenient {
-                                    return;
-                                }
-                                if let Some(rel) = s.todo.pop_front() {
-                                    s.active += 1;
-                                    break rel;
-                                }
-                                if s.active == 0 {
-                                    return; // queue drained and nobody holds a scan
-                                }
-                                s = idle.wait(s).unwrap_or_else(PoisonError::into_inner);
-                            }
-                        };
-                        // A lenient walk has no error to end with: to it an
-                        // unlisted directory is an absent one.
-                        if !lenient && let Err(gone) = asker.check() {
-                            let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                            s.active -= 1;
-                            s.err.get_or_insert(gone);
-                            idle.notify_all();
-                            return;
-                        }
-                        let (scan, took, subdirs) = scan_one(&rel);
-                        let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                        s.active -= 1;
-                        s.take(rel, scan, took, subdirs, posture);
-                        // Every push can wake every sleeper: workers
-                        // outnumber the queue's contents at the fringe.
-                        idle.notify_all();
-                    }
-                });
-            }
-        });
-        walk = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
+        walk = scan_parallel(walk, posture, &asker, &scan_one);
+    }
+
+    if let Some(gone) = walk.cancelled {
+        return Err(gone);
     }
 
     // Directories in path order, each one's files in name order: close to the
     // path order the callers sort into, whatever order the workers finished in.
     walk.found.sort_by(|a, b| a.0.cmp(&b.0));
-    TreeScan {
+    Ok(TreeScan {
         found: walk.found,
         dirs: walk.dirs,
         enumerated: walk.enumerated,
         err: walk.err,
-    }
+    })
 }
 
 /// One directory's scan: its identity, its entries (remembered, or freshly

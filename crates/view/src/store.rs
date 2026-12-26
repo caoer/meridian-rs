@@ -1839,6 +1839,16 @@ pub struct SqlStore {
     /// (in-process, preserved across reopens/swaps). Prevents a late caller
     /// carrying an older generation from reverting the shared store.
     synced_seq: u64,
+    /// Highest committed `hist.pin` generation (`0` on an empty cache),
+    /// populated at open/reopen and updated in memory immediately after
+    /// `COMMIT` succeeds in [`Self::append_batched`] so callers can check
+    /// committed state without executing a fallible `DuckDB` query.
+    committed_gen: i64,
+    /// Monotonic counter incremented immediately after `COMMIT` succeeds in
+    /// [`Self::append_batched`] and preserved across [`Self::replace_instance`],
+    /// so callers can detect that an append committed a new generation even if
+    /// a post-`COMMIT` step failed or a recreate reset `committed_gen`.
+    commit_epoch: u64,
     /// Whether an explicit pre-handover [`SqlStore::checkpoint`] failed on this
     /// store; when set, handover close disables `DuckDB`'s implicit shutdown
     /// checkpoint (`PRAGMA disable_checkpoint_on_shutdown`) and drops the handle
@@ -2062,7 +2072,7 @@ struct RetirementInfo {
 #[derive(Default)]
 struct ReadGateState {
     /// `Some(1)` on a limited store whose `hist.body_text` carries oversized
-    /// row groups (`sql_thread_memory_for(max_rg) > SQL_THREAD_MEMORY`),
+    /// row groups (`max_rg > SQL_OVERSIZED_BODY_RG_BYTES`, i.e. `> 32 MiB`),
     /// serializing executing statements so concurrent client threads cannot
     /// stack ZSTD decompression buffers past `L / 2`. `None` on clean or
     /// unlimited stores.
@@ -2624,8 +2634,17 @@ const SQL_ROW_GROUP_SIZE: u64 = 2048;
 /// The `memory_limit` each SQL thread is given on a clean cache (merkle-spec
 /// §6.4, the SQL memory policy): a cache under L runs at most ⌊L / this⌋
 /// threads when no `hist.body_text` row group needs more decompression
-/// headroom.
-pub const SQL_THREAD_MEMORY: u64 = 64 << 20;
+/// headroom. 128 MiB/thread bounds a 512 MiB cache (16 GiB desk) to 4 threads,
+/// matching `MALLOC_ARENA_MAX = 4` and eliminating 4-concurrent spill/arena
+/// blowup without increasing `memory_limit` or changing `ROW_GROUP_SIZE`.
+pub const SQL_THREAD_MEMORY: u64 = 128 << 20;
+
+/// Uncompressed `hist.body_text` row-group threshold above which concurrent
+/// statement execution serializes to 1 active read on a limited store
+/// (`> 32 MiB`, where `DuckDB` 2.0 ZSTD decompression allocates `>= 64 MiB`
+/// per scanning thread so `C` concurrent readers could otherwise stack past
+/// `L / 2` under `L = 256 MiB`).
+const SQL_OVERSIZED_BODY_RG_BYTES: u64 = 32 << 20;
 
 /// The per-thread `memory_limit` floor required to scan a `hist.body_text` row
 /// group of `max_body_rg_bytes` uncompressed bytes without running out of memory.
@@ -2637,7 +2656,7 @@ pub const SQL_THREAD_MEMORY: u64 = 64 << 20;
 /// at or below `L / 2` whenever `L >= 2 * next_pow2(max_body_rg_bytes)` (with
 /// bloated caches serializing concurrent statement execution), leaving the
 /// other half of `memory_limit` for join hash tables and buffer-pool pages,
-/// while clean/compacted caches (`max_body_rg_bytes <= 32 MiB`) stay at
+/// while clean/compacted caches (`max_body_rg_bytes <= 64 MiB`) stay at
 /// [`SQL_THREAD_MEMORY`].
 #[must_use]
 pub fn sql_thread_memory_for(max_body_rg_bytes: u64) -> u64 {
@@ -2661,8 +2680,8 @@ pub fn headroom_exceeds_limit(memory_limit: Option<u64>, max_body_rg_bytes: u64)
 }
 
 /// Whether concurrent statement execution is serialized to 1 active read on a
-/// limited store (`M > 64 MiB`, i.e. any physical `hist.body_text` row group
-/// `> 32 MiB`).
+/// limited store (any physical `hist.body_text` row group `> 32 MiB`, i.e.
+/// `2 * next_pow2(max_body_rg_bytes) > 64 MiB`).
 ///
 /// Keeping execution concurrency at `1` lets each single query retain its full
 /// intra-query parallelism `T = floor(L / M)` within `L / 2` decompression
@@ -2675,7 +2694,7 @@ pub fn headroom_exceeds_limit(memory_limit: Option<u64>, max_body_rg_bytes: u64)
 /// shrinks or compaction runs; swap and handover drain still wake queued reads
 /// immediately so only the executing read bounds drain latency.
 fn should_serialize_reads(memory_limit: Option<u64>, max_body_rg_bytes: u64) -> bool {
-    memory_limit.is_some() && sql_thread_memory_for(max_body_rg_bytes) > SQL_THREAD_MEMORY
+    memory_limit.is_some() && max_body_rg_bytes > SQL_OVERSIZED_BODY_RG_BYTES
 }
 
 fn warn_if_headroom_exceeds_limit(file: &Path, memory_limit: Option<u64>, max_body_rg_bytes: u64) {
@@ -3031,6 +3050,7 @@ impl SqlStore {
         self.policy.read_gate.set_limit(next_limit);
         next.snapshots = std::mem::take(&mut self.snapshots);
         next.synced_seq = self.synced_seq;
+        next.commit_epoch = self.commit_epoch;
         // Detach the displaced `self` from the shared identity cell BEFORE
         // publishing `next`'s inode, so old `SqlStore::drop` never observes
         // `next`'s inode as its own and never runs a path-based shutdown
@@ -3144,7 +3164,7 @@ impl SqlStore {
             store.body_text_rg_state = BodyTextRgState::Persisted;
             schema_span.stop();
             let fin_span = timing::op::phase("sql.open.finalize");
-            let out = Self::finalize_open(store, BodyTextRg::default());
+            let out = Self::finalize_open(store, BodyTextRg::default(), 0);
             fin_span.stop();
             return out;
         }
@@ -3168,7 +3188,7 @@ impl SqlStore {
                             store.body_text_rg_state = BodyTextRgState::Persisted;
                         }
                         let fin_span = timing::op::phase("sql.open.finalize");
-                        let out = Self::finalize_open(store, body_text_rg);
+                        let out = Self::finalize_open(store, body_text_rg, pin.generation + 1);
                         fin_span.stop();
                         return out;
                     }
@@ -3183,8 +3203,13 @@ impl SqlStore {
                     Err(err) => return Err(err),
                 }
             } else {
+                let committed_gen = match &open_schema {
+                    OpenSchema::Current(pin) => pin.generation,
+                    OpenSchema::MigrateV17(pin) => pin.generation + 1,
+                    OpenSchema::Recreate => 0,
+                };
                 let fin_span = timing::op::phase("sql.open.finalize");
-                let out = Self::finalize_open(store, body_text_rg);
+                let out = Self::finalize_open(store, body_text_rg, committed_gen);
                 fin_span.stop();
                 return out;
             }
@@ -3324,7 +3349,7 @@ impl SqlStore {
         init_cache_schema(&conn)?;
         let mut store = Self::adopt_base(conn, file, memory_limit, max_threads, true)?;
         store.body_text_rg_state = BodyTextRgState::Persisted;
-        Self::finalize_open(store, BodyTextRg::default())
+        Self::finalize_open(store, BodyTextRg::default(), 0)
     }
 
     /// Apply pure instance-global settings on a freshly-opened connection,
@@ -3354,6 +3379,8 @@ impl SqlStore {
             manifest: None,
             uncheckpointed: dirty || wal_nonempty(file),
             synced_seq: 0,
+            committed_gen: 0,
+            commit_epoch: 0,
             checkpoint_failed: false,
             opened_file_id: SqlFileIdentity::new(sql_file_identity(file)),
             fencer,
@@ -3392,7 +3419,11 @@ impl SqlStore {
     /// Set steady `threads` and `async_threads` from `body_text_rg`, configure
     /// the bloated-cache read gate, and capture the open-time GLOBAL restore
     /// baseline before publishing the store (see [`SqlStore::baseline`]).
-    fn finalize_open(mut store: SqlStore, body_text_rg: BodyTextRg) -> Result<SqlStore, ViewError> {
+    fn finalize_open(
+        mut store: SqlStore,
+        body_text_rg: BodyTextRg,
+        committed_gen: i64,
+    ) -> Result<SqlStore, ViewError> {
         let has_pin_meta: i64 = store.conn.query_row(
             "SELECT count(*) FROM information_schema.tables \
              WHERE table_catalog = ? AND table_schema = 'hist' AND table_name = 'pin_meta'",
@@ -3423,6 +3454,7 @@ impl SqlStore {
         store.baseline = baseline;
         store.threads = threads;
         store.body_text_rg = body_text_rg;
+        store.committed_gen = committed_gen;
         Ok(store)
     }
 
@@ -3997,10 +4029,25 @@ impl SqlStore {
         let final_rg = match appended {
             Ok(rg) => {
                 if let Err(err) = self.conn.execute_batch("COMMIT") {
+                    // A failed `COMMIT` (e.g. `DuckDB` autocheckpoint OOM after
+                    // writing the transaction durably to the WAL) can still
+                    // leave `plan.counts.generation` in the intact WAL that
+                    // `retire_invalidated` preserves for reopen. Advance
+                    // `committed_gen` and `commit_epoch` conservatively so
+                    // callers advance `synced_seq` even when recovery is
+                    // deferred (e.g. an active read holds `self.policy`),
+                    // preventing an older snapshot caller from rolling the
+                    // recovered WAL backward.
+                    if plan.counts.generation > 0 {
+                        self.committed_gen = self.committed_gen.max(plan.counts.generation);
+                        self.commit_epoch = self.commit_epoch.wrapping_add(1);
+                    }
                     self.rollback_or_retire("sql cache append commit rollback failed");
                     self.retire_invalidated("sql cache append commit failed");
                     return Err(err.into());
                 }
+                self.committed_gen = self.committed_gen.max(plan.counts.generation);
+                self.commit_epoch = self.commit_epoch.wrapping_add(1);
                 rg
             }
             Err(e) => {
@@ -4838,6 +4885,21 @@ impl SqlStore {
     /// Record that the store has been synced to at least generation sequence `seq`.
     pub fn record_synced_seq(&mut self, seq: u64) {
         self.synced_seq = self.synced_seq.max(seq);
+    }
+
+    /// Highest committed `hist.pin` generation known in memory (`0` on an empty
+    /// cache), updated atomically right after `COMMIT` without executing a
+    /// `DuckDB` query.
+    #[must_use]
+    pub fn committed_gen(&self) -> i64 {
+        self.committed_gen
+    }
+
+    /// Monotonic counter incremented on every committed append transaction in
+    /// this `SqlStore` (preserved across in-place reopens).
+    #[must_use]
+    pub fn commit_epoch(&self) -> u64 {
+        self.commit_epoch
     }
 
     /// Whether `hist.body_text_rg` has a measured value that has not yet been
@@ -8080,14 +8142,16 @@ mod config_scope_tests {
         assert_eq!(next_caller_sees(&store0, "async_threads"), "1");
     }
 
-    /// A store under L runs ⌊L / 64 MiB⌋ threads at most, never more than the
+    /// A store under L runs ⌊L / 128 MiB⌋ threads at most, never more than the
     /// process may run on, and a caller's `SET threads` lasts only that call
     /// (merkle-spec §6.4, the SQL memory policy).
     #[test]
     fn a_limited_store_runs_its_thread_count_past_a_callers_set() {
         let parallelism = std::thread::available_parallelism()
             .map_or(1, |n| u64::try_from(n.get()).expect("usize fits u64"));
-        assert_eq!(sql_threads(Some(256 << 20)), parallelism.min(4));
+        assert_eq!(sql_threads(Some(256 << 20)), parallelism.min(2));
+        assert_eq!(sql_threads(Some(512 << 20)), parallelism.min(4));
+        assert_eq!(sql_threads(Some(1 << 30)), parallelism.min(8));
         assert_eq!(
             sql_threads(Some(1 << 20)),
             1,
@@ -8095,7 +8159,7 @@ mod config_scope_tests {
         );
         assert_eq!(sql_threads(None), parallelism);
         let dir = tempfile::tempdir().expect("tmpdir");
-        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(512 << 20)).expect("open");
         sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
         let steady = parallelism.min(4).to_string();
         assert_eq!(next_caller_sees(&store, "threads"), steady);
@@ -8120,11 +8184,16 @@ mod config_scope_tests {
     fn sql_threads_for_scales_down_with_oversized_body_text_row_groups() {
         let p = std::thread::available_parallelism()
             .map_or(1, |n| u64::try_from(n.get()).expect("usize fits u64"));
-        // Clean and compacted caches (<= 32 MiB row groups) keep 64 MiB/thread.
-        assert_eq!(sql_thread_memory_for(0), 64 << 20);
-        assert_eq!(sql_thread_memory_for(17 << 20), 64 << 20);
-        assert_eq!(sql_thread_memory_for(32 << 20), 64 << 20);
-        assert_eq!(sql_threads_for(Some(1 << 30), 17 << 20), p.min(16));
+        // Clean and compacted caches (<= 64 MiB row groups) keep 128 MiB/thread.
+        assert_eq!(sql_thread_memory_for(0), 128 << 20);
+        assert_eq!(sql_thread_memory_for(17 << 20), 128 << 20);
+        assert_eq!(sql_thread_memory_for(32 << 20), 128 << 20);
+        assert_eq!(sql_thread_memory_for(64 << 20), 128 << 20);
+        assert_eq!(sql_threads_for(Some(512 << 20), 17 << 20), p.min(4));
+        assert_eq!(sql_threads_for(Some(1 << 30), 17 << 20), p.min(8));
+        // Read serialization still engages above 32 MiB (64 MiB ZSTD buffer).
+        assert!(!should_serialize_reads(Some(256 << 20), 32 << 20));
+        assert!(should_serialize_reads(Some(256 << 20), 33 << 20));
         // 72 MiB -> 128 MiB ZSTD decompression -> 256 MiB/thread headroom.
         assert_eq!(sql_thread_memory_for(72 << 20), 256 << 20);
         assert_eq!(sql_threads_for(Some(256 << 20), 72 << 20), 1);
@@ -9958,6 +10027,12 @@ mod column_miss_tests {
         assert!(wal_nonempty(&file), "seed must leave multi-MiB WAL on disk");
 
         let mut store = SqlStore::open_limited(&file, Some(16 << 20)).unwrap();
+        assert_eq!(
+            store.committed_gen(),
+            1,
+            "finalize_open must seed committed_gen from open schema pin"
+        );
+        let epoch_before = store.commit_epoch();
         store
             .conn
             .execute_batch("SET memory_limit = '4MiB'; PRAGMA checkpoint_threshold = '1KB';")
@@ -9979,11 +10054,24 @@ mod column_miss_tests {
             store.is_retired(),
             "failed append_batched COMMIT must retire the invalidated DuckDB attachment"
         );
+        assert!(
+            store.commit_epoch() > epoch_before,
+            "PR #719 R2 P1: COMMIT OOM must advance commit_epoch before returning Err"
+        );
+        assert_eq!(
+            store.committed_gen(),
+            2,
+            "PR #719 R2 P1: COMMIT OOM must advance committed_gen to plan generation"
+        );
 
         store
             .recover_retired()
             .expect("recover_retired must reopen cleanly after failed append_batched COMMIT");
         assert!(!store.is_retired());
+        assert!(
+            store.commit_epoch() > epoch_before,
+            "replace_instance must preserve commit_epoch across reopen"
+        );
         {
             let mut raised = store
                 .raise_memory_limit(64 << 20, None::<()>)

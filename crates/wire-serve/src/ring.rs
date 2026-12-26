@@ -584,10 +584,33 @@ impl RootRing {
         }
     }
 
+    /// Highest sequence number known to have been evicted or skipped from
+    /// this ring's retained window.
+    #[must_use]
+    pub fn evicted(&self) -> u64 {
+        self.evicted
+    }
+
+    /// Whether `seq` is already at or behind `evicted` or the ring's newest
+    /// entry — i.e., pushing it would violate monotonicity or land behind an
+    /// eviction/skip watermark.
+    #[must_use]
+    pub fn seq_at_or_above(&self, seq: u64) -> bool {
+        seq <= self.evicted || self.entries.back().is_some_and(|e| seq <= e.seq())
+    }
+
     /// Record one emitted batch. Contiguity is the caller's:
     /// `frame.delta.root_before` extends the chain, `frame.delta.seq` is this
     /// epoch's next seq.
+    ///
+    /// Drops any frame whose `seq` is at or behind `evicted` (defense against
+    /// late frames arriving after `skip_unread()` or eviction; same-root
+    /// flock-serialized `WorkspaceRing::record` additionally enforces
+    /// [`Self::seq_at_or_above`] and door `root_id`).
     pub fn advance(&mut self, frame: DeltaFrame) {
+        if frame.delta.seq <= self.evicted {
+            return;
+        }
         self.push(Entry::told(frame));
     }
 
@@ -620,7 +643,7 @@ impl RootRing {
             }
             if let Some(oldest) = self.entries.pop_front() {
                 self.told_bytes = self.told_bytes.saturating_sub(oldest.told_heap());
-                self.evicted = oldest.seq();
+                self.evicted = self.evicted.max(oldest.seq());
             }
         }
     }

@@ -1146,8 +1146,13 @@ pub(crate) enum Pending {
 /// One apply's outcome.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Applied {
-    /// This many dirty members were re-derived against disk.
+    /// This many dirty members were re-derived against disk and the batch
+    /// completed with no paths re-queued.
     Members(u64),
+    /// This many dirty members were re-derived, while one or more paths were
+    /// skipped for a concurrent write-door overlay and re-queued into the feed;
+    /// this apply did not bring the root current.
+    Requeued(u64),
     /// Rescan, sweep rung: the memo is kept; the next observation is the
     /// full stat sweep and absorbs the noted loss.
     Sweep(RescanCause),
@@ -1157,12 +1162,12 @@ pub(crate) enum Applied {
 }
 
 impl Applied {
-    /// The memo lost its vouched baseline: no cookie may vouch for it until
-    /// an observation lands.
+    /// The memo lost its vouched baseline or this apply re-queued skipped
+    /// paths: no caller may vouch this pass as having brought the root current.
     pub(crate) fn collapses_doubt(&self) -> bool {
         match self {
             Self::Members(_) => false,
-            Self::Sweep(_) | Self::Rebaselined(_) => true,
+            Self::Requeued(_) | Self::Sweep(_) | Self::Rebaselined(_) => true,
         }
     }
 }
@@ -1410,15 +1415,13 @@ impl WorkspaceFeed {
     /// Whether this feed's workspace root was lost or replaced on disk
     /// according to an already-fetched `metadata(workspace)`.
     pub(crate) fn root_replaced_meta(&self, meta: &std::fs::Metadata) -> bool {
-        if self.root_lost() {
+        if self.root_lost() || !meta.is_dir() {
             return true;
         }
         #[cfg(unix)]
         if let Some(expected) = self.root_id {
-            return dir_identity_from_meta(meta) != expected;
+            return dir_identity_from_meta(meta) != Some(expected);
         }
-        #[cfg(not(unix))]
-        let _ = meta;
         false
     }
 
@@ -2180,6 +2183,10 @@ impl WorkspaceFeed {
 
     /// Wait (bounded) until a sighting vouches `serial` ([`Self::barrier`]),
     /// or a loss since the barrier read `losses` says none may come.
+    ///
+    /// Polls `fs::caller::check()` on watched threads so a departed caller or
+    /// cancelled post-warm pre-warm exits promptly as `Unproven` without
+    /// collapsing `CookieTimeout` or starting holdoff.
     fn await_sighting(
         &self,
         serial: u64,
@@ -2187,42 +2194,47 @@ impl WorkspaceFeed {
         deadline: Instant,
         collapse_on_timeout: bool,
     ) -> BarrierAttempt {
-        let mut s = self
+        let s = self
             .sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if s.doubt.is_some() {
-                return BarrierAttempt::Unproven;
+        let (mut s, waited) = fs::caller::wait_timeout_while(&self.sync.cookie, s, deadline, |s| {
+            if s.doubt.is_some() || s.losses != losses || s.cookie_seen >= serial {
+                return false;
             }
             #[cfg(unix)]
             if self.sync.root_lost.load(Ordering::Acquire) {
-                return BarrierAttempt::Unproven;
+                return false;
             }
-            // Another caller took the doubt before this barrier got the lock.
-            if s.losses != losses {
-                return BarrierAttempt::Unproven;
-            }
-            if s.cookie_seen >= serial {
-                // The stream is live — a standing holdoff was transient.
-                s.cookie_timeout_at = None;
-                return BarrierAttempt::Seen;
-            }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            true
+        });
+        if s.doubt.is_some() {
+            return BarrierAttempt::Unproven;
+        }
+        #[cfg(unix)]
+        if self.sync.root_lost.load(Ordering::Acquire) {
+            return BarrierAttempt::Unproven;
+        }
+        // Another caller took the doubt before this barrier got the lock.
+        if s.losses != losses {
+            return BarrierAttempt::Unproven;
+        }
+        if s.cookie_seen >= serial {
+            // The stream is live — a standing holdoff was transient.
+            s.cookie_timeout_at = None;
+            return BarrierAttempt::Seen;
+        }
+        match waited {
+            Ok(false) => {
                 if collapse_on_timeout {
                     s.collapse(RescanCause::CookieTimeout);
                     s.cookie_timeout_at = Some(Instant::now());
                     self.sync.answer_parked(&s);
                 }
-                return BarrierAttempt::TimedOut;
-            };
-            s = self
-                .sync
-                .cookie
-                .wait_timeout(s, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+                BarrierAttempt::TimedOut
+            }
+            Err(_) | Ok(true) => BarrierAttempt::Unproven,
         }
     }
 
@@ -3520,15 +3532,22 @@ fn cookie_dir_ready(dir: &Path) -> std::io::Result<bool> {
 }
 
 #[cfg(unix)]
-pub(crate) fn dir_identity_from_meta(meta: &std::fs::Metadata) -> (u64, u64) {
+pub(crate) fn dir_identity_from_meta(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
-    (meta.dev(), meta.ino())
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
 }
 
 #[cfg(unix)]
 pub(crate) fn dir_identity(dir: &Path) -> std::io::Result<(u64, u64)> {
     let meta = std::fs::metadata(dir)?;
-    Ok(dir_identity_from_meta(&meta))
+    // A file that takes a removed directory's path can also take its inode
+    // number, so the number alone would name the file as the old root.
+    dir_identity_from_meta(&meta).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("workspace root {} is not a directory", dir.display()),
+        )
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -4201,18 +4220,16 @@ pub(crate) fn commit_paths_apply(
 
     let mut applied = 0u64;
     let mut requeue_dirty = Vec::new();
-    if !apply_commit_entries(
+    let complete = apply_commit_entries(
         cache,
         out.direct_removes,
         out.reads,
         skip.as_ref(),
         &mut applied,
         &mut requeue_dirty,
-    ) {
-        return CommitPathsOutcome::Done {
-            applied: Applied::Members(applied),
-            requeue_dirty,
-        };
+    );
+    if !complete {
+        return done_paths_outcome(applied, requeue_dirty);
     }
 
     if out.unreadable_path.is_some() {
@@ -4221,6 +4238,16 @@ pub(crate) fn commit_paths_apply(
             .note_loss(RescanCause::UnreadableMember.name());
         return CommitPathsOutcome::Done {
             applied: Applied::Sweep(RescanCause::UnreadableMember),
+            requeue_dirty,
+        };
+    }
+
+    // Any skipped path leaves the overlay unverified against disk: do not note
+    // `original_prefixes` and never return `Applied::Members`, so no caller
+    // vouches this pass as having brought the root current.
+    if !requeue_dirty.is_empty() {
+        return CommitPathsOutcome::Done {
+            applied: Applied::Requeued(applied),
             requeue_dirty,
         };
     }
@@ -4236,6 +4263,18 @@ pub(crate) fn commit_paths_apply(
 
     CommitPathsOutcome::Done {
         applied: Applied::Members(applied),
+        requeue_dirty,
+    }
+}
+
+fn done_paths_outcome(applied: u64, requeue_dirty: Vec<PathBuf>) -> CommitPathsOutcome {
+    let outcome = if requeue_dirty.is_empty() {
+        Applied::Members(applied)
+    } else {
+        Applied::Requeued(applied)
+    };
+    CommitPathsOutcome::Done {
+        applied: outcome,
         requeue_dirty,
     }
 }
@@ -9302,5 +9341,44 @@ mod tests {
         }
         feed.sync.root_lost.store(true, Ordering::Release);
         assert_eq!(feed.vouch_state(), VouchProbe::NeedsUnquiescedFloor);
+    }
+
+    #[test]
+    fn await_sighting_exits_promptly_on_caller_cancel_without_collapsing_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        let losses = feed.sync.state.lock().unwrap().losses;
+
+        let started = Instant::now();
+        let _watch = fs::caller::watch_every(Duration::from_millis(5), move || {
+            (started.elapsed() >= Duration::from_millis(20)).then_some(fs::caller::Gone::Stopping)
+        });
+        let outcome = feed.await_sighting(
+            u64::MAX,
+            losses,
+            Instant::now() + Duration::from_secs(2),
+            true,
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(outcome, BarrierAttempt::Unproven),
+            "cancelled await_sighting must return Unproven (not TimedOut); got {outcome:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled await_sighting must exit promptly, took {elapsed:?}"
+        );
+        let s = feed.sync.state.lock().unwrap();
+        assert!(
+            s.doubt.is_none(),
+            "caller cancellation must never collapse feed doubt"
+        );
+        assert!(
+            s.cookie_timeout_at.is_none(),
+            "caller cancellation must never start cookie timeout holdoff"
+        );
     }
 }
