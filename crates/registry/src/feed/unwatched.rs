@@ -176,6 +176,8 @@ pub(super) struct Looks {
     pause_before_read_dir: PauseGate,
     #[cfg(test)]
     pause_after_listing: PauseGate,
+    #[cfg(test)]
+    pause_before_enter_take: PauseGate,
 }
 
 impl LookGate {
@@ -640,6 +642,7 @@ impl WorkspaceFeed {
     /// `sync.state` before draining or inserting into `s.dirty`, restoring
     /// `unwatched.looked` intact and returning `Err(WouldBlock)` on refusal so
     /// neither `s.dirty` collapses (`Overflow`) nor `looked` is dropped.
+    #[cfg(test)]
     pub(crate) fn enter_unlisted_bounded(
         &self,
         memo: &mut fs::DomainCache,
@@ -738,6 +741,176 @@ impl WorkspaceFeed {
             }
         }
         Ok(UnwatchedLooked(looked))
+    }
+
+    /// Atomically diff `unwatched.looked` against `memo`, enforce bounded /
+    /// non-collapsing limits, and take [`super::Pending`] under ONE
+    /// `sync.state` lock so no concurrent watcher event can interleave between
+    /// enter and take.
+    ///
+    /// Returns `(looked, pending, watcher_paths)` where `watcher_paths` holds
+    /// ONLY watcher-originated paths drained from `s.dirty` (excluding
+    /// synthetic unwatched `differ` paths, which stay re-derivable from
+    /// `looked`). On any `WouldBlock` refusal, `s.dirty` is never mutated,
+    /// `unwatched.epoch` is never bumped, and `unwatched.looked` is restored
+    /// intact.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn enter_unlisted_and_take_bounded_with_barrier_gen(
+        &self,
+        memo: &mut fs::DomainCache,
+        refuse_collapse: bool,
+        max_dirty: Option<usize>,
+    ) -> std::io::Result<(UnwatchedLooked, super::Pending, Vec<PathBuf>, u64)> {
+        let looked = {
+            let mut s = self.lock_state();
+            if refuse_collapse && s.doubt.is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "refusing collapsing feed event before unwatched enter under bounded/quiesced apply",
+                ));
+            }
+            if s.doubt.is_some() {
+                s.unwatched.looked.clear();
+                if s.helper {
+                    let _ = std::fs::write(&self.take_mark, b"1");
+                }
+                let barrier_gen = s.barrier_dirty_gen;
+                let pending = s.take();
+                return Ok((UnwatchedLooked::default(), pending, Vec::new(), barrier_gen));
+            }
+            if let Some(cap) = max_dirty {
+                if !s.removed_prefixes.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "refusing removed_prefixes before unwatched enter under bounded apply",
+                    ));
+                }
+                if s.dirty.len() > cap {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "refusing dirty batch over bound before unwatched enter under bounded apply",
+                    ));
+                }
+            }
+            std::mem::take(&mut s.unwatched.looked)
+        };
+        let (looked, differ) = if looked.is_empty() {
+            (BTreeMap::new(), Vec::new())
+        } else if memo.overlay_scope().is_err() {
+            if refuse_collapse {
+                let mut s = self.lock_state();
+                Self::restore_looked_into(&mut s.unwatched, looked);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "refusing cold-memo unwatched enter under bounded/quiesced apply",
+                ));
+            }
+            if memo.sweep_in_flight() {
+                memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+            }
+            (BTreeMap::new(), Vec::new())
+        } else {
+            let differ = self.diff_looked_map(memo, &looked);
+            (looked, differ)
+        };
+        #[cfg(test)]
+        self.park_before_enter_take();
+        let mut s = self.lock_state();
+        if refuse_collapse && s.doubt.is_some() {
+            Self::restore_looked_into(&mut s.unwatched, looked);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "refusing collapsing feed event during unwatched enter under bounded/quiesced apply",
+            ));
+        }
+        if s.doubt.is_some() {
+            if s.helper {
+                let _ = std::fs::write(&self.take_mark, b"1");
+            }
+            let barrier_gen = s.barrier_dirty_gen;
+            let pending = s.take();
+            return Ok((UnwatchedLooked::default(), pending, Vec::new(), barrier_gen));
+        }
+        let had_differ = !differ.is_empty();
+        // Deduplicate `differ` (e.g. `meridian/domain.md` via both listing and
+        // `DOMAIN_CONFIG_PATH`, or nested `unwatched.looked` prefixes) before
+        // counting against `max_dirty`/`DIRTY_CAP`, and track total distinct
+        // member candidates so `s.events`/`record_change_time`/`s.feed.advance`
+        // match `FeedState::insert` even when paths were already in `s.dirty`.
+        let mut distinct_candidates = BTreeSet::new();
+        for path in differ {
+            if super::member_candidate(&path) {
+                distinct_candidates.insert(path);
+            }
+        }
+        let candidate_count = distinct_candidates.len() as u64;
+        let synthetic: Vec<PathBuf> = distinct_candidates
+            .into_iter()
+            .filter(|p| !s.dirty.contains(p))
+            .collect();
+        let total_paths = s.dirty.len().saturating_add(synthetic.len());
+        if let Some(cap) = max_dirty
+            && (!s.removed_prefixes.is_empty() || total_paths > cap)
+        {
+            Self::restore_looked_into(&mut s.unwatched, looked);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "refusing unwatched diff over bound under bounded apply",
+            ));
+        }
+        let total_entries = total_paths.saturating_add(s.removed_prefixes.len());
+        if total_entries > super::DIRTY_CAP {
+            if refuse_collapse || max_dirty.is_some() {
+                Self::restore_looked_into(&mut s.unwatched, looked);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "refusing unwatched diff over DIRTY_CAP under bounded/quiesced apply",
+                ));
+            }
+            if had_differ {
+                s.unwatched.bump_epoch();
+            }
+            s.collapse_from(RescanCause::Overflow, super::DIRTY_CAP_SOURCE);
+            self.sync.answer_parked(&s);
+            if s.helper {
+                let _ = std::fs::write(&self.take_mark, b"1");
+            }
+            let barrier_gen = s.barrier_dirty_gen;
+            let pending = s.take();
+            return Ok((UnwatchedLooked::default(), pending, Vec::new(), barrier_gen));
+        }
+        if had_differ {
+            s.unwatched.bump_epoch();
+            if candidate_count > 0 {
+                s.events += candidate_count;
+                s.record_change_time();
+                s.feed.advance();
+            }
+            self.sync.answer_parked(&s);
+        }
+        let has_any =
+            !s.dirty.is_empty() || !s.removed_prefixes.is_empty() || !synthetic.is_empty();
+        if s.helper && has_any {
+            let _ = std::fs::write(&self.take_mark, b"1");
+        }
+        let barrier_gen = s.barrier_dirty_gen;
+        let watcher_paths: Vec<PathBuf> = std::mem::take(&mut s.dirty).into_iter().collect();
+        let removed_prefixes: Vec<PathBuf> = std::mem::take(&mut s.removed_prefixes)
+            .into_iter()
+            .collect();
+        let mut combined_paths = watcher_paths.clone();
+        combined_paths.extend(synthetic);
+        let pending = if combined_paths.is_empty() && removed_prefixes.is_empty() {
+            super::Pending::Clean
+        } else if removed_prefixes.is_empty() {
+            super::Pending::Paths(combined_paths)
+        } else {
+            super::Pending::Updates {
+                paths: combined_paths,
+                removed_prefixes,
+            }
+        };
+        Ok((UnwatchedLooked(looked), pending, watcher_paths, barrier_gen))
     }
 
     /// Whether the workspace root itself is unwatched: the watch on it was
@@ -849,6 +1022,46 @@ impl WorkspaceFeed {
             let _ = arrived.send(());
             let _ = release.recv();
         }
+    }
+
+    /// Test seam: park once right before the atomic enter-unlisted + take
+    /// `sync.state` acquisition so a test can interleave concurrent watcher
+    /// events.
+    #[cfg(test)]
+    pub(crate) fn set_pause_before_enter_take(
+        &self,
+        arrived: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .unwatched
+            .pause_before_enter_take
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((arrived, release));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn park_before_enter_take(&self) {
+        if let Some((arrived, release)) = self
+            .unwatched
+            .pause_before_enter_take
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = arrived.send(());
+            let _ = release.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unwatched_epoch_for_test(&self) -> u64 {
+        self.lock_state().unwatched.epochs()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dirty_contains_for_test(&self, rel: &Path) -> bool {
+        self.lock_state().dirty.contains(rel)
     }
 }
 

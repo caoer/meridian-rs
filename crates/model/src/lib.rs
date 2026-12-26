@@ -2888,6 +2888,31 @@ impl CorpusIndex {
             })
     }
 
+    /// Build a [`CorpusIndex`] in one pass over `(path, aliases)` entries
+    /// (typically already sorted by `path`, though unsorted inputs are handled
+    /// identically by sorting pairs on `(key, path)`). Produces the exact same
+    /// `by_basename` and `by_alias` tables as inserting each document with
+    /// [`Self::insert_ordered`], without per-entry persistent B-tree splits.
+    pub fn from_sorted_aliases<'a, I>(entries: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a str, &'a [String])>,
+    {
+        let iter = entries.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut by_basename: Vec<(String, String)> = Vec::with_capacity(lower);
+        let mut by_alias: Vec<(String, String)> = Vec::new();
+        for (path, aliases) in iter {
+            by_basename.push((basename_lc(path), path.to_owned()));
+            for alias in aliases {
+                by_alias.push((alias.clone(), path.to_owned()));
+            }
+        }
+        Self {
+            by_basename: build_name_table(by_basename),
+            by_alias: build_name_table(by_alias),
+        }
+    }
+
     /// Index one document under its vault `path`: its file basename and every
     /// frontmatter alias, both lowercased (stage-1 case-insensitivity, §4.5).
     pub fn insert(&mut self, path: &str, doc: &Document) {
@@ -2903,14 +2928,21 @@ impl CorpusIndex {
     /// incremental corpus pass patches a prior build's index with it
     /// (merkle-spec §6.8), so the patched index equals the from-scratch one.
     pub fn insert_ordered(&mut self, path: &str, doc: &Document) {
+        self.insert_ordered_aliases(path, &doc_aliases(doc));
+    }
+
+    /// [`Self::insert_ordered`] from already-extracted aliases
+    /// ([`doc_aliases`]), so a parallel residency pass can index a published
+    /// slot after dropping its parsed document.
+    pub fn insert_ordered_aliases(&mut self, path: &str, aliases: &[String]) {
         add_to(
             &mut self.by_basename,
             basename_lc(path),
             path,
             insert_sorted,
         );
-        for alias in doc_aliases(doc) {
-            add_to(&mut self.by_alias, alias, path, insert_sorted);
+        for alias in aliases {
+            add_to(&mut self.by_alias, alias.clone(), path, insert_sorted);
         }
     }
 
@@ -3470,6 +3502,31 @@ fn add_to(map: &mut NameTable, key: String, path: &str, add: fn(&mut Vec<String>
             }
         }
     }
+}
+
+/// Build a [`NameTable`] from `(key, path)` pairs in one bottom-up sorted pass,
+/// deduplicating equal `(key, path)` entries and keeping every bucket sorted by
+/// path — exact parity with [`add_to`] + [`insert_sorted`].
+fn build_name_table(mut pairs: Vec<(String, String)>) -> NameTable {
+    if pairs.is_empty() {
+        return NameTable::new();
+    }
+    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    pairs.dedup();
+    let mut iter = pairs.into_iter().peekable();
+    std::iter::from_fn(|| {
+        let (key, first_path) = iter.next()?;
+        if iter.peek().is_some_and(|(next_key, _)| *next_key == key) {
+            let mut paths = vec![first_path];
+            while let Some((_, path)) = iter.next_if(|(next_key, _)| *next_key == key) {
+                paths.push(path);
+            }
+            Some((key, Candidates::Many(Arc::new(paths))))
+        } else {
+            Some((key, Candidates::One(first_path)))
+        }
+    })
+    .collect()
 }
 
 /// Remove `value` from `key`'s bucket; an emptied bucket leaves the map.
@@ -6575,6 +6632,36 @@ mod fm_block_scalar_tests {
 
 #[cfg(all(test, target_pointer_width = "64"))]
 mod node_layout_tests {
+    #[test]
+    fn corpus_index_from_sorted_aliases_matches_insert_ordered() {
+        let samples = [
+            (
+                "b/note.md",
+                "---\naliases: [Shared, Alpha, alpha]\n---\n# B\n",
+            ),
+            ("a/note.md", "---\naliases: [shared, Beta]\n---\n# A\n"),
+            ("c/unique.md", "# Plain\n"),
+            ("a/Sub/NOTE.md", "---\nalias: gamma\n---\n# Sub\n"),
+            ("z/dup.md", "---\naliases: [dup, dup, beta]\n---\n# Z\n"),
+        ];
+        let mut ordered = crate::CorpusIndex::new();
+        let mut entries: Vec<(&str, Vec<String>)> = Vec::new();
+        for (path, text) in samples {
+            let doc = crate::build(text.to_owned(), syntax::parse(text));
+            ordered.insert_ordered(path, &doc);
+            entries.push((path, crate::doc_aliases(&doc)));
+        }
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let bulk = crate::CorpusIndex::from_sorted_aliases(
+            entries.iter().map(|(p, a)| (*p, a.as_slice())),
+        );
+        assert_eq!(bulk, ordered);
+        entries.reverse();
+        let bulk_rev = crate::CorpusIndex::from_sorted_aliases(
+            entries.iter().map(|(p, a)| (*p, a.as_slice())),
+        );
+        assert_eq!(bulk_rev, ordered);
+    }
     /// Every node of every resident tree carries this layout, so a variant that
     /// grows past 32 payload bytes moves the residency ledger's per-node cost.
     #[test]

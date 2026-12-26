@@ -79,9 +79,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -374,6 +372,9 @@ pub(crate) struct WorkspaceFeed {
     /// Test seam: count of `ProbeOutcome::Seen` returns from `cookie_probe_outcome`.
     #[cfg(test)]
     cookie_seen: AtomicU64,
+    /// Test seam: lock-free count of exclusion-index commits (`commit_exclusion_*`).
+    #[cfg(test)]
+    exclusion_commits: AtomicU64,
 }
 
 /// Bookkeeping for [`COOKIE_DIR`]'s direct non-recursive watch on
@@ -1398,6 +1399,8 @@ impl WorkspaceFeed {
             cookie_written: AtomicU64::new(0),
             #[cfg(test)]
             cookie_seen: AtomicU64::new(0),
+            #[cfg(test)]
+            exclusion_commits: AtomicU64::new(0),
         };
         if let Some(socket) = helper_socket() {
             feed.link_helper(workspace, socket);
@@ -1673,6 +1676,13 @@ impl WorkspaceFeed {
     #[cfg(test)]
     pub(crate) fn cookie_written(&self) -> u64 {
         self.cookie_written.load(Ordering::Relaxed)
+    }
+
+    /// Test seam: lock-free count of exclusion-index commits (safe to poll
+    /// from a `fs::caller::watch_flag` callback without touching `sync.state`).
+    #[cfg(test)]
+    pub(crate) fn exclusion_commits(&self) -> u64 {
+        self.exclusion_commits.load(Ordering::Acquire)
     }
 
     /// The §6.4 currency barrier: write this barrier's own sentinel under
@@ -2383,7 +2393,7 @@ impl WorkspaceFeed {
     }
 
     /// Off inotify no directory is unwatched.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
     #[allow(clippy::unused_self)]
     pub(crate) fn enter_unlisted_bounded(
         &self,
@@ -2392,6 +2402,23 @@ impl WorkspaceFeed {
         _max_dirty: Option<usize>,
     ) -> std::io::Result<UnwatchedLooked> {
         Ok(UnwatchedLooked)
+    }
+
+    /// Off inotify no directory is unwatched.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn enter_unlisted_and_take_bounded_with_barrier_gen(
+        &self,
+        _memo: &mut fs::DomainCache,
+        refuse_collapse: bool,
+        max_dirty: Option<usize>,
+    ) -> std::io::Result<(UnwatchedLooked, Pending, Vec<PathBuf>, u64)> {
+        let (pending, barrier_gen) =
+            self.take_bounded_with_barrier_gen(refuse_collapse, max_dirty)?;
+        let watcher_paths = match &pending {
+            Pending::Paths(p) | Pending::Updates { paths: p, .. } => p.clone(),
+            Pending::Clean | Pending::All(_) => Vec::new(),
+        };
+        Ok((UnwatchedLooked, pending, watcher_paths, barrier_gen))
     }
 
     /// Off inotify no directory is unwatched.
@@ -2523,31 +2550,63 @@ impl WorkspaceFeed {
         }
     }
     /// Take whatever is pending, leaving the set clean.
+    #[cfg(test)]
+    pub(crate) fn take(&self) -> Pending {
+        self.take_bounded_with_barrier_gen(false, None)
+            .expect("unbounded take never refuses")
+            .0
+    }
+
+    /// Atomically inspect `sync.state` against bounded / non-collapsing limits
+    /// and take whatever is pending alongside the `barrier_dirty_gen` snapshot
+    /// under ONE `sync.state` lock.
+    ///
+    /// On refusal (`s.doubt.is_some()` under `refuse_collapse`, or
+    /// `!s.removed_prefixes.is_empty()` / `s.dirty.len() > cap` under
+    /// `max_dirty = Some(cap)`), returns `Err(WouldBlock)` WITHOUT draining
+    /// `s.dirty`, clearing `s.doubt`, or writing [`TAKE_MARK`] on helper feeds.
     ///
     /// On the helper source a take that returns something first writes
     /// [`TAKE_MARK`], under the state lock: the kernel drops an event that
     /// repeats the previous one, and the mark puts an event of this process
     /// after every event the take consumes, so a later write to a taken
     /// member is announced (`docs/fsevents-helper.md` §4).
-    #[cfg(test)]
-    pub(crate) fn take(&self) -> Pending {
-        self.take_with_barrier_gen().0
-    }
-
-    /// Take whatever is pending alongside the `barrier_dirty_gen` snapshot
-    /// under the same `sync.state` lock.
-    pub(crate) fn take_with_barrier_gen(&self) -> (Pending, u64) {
+    pub(crate) fn take_bounded_with_barrier_gen(
+        &self,
+        refuse_collapse: bool,
+        max_dirty: Option<usize>,
+    ) -> std::io::Result<(Pending, u64)> {
         let mut s = self
             .sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if refuse_collapse && s.doubt.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "refusing collapsing feed event under bounded/quiesced apply",
+            ));
+        }
+        if let Some(cap) = max_dirty {
+            if !s.removed_prefixes.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "refusing removed_prefixes under bounded apply",
+                ));
+            }
+            if s.dirty.len() > cap {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "refusing dirty batch over bound under bounded apply",
+                ));
+            }
+        }
         if s.helper && (s.doubt.is_some() || !s.dirty.is_empty() || !s.removed_prefixes.is_empty())
         {
             let _ = std::fs::write(&self.take_mark, b"1");
         }
         let barrier_gen = s.barrier_dirty_gen;
-        (s.take(), barrier_gen)
+        Ok((s.take(), barrier_gen))
     }
 
     /// Read the current `barrier_dirty_gen` under `sync.state` only — zero disk
@@ -2812,6 +2871,8 @@ impl WorkspaceFeed {
             )
         };
         drop(displaced);
+        #[cfg(test)]
+        self.exclusion_commits.fetch_add(1, Ordering::Release);
     }
 
     /// The custom-ignored directories' listings from the last exclusion walk.
@@ -2848,6 +2909,8 @@ impl WorkspaceFeed {
             .exclusion
             .commit_patch(epoch, domain, base, updated);
         drop(displaced);
+        #[cfg(test)]
+        self.exclusion_commits.fetch_add(1, Ordering::Release);
     }
 
     /// Shed the kept `.base` snapshot and exclusion fallback index (dropping
