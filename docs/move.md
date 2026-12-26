@@ -353,7 +353,12 @@ under `.meridian/move-journal/` (written via temp file + `fsync` + atomic
 `rename` + directory sync, syncing newly created parent directories, read
 non-blocking without following symlinks and propagating non-absence I/O errors
 on the journal file, aborting before any write if the journal cannot be
-persisted); disambiguation-only rewrites commit ahead of rewrites that mint
+persisted); during this pre-commit write, superseded (`retired`) minted keys
+from a prior interrupted run stay in the journal alongside the newly planned
+keys so a crash before a file commits still recognizes its on-disk link on
+retry, and retired keys are pruned only for entries confirmed committed (and
+not rolled back) when updating the journal after a partial failure.
+Disambiguation-only rewrites commit ahead of rewrites that mint
 links to moved pages. Recovery never depends on OLD's POSIX inode, so atomic
 edits (`mrd put`, editor saves, or OLD self-rewrites) between interruption and
 retry never invalidate an active journal, nor does an intruder occupying NEW
@@ -371,7 +376,9 @@ post-image digest (or, after an outside edit away from both pre-image and
 post-image, when it carries no remaining unrewritten ambient link — excluding
 links matching its recorded minted pairs and intentionally kept `Decision::Keep`
 links — and no unrewritten rooted wikilink, `frontmatter_rooted` string,
-`meridian-lock` row, or `.canvas` `file` node targeting a moved page); in
+`meridian-lock` row, or `.canvas` `file` node targeting a moved page, where
+rooted wikilinks and `meridian-lock` `object:` rows whose mapped replacement
+already equals the current spelling are kept as already rewritten); in
 those paths, an ambient link matching a recorded minted `(link_key -> dest)`
 pair is kept untouched iff it still resolves cleanly to `dest` under the
 post-move index (via `resolve_linkpath` for path-bearing spellings and unique

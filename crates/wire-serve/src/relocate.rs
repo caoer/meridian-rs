@@ -97,11 +97,13 @@ struct JournalEntry {
     retired: BTreeSet<String>,
 }
 
-fn merge_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry) {
+fn merge_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry, prune_retired: bool) {
     existing.post.clone_from(&incoming.post);
     existing.legacy_full_path |= incoming.legacy_full_path;
-    for old_key in &incoming.retired {
-        existing.minted.remove(old_key);
+    if prune_retired {
+        for old_key in &incoming.retired {
+            existing.minted.remove(old_key);
+        }
     }
     for (k, v) in &incoming.minted {
         existing.minted.insert(k.clone(), v.clone());
@@ -518,7 +520,7 @@ fn sync_journal_after_failure(
     for (path, rec) in surviving_new {
         remaining
             .entry(path.clone())
-            .and_modify(|existing| merge_journal_entry(existing, rec))
+            .and_modify(|existing| merge_journal_entry(existing, rec, true))
             .or_insert_with(|| rec.clone());
     }
     if remaining.is_empty() {
@@ -579,6 +581,8 @@ enum Step {
     Planned,
     /// Under the lock, the plan is current and nothing has landed.
     Landing,
+    /// The pre-commit move journal has been written; no file has committed yet.
+    JournalWritten,
     /// Every rewrite has landed; OLD is about to be renamed.
     Renaming,
     /// OLD is at NEW; the read-back has not run.
@@ -1716,15 +1720,20 @@ fn land(
                 legacy_full_path: false,
                 retired: item.retired.clone(),
             };
+            // Retain `incoming.retired` keys in the pre-commit journal so a
+            // crash before `commit_unsynced` still recognizes the prior minted
+            // key on retry; retired keys are pruned only in
+            // `sync_journal_after_failure` for confirmed-committed items.
             planned_entries
                 .entry(item.path.clone())
-                .and_modify(|existing| merge_journal_entry(existing, &incoming))
+                .and_modify(|existing| merge_journal_entry(existing, &incoming, false))
                 .or_insert(incoming);
         }
         if let Err(err) = write_move_journal(root, &ops.old, &ops.new, &planned_entries, None) {
             sync_journal_after_failure(root, ops, &prior_entries, &BTreeMap::new(), None);
             return Err(err);
         }
+        at(Step::JournalWritten);
     }
     let mut committed: Vec<CommittedItem> = Vec::with_capacity(total);
     let mut dirs_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
@@ -5724,7 +5733,17 @@ mod tests {
             legacy_full_path: false,
             retired: BTreeSet::from(["x/old".to_owned()]),
         };
-        merge_journal_entry(&mut existing, &incoming);
+        let mut planned = existing.clone();
+        merge_journal_entry(&mut planned, &incoming, false);
+        assert!(
+            planned.minted.contains_key("x/old") && planned.minted.contains_key("d/x/old"),
+            "pre-commit merge must keep retired key alongside newly planned key"
+        );
+        assert!(
+            planned.legacy_full_path,
+            "merging new minted keys must never drop legacy_full_path fallback"
+        );
+        merge_journal_entry(&mut existing, &incoming, true);
         assert_eq!(existing.post, "post2");
         assert!(
             existing.legacy_full_path,
@@ -5732,7 +5751,7 @@ mod tests {
         );
         assert!(
             !existing.minted.contains_key("x/old"),
-            "retired suffix key must be pruned on upgrade"
+            "retired suffix key must be pruned on committed upgrade"
         );
         assert_eq!(
             existing.minted.get("d/x/old").map(String::as_str),
@@ -5942,5 +5961,275 @@ mod tests {
             "move through symlink into custom-ignored dir must be refused as out-of-domain"
         );
         assert!(root.0.join("a/old.md").exists());
+    }
+
+    /// PR #665 R3 P1 #1 (`relocate.rs:1711-1725`): pre-commit `planned_entries`
+    /// must NOT prune `incoming.retired` minted keys before `commit_unsynced`
+    /// runs. If the process crashes after writing the pre-commit journal and
+    /// before committing the upgrade, the prior minted key must remain in the
+    /// journal so Run 3 still recognizes and upgrades it instead of leaving it
+    /// on the intruder.
+    #[test]
+    fn pre_commit_planned_entries_keeps_retired_key_across_crash_before_commit() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        // Run 1: commits b/one.md (`[[p/old]]` -> `[[x/old]]`) and aborts on
+        // b/two.md conflict before renaming OLD.
+        let err = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n");
+
+        // Intruder creates `x/old.md` before Run 2.
+        write(&root, "x/old.md", "# Intruder\n");
+
+        // Run 2: plans the upgrade `[[x/old]]` -> `[[d/x/old]]` (retiring
+        // `x/old`), persists `planned_entries`, and crashes BEFORE committing
+        // `b/one.md`.
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+                if step == Step::JournalWritten {
+                    panic!("simulated crash after pre-commit journal write");
+                }
+            });
+        }));
+        assert!(crash.is_err(), "simulated crash must unwind");
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[x/old]]\n",
+            "b/one.md was not committed before the crash"
+        );
+
+        // Verify the journal on disk still retains the un-committed `x/old`
+        // minted key alongside the planned `d/x/old`.
+        let jpath = root.0.join(move_journal_rel("a/p/old.md", "d/x/old.md"));
+        let jval: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&jpath).unwrap()).unwrap();
+        assert!(
+            jval["entries"]["b/one.md"]["minted"]
+                .as_object()
+                .is_some_and(|m| m.contains_key("x/old")),
+            "pre-commit planned_entries must retain retired key x/old until commit: {jval}"
+        );
+
+        // Run 3: must recognize `[[x/old]]` as minted and upgrade it to
+        // `[[d/x/old]]` instead of keeping it on the intruder `x/old.md`.
+        let retry = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[d/x/old]]\n",
+            "crash between pre-commit journal write and commit must not hijack [[x/old]] onto intruder"
+        );
+    }
+
+    /// PR #665 R3 P1 #1 companion: once an upgraded file IS confirmed committed
+    /// and a later file fails (without rolling back the upgraded file),
+    /// `sync_journal_after_failure` DOES prune the retired suffix key.
+    #[test]
+    fn committed_upgrade_prunes_retired_key_on_partial_failure() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("b/three.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        // Run 1: commits b/one.md (`[[x/old]]`), aborts on b/two.md.
+        let err1 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict1\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n");
+
+        // Intruder creates `x/old.md`.
+        write(&root, "x/old.md", "# Intruder\n");
+
+        // Run 2: commits b/one.md (`[[d/x/old]]`) and b/two.md (`[[d/x/old]]`),
+        // then hits a write-conflict on b/three.md (`landed > 0`, no rollback).
+        let err2 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/three.md", "[[p/old]]\n\n# Conflict2\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[d/x/old]]\n");
+
+        // `sync_journal_after_failure` pruned retired `x/old` for the confirmed
+        // committed `b/one.md` while keeping `d/x/old`.
+        let jpath = root.0.join(move_journal_rel("a/p/old.md", "d/x/old.md"));
+        let jval: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&jpath).unwrap()).unwrap();
+        let minted = jval["entries"]["b/one.md"]["minted"].as_object().unwrap();
+        assert!(
+            !minted.contains_key("x/old"),
+            "confirmed-committed upgrade must prune retired key x/old: {jval}"
+        );
+        assert_eq!(
+            minted.get("d/x/old").and_then(serde_json::Value::as_str),
+            Some("d/x/old.md")
+        );
+
+        // User legitimately adds a link to the intruder `[[x/old]]` before Run 3;
+        // Run 3 must leave that new link pointing at `x/old.md` and keep
+        // `[[d/x/old]]` pointing at the moved page.
+        write(&root, "b/one.md", "[[d/x/old]]\n[[x/old]]\n");
+        let retry = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[d/x/old]]\n[[x/old]]\n");
+    }
+
+    /// PR #665 R3 P1 #2 (`query/src/relocate.rs:482-484,:532-536`): on an
+    /// upward directory move (`drafts/notes` -> `notes`), an already-rewritten
+    /// rooted wikilink (`[[wiki:notes/foo]]`) must not emit a no-op rewrite
+    /// that disqualifies an outside-edited resuming file or canvas in
+    /// `resolve_edited_resuming` and hijacks its sibling minted link onto an
+    /// unmoved twin.
+    #[test]
+    fn upward_move_outside_edited_file_with_rooted_link_keeps_resuming_minted() {
+        let mut move_args = args("drafts/notes", "notes");
+        move_args.root_names = vec!["wiki".to_owned()];
+
+        // Sub-case A1: `.canvas` text node with rooted wikilink alongside
+        // sibling ambient link.
+        let board_before = r#"{"nodes":[{"id":"1","type":"text","text":"[[wiki:drafts/notes/foo]]\n[[drafts/notes/bar]]","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        let board2_before = r#"{"nodes":[{"id":"1","type":"text","text":"[[drafts/notes/bar]]","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        let (_tmp_c, root_c) = corpus(&[
+            ("drafts/notes/foo.md", "# Foo\n"),
+            ("drafts/notes/bar.md", "# Bar\n"),
+            ("x/notes/bar.md", "# Twin Bar\n"),
+            ("b/a-board.canvas", board_before),
+            ("b/z-board.canvas", board2_before),
+        ]);
+        let err_c = relocate_inner(&root_c, &move_args, &mut |step| {
+            if step == Step::Landing {
+                write(
+                    &root_c,
+                    "b/z-board.canvas",
+                    r#"{"nodes":[{"id":"1","type":"text","text":"[[drafts/notes/bar]] conflict","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#,
+                );
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err_c.code, ErrorCode::IoError);
+        let committed_board = read(&root_c, "b/a-board.canvas");
+        assert!(
+            committed_board.contains("[[wiki:notes/foo]]")
+                && committed_board.contains("[[notes/bar]]"),
+            "{committed_board}"
+        );
+        let edited_board = r#"{"nodes":[{"id":"1","type":"text","text":"[[wiki:notes/foo]]\n[[notes/bar]]\n# note","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        write(&root_c, "b/a-board.canvas", edited_board);
+        let retry_c = relocate(&root_c, &move_args).unwrap();
+        assert!(retry_c.applied);
+        assert_eq!(
+            read(&root_c, "b/a-board.canvas"),
+            edited_board,
+            "already-rewritten canvas rooted wikilink must not disqualify outside-edited resuming canvas"
+        );
+
+        // Sub-case A2: markdown file with `[[drafts/notes/bar]]` committed in
+        // Run 1, then outside-edited to add an already-post-move rooted
+        // wikilink `[[wiki:notes/foo]]`.
+        let (_tmp, root) = corpus(&[
+            ("drafts/notes/foo.md", "# Foo\n"),
+            ("drafts/notes/bar.md", "# Bar\n"),
+            ("x/notes/bar.md", "# Twin Bar\n"),
+            ("b/one.md", "[[drafts/notes/bar]]\n"),
+            ("b/two.md", "[[drafts/notes/bar]]\n"),
+        ]);
+        let err = relocate_inner(&root, &move_args, &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[drafts/notes/bar]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[notes/bar]]\n");
+
+        // Outside edit moves b/one.md into `journal.edited` with an
+        // already-post-move rooted wikilink `[[wiki:notes/foo]]`.
+        write(
+            &root,
+            "b/one.md",
+            "[[wiki:notes/foo]]\n[[notes/bar]]\n# note\n",
+        );
+
+        let retry = relocate(&root, &move_args).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[wiki:notes/foo]]\n[[notes/bar]]\n# note\n",
+            "already-rewritten rooted wikilink must not disqualify outside-edited resuming file"
+        );
+    }
+
+    /// PR #665 R3 P1 #2 (`query/src/relocate.rs:532-536`): on an upward
+    /// directory move (`drafts/notes` -> `notes`), an already-repointed
+    /// `meridian-lock` pin (`object: "[[notes/foo]]"`) must not emit a no-op
+    /// repoint that disqualifies an outside-edited resuming file in
+    /// `resolve_edited_resuming` and hijacks its sibling minted link onto an
+    /// unmoved twin.
+    #[test]
+    fn upward_move_outside_edited_file_with_meridian_lock_keeps_resuming_minted() {
+        let mut move_args = args("drafts/notes", "notes");
+        move_args.root_names = vec!["wiki".to_owned()];
+
+        let mut lock = lock::Lock::new();
+        lock.upsert_pin(lock::PinEntry::new(
+            "drafts/notes/foo",
+            "9ae3f1deadbeef",
+            lock::Selector::Path(vec!["Foo".to_owned()]),
+            "fp1.span2.b3.a8222f5a",
+        ));
+        let pinner_before = format!("[[drafts/notes/bar]]\n\n{}\n", lock::render(&lock));
+        let (_tmp2, root2) = corpus(&[
+            ("drafts/notes/foo.md", "# Foo\n"),
+            ("drafts/notes/bar.md", "# Bar\n"),
+            ("x/notes/bar.md", "# Twin Bar\n"),
+            ("b/one.md", pinner_before.as_str()),
+            ("b/two.md", "[[drafts/notes/bar]]\n"),
+        ]);
+
+        let err2 = relocate_inner(&root2, &move_args, &mut |step| {
+            if step == Step::Landing {
+                write(&root2, "b/two.md", "[[drafts/notes/bar]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::IoError);
+        let committed_pinner = read(&root2, "b/one.md");
+        assert!(
+            committed_pinner.starts_with("[[notes/bar]]\n"),
+            "{committed_pinner}"
+        );
+        assert!(
+            committed_pinner.contains("object: \"[[notes/foo]]\""),
+            "{committed_pinner}"
+        );
+
+        // Outside edit moves b/one.md into `journal.edited`.
+        let edited_pinner = format!("{committed_pinner}# note\n");
+        write(&root2, "b/one.md", &edited_pinner);
+
+        let retry2 = relocate(&root2, &move_args).unwrap();
+        assert!(retry2.applied);
+        assert_eq!(
+            read(&root2, "b/one.md"),
+            edited_pinner,
+            "already-repointed meridian-lock row must not disqualify outside-edited resuming file"
+        );
     }
 }
