@@ -647,14 +647,19 @@ engine-side.
   `cycle_locked(Work::Prime)` stamps `state.root_id` strictly from a
   `CheckedRoot` minted by `lock_published_memo`, never falling back to live-disk
   `dir_identity`; all priming attempts in `cycle_unless(was_unprimed)` share one
-  cumulative flock-wait / retry budget `wait_remaining = self.prime_budget`
-  (no budget multiplication across retries, and off-lock O(corpus) walks and
-  `PrimeSnapshot` captures are never charged against `wait_remaining` so large
-  trees keep full flock-wait budget and attempt-1 mover-race retries; `attempt > 0`
-  bounds `door_observation` by `wait_remaining.min(DOOR_COOKIE_TIMEOUT)` and
-  `WriteLock::acquire_within` by `wait_remaining`, while `attempt == 0` keeps
-  `DOOR_COOKIE_TIMEOUT` and tries non-blocking flock first so zero/tight
-  `prime_budget` stays non-failing when uncontended); each attempt pins
+  cumulative queueing-wait / retry budget `wait_remaining = self.prime_budget`
+  (no budget multiplication across retries: `wait_remaining` debits BOTH
+  `door_observation`'s sequential queueing waits — `cookie_barrier`,
+  `feed.lock_apply`, and `fs::lock_within` waits in `apply_pending_and_lock`
+  and `door_floor_sweep` — AND `WriteLock::acquire_within` wait time, while
+  off-lock O(corpus) walks (`run_rebaseline_off_lock`, `read_paths_off_lock`,
+  `prep.run_retaining`) and `PrimeSnapshot` captures are never charged against
+  `wait_remaining` so large trees keep full queueing budget and attempt-1
+  mover-race retries; `attempt > 0` bounds `door_observation` by
+  `wait_remaining.min(DOOR_COOKIE_TIMEOUT)` and `WriteLock::acquire_within` by
+  `wait_remaining`, while `attempt == 0` keeps `DOOR_COOKIE_TIMEOUT` and tries
+  non-blocking flock first so zero/tight `prime_budget` stays non-failing when
+  uncontended); each attempt pins
   `attempt_checked = require_published_cache_root` (checking
   `is_published_prime_pair` before `door_observation` so a detached/replaced
   memo retries immediately without a wasted floor sweep) and carries that
@@ -670,9 +675,11 @@ engine-side.
   so completed `R1 -> R2` swaps retire stale state and retry on `R2` while wait
   budget remains (or return `WorkspaceBusy` on swap gap / budget exhaustion,
   returning `IoError` only on intact-root faults), `cycle_locked(Work::Prime)`
-  `WriteLock::acquire_within` `NotFound`/root-invalid/swapped retires stale
-  state and returns `Locked::StalePair`, terminal `StalePair` / budget-exhausted
-  exits also call `retire_if_published_root_invalid`, and on a mover race or
+  `WriteLock::acquire_within` `WouldBlock` calls `retire_if_published_root_invalid`
+  before returning `Ok(unpublished(work))` while `NotFound`/root-invalid/swapped
+  retires stale state and returns `Locked::StalePair`, terminal `StalePair` /
+  budget-exhausted exits also call `retire_if_published_root_invalid`, and on a
+  mover race or
   root swap where `wire_serve::watch::prime` leaves the watch unprimed,
   `cycle_locked` drops `.meridian/write.lock` immediately and returns
   `Locked::PrimeRaced` or `Locked::StalePair` so priming re-observes and

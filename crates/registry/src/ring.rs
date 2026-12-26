@@ -2745,10 +2745,11 @@ impl WorkspaceRing {
         pause: &impl Fn() -> bool,
     ) -> Result<bool, Box<ErrorBody>> {
         const MAX_PRIME_ATTEMPTS: usize = 3;
-        // Cumulative flock-wait / retry budget shared across all attempts.
-        // Off-lock O(corpus) walks and PrimeSnapshot captures are NOT charged
-        // against `wait_remaining` so large trees keep full flock-wait budget
-        // and attempt-1 mover-race retries.
+        // Cumulative queueing-wait / retry budget shared across all attempts:
+        // debits both `door_observation`'s sequential queueing waits and
+        // `WriteLock::acquire_within` wait time. Off-lock O(corpus) walks and
+        // `PrimeSnapshot` captures are NOT charged against `wait_remaining` so
+        // large trees keep full queueing budget and attempt-1 mover-race retries.
         let mut wait_remaining = self.prime_budget;
 
         for attempt in 0..MAX_PRIME_ATTEMPTS {
@@ -2854,7 +2855,10 @@ impl WorkspaceRing {
                 }
                 wait_remaining.min(crate::registry::DOOR_COOKIE_TIMEOUT)
             };
-            if let Err(e) = registry.door_observation(&ws_root.0, &cache, obs_timeout) {
+            let (obs_res, obs_wait) =
+                registry.door_observation_with_wait(&ws_root.0, &cache, obs_timeout);
+            wait_remaining = wait_remaining.saturating_sub(obs_wait);
+            if let Err(e) = obs_res {
                 match self.classify_prime_door_obs_err(
                     ws_root,
                     registry,
@@ -3738,6 +3742,9 @@ impl WorkspaceRing {
                 // the flock leaves the fallback clock unanchored and retries one
                 // cadence later, not on every tick: its unlocked passes are the
                 // expensive ones.
+                if priming {
+                    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+                }
                 if full {
                     self.state().last_detect = Some(Instant::now());
                 }
