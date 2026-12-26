@@ -42,6 +42,33 @@ fn arm(gate: &WorkspaceGate, ws: &Path) -> (mpsc::Receiver<()>, Release) {
     (arrived, Release(Some(release_tx)))
 }
 
+/// Drive all `MAX_UNLOCKED_APPLY_ATTEMPTS` attempts of
+/// `apply_paths_unlocked_inner`, invoking `on_park(attempt)` on each off-lock
+/// pause and re-arming the one-shot gate before releasing so retries exhaust
+/// and return `Applied::Requeued`.
+fn drive_all_requeue_attempts(
+    gate: &WorkspaceGate,
+    ws: &Path,
+    mut arrived: mpsc::Receiver<()>,
+    mut release: Release,
+    mut on_park: impl FnMut(usize),
+) {
+    for attempt in 0..MAX_UNLOCKED_APPLY_ATTEMPTS {
+        arrived.recv_timeout(WAIT).unwrap_or_else(|e| {
+            panic!("attempt {attempt} must park in apply_paths_unlocked_inner: {e}")
+        });
+        on_park(attempt);
+        if attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS {
+            let (next_arrived, next_release) = arm(gate, ws);
+            release.now();
+            arrived = next_arrived;
+            release = next_release;
+        } else {
+            release.now();
+        }
+    }
+}
+
 fn plan_page(word: &str) -> String {
     format!("# Alpha\n\n## Beta\n\nship by {word}\n")
 }
@@ -156,12 +183,14 @@ fn requeue_commit_paths_apply_must_not_return_non_collapsing_members() {
         feed::CommitPathsOutcome::Done {
             applied,
             requeue_dirty,
+            requeue_prefixes,
         } => {
             assert_eq!(
                 requeue_dirty,
                 vec![PathBuf::from("notes/other.md")],
                 "concurrently overlaid path must be requeued"
             );
+            assert_eq!(requeue_prefixes, Vec::<PathBuf>::new());
             assert!(
                 applied.collapses_doubt(),
                 "commit_paths_apply with non-empty requeue_dirty must NOT return non-collapsing {applied:?}"
@@ -188,31 +217,31 @@ fn requeue_currency_refresh_does_not_vouch_stale_overlay_root() {
     std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-v1\n").unwrap();
     feed.note_dirty([Path::new("notes/other.md")]);
 
-    let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+    let (arrived, release) = arm(&reg.pause_in_feed_apply, &ws);
     let r_bg = Arc::clone(&reg);
     let ws_bg = ws.clone();
     let caller = std::thread::spawn(move || r_bg.currency_refresh(&ws_bg, WAIT).unwrap());
 
-    arrived
-        .recv_timeout(WAIT)
-        .expect("currency_refresh must park in apply_paths_unlocked_inner");
-
-    // While off-lock: a concurrent write door overlays `notes/other.md` with
-    // `door_bytes`, then an outside edit overwrites `notes/other.md` on disk
-    // with `outside_final`. Disk is now `r_disk != r_overlay`.
+    // While off-lock on every retry attempt: a concurrent write door overlays
+    // `notes/other.md` with `door_bytes`, while disk holds `outside_final`
+    // (`r_disk != r_overlay`), exhausting retries into `Applied::Requeued`.
     let door_bytes = b"# Other\n\ndoor-v2\n";
     let outside_final = "# Other\n\noutside-final\n";
-    let r_overlay = {
+    let mut r_overlay = None;
+    drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |attempt| {
         let mut memo = cache.lock().unwrap();
         memo.overlay_leaf(Path::new("notes/other.md"), model::leaf_digest(door_bytes))
             .unwrap();
-        memo.overlay_root().unwrap()
-    };
-    std::fs::write(ws.join("notes/other.md"), outside_final).unwrap();
+        if attempt == 0 {
+            r_overlay = Some(memo.overlay_root().unwrap());
+            drop(memo);
+            std::fs::write(ws.join("notes/other.md"), outside_final).unwrap();
+        }
+    });
+    let r_overlay = r_overlay.unwrap();
     let r_disk = scratch_root(&plan, outside_final);
     assert_ne!(r_overlay, r_disk);
 
-    release.now();
     let (returned_root, vouched) = caller.join().unwrap();
 
     assert!(
@@ -246,7 +275,7 @@ fn requeue_guarded_write_refuses_stale_if_root() {
     std::fs::write(ws.join("notes/other.md"), outside_final).unwrap();
     feed.note_dirty([Path::new("notes/other.md")]);
 
-    let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+    let (arrived, release) = arm(&reg.pause_in_feed_apply, &ws);
     let r_bg = Arc::clone(&reg);
     let ws_bg = ws.clone();
     let cache_bg = Arc::clone(&cache);
@@ -269,13 +298,10 @@ fn requeue_guarded_write_refuses_stale_if_root() {
         )
     });
 
-    arrived
-        .recv_timeout(WAIT)
-        .expect("door_observation must park in apply_paths_unlocked_inner");
-
     // Concurrent write-door overlay touches `notes/other.md` at `initial_other`
-    // (keeping `memo.overlay_root() == r0` while disk holds `outside_final`).
-    {
+    // on every retry attempt (keeping `memo.overlay_root() == r0` while disk
+    // holds `outside_final`).
+    drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |_| {
         let mut memo = cache.lock().unwrap();
         memo.overlay_leaf(
             Path::new("notes/other.md"),
@@ -283,9 +309,8 @@ fn requeue_guarded_write_refuses_stale_if_root() {
         )
         .unwrap();
         assert_eq!(memo.overlay_root().unwrap(), r0);
-    }
+    });
 
-    release.now();
     let err = writer
         .join()
         .unwrap()
@@ -326,24 +351,20 @@ fn requeue_door_observation_probe_refuses_stale_overlay_root() {
     std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-probe\n").unwrap();
     feed.note_dirty([Path::new("notes/other.md")]);
 
-    let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+    let (arrived, release) = arm(&reg.pause_in_feed_apply, &ws);
     let r_bg = Arc::clone(&reg);
     let ws_bg = ws.clone();
     let cache_bg = Arc::clone(&cache);
     let caller = std::thread::spawn(move || r_bg.door_observation_probe(&ws_bg, &cache_bg, WAIT));
 
-    arrived
-        .recv_timeout(WAIT)
-        .expect("door_observation_probe must park in apply_paths_unlocked_inner");
-    {
+    drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |_| {
         let mut memo = cache.lock().unwrap();
         memo.overlay_leaf(
             Path::new("notes/other.md"),
             model::leaf_digest(initial_other.as_bytes()),
         )
         .unwrap();
-    }
-    release.now();
+    });
     let probe = caller.join().unwrap();
     assert_eq!(
         probe,
@@ -371,24 +392,20 @@ fn requeue_vouched_quiet_variants_refuse_stale_overlay_root() {
         std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-vq\n").unwrap();
         feed.note_dirty([Path::new("notes/other.md")]);
 
-        let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+        let (arrived, release) = arm(&reg.pause_in_feed_apply, &ws);
         let r_bg = Arc::clone(&reg);
         let ws_bg = ws.clone();
         let expected_root = r0.clone();
         let caller = std::thread::spawn(move || r_bg.vouched_quiet(&ws_bg, &expected_root));
 
-        arrived
-            .recv_timeout(WAIT)
-            .expect("vouched_quiet must park in apply_paths_unlocked_inner");
-        {
+        drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |_| {
             let mut memo = cache.lock().unwrap();
             memo.overlay_leaf(
                 Path::new("notes/other.md"),
                 model::leaf_digest(initial_other.as_bytes()),
             )
             .unwrap();
-        }
-        release.now();
+        });
         assert!(
             !caller.join().unwrap(),
             "vouched_quiet must return false after requeueing skipped path"
@@ -404,7 +421,7 @@ fn requeue_vouched_quiet_variants_refuse_stale_overlay_root() {
         std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-vqw\n").unwrap();
         feed.note_dirty([Path::new("notes/other.md")]);
 
-        let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+        let (arrived, release) = arm(&reg.pause_in_feed_apply, &ws);
         let r_bg = Arc::clone(&reg);
         let ws_bg = ws.clone();
         let expected_root = r0.clone();
@@ -413,18 +430,14 @@ fn requeue_vouched_quiet_variants_refuse_stale_overlay_root() {
                 .unwrap()
         });
 
-        arrived
-            .recv_timeout(WAIT)
-            .expect("vouched_quiet_within must park in apply_paths_unlocked_inner");
-        {
+        drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |_| {
             let mut memo = cache.lock().unwrap();
             memo.overlay_leaf(
                 Path::new("notes/other.md"),
                 model::leaf_digest(initial_other.as_bytes()),
             )
             .unwrap();
-        }
-        release.now();
+        });
         assert!(
             !caller.join().unwrap(),
             "vouched_quiet_within must return false after requeueing skipped path"
@@ -440,7 +453,7 @@ fn requeue_vouched_quiet_variants_refuse_stale_overlay_root() {
         std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-vqu\n").unwrap();
         feed.note_dirty([Path::new("notes/other.md")]);
 
-        let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+        let (arrived, release) = arm(&reg.pause_in_feed_apply, &ws);
         let r_bg = Arc::clone(&reg);
         let ws_bg = ws.clone();
         let expected_root = r0.clone();
@@ -448,18 +461,14 @@ fn requeue_vouched_quiet_variants_refuse_stale_overlay_root() {
         let caller =
             std::thread::spawn(move || r_bg.vouched_quiet_under(&ws_bg, &expected_root, &scope_bg));
 
-        arrived
-            .recv_timeout(WAIT)
-            .expect("vouched_quiet_under must park in apply_paths_unlocked_inner");
-        {
+        drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |_| {
             let mut memo = cache.lock().unwrap();
             memo.overlay_leaf(
                 Path::new("notes/other.md"),
                 model::leaf_digest(initial_other.as_bytes()),
             )
             .unwrap();
-        }
-        release.now();
+        });
         assert!(
             !caller.join().unwrap(),
             "vouched_quiet_under must return false after requeueing skipped path"
@@ -487,7 +496,7 @@ fn requeue_lock_current_and_quiesced_cache_refuse_stale_overlay_root() {
         std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-lc\n").unwrap();
         feed.note_dirty([Path::new("notes/other.md")]);
 
-        let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+        let (arrived, release) = arm(&reg.pause_in_feed_apply, &ws);
         let r_bg = Arc::clone(&reg);
         let ws_bg = ws.clone();
         let ring_bg = Arc::clone(&ring);
@@ -499,18 +508,14 @@ fn requeue_lock_current_and_quiesced_cache_refuse_stale_overlay_root() {
             wire_serve::write::DoorFeed::lock(&plane, &cache_bg, WAIT).map(|_| ())
         });
 
-        arrived
-            .recv_timeout(WAIT)
-            .expect("lock_current must park in apply_paths_unlocked_inner");
-        {
+        drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |_| {
             let mut memo = cache.lock().unwrap();
             memo.overlay_leaf(
                 Path::new("notes/other.md"),
                 model::leaf_digest(initial_other.as_bytes()),
             )
             .unwrap();
-        }
-        release.now();
+        });
         let err = caller
             .join()
             .unwrap()
@@ -525,7 +530,7 @@ fn requeue_lock_current_and_quiesced_cache_refuse_stale_overlay_root() {
         std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-nc\n").unwrap();
         feed.note_dirty([Path::new("notes/other.md")]);
 
-        let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+        let (arrived, release) = arm(&reg.pause_in_feed_apply, &ws);
         let r_bg = Arc::clone(&reg);
         let ws_bg = ws.clone();
         let ring_bg = Arc::clone(&ring);
@@ -534,18 +539,14 @@ fn requeue_lock_current_and_quiesced_cache_refuse_stale_overlay_root() {
                 .map(|_| ())
         });
 
-        arrived
-            .recv_timeout(WAIT)
-            .expect("existing_patched_cache_within must park in apply_paths_unlocked_inner");
-        {
+        drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |_| {
             let mut memo = cache.lock().unwrap();
             memo.overlay_leaf(
                 Path::new("notes/other.md"),
                 model::leaf_digest(initial_other.as_bytes()),
             )
             .unwrap();
-        }
-        release.now();
+        });
         let err = caller.join().unwrap().expect_err(
             "existing_patched_cache_within must refuse WouldBlock after requeueing skipped path",
         );
@@ -578,7 +579,7 @@ fn requeue_door_observation_vouched_strict_refuses_stale_overlay_root() {
     std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-strict\n").unwrap();
     feed.note_dirty([Path::new("notes/other.md")]);
 
-    let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+    let (arrived, release) = arm(&reg.pause_in_feed_apply, &ws);
     let r_bg = Arc::clone(&reg);
     let ws_bg = ws.clone();
     let cache_bg = Arc::clone(&cache);
@@ -592,18 +593,14 @@ fn requeue_door_observation_vouched_strict_refuses_stale_overlay_root() {
         r_bg.door_observation_vouched_strict(&ws_bg, &cache_bg, WAIT, &expected)
     });
 
-    arrived
-        .recv_timeout(WAIT)
-        .expect("door_observation_vouched_strict must park in apply_paths_unlocked_inner");
-    {
+    drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |_| {
         let mut memo = cache.lock().unwrap();
         memo.overlay_leaf(
             Path::new("notes/other.md"),
             model::leaf_digest(initial_other.as_bytes()),
         )
         .unwrap();
-    }
-    release.now();
+    });
     assert!(
         !caller.join().unwrap(),
         "door_observation_vouched_strict must return false after requeueing skipped path"
@@ -611,9 +608,10 @@ fn requeue_door_observation_vouched_strict_refuses_stale_overlay_root() {
 }
 
 /// When a removed-prefix apply skips a concurrently overlaid leaf under that
-/// prefix into `requeue_dirty`, `commit_paths_apply` must return
-/// `Applied::Requeued` and must NOT call `note_concurrent_prefix_window` for
-/// the prefix, so an in-flight floor sweep still keeps unseen files under it.
+/// prefix into `requeue_dirty`, `commit_paths_apply` must NOT let an in-flight
+/// floor sweep resurrect a deleted unseen file under that prefix as `Trusted`
+/// (zero pending losses): either the deleted file is absent from the cache or
+/// `pending_losses() > 0` keeps the cache `Untrusted` until a follow-up sweep.
 #[test]
 fn requeue_removed_prefix_does_not_note_concurrent_prefix_window() {
     let dir = tempfile::tempdir().unwrap();
@@ -646,27 +644,487 @@ fn requeue_removed_prefix_does_not_note_concurrent_prefix_window() {
         feed::CommitPathsOutcome::Done {
             applied,
             requeue_dirty,
+            requeue_prefixes,
         } => {
             assert_eq!(applied, feed::Applied::Requeued(0));
             assert_eq!(requeue_dirty, vec![PathBuf::from("sub/a.md")]);
+            assert_eq!(requeue_prefixes, vec![PathBuf::from("sub")]);
         }
         feed::CommitPathsOutcome::Retry { .. } => {
             panic!("expected Done(Applied::Requeued(0)), got Retry");
         }
     }
 
-    // Because `note_concurrent_prefix_window("sub", ...)` was NOT called,
-    // committing the in-flight sweep preserves `sub/unseen.md` (while still
-    // preserving the concurrent door overlay on `sub/a.md`).
     let _ = cache.try_commit_root_sweep(sweep_out).unwrap();
     assert_eq!(
         cache.leaf_digest(Path::new("sub/a.md")),
         Some(model::leaf_digest(door_bytes)),
         "concurrent write-door overlay on sub/a.md must survive sweep commit"
     );
-    assert_eq!(
+    assert!(
+        cache.leaf_digest(Path::new("sub/unseen.md")).is_none() || cache.pending_losses() > 0,
+        "deleted sub/unseen.md must NOT be resurrected into a Trusted cache (leaf={:?}, pending_losses={})",
         cache.leaf_digest(Path::new("sub/unseen.md")),
-        Some(model::leaf_digest(unseen_bytes)),
-        "partial requeued removed-prefix apply must not suppress sub/ via note_concurrent_prefix_window"
+        cache.pending_losses()
     );
+}
+
+/// Full PR #727 R1 P0 sequence: warm `Trusted` workspace has `notes/plan.md`
+/// and `sub/a.md`; disk also gets `sub/unseen.md`; an in-flight floor sweep
+/// reads `sub/unseen.md`; an outside `rm -rf sub` queues `removed_prefixes = ["sub"]`;
+/// an unlocked apply skips `sub/a.md` for a concurrent overlay and returns
+/// `Applied::Requeued`; the in-flight sweep commits. The subsequent
+/// `currency_refresh` / `door_observation` must NOT vouch a phantom root
+/// containing the deleted `sub/unseen.md`, must refuse a guarded write on the
+/// phantom root, and must admit a guarded write on the true disk root.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn requeue_removed_prefix_in_flight_sweep_never_vouches_deleted_file() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let plan = plan_page("August");
+    let ws = home.path().join("ws-rm-prefix-p0");
+    std::fs::create_dir_all(ws.join("notes")).unwrap();
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::write(ws.join("notes/plan.md"), &plan).unwrap();
+    std::fs::write(ws.join("sub/a.md"), "# A v0\n").unwrap();
+    let ws = workspace::canonicalize(&ws).unwrap();
+    let (_r0, cache, feed) = warm_and_vouch(&reg, &ws);
+    let fs_root = fs::WorkspaceRoot(ws.clone());
+
+    // Outside file appears under `sub/` and is read by an in-flight floor sweep
+    // before the removed-prefix apply prepares.
+    let unseen_bytes = b"# Unseen\n";
+    std::fs::write(ws.join("sub/unseen.md"), unseen_bytes).unwrap();
+    let sweep_out = {
+        let scope = fs::domain::Scope::load(&fs_root).unwrap();
+        let mut memo = cache.lock().unwrap();
+        let sweep_prep = memo.prepare_root_sweep(&fs_root, scope);
+        drop(memo);
+        sweep_prep.run(&fs_root).unwrap()
+    };
+
+    // Compute the phantom root (`notes/plan.md` + `sub/unseen.md`) and true
+    // disk root (`notes/plan.md` only) after outside `rm -rf sub`.
+    let r_phantom = {
+        let d = tempfile::tempdir().unwrap();
+        let s = d.path().join("phantom");
+        std::fs::create_dir_all(s.join("notes")).unwrap();
+        std::fs::create_dir_all(s.join("sub")).unwrap();
+        std::fs::write(s.join("notes/plan.md"), &plan).unwrap();
+        std::fs::write(s.join("sub/unseen.md"), unseen_bytes).unwrap();
+        let mut c = fs::DomainCache::new();
+        c.root(&fs::WorkspaceRoot(workspace::canonicalize(&s).unwrap()))
+            .unwrap()
+    };
+    std::fs::remove_dir_all(ws.join("sub")).unwrap();
+    let r_disk = {
+        let mut c = fs::DomainCache::new();
+        c.root(&fs_root).unwrap()
+    };
+    assert_ne!(r_phantom, r_disk);
+
+    // Drain inotify's per-file events for the test setup so the feed holds
+    // ONLY `removed_prefixes = ["sub"]` (the exact coalesced / FSEvents /
+    // unwatched-subdir shape where `sub/unseen.md` has no per-file dirty entry).
+    let _ = feed.cookie_barrier(&ws, WAIT);
+    let _ = feed.take();
+
+    // Queue `removed_prefixes = ["sub"]` and run unlocked apply through an
+    // `ApplyMode::Full` caller, parking between off-lock read and commit on
+    // EVERY attempt so retries exhaust into `Applied::Requeued`.
+    feed.requeue_pending(feed::Pending::Updates {
+        paths: Vec::new(),
+        removed_prefixes: vec![PathBuf::from("sub")],
+    });
+    let (arrived, release) = arm(&reg.pause_in_feed_apply, &ws);
+    let r_bg = Arc::clone(&reg);
+    let ws_bg = ws.clone();
+    let cache_bg = Arc::clone(&cache);
+    let feed_bg = Arc::clone(&feed);
+    let apply_caller = std::thread::spawn(move || {
+        apply_pending_and_lock_inner(
+            &ws_bg,
+            &cache_bg,
+            &feed_bg,
+            Some(WAIT),
+            ApplyMode::Full,
+            None,
+            Some(&r_bg.pause_in_feed_apply),
+        )
+        .map(|(_memo, applied, _cleanup)| applied)
+    });
+
+    drive_all_requeue_attempts(&reg.pause_in_feed_apply, &ws, arrived, release, |_| {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_leaf(Path::new("sub/a.md"), model::leaf_digest(b"# A door\n"))
+            .unwrap();
+    });
+    let applied = apply_caller
+        .join()
+        .unwrap()
+        .expect("exhausted requeued removed-prefix apply must return Ok");
+    assert!(
+        matches!(applied, Some(feed::Applied::Requeued(_))),
+        "exhausted requeued removed-prefix apply must return Applied::Requeued, got {applied:?}"
+    );
+
+    // Commit the in-flight floor sweep that saw `sub/unseen.md`.
+    {
+        let mut memo = cache.lock().unwrap();
+        let _ = memo.try_commit_root_sweep(sweep_out).unwrap();
+    }
+
+    // Next `currency_refresh` must observe the true disk root (without the
+    // deleted `sub/unseen.md`), never vouching the phantom root.
+    let (returned_root, vouched) = reg.currency_refresh(&ws, WAIT).unwrap();
+    let unseen_after = {
+        let memo = cache.lock().unwrap();
+        memo.leaf_digest(Path::new("sub/unseen.md"))
+    };
+    assert_eq!(
+        returned_root, r_disk,
+        "currency_refresh must observe true disk root, not phantom root holding deleted sub/unseen.md (vouched={vouched}, returned={returned_root:?}, phantom={r_phantom:?}, disk={r_disk:?}, unseen_after={unseen_after:?})"
+    );
+    assert!(
+        unseen_after.is_none(),
+        "deleted sub/unseen.md must not remain in cache after currency_refresh"
+    );
+
+    // Guarded splice carrying the phantom root must refuse with RootMismatch.
+    let observe = || reg.door_observation(&ws, &cache, WAIT);
+    let bad_args = splice_args("notes/plan.md", "August", "wrong", r_phantom.clone());
+    let err = wire_serve::write::splice(
+        &fs_root,
+        None,
+        &bad_args,
+        &[],
+        Some(wire_serve::write::ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect_err("guarded splice on phantom root holding deleted sub/unseen.md MUST refuse");
+    assert_eq!(err.code, wire::ErrorCode::RootMismatch);
+
+    // Guarded splice carrying the true disk root must succeed.
+    let good_args = splice_args("notes/plan.md", "August", "September", r_disk);
+    wire_serve::write::splice(
+        &fs_root,
+        None,
+        &good_args,
+        &[],
+        Some(wire_serve::write::ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect("guarded splice on true disk root must succeed");
+}
+
+/// Older P1 in the same hunk (`feed.rs:4234`): when `removed_prefixes` has
+/// `"sub"` and a concurrent write door overlays a newly born leaf
+/// `sub/ghost.md` (not in `leaves_snapshot` at prepare time), `commit_paths_apply`
+/// must intersect `ConcurrentPaths` with `out.original_prefixes`, re-queue
+/// `sub/ghost.md`, and return `Applied::Requeued` instead of returning
+/// `Applied::Members` and vouching the ghost.
+#[test]
+fn requeue_removed_prefix_intersects_concurrent_overlay_under_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::WorkspaceRoot(dir.path().canonicalize().unwrap());
+    std::fs::create_dir_all(root.0.join("sub")).unwrap();
+    std::fs::write(root.0.join("sub/a.md"), "# A v0\n").unwrap();
+
+    let mut cache = fs::DomainCache::new();
+    let _ = cache.root(&root).unwrap();
+
+    // Outside `rm -rf sub` removes `sub/` on disk.
+    std::fs::remove_dir_all(root.0.join("sub")).unwrap();
+    let prep = feed::prepare_paths_apply(&mut cache, Vec::new(), vec![PathBuf::from("sub")]);
+    let out = feed::read_paths_off_lock(&root, prep);
+
+    // Concurrent write door overlays a newly born leaf `sub/ghost.md` that was
+    // absent from `leaves_snapshot` at prepare time (so absent from
+    // `direct_removes` and `reads`), while `sub/ghost.md` does not exist on disk.
+    cache
+        .overlay_leaf(Path::new("sub/ghost.md"), model::leaf_digest(b"# Ghost\n"))
+        .unwrap();
+
+    match feed::commit_paths_apply(&mut cache, out) {
+        feed::CommitPathsOutcome::Done {
+            applied,
+            requeue_dirty,
+            requeue_prefixes,
+        } => {
+            assert!(
+                applied.collapses_doubt(),
+                "concurrent overlay under removed prefix must NOT return non-collapsing {applied:?}"
+            );
+            assert!(
+                requeue_dirty.contains(&PathBuf::from("sub/ghost.md")),
+                "newly born concurrent overlay under removed prefix must be in requeue_dirty, got {requeue_dirty:?}"
+            );
+            assert_eq!(
+                requeue_prefixes,
+                vec![PathBuf::from("sub")],
+                "removed prefix must be carried back as requeue_prefixes"
+            );
+        }
+        feed::CommitPathsOutcome::Retry { .. } => {
+            panic!("expected Done(Applied::Requeued), got Retry");
+        }
+    }
+}
+
+/// PR #727 R1 P1 (`registry.rs:2280-2291`): a transient one-file write-door
+/// overlay during an unlocked apply must be retried inside
+/// `apply_paths_unlocked_inner` (under the same `feed.apply_gate` hold) instead
+/// of exiting on attempt 0 with `Applied::Requeued` and escalating every
+/// `door_observation` / `currency_refresh` to a full-corpus floor sweep.
+#[test]
+fn requeue_transient_one_file_overlap_retries_without_floor_sweep() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let plan = plan_page("August");
+    let ws = write_two_file_ws(home.path(), "ws-p1-overlap", &plan, "# Other\n\nv0\n");
+    let (_r0, cache, feed) = warm_and_vouch(&reg, &ws);
+    let fs_root = fs::WorkspaceRoot(ws.clone());
+
+    let sweeps_before = cache.lock().unwrap().sweeps();
+    let rounds = 8usize;
+    let mut busy_refusals = 0usize;
+    let mut unvouched = 0usize;
+
+    for i in 0..rounds {
+        let outside_body = format!("# Other\n\noutside-{i}\n");
+        let door_body = format!("# Other\n\ndoor-{i}\n");
+        std::fs::write(ws.join("notes/other.md"), &outside_body).unwrap();
+        feed.note_dirty([Path::new("notes/other.md")]);
+
+        let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+        let r_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let cache_bg = Arc::clone(&cache);
+        let use_door = i % 2 == 0;
+        let caller = std::thread::spawn(move || {
+            if use_door {
+                r_bg.door_observation(&ws_bg, &cache_bg, WAIT)
+                    .map(|root| (root, true))
+            } else {
+                r_bg.currency_refresh(&ws_bg, WAIT)
+            }
+        });
+
+        arrived
+            .recv_timeout(WAIT)
+            .expect("unlocked apply must park on attempt 0");
+
+        // Transient 1-file overlay: concurrent write door writes `door_body`
+        // to disk and overlays `memo` while attempt 0 is off-lock.
+        std::fs::write(ws.join("notes/other.md"), &door_body).unwrap();
+        {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_leaf(
+                Path::new("notes/other.md"),
+                model::leaf_digest(door_body.as_bytes()),
+            )
+            .unwrap();
+        }
+        let expected_root = {
+            let mut scratch = fs::DomainCache::new();
+            scratch.root(&fs_root).unwrap()
+        };
+
+        release.now();
+        match caller.join().unwrap() {
+            Ok((got_root, vouched)) => {
+                assert_eq!(got_root, expected_root, "round {i} must observe disk root");
+                if !vouched {
+                    unvouched += 1;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                busy_refusals += 1;
+            }
+            Err(e) => panic!("round {i} unexpected error: {e}"),
+        }
+    }
+
+    let sweeps_after = cache.lock().unwrap().sweeps();
+    let sweeps_delta = sweeps_after.saturating_sub(sweeps_before);
+    eprintln!(
+        "P1_ONE_FILE_OVERLAP rounds={rounds} sweeps_delta={sweeps_delta} unvouched={unvouched} busy_refusals={busy_refusals}"
+    );
+    assert_eq!(
+        busy_refusals, 0,
+        "transient 1-file overlap must cause 0 WorkspaceBusy refusals"
+    );
+    assert_eq!(
+        unvouched, 0,
+        "transient 1-file overlap must retry cleanly and vouch without floor sweep (unvouched={unvouched}, sweeps_delta={sweeps_delta})"
+    );
+    assert_eq!(
+        sweeps_delta, 0,
+        "transient 1-file overlap over {rounds} rounds must retry inside apply_paths_unlocked_inner with 0 full-corpus floor sweeps (got {sweeps_delta})"
+    );
+}
+
+/// PR #734 R1 P1 (`registry.rs:2368-2374`): when a bounded caller has less
+/// than `UNLOCKED_APPLY_RETRY_MIN_BUDGET` (50 ms) remaining at `Applied::Requeued`,
+/// `apply_paths_unlocked_inner` must skip the speculative retry, keep the
+/// already-held `memo`, and return `Ok((_, Some(Applied::Requeued(_)), _))`
+/// cleanly instead of dropping `memo` and hitting `WouldBlock` on re-lock.
+#[test]
+fn requeue_near_expiry_budget_skips_speculative_retry_and_keeps_held_memo() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let plan = plan_page("August");
+    let ws = write_two_file_ws(home.path(), "ws-budget-floor", &plan, "# Other\n\nv0\n");
+    let (_r0, cache, feed) = warm_and_vouch(&reg, &ws);
+
+    std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-v1\n").unwrap();
+    feed.note_dirty([Path::new("notes/other.md")]);
+
+    let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+    let r_bg = Arc::clone(&reg);
+    let ws_bg = ws.clone();
+    let cache_bg = Arc::clone(&cache);
+    let feed_bg = Arc::clone(&feed);
+    let tight_budget = Duration::from_millis(45);
+    let caller = std::thread::spawn(move || {
+        apply_pending_and_lock_inner(
+            &ws_bg,
+            &cache_bg,
+            &feed_bg,
+            Some(tight_budget),
+            ApplyMode::Full,
+            None,
+            Some(&r_bg.pause_in_feed_apply),
+        )
+        .map(|(_memo, applied, _cleanup)| applied)
+    });
+
+    arrived
+        .recv_timeout(WAIT)
+        .expect("attempt 0 must park in apply_paths_unlocked_inner");
+    {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_leaf(
+            Path::new("notes/other.md"),
+            model::leaf_digest(b"# Other\n\ndoor-v2\n"),
+        )
+        .unwrap();
+    }
+    // Re-arming the gate would catch a speculative attempt 1 if it ran.
+    let (attempt1_arrived, mut attempt1_release) = arm(&reg.pause_in_feed_apply, &ws);
+    release.now();
+
+    let applied = caller
+        .join()
+        .unwrap()
+        .expect("near-expiry Applied::Requeued must keep held memo and return Ok, not WouldBlock");
+    assert!(
+        matches!(applied, Some(feed::Applied::Requeued(0))),
+        "expected Applied::Requeued(0) without speculative retry, got {applied:?}"
+    );
+    assert!(
+        attempt1_arrived.try_recv().is_err(),
+        "speculative attempt 1 must NOT run when remaining budget < UNLOCKED_APPLY_RETRY_MIN_BUDGET"
+    );
+    attempt1_release.now();
+}
+
+/// PR #734 R2 P1 (`registry.rs:2462,2525`): when a bounded caller hits
+/// `CommitPathsOutcome::Retry` on attempt 0 with `< UNLOCKED_APPLY_RETRY_MIN_BUDGET`
+/// remaining, `apply_paths_unlocked_inner` must defer as `Applied::Requeued`
+/// (re-queueing pending paths without calling `note_loss(MissedEvent)` or
+/// returning `WouldBlock`) rather than falling into the retry-exhaustion
+/// collapse branch.
+#[test]
+fn retry_near_expiry_budget_defers_as_requeued_without_missed_event_loss() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let plan = plan_page("August");
+    let ws = write_two_file_ws(
+        home.path(),
+        "ws-retry-budget-floor",
+        &plan,
+        "# Other\n\nv0\n",
+    );
+    let (_r0, cache, feed) = warm_and_vouch(&reg, &ws);
+    let fs_root = fs::WorkspaceRoot(ws.clone());
+
+    std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-v1\n").unwrap();
+    feed.note_dirty([Path::new("notes/other.md")]);
+
+    let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+    let r_bg = Arc::clone(&reg);
+    let ws_bg = ws.clone();
+    let cache_bg = Arc::clone(&cache);
+    let feed_bg = Arc::clone(&feed);
+    let tight_budget = Duration::from_millis(45);
+    let caller = std::thread::spawn(move || {
+        apply_pending_and_lock_inner(
+            &ws_bg,
+            &cache_bg,
+            &feed_bg,
+            Some(tight_budget),
+            ApplyMode::Full,
+            None,
+            Some(&r_bg.pause_in_feed_apply),
+        )
+        .map(|(_memo, applied, _cleanup)| applied)
+    });
+
+    arrived
+        .recv_timeout(WAIT)
+        .expect("attempt 0 must park in apply_paths_unlocked_inner");
+
+    // Start a concurrent floor sweep while attempt 0 is off-lock so
+    // `next_sweep_start_seq` advances and `commit_paths_apply` returns
+    // `CommitPathsOutcome::Retry`.
+    let _sweep_prep = {
+        let scope = fs::domain::Scope::load(&fs_root).unwrap();
+        let mut memo = cache.lock().unwrap();
+        memo.prepare_root_sweep(&fs_root, scope)
+    };
+    let (attempt1_arrived, mut attempt1_release) = arm(&reg.pause_in_feed_apply, &ws);
+    release.now();
+
+    let applied = caller.join().unwrap().expect(
+        "near-expiry CommitPathsOutcome::Retry must keep held memo and return Ok, not WouldBlock",
+    );
+    assert!(
+        matches!(applied, Some(feed::Applied::Requeued(0))),
+        "near-expiry CommitPathsOutcome::Retry must defer as Applied::Requeued(0), not MissedEvent sweep, got {applied:?}"
+    );
+    assert_eq!(
+        cache.lock().unwrap().pending_losses(),
+        0,
+        "budget-floor deferral without removed_prefixes must NOT record a MissedEvent loss or poison Trusted"
+    );
+    assert!(
+        attempt1_arrived.try_recv().is_err(),
+        "speculative attempt 1 must NOT run when remaining budget < UNLOCKED_APPLY_RETRY_MIN_BUDGET"
+    );
+    attempt1_release.now();
+
+    // Deferred path must remain queued in the feed.
+    match feed.take() {
+        feed::Pending::Paths(paths) => {
+            assert_eq!(paths, vec![PathBuf::from("notes/other.md")]);
+        }
+        feed::Pending::Updates {
+            paths,
+            removed_prefixes,
+        } => {
+            assert_eq!(paths, vec![PathBuf::from("notes/other.md")]);
+            assert_eq!(removed_prefixes, Vec::<PathBuf>::new());
+        }
+        other => panic!("expected deferred notes/other.md in feed, got {other:?}"),
+    }
 }
