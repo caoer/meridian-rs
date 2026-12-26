@@ -1667,7 +1667,8 @@ fn r2_p1_5a_staged_matches_memo_rejects_stale_step_after_debt_settles() {
             world
                 .ring
                 .staged_matches_memo(&world.root, &world.registry, &cache, &step)
-                .unwrap(),
+                .unwrap()
+                .is_some(),
             "step matches before debt settles"
         );
 
@@ -1679,13 +1680,88 @@ fn r2_p1_5a_staged_matches_memo_rejects_stale_step_after_debt_settles() {
 
         assert!(!world.ring.has_debt(), "drain settled debt");
         assert!(
-            !world
+            world
                 .ring
                 .staged_matches_memo(&world.root, &world.registry, &cache, &step)
-                .unwrap(),
+                .unwrap()
+                .is_none(),
             "staged_matches_memo must reject stale step after watch.debt/body_ver changed"
         );
     });
+}
+
+/// PR #696 R1 P1 #1: handover paths (`flush_detect`, `flush_detect_prewalked`,
+/// `prepare_unvouchable_unquiesced`, `flush_drain_only`) must gate on
+/// `require_published_prime_root` BEFORE draining untold holes or hook debt so
+/// a replaced root never reads `R2`'s disk bytes to settle `R1`'s debt.
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r1_p1_1_refuses_before_draining_debt() {
+    for mode in [
+        "flush_detect",
+        "flush_detect_prewalked",
+        "prepare_unvouchable",
+        "flush_drain_only",
+    ] {
+        let mut world = World::new(false);
+        let _ = numbered_review(&mut world);
+        let theirs = world.root.0.join(THEIRS);
+        let numbered = std::fs::read_to_string(&theirs).unwrap();
+        std::fs::write(&theirs, "").unwrap();
+        for _ in 0..=LATE_WAITS {
+            world.ring.drain(&world.root, None, false);
+        }
+        assert!(world.ring.has_debt(), "{mode}: debt pending before replace");
+        let seq_before = world.ring.seq();
+
+        // Replace workspace root R1 -> R2 with returning bytes on disk;
+        // suppress DELETE_SELF on Linux so passive root_lost stays false.
+        if let Some(feed) = world.registry.live_feed(&world.root.0) {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            feed.set_drop_root_self(true);
+        }
+        let old_id = crate::feed::dir_identity(&world.root.0).unwrap();
+        let moved = world.root.0.with_file_name("ws-replaced-old");
+        std::fs::rename(&world.root.0, &moved).unwrap();
+        std::fs::create_dir_all(&world.root.0).unwrap();
+        assert_ne!(crate::feed::dir_identity(&world.root.0).unwrap(), old_id);
+        let target = world.root.0.join(THEIRS);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, &numbered).unwrap();
+
+        let err = match mode {
+            "flush_detect" => world
+                .ring
+                .flush_detect(&world.root, &world.registry, Duration::from_secs(2))
+                .expect_err("flush_detect must refuse replaced root before draining debt"),
+            "flush_detect_prewalked" => world
+                .ring
+                .flush_detect_prewalked(&world.root, &world.registry, Duration::from_secs(2))
+                .expect_err(
+                    "flush_detect_prewalked must refuse replaced root before draining debt",
+                ),
+            "prepare_unvouchable" => world
+                .ring
+                .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                .expect_err(
+                    "prepare_unvouchable_unquiesced must refuse replaced root before draining debt",
+                ),
+            "flush_drain_only" => world
+                .ring
+                .flush_drain_only(&world.root, &world.registry, Duration::from_secs(2))
+                .expect_err("flush_drain_only must refuse replaced root before draining debt"),
+            _ => unreachable!(),
+        };
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{mode}: {err:?}");
+        assert!(
+            world.ring.has_debt(),
+            "{mode}: must not drain/clear R1 hook debt using R2 disk bytes"
+        );
+        assert!(
+            world.ring.frames_after(seq_before).is_empty(),
+            "{mode}: must not emit cross-root frames from R2 onto R1 ring"
+        );
+    }
 }
 
 /// PR #657 R2 P1 #5b (3/4): `settle_step` must not publish an off-lock staged
