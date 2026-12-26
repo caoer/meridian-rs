@@ -2268,7 +2268,7 @@ impl WorkspaceRing {
         let rescopes = self.state().watch.rescopes();
         let (cache, _) = self.borrow_published_unquiesced(ws_root, registry)?;
         registry
-            .door_observation(&ws_root.0, &cache, budget)
+            .door_observation_as(&ws_root.0, &cache, budget, false)
             .map_err(|e| io_error_body(&e))?;
         let (seen, checked) = {
             let mut guard = registry
