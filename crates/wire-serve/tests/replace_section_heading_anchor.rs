@@ -325,9 +325,7 @@ fn check_write_candidate_and_splice_commit_the_same_bytes() {
         let spliced = splice_door(rec, &path, body);
         let same = match (&cand, &spliced) {
             (Ok(c), Ok(s)) => c == s,
-            (Err(c), Err(s)) => {
-                c.strip_prefix("E_PAYLOAD_ESCAPES_SECTION: ") == Some(s.as_str())
-            }
+            (Err(c), Err(s)) => c.strip_prefix("E_PAYLOAD_ESCAPES_SECTION: ") == Some(s.as_str()),
             _ => false,
         };
         if !same {
