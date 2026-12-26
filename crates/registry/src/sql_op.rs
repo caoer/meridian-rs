@@ -859,7 +859,7 @@ fn sync_and_open_read_checked_with_wait(
 fn sync_and_begin_held_read(
     registry: &Registry,
     ws: &Path,
-    store: &Arc<Mutex<view::store::SqlStore>>,
+    store: &std::sync::Arc<Mutex<view::store::SqlStore>>,
     guard: &mut view::store::SqlStore,
     append: &mut Append<'_>,
     peer_pid: Option<u32>,
