@@ -108,11 +108,6 @@ pub fn walk(
     )
 }
 
-/// [`walk`] against root-keyed corpus + mount table. Root is ambient; edges
-/// are root-aware (mounted root coloured against that root; unmounted → grey).
-///
-/// # Errors
-/// As [`walk`].
 fn corpus_index_for(corpus: &model::RootedCorpus<'_>) -> model::CorpusIndex {
     let mut index = corpus_index(corpus.ambient_docs());
     if let Some(domain) = corpus.hash_domain()
@@ -123,6 +118,11 @@ fn corpus_index_for(corpus: &model::RootedCorpus<'_>) -> model::CorpusIndex {
     index
 }
 
+/// [`walk`] against root-keyed corpus + mount table. Root is ambient; edges
+/// are root-aware (mounted root coloured against that root; unmounted → grey).
+///
+/// # Errors
+/// As [`walk`].
 pub fn walk_rooted(
     corpus: &model::RootedCorpus<'_>,
     mounts: &addr::MountSet,

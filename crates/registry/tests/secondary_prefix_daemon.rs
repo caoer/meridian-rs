@@ -82,7 +82,13 @@ fn daemon_honors_secondary_prefix_across_links_pins_walk_and_sql() {
     let active_doc = model::build(active_body.to_owned(), syntax::parse(active_body));
     let target = model::resolve(&active_doc, &model::Ref::anchor("n1".to_owned()).unwrap())
         .expect("anchor resolves");
-    let active_fp = model::fingerprint::block(&active_doc.raw[target.span]);
+    let active_fp = model::fingerprint::fingerprint_span(
+        &active_doc,
+        &target.span,
+        model::fingerprint::removals_slice(&active_doc),
+    )
+    .expect("non-empty span")
+    .into_string();
 
     let sibling_body = format!(
         "---\ntype: memo\n---\n# Sibling\n\nSee [[a1b2c3d4]].\n\n\

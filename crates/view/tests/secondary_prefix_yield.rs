@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 
-use addr::MountSet;
 use model::selector::Color;
 use model::{Docs, Document, RootedCorpus};
 use view::store::SqlStore;
@@ -33,7 +32,9 @@ fn doc(path: &str, raw: &str) -> Arc<Document> {
 fn anchor_fp(d: &Document, anchor_id: &str) -> String {
     let target = model::resolve(d, &model::Ref::anchor(anchor_id.to_owned()).unwrap())
         .expect("anchor resolves");
-    model::fingerprint::block(&d.raw[target.span])
+    model::fingerprint::fingerprint_span(d, &target.span, model::fingerprint::removals_slice(d))
+        .expect("non-empty span")
+        .into_string()
 }
 
 fn lock_block(object: &str, anchor_id: &str, fp: &str) -> String {
@@ -118,10 +119,15 @@ fn query_opt_str(conn: &duckdb::Connection, sql: &str) -> Option<String> {
     conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
+fn store_opt_str(store: &SqlStore, sql: &str) -> Option<String> {
+    let (_, rows) = store.query(sql).unwrap().unwrap();
+    rows[0][0].as_str().map(str::to_owned)
+}
+
 #[test]
 fn without_secondary_prefix_duplicate_name_is_ambiguous_and_sibling_hits_older_copy() {
     let docs = duplicate_corpus(Some("---\nversion: 2\n---\n# Domain\n"));
-    let conn = view::build_memory(&docs, "b3:base", "/tmp/ws", "test").unwrap();
+    let conn = view::build_memory(&docs, "b3:base").unwrap();
 
     // 1. [[a1b2c3d4]] from external tasks/t1.md picks live/ only by path length,
     //    and records BOTH candidates (ambiguous) in `link` and `frontmatter_link`.
@@ -171,8 +177,7 @@ fn without_secondary_prefix_duplicate_name_is_ambiguous_and_sibling_hits_older_c
         .as_deref(),
         Some("past/a1/a1b2c3d4/a1b2c3d4.md")
     );
-    let corpus = RootedCorpus::ambient(&docs);
-    let colors = lock_pin_colors(&corpus, &MountSet::default());
+    let colors = lock_pin_colors(&docs);
     let sibling_pin = colors
         .iter()
         .find(|p| p.src_path == "past/a1/a1b2c3d4/note.md")
@@ -214,7 +219,7 @@ fn secondary_prefix_yields_for_links_pins_backlinks_and_keeps_past_only_reachabl
     let docs = duplicate_corpus(Some(
         "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
     ));
-    let conn = view::build_memory(&docs, "b3:sec", "/tmp/ws", "test").unwrap();
+    let conn = view::build_memory(&docs, "b3:sec").unwrap();
 
     // 1. [[a1b2c3d4]], [[a1b2c3d4/a1b2c3d4]], and shared alias [[live-alias]]
     //    all resolve unambiguously (candidates IS NULL) to the live copy —
@@ -297,8 +302,7 @@ fn secondary_prefix_yields_for_links_pins_backlinks_and_keeps_past_only_reachabl
             ("tasks/t1.md".into(), "live/a1b2c3d4/a1b2c3d4.md".into()),
         ]
     );
-    let corpus = RootedCorpus::ambient(&docs);
-    let colors = lock_pin_colors(&corpus, &MountSet::default());
+    let colors = lock_pin_colors(&docs);
     assert_eq!(colors.len(), 2);
     for pin in &colors {
         assert_eq!(
@@ -308,14 +312,8 @@ fn secondary_prefix_yields_for_links_pins_backlinks_and_keeps_past_only_reachabl
             pin.src_path
         );
     }
-    let up = walk(
-        &corpus,
-        &MountSet::default(),
-        "past/a1/a1b2c3d4/note.md",
-        Direction::Up,
-        None,
-    )
-    .expect("walk up succeeds");
+    let up =
+        walk(&docs, "past/a1/a1b2c3d4/note.md", Direction::Up, None).expect("walk up succeeds");
     assert_eq!(up.entries.len(), 1);
     assert_eq!(up.entries[0].color, Color::Green);
     assert!(
@@ -382,7 +380,7 @@ fn shorter_secondary_prefix_still_yields_to_longer_primary_path() {
     );
 
     // Without `secondary:`, shorter `old/item1.md` wins by path length.
-    let conn_before = view::build_memory(&docs, "b3:before", "/tmp/ws", "test").unwrap();
+    let conn_before = view::build_memory(&docs, "b3:before").unwrap();
     assert_eq!(
         query_opt_str(
             &conn_before,
@@ -400,7 +398,7 @@ fn shorter_secondary_prefix_still_yields_to_longer_primary_path() {
             "---\nversion: 2\nsecondary: [\"old/\"]\n---\n# Domain\n",
         ),
     );
-    let conn_after = view::build_memory(&docs, "b3:after", "/tmp/ws", "test").unwrap();
+    let conn_after = view::build_memory(&docs, "b3:after").unwrap();
     assert_eq!(
         query_opt_str(
             &conn_after,
@@ -437,8 +435,8 @@ fn sql_store_incremental_sync_reprojects_when_secondary_prefix_toggles() {
         )
         .unwrap();
     assert_eq!(
-        query_opt_str(
-            store.conn(),
+        store_opt_str(
+            &store,
             "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
         )
         .as_deref(),
@@ -460,23 +458,23 @@ fn sql_store_incremental_sync_reprojects_when_secondary_prefix_toggles() {
         )
         .unwrap();
     assert_eq!(
-        query_opt_str(
-            store.conn(),
+        store_opt_str(
+            &store,
             "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
         )
         .as_deref(),
         Some("live/a1b2c3d4/a1b2c3d4.md")
     );
     assert_eq!(
-        query_opt_str(
-            store.conn(),
+        store_opt_str(
+            &store,
             "SELECT candidates::VARCHAR FROM link WHERE src_path='tasks/t1.md' AND target_raw='a1b2c3d4'"
         ),
         None
     );
     assert_eq!(
-        query_opt_str(
-            store.conn(),
+        store_opt_str(
+            &store,
             "SELECT dest_path FROM lock WHERE src_path='past/a1/a1b2c3d4/note.md'"
         )
         .as_deref(),
@@ -496,16 +494,16 @@ fn sql_store_incremental_sync_reprojects_when_secondary_prefix_toggles() {
         )
         .unwrap();
     assert_eq!(
-        query_opt_str(
-            store.conn(),
+        store_opt_str(
+            &store,
             "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
         )
         .as_deref(),
         Some("past/a1/a1b2c3d4/a1b2c3d4.md")
     );
     assert!(
-        query_opt_str(
-            store.conn(),
+        store_opt_str(
+            &store,
             "SELECT candidates::VARCHAR FROM link WHERE src_path='tasks/t1.md' AND target_raw='a1b2c3d4'"
         )
         .is_some()
