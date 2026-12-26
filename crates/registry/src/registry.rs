@@ -587,11 +587,11 @@ pub struct Registry {
     /// sweep without sharing [`Self::floor_flights`] with linearizable
     /// read-plane `currency_floor_pass` sweeps.
     cold_fill_flights: WaveFlights<CacheKey, model::MerkleRoot>,
-    /// Wave singleflight for the pre-flock write-door cookie probe
+    /// Single-flight coalescing for the pre-flock write-door cookie probe
     /// (`door_observation_vouched_coalesced`) so concurrent writers on the
-    /// same workspace coalesce their 100 ms probe instead of writing N
-    /// uncoalesced cookie sentinels.
-    door_probe_flights: WaveFlights<CacheKey, bool>,
+    /// same workspace share one in-flight probe instead of writing N
+    /// uncoalesced cookie sentinels or fanning out to `RunDirect`.
+    door_probe_flights: DoorProbeFlights,
     /// Strictly-linearizable wave singleflight for `.base` walks when the
     /// cookie barrier is unproven or absent.
     base_unproven_flights: WaveFlights<fs::domain::Domain, Arc<fs::base::BaseSnapshot>>,
@@ -1078,6 +1078,105 @@ impl PartialEq for CacheKey {
 /// - Any caller with `my_ticket > slot.start_ticket` waits for the active wave
 ///   to finish, then coalesces into the next wave together with every other
 ///   caller that arrived during the first wave.
+/// Single-flight coalescer for best-effort pre-flock write-door cookie probes
+/// (`Registry::door_observation_vouched_coalesced`, PR #643 Row 8): concurrent
+/// callers on the same `(workspace, cache)` join the single active probe up to
+/// their own budget and receive its outcome without fanning out into
+/// uncoalesced probes or cascading short-budget retries.
+#[derive(Debug, Default)]
+struct DoorProbeFlights {
+    in_flight: Mutex<HashMap<PathBuf, Arc<DoorProbeSlot>>>,
+}
+
+#[derive(Debug)]
+struct DoorProbeSlot {
+    key: CacheKey,
+    state: Mutex<Option<bool>>,
+    done: Condvar,
+}
+
+struct DoorProbeGuard<'a> {
+    flights: &'a DoorProbeFlights,
+    workspace: PathBuf,
+    slot: Arc<DoorProbeSlot>,
+    finished: bool,
+}
+
+impl DoorProbeGuard<'_> {
+    fn finish(mut self, vouched: bool) {
+        self.finished = true;
+        self.complete(vouched);
+    }
+
+    fn complete(&self, vouched: bool) {
+        {
+            let mut map = self
+                .flights
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map
+                .get(&self.workspace)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+            {
+                map.remove(&self.workspace);
+            }
+        }
+        let mut s = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *s = Some(vouched);
+        self.slot.done.notify_all();
+    }
+}
+
+impl Drop for DoorProbeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.complete(false);
+        }
+    }
+}
+
+impl DoorProbeFlights {
+    fn enter<'a>(
+        &'a self,
+        workspace: &Path,
+        key: CacheKey,
+    ) -> Result<DoorProbeGuard<'a>, Arc<DoorProbeSlot>> {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = map.get(workspace)
+            && existing.key == key
+        {
+            return Err(Arc::clone(existing));
+        }
+        let slot = Arc::new(DoorProbeSlot {
+            key,
+            state: Mutex::new(None),
+            done: Condvar::new(),
+        });
+        map.insert(workspace.to_path_buf(), Arc::clone(&slot));
+        Ok(DoorProbeGuard {
+            flights: self,
+            workspace: workspace.to_path_buf(),
+            slot,
+            finished: false,
+        })
+    }
+
+    fn remove(&self, workspace: &Path) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(workspace);
+    }
+}
+
 #[derive(Debug)]
 struct WaveFlights<K, V> {
     workspaces: Mutex<HashMap<PathBuf, Arc<WaveCoord<K, V>>>>,
@@ -2997,7 +3096,7 @@ impl Registry {
             snapshot_samples: RwLock::new(HashMap::new()),
             floor_flights: WaveFlights::default(),
             cold_fill_flights: WaveFlights::default(),
-            door_probe_flights: WaveFlights::default(),
+            door_probe_flights: DoorProbeFlights::default(),
             base_unproven_flights: WaveFlights::default(),
             exclusion_unproven_flights: WaveFlights::default(),
             // Dead on the in-process lane; `new_shared` (the daemon) binds it.
@@ -4071,7 +4170,6 @@ impl Registry {
         }
         self.floor_flights.clear_completed();
         self.cold_fill_flights.clear_completed();
-        self.door_probe_flights.clear_completed();
         self.base_unproven_flights.clear_completed();
         self.exclusion_unproven_flights.clear_completed();
         self.charge_floor();
@@ -8971,49 +9069,47 @@ impl Registry {
 
     /// Coalesced pre-flock write-door cookie probe (PR #643 Row 8): routes
     /// concurrent `write_door_pair`/`write_door_memo` callers on the same
-    /// workspace through [`Self::door_probe_flights`] within `budget` so a
-    /// burst of writers shares at most two probe waves instead of writing N
-    /// uncoalesced cookie sentinels.
+    /// `(workspace, cache)` through [`Self::door_probe_flights`] so a burst of
+    /// writers shares one active probe without fanning out into uncoalesced
+    /// cookies or short-budget cascades.
     pub(crate) fn door_observation_vouched_coalesced(
         &self,
         workspace: &Path,
         cache: &Arc<Mutex<fs::DomainCache>>,
         budget: Duration,
     ) -> bool {
+        if budget.is_zero() {
+            return false;
+        }
         let key = CacheKey(Arc::downgrade(cache));
-        let deadline = Instant::now() + budget;
-        match self.door_probe_flights.enter_or_wait_within(
-            workspace,
-            key,
-            "door.probe.wait",
-            Some(deadline),
-        ) {
-            WaveEntry::Lead(guard) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                // If this caller already spent over half its probe budget
-                // waiting on an earlier wave, drop the guard (instead of
-                // `finish(false)`) so a fresher concurrent waiter can still
-                // lead without adopting a stale miss (PR #643 Row 8 / PR #708 R1 P2).
-                if left.is_zero() || left < budget / 2 {
-                    drop(guard);
-                    return false;
-                }
+        match self.door_probe_flights.enter(workspace, key) {
+            Ok(guard) => {
                 let vouched = self
-                    .door_observation_vouched(workspace, cache, left)
+                    .door_observation_vouched(workspace, cache, budget)
                     .is_some();
                 guard.finish(vouched);
                 vouched
             }
-            WaveEntry::Adopted(vouched) => vouched,
-            WaveEntry::RunDirect => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() || left < budget / 2 {
-                    return false;
+            Err(slot) => {
+                let deadline = Instant::now() + budget;
+                let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
+                while state.is_none() {
+                    if fs::caller::check().is_err() {
+                        return false;
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    let step = left.min(Duration::from_millis(50));
+                    state = slot
+                        .done
+                        .wait_timeout(state, step)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
                 }
-                self.door_observation_vouched(workspace, cache, left)
-                    .is_some()
+                state.unwrap_or(false)
             }
-            WaveEntry::Gone(_) => false,
         }
     }
 

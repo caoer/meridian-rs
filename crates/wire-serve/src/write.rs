@@ -394,16 +394,16 @@ impl<'a> WriteCacheHandle<'a> {
         self.check_deadline()?;
         if !guards.is_empty() {
             let mut absorbed: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
-            // Always check `meridian/domain.md` FIRST whenever it is among the
-            // write's targets — even under a folder-only premise whose own
-            // scope does not cover `meridian/domain.md` (PR #708 R1 P1 #1) —
-            // so a foreign ignore-rule change never passes on stale membership.
+            // Always check a domain-config surface FIRST whenever it is among
+            // the write's targets — even under a folder-only premise whose own
+            // scope does not cover it (PR #708 R1 P1 #1 / R2) — so a foreign
+            // ignore-rule change never passes on stale membership.
             for path in
                 targets
                     .iter()
-                    .filter(|path| path.0 == fs::domain::DOMAIN_CONFIG_PATH)
+                    .filter(|path| is_domain_config_path(&path.0))
                     .chain(targets.iter().filter(|path| {
-                        path.0 != fs::domain::DOMAIN_CONFIG_PATH && guards.cover(path)
+                        !is_domain_config_path(&path.0) && guards.cover(path)
                     }))
             {
                 if let Some(leaf) = absorb_live_leaf(root, &mut memo, path)? {
@@ -8094,14 +8094,26 @@ pub fn relative_respelling(root: &fs::WorkspaceRoot, path: &str) -> Option<Strin
     fs::workspace_relative(root, path)
 }
 
+fn is_domain_config_path(path: &str) -> bool {
+    path == fs::domain::DOMAIN_CONFIG_PATH || path == fs::domain::CONFIG_FILE_NAME
+}
+
 /// Whether the live domain config on disk still states the same domain scope
 /// that `memo` currently holds. Uses [`fs::domain::Scope::load`] so regular
 /// files, symlinked `meridian/domain.md`, `mdfs_config.yaml`, and dual-config
 /// conflicts match [`fs::DomainCache::root`] identically without touching any
-/// corpus file beyond the two config surfaces.
-fn domain_config_scope_matches(root: &fs::WorkspaceRoot, memo: &fs::DomainCache) -> bool {
-    memo.overlay_scope()
-        .is_ok_and(|seen| fs::domain::Scope::load(root).is_ok_and(|live_scope| *seen == live_scope))
+/// corpus file beyond the two config surfaces. Propagates I/O, UTF-8, pipe, or
+/// dual-config errors from [`fs::domain::Scope::load`] directly rather than
+/// converting deterministic failures into retryable `WorkspaceBusy`.
+fn domain_config_scope_matches(
+    root: &fs::WorkspaceRoot,
+    memo: &fs::DomainCache,
+) -> std::io::Result<bool> {
+    let Ok(seen) = memo.overlay_scope() else {
+        return Ok(true);
+    };
+    let live_scope = fs::domain::Scope::load(root)?;
+    Ok(*seen == live_scope)
 }
 
 fn domain_config_moved_err() -> std::io::Error {
@@ -8148,27 +8160,25 @@ pub fn take_in_live<'a>(
     }
     let mut ordered: Vec<&'a str> = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut has_domain_cfg = false;
+    let mut configs: Vec<&'a str> = Vec::new();
     for path in targets {
         if !seen.insert(path) {
             continue;
         }
-        if path == fs::domain::DOMAIN_CONFIG_PATH {
-            has_domain_cfg = true;
+        if is_domain_config_path(path) {
+            configs.push(path);
         } else {
             ordered.push(path);
         }
     }
-    if has_domain_cfg {
-        ordered.insert(0, fs::domain::DOMAIN_CONFIG_PATH);
-    }
+    let ordered = configs.into_iter().chain(ordered);
 
     let mut overwriting = BTreeMap::new();
     for path in ordered {
         let rel = FsPath::new(path);
-        let is_domain_cfg = path == fs::domain::DOMAIN_CONFIG_PATH;
+        let is_domain_cfg = is_domain_config_path(path);
         let known = memo.leaf_digest(rel);
-        if is_domain_cfg && !domain_config_scope_matches(root, memo) {
+        if is_domain_cfg && !domain_config_scope_matches(root, memo)? {
             memo.invalidate_for_reobserve(&[rel]);
             return Err(domain_config_moved_err());
         }
@@ -8218,8 +8228,8 @@ fn absorb_live_leaf(
 ) -> Result<Option<LiveLeaf>, Box<ErrorBody>> {
     let rel = FsPath::new(&path.0);
     if memo.overlay_scope().is_ok()
-        && path.0 == fs::domain::DOMAIN_CONFIG_PATH
-        && !domain_config_scope_matches(root, memo)
+        && is_domain_config_path(&path.0)
+        && !domain_config_scope_matches(root, memo).map_err(|e| io_to_wire(&e))?
     {
         memo.invalidate_for_reobserve(&[rel]);
         return Err(door_memo_refusal(&domain_config_moved_err()));
