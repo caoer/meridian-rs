@@ -246,6 +246,11 @@ impl Controller {
                 },
             );
         }
+        let needs_trim = state.reclaimable > 0
+            && ((state.limit != 0 && state.total_exact() > state.limit as u128)
+                || (state.body_cap != 0 && state.reclaimable_bytes > state.body_cap as u128)
+                || (state.limit != 0 && state.transient.is_some())
+                || !state.forced.is_empty());
         let member = Member {
             controller: self.clone(),
             key,
@@ -253,8 +258,84 @@ impl Controller {
         drop(state);
         // A rejected duplicate source may have a filesystem destructor.
         drop(source);
-        self.trim();
+        if needs_trim {
+            self.trim();
+        }
         member
+    }
+
+    /// Batch form of [`Self::retain`]: computes each source's identity and
+    /// descriptor size outside the ledger lock, then registers all entries
+    /// under a single lock acquisition (merkle-spec §6.8/§6.9).
+    #[must_use]
+    pub fn retain_batch(&self, sources: Vec<Arc<dyn ByteSource>>) -> Vec<Member> {
+        if sources.is_empty() {
+            return Vec::new();
+        }
+        let prepared: Vec<(Key, ByteIdentity, usize, Arc<dyn ByteSource>)> = sources
+            .into_iter()
+            .map(|source| {
+                let identity = source.identity();
+                let key = (identity.digest, identity.len);
+                let descriptor = descriptor_bytes(&*source);
+                (key, identity, descriptor, source)
+            })
+            .collect();
+        let mut members = Vec::with_capacity(prepared.len());
+        let mut duplicates = Vec::new();
+        let needs_trim = {
+            let mut state = lock(&self.0.ledger);
+            for (key, identity, descriptor, source) in prepared {
+                if let Some(row) = state.rows.get_mut(&key) {
+                    row.references += 1;
+                    duplicates.push(source);
+                } else {
+                    let resident = Resident(Arc::new(super::Inner {
+                        identity,
+                        source,
+                        state: Mutex::new(super::State {
+                            body: super::StateBody::Cold,
+                            revision: 0,
+                            last_raw: None,
+                        }),
+                    }));
+                    state.insert_row(
+                        key,
+                        Row {
+                            resident,
+                            descriptor,
+                            references: 1,
+                            calls: 0,
+                            pins: 0,
+                            body: 0,
+                            raw: None,
+                            previous: None,
+                            next: None,
+                            listed: false,
+                            retiring: false,
+                            force_shed: false,
+                            wave: None,
+                            learned: 0,
+                        },
+                    );
+                }
+                members.push(Member {
+                    controller: self.clone(),
+                    key,
+                });
+            }
+            state.reclaimable > 0
+                && ((state.limit != 0 && state.total_exact() > state.limit as u128)
+                    || (state.body_cap != 0 && state.reclaimable_bytes > state.body_cap as u128)
+                    || (state.limit != 0 && state.transient.is_some())
+                    || !state.forced.is_empty())
+        };
+        // Rejected duplicate sources may have filesystem destructors; drop outside ledger lock.
+        drop(duplicates);
+        if needs_trim {
+            self.trim();
+        }
+        members
     }
 
     #[must_use]

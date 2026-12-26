@@ -1,12 +1,13 @@
 //! Required raw-version backing (merkle §6.4), independent of optional snapshots.
 //! Handles retain exact versions without retaining their raw bodies in memory.
 
+use std::cell::RefCell;
 use std::collections::{HashSet, hash_map::RandomState};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,6 +18,28 @@ const HEADER: usize = 80;
 const HEADER_BYTES: u64 = 80;
 const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 const COPY_BYTES: usize = 64 * 1024;
+/// Digest-keyed writer stripes (power of two). Distinct digests append and
+/// verify against independent segment files in parallel; equal digests always
+/// hash to one stripe so concurrent retentions of one version publish a single
+/// physical record (merkle-spec §6.4).
+const WRITER_STRIPES: usize = 8;
+
+thread_local! {
+    /// Reusable per-thread I/O scratch buffer (64 KiB max) so `hash_payload`
+    /// and small `append_bytes` calls never allocate/zero 64 KiB on the heap
+    /// per document.
+    static IO_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_io_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    IO_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        f(&mut buf[..len])
+    })
+}
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 fn invalid(message: &str) -> io::Error {
@@ -83,7 +106,6 @@ struct Record {
 
 #[derive(Debug, Default)]
 struct Index {
-    records: hashbrown::HashMap<[u8; 32], Weak<Record>, RandomState>,
     segments: Vec<Weak<Segment>>,
 }
 
@@ -91,8 +113,7 @@ struct Index {
 struct Writer {
     active: Option<Arc<Segment>>,
     end: u64,
-    next_segment: u64,
-    closed: bool,
+    records: hashbrown::HashMap<[u8; 32], Weak<Record>, RandomState>,
 }
 
 /// Process-local backing store; its index must not own historical versions.
@@ -102,8 +123,11 @@ struct Writer {
 pub struct RawStore {
     directory: Arc<Directory>,
     index: Mutex<Index>,
-    // The I/O serialization gate, not a registry-map or document-slot lock.
-    writer: Mutex<Writer>,
+    // Digest-sharded writer + dedup-index stripes. Lock order:
+    // stripes[0] < stripes[1] < ... < stripes[WRITER_STRIPES - 1] < index < record.location.
+    stripes: [Mutex<Writer>; WRITER_STRIPES],
+    next_segment: AtomicU64,
+    closed: AtomicBool,
 }
 
 /// An exact byte version, retained independently of the store's owner.
@@ -141,11 +165,15 @@ impl RawStore {
     /// files written during warming are reclaimed immediately even while worker
     /// threads are still unwinding.
     pub fn abort(&self) {
-        // A writer that panicked still leaves a directory to remove.
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        writer.closed = true;
-        writer.active = None;
-        writer.end = 0;
+        self.closed.store(true, Ordering::Release);
+        // Lock all stripes in ascending order so active segment fds are closed
+        // before removing the directory; a writer that panicked still leaves a
+        // directory to remove.
+        for stripe in &self.stripes {
+            let mut writer = stripe.lock().unwrap_or_else(PoisonError::into_inner);
+            writer.active = None;
+            writer.end = 0;
+        }
         if let Err(error) = fs::remove_dir_all(&self.directory.path)
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -163,19 +191,23 @@ impl RawStore {
     /// # Errors
     /// A bookkeeping lock is poisoned or census scratch allocation fails.
     pub fn heap_bytes(&self) -> io::Result<usize> {
-        let (mut bytes, segments) = {
-            let index = lock(&self.index)?;
+        let mut bytes: usize = 0;
+        for stripe in &self.stripes {
+            let writer = lock(stripe)?;
             // Weak references keep the entire Arc allocation, even after
             // its value and separately owned heap fields have been dropped.
-            let bytes = index
-                .records
-                .allocation_size()
+            bytes = bytes
+                .saturating_add(writer.records.allocation_size())
                 .saturating_add(
-                    index
+                    writer
                         .records
                         .len()
                         .saturating_mul(model::allocation::arc_bytes::<Record>()),
-                )
+                );
+        }
+        let segments = {
+            let index = lock(&self.index)?;
+            bytes = bytes
                 .saturating_add(
                     index
                         .segments
@@ -195,7 +227,7 @@ impl RawStore {
                 .try_reserve_exact(index.segments.len())
                 .map_err(io::Error::other)?;
             segments.extend(index.segments.iter().filter_map(Weak::upgrade));
-            (bytes, segments)
+            segments
         };
         // A reader may have released the last other owner while we sampled.
         // Drop these leases (and any resulting file cleanup) outside index.
@@ -235,7 +267,9 @@ impl RawStore {
                     return Ok(Self {
                         directory: Arc::new(Directory { path, _lock: lock }),
                         index: Mutex::new(Index::default()),
-                        writer: Mutex::new(Writer::default()),
+                        stripes: std::array::from_fn(|_| Mutex::new(Writer::default())),
+                        next_segment: AtomicU64::new(0),
+                        closed: AtomicBool::new(false),
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -248,27 +282,42 @@ impl RawStore {
         ))
     }
 
+    fn stripe_for(digest: &[u8; 32]) -> usize {
+        usize::from(digest[0]) & (WRITER_STRIPES - 1)
+    }
+
     /// Retain verified bytes; publication failure leaves prior versions intact.
     ///
     /// # Errors
     /// Storage or verification failure.
     pub fn retain(&self, bytes: &[u8]) -> io::Result<RawHandle> {
         let digest = model::leaf_digest(bytes);
+        self.retain_verified(bytes, digest)
+    }
+
+    /// [`Self::retain`] when the caller already derived `digest` for `bytes`.
+    /// Read-back verification still checks `blake3(written_bytes) == digest`
+    /// before publishing a handle, so a wrong `digest` is always refused with
+    /// `InvalidData` and never published.
+    ///
+    /// # Errors
+    /// Storage or verification failure.
+    pub(crate) fn retain_verified(&self, bytes: &[u8], digest: [u8; 32]) -> io::Result<RawHandle> {
         let len = u64::try_from(bytes.len()).map_err(|_| invalid("raw length does not fit"))?;
-        let mut writer = lock(&self.writer)?;
-        if writer.closed {
+        let mut writer = lock(&self.stripes[Self::stripe_for(&digest)])?;
+        if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "raw backing store closed",
             ));
         }
-        let existing = lock(&self.index)?
-            .records
-            .get(&digest)
-            .and_then(Weak::upgrade);
+        let existing = writer.records.get(&digest).and_then(Weak::upgrade);
         if let Some(record) = &existing {
             if record.len != len {
                 return Err(invalid("conflicting raw identity length"));
+            }
+            if model::leaf_digest(bytes) != digest {
+                return Err(invalid("raw backing content digest mismatch"));
             }
             let location = lock(&record.location)?.clone();
             if visit(&location, len, &digest, |_| Ok(())).is_ok() {
@@ -277,9 +326,7 @@ impl RawStore {
             // Fresh verified caller bytes may repair this SAME identity. All
             // existing handles move only after the replacement is complete.
         }
-        let location = self.append(&mut writer, len, &digest, |file, offset| {
-            file.write_all_at(bytes, offset)
-        })?;
+        let location = self.append_bytes(&mut writer, len, &digest, bytes)?;
         let record = if let Some(record) = existing {
             let retired = {
                 let mut slot = lock(&record.location)?;
@@ -293,9 +340,7 @@ impl RawStore {
                 len,
                 location: Mutex::new(location),
             });
-            lock(&self.index)?
-                .records
-                .insert(digest, Arc::downgrade(&record));
+            writer.records.insert(digest, Arc::downgrade(&record));
             record
         };
         Ok(RawHandle(record))
@@ -307,30 +352,37 @@ impl RawStore {
     /// Verification/copy failure moves no handle. A later reclamation failure
     /// is reported after publication; all replacement handles remain valid.
     pub fn compact(&self) -> io::Result<()> {
-        let mut writer = lock(&self.writer)?;
-        if writer.closed {
+        // Lock all stripes in ascending order (deadlock-free) so no concurrent
+        // retain can create segments or mutate records during compaction.
+        let mut stripes: Vec<MutexGuard<'_, Writer>> = Vec::with_capacity(WRITER_STRIPES);
+        for stripe in &self.stripes {
+            stripes.push(lock(stripe)?);
+        }
+        if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "raw backing store closed",
             ));
         }
-        let records: Vec<_> = {
-            let mut index = lock(&self.index)?;
-            index.records.retain(|_, record| record.strong_count() != 0);
+        let mut records = Vec::new();
+        for stripe in &mut stripes {
+            stripe
+                .records
+                .retain(|_, record| record.strong_count() != 0);
+            records.extend(stripe.records.values().filter_map(Weak::upgrade));
+        }
+        {
             // Bound discarded staging metadata even when every attempt fails.
             // A reader's location lease keeps its segment in this index.
+            let mut index = lock(&self.index)?;
             index.segments.retain(|segment| segment.strong_count() != 0);
-            index.records.values().filter_map(Weak::upgrade).collect()
-        };
+        }
         let mut sources = records
             .iter()
             .map(|record| Ok((Arc::clone(record), lock(&record.location)?.clone())))
             .collect::<io::Result<Vec<_>>>()?;
         sources.sort_by_key(|(_, location)| (location.segment.id, location.offset));
-        let mut replacement = Writer {
-            next_segment: writer.next_segment,
-            ..Writer::default()
-        };
+        let mut replacement = Writer::default();
         let prepared: io::Result<Vec<Location>> = (|| {
             let mut locations = Vec::with_capacity(sources.len());
             for (record, source) in &sources {
@@ -352,8 +404,6 @@ impl RawStore {
             }
             Ok(locations)
         })();
-        // Never reuse a staging filename, even when a failed pass is discarded.
-        writer.next_segment = replacement.next_segment;
         let locations: Vec<Location> = prepared?;
         // Acquire all publication locks BEFORE moving any handle: poison/fault
         // cannot publish a prefix. No I/O runs under these locks. `sources`
@@ -366,15 +416,25 @@ impl RawStore {
             **guard = location;
         }
         drop(guards);
-        *writer = replacement;
+        stripes[0].active = replacement.active;
+        stripes[0].end = replacement.end;
+        for stripe in stripes.iter_mut().skip(1) {
+            stripe.active = None;
+            stripe.end = 0;
+        }
         drop(sources);
         drop(records);
+        for stripe in &mut stripes {
+            stripe
+                .records
+                .retain(|_, record| record.strong_count() != 0);
+        }
         {
             let mut index = lock(&self.index)?;
-            index.records.retain(|_, record| record.strong_count() != 0);
             index.segments.retain(|segment| segment.strong_count() != 0);
         }
-        self.reclaim(writer.next_segment)
+        let limit = self.next_segment.load(Ordering::Acquire);
+        self.reclaim(limit)
     }
 
     /// Read logical and physical storage usage, including failed-unlink debris.
@@ -384,14 +444,18 @@ impl RawStore {
     /// # Errors
     /// Segment metadata cannot be read.
     pub fn stats(&self) -> io::Result<RawStoreStats> {
-        let (records, segments): (Vec<_>, Vec<_>) = {
+        let mut records = Vec::new();
+        for stripe in &self.stripes {
+            let mut writer = lock(stripe)?;
+            writer
+                .records
+                .retain(|_, record| record.strong_count() != 0);
+            records.extend(writer.records.values().filter_map(Weak::upgrade));
+        }
+        let segments: Vec<_> = {
             let mut index = lock(&self.index)?;
-            index.records.retain(|_, record| record.strong_count() != 0);
             index.segments.retain(|segment| segment.strong_count() != 0);
-            (
-                index.records.values().filter_map(Weak::upgrade).collect(),
-                index.segments.iter().filter_map(Weak::upgrade).collect(),
-            )
+            index.segments.iter().filter_map(Weak::upgrade).collect()
         };
         let mut stats = RawStoreStats {
             live_records: records.len(),
@@ -468,26 +532,21 @@ impl RawStore {
         Ok(())
     }
 
-    fn append(
+    fn ensure_segment(
         &self,
         writer: &mut Writer,
-        len: u64,
-        digest: &[u8; 32],
-        payload: impl FnOnce(&File, u64) -> io::Result<()>,
-    ) -> io::Result<Location> {
-        let size = HEADER_BYTES
-            .checked_add(len)
-            .ok_or_else(|| invalid("raw record overflow"))?;
+        size: u64,
+    ) -> io::Result<(Arc<Segment>, u64, u64)> {
         if writer.active.is_none()
             || writer
                 .end
                 .checked_add(size)
                 .is_none_or(|end| end > SEGMENT_BYTES)
         {
-            let id = writer.next_segment;
-            writer.next_segment = id
-                .checked_add(1)
-                .ok_or_else(|| invalid("segment id overflow"))?;
+            let id = self.next_segment.fetch_add(1, Ordering::AcqRel);
+            if id == u64::MAX {
+                return Err(invalid("segment id overflow"));
+            }
             let path = self.directory.path.join(format!("{id:016x}.raw"));
             let file = OpenOptions::new()
                 .create_new(true)
@@ -515,6 +574,98 @@ impl RawStore {
         let end = offset
             .checked_add(size)
             .ok_or_else(|| invalid("raw offset overflow"))?;
+        Ok((segment, offset, end))
+    }
+
+    /// Fast in-memory-payload append used by [`Self::retain`]: computes the
+    /// record checksum before writing so header + payload land in one write
+    /// syscall (for records up to `COPY_BYTES`) with no second header rewrite,
+    /// then reads back and verifies header, checksum and leaf digest from the
+    /// segment file before publishing a handle (merkle-spec §6.4).
+    fn append_bytes(
+        &self,
+        writer: &mut Writer,
+        len: u64,
+        digest: &[u8; 32],
+        bytes: &[u8],
+    ) -> io::Result<Location> {
+        let size = HEADER_BYTES
+            .checked_add(len)
+            .ok_or_else(|| invalid("raw record overflow"))?;
+        let (segment, offset, end) = self.ensure_segment(writer, size)?;
+        let location = Location { segment, offset };
+        let result = (|| {
+            let file = &location.segment.file;
+            let mut header = header_prefix(len, digest);
+            let mut expected_checksum = blake3::Hasher::new();
+            expected_checksum.update(b"meridian.raw-record.v1\0");
+            expected_checksum.update(&header[..48]);
+            expected_checksum.update(bytes);
+            header[48..].copy_from_slice(expected_checksum.finalize().as_bytes());
+
+            let total = HEADER.checked_add(bytes.len());
+            if let Some(total) = total
+                && total <= COPY_BYTES
+            {
+                with_io_scratch(total, |buf| {
+                    buf[..HEADER].copy_from_slice(&header);
+                    buf[HEADER..total].copy_from_slice(bytes);
+                    file.write_all_at(buf, offset)
+                })?;
+            } else {
+                file.write_all_at(&header, offset)?;
+                file.write_all_at(bytes, offset + HEADER_BYTES)?;
+            }
+            // Verify the actual written record can be read back and checked
+            // before publishing any handle (merkle-spec §6.4).
+            if let Some(total) = total
+                && total <= COPY_BYTES
+            {
+                with_io_scratch(total, |buf| -> io::Result<()> {
+                    file.read_exact_at(buf, offset)?;
+                    if buf[..HEADER] != header {
+                        return Err(invalid(
+                            "raw backing header does not match the retained identity",
+                        ));
+                    }
+                    let payload = &buf[HEADER..total];
+                    if model::leaf_digest(payload) != *digest {
+                        return Err(invalid("raw backing content digest mismatch"));
+                    }
+                    let mut checksum = blake3::Hasher::new();
+                    checksum.update(b"meridian.raw-record.v1\0");
+                    checksum.update(&buf[..48]);
+                    checksum.update(payload);
+                    if checksum.finalize().as_bytes() != &buf[48..HEADER] {
+                        return Err(invalid("raw backing checksum mismatch"));
+                    }
+                    Ok(())
+                })?;
+            } else {
+                visit(&location, len, digest, |_| Ok(()))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            writer.active = None;
+            writer.end = 0;
+            return Err(error);
+        }
+        writer.end = end;
+        Ok(location)
+    }
+
+    fn append(
+        &self,
+        writer: &mut Writer,
+        len: u64,
+        digest: &[u8; 32],
+        payload: impl FnOnce(&File, u64) -> io::Result<()>,
+    ) -> io::Result<Location> {
+        let size = HEADER_BYTES
+            .checked_add(len)
+            .ok_or_else(|| invalid("raw record overflow"))?;
+        let (segment, offset, end) = self.ensure_segment(writer, size)?;
         let location = Location { segment, offset };
         let result = (|| {
             let file = &location.segment.file;
@@ -664,23 +815,28 @@ fn hash_payload(
     // Streaming form of model::leaf_digest (blake3(raw)); the expected
     // identity was minted by that owner, and every pass checks it.
     let mut leaf = blake3::Hasher::new();
-    let mut buffer = vec![0; COPY_BYTES];
-    let mut remaining = len;
-    let mut offset = location
-        .offset
-        .checked_add(HEADER_BYTES)
-        .ok_or_else(|| invalid("raw offset"))?;
-    while remaining != 0 {
-        let count = usize::try_from(remaining.min(COPY_BYTES as u64))
-            .map_err(|_| invalid("chunk length"))?;
-        let bytes = &mut buffer[..count];
-        location.segment.file.read_exact_at(bytes, offset)?;
-        leaf.update(bytes);
-        checksum.update(bytes);
-        visitor(bytes)?;
-        remaining -= u64::try_from(count).map_err(|_| invalid("chunk length"))?;
-        offset += u64::try_from(count).map_err(|_| invalid("chunk length"))?;
-    }
+    let chunk_cap = usize::try_from(len.min(COPY_BYTES as u64))
+        .map_err(|_| invalid("chunk length"))?
+        .max(1);
+    with_io_scratch(chunk_cap, |buffer| -> io::Result<()> {
+        let mut remaining = len;
+        let mut offset = location
+            .offset
+            .checked_add(HEADER_BYTES)
+            .ok_or_else(|| invalid("raw offset"))?;
+        while remaining != 0 {
+            let count = usize::try_from(remaining.min(COPY_BYTES as u64))
+                .map_err(|_| invalid("chunk length"))?;
+            let bytes = &mut buffer[..count];
+            location.segment.file.read_exact_at(bytes, offset)?;
+            leaf.update(bytes);
+            checksum.update(bytes);
+            visitor(bytes)?;
+            remaining -= u64::try_from(count).map_err(|_| invalid("chunk length"))?;
+            offset += u64::try_from(count).map_err(|_| invalid("chunk length"))?;
+        }
+        Ok(())
+    })?;
     if leaf.finalize().as_bytes() != digest {
         return Err(invalid("raw backing content digest mismatch"));
     }
@@ -903,12 +1059,14 @@ mod tests {
         assert_eq!(empty.read().unwrap(), [] as [u8; 0]);
         assert_eq!(&*binary.read().unwrap(), b"\xff\x00\xfe");
         let stored = files(home.path());
-        OpenOptions::new()
-            .write(true)
-            .open(&stored[0])
-            .unwrap()
-            .set_len(0)
-            .unwrap();
+        for path in &stored {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+        }
         assert!(
             empty.read().is_err(),
             "missing required framing is not an empty document"
@@ -1089,9 +1247,8 @@ mod tests {
         let store = RawStore::new(home.path()).unwrap();
         let first = store.retain(b"first").unwrap();
         let second = store.retain(b"second").unwrap();
-        let stored = files(home.path());
-        assert_eq!(stored.len(), 1);
-        let file = OpenOptions::new().write(true).open(&stored[0]).unwrap();
+        let second_path = lock(&second.0.location).unwrap().segment.path.clone();
+        let file = OpenOptions::new().write(true).open(&second_path).unwrap();
         let end = file.metadata().unwrap().len();
         file.write_all_at(b"!", end - 1).unwrap();
         let before: Vec<_> = files(home.path())
@@ -1122,5 +1279,82 @@ mod tests {
             second.read().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn parallel_distinct_retains_survive_compaction_and_verify_reads() {
+        let home = tempfile::tempdir().unwrap();
+        let store = RawStore::new(home.path()).unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let all: Vec<Vec<(String, RawHandle)>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|tid| {
+                    let store = &store;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut mine = Vec::new();
+                        // Mix of distinct records across all stripes and shared duplicates.
+                        for i in 0..120 {
+                            let body = format!("worker-{tid}-doc-{i}-{}", "z".repeat((i % 7) * 64));
+                            let h = store.retain(body.as_bytes()).unwrap();
+                            mine.push((body, h));
+                        }
+                        for shared in 0..16 {
+                            let body = format!("shared-record-{shared}");
+                            let h = store.retain(body.as_bytes()).unwrap();
+                            mine.push((body, h));
+                        }
+                        mine
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.live_records, 8 * 120 + 16);
+        for batch in &all {
+            for (body, handle) in batch {
+                assert_eq!(handle.read().unwrap(), body.as_bytes());
+            }
+        }
+        // Drop half the distinct handles, compact across all stripes, verify survivors.
+        let mut kept: Vec<(String, RawHandle)> = Vec::new();
+        for batch in all {
+            for (idx, item) in batch.into_iter().enumerate() {
+                if idx % 2 == 0 {
+                    kept.push(item);
+                }
+            }
+        }
+        store.compact().unwrap();
+        for (body, handle) in &kept {
+            assert_eq!(handle.read().unwrap(), body.as_bytes());
+        }
+        drop(kept);
+        store.compact().unwrap();
+        assert_eq!(store.stats().unwrap().live_records, 0);
+        assert_eq!(physical_bytes(home.path()), 0);
+    }
+
+    #[test]
+    fn retain_verified_refuses_mismatched_digest() {
+        let home = tempfile::tempdir().unwrap();
+        let store = RawStore::new(home.path()).unwrap();
+        let wrong = [0xAA; 32];
+        let err = store
+            .retain_verified(b"real payload", wrong)
+            .expect_err("mismatched digest must fail read-back verification");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(store.stats().unwrap().live_records, 0);
+
+        // Even when an existing record already sits at `good_digest` with the
+        // same byte length, passing different bytes must still refuse InvalidData.
+        let good = store.retain(b"real payload").unwrap();
+        let err_dup = store
+            .retain_verified(b"fake payload", good.digest())
+            .expect_err("dedup hit must still reject bytes that do not hash to digest");
+        assert_eq!(err_dup.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(good.read().unwrap(), b"real payload");
     }
 }
