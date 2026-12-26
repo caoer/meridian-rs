@@ -4954,6 +4954,26 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
         Ok(wide)
     }
 
+    fn vouch_wide(&self) -> std::io::Result<wire_serve::write::VouchWide> {
+        self.require_published_pair()?;
+        let budget = self.deadline.map_or(DETECT_CADENCE, |end| {
+            DETECT_CADENCE.min(end.saturating_duration_since(Instant::now()))
+        });
+        if budget.is_zero() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let probe = timing::op::phase("door.vouched");
+        let outcome =
+            self.registry
+                .door_observation_vouched_bounded(&self.ws_root.0, self.cache, budget)?;
+        match outcome {
+            wire_serve::write::VouchWide::Vouched => probe.stop(),
+            wire_serve::write::VouchWide::Missed => probe.stop_as("door.unvouched"),
+            wire_serve::write::VouchWide::NotApplicable => drop(probe),
+        }
+        Ok(outcome)
+    }
+
     fn lock<'c>(
         &self,
         cache: &'c wire_serve::write::WriteCache,
