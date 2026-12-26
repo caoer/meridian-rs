@@ -350,11 +350,11 @@ impl<'a> EagerCatalog<'a> {
     }
     /// Attach explicit normalized `secondary:` prefixes from the workspace
     /// domain (required when `meridian/domain.md` is self-ignored or legacy
-    /// `mdfs_config.yaml` is in use).
+    /// `mdfs_config.yaml` is in use). An explicit empty slice overrides any
+    /// `meridian/domain.md` entry in `docs`.
     #[must_use]
     pub fn with_secondary_prefixes(mut self, prefixes: &[String]) -> Self {
-        let normalized = crate::normalize_secondary_prefixes(prefixes);
-        self.secondary_prefixes = (!normalized.is_empty()).then_some(normalized);
+        self.secondary_prefixes = Some(crate::normalize_secondary_prefixes(prefixes));
         self
     }
     /// The documents this catalog serves.

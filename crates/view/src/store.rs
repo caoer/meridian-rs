@@ -577,18 +577,32 @@ fn append_secondary_prefixes(
 }
 
 pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<String>>, ViewError> {
-    let mut stmt = match conn
-        .prepare("SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1")
+    let mut has_prefixes = false;
+    let mut has_gen = false;
     {
-        Ok(stmt) => stmt,
-        Err(ref err)
-            if is_missing_secondary_prefixes_table(err)
-                || is_legacy_secondary_prefixes_schema(err) =>
-        {
-            return Ok(None);
+        let mut stmt = conn.prepare(
+            "SELECT column_name FROM duckdb_columns() \
+             WHERE schema_name = 'hist' AND table_name = 'secondary_prefixes'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            match name.as_str() {
+                "prefixes" => has_prefixes = true,
+                "gen" => has_gen = true,
+                _ => {}
+            }
         }
-        Err(err) => return Err(err.into()),
+    }
+    if !has_prefixes {
+        return Ok(None);
+    }
+    let sql = if has_gen {
+        "SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1"
+    } else {
+        "SELECT prefixes FROM hist.secondary_prefixes LIMIT 1"
     };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
@@ -597,16 +611,6 @@ pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<St
     let prefixes: Vec<String> = serde_json::from_str(&encoded)
         .map_err(|e| ViewError::Io(std::io::Error::other(e.to_string())))?;
     Ok(Some(prefixes))
-}
-
-fn is_missing_secondary_prefixes_table(err: &duckdb::Error) -> bool {
-    let msg = err.to_string();
-    msg.contains("secondary_prefixes") && msg.contains("does not exist")
-}
-
-fn is_legacy_secondary_prefixes_schema(err: &duckdb::Error) -> bool {
-    let msg = err.to_string();
-    msg.contains("secondary_prefixes") && msg.contains("gen")
 }
 
 fn body_tables_present(conn: &Connection) -> Result<bool, ViewError> {
@@ -3163,7 +3167,7 @@ impl SnapshotReader {
             policy.check()?;
             (source.conn.try_clone()?, policy)
         };
-        let mut read = SqlStore::pin_read(conn, &policy, peer_pid)?;
+        let mut read = SqlStore::pin_read(conn, &policy, peer_pid, None)?;
         if read.pinned_gen == 0 {
             return Ok(None);
         }
@@ -3922,9 +3926,6 @@ impl SqlStore {
         }
     }
 
-    /// The file's current committed pin (`gen > 0`), `None` for a fresh
-    /// (never-appended) file carrying only the `gen = 0` schema sentinel.
-    ///
     /// Committed `secondary:` prefixes recorded in this store (empty when the
     /// file predates `hist.secondary_prefixes`). Uses the in-memory manifest
     /// when warm, avoiding any SQL query on steady checks.
@@ -3938,6 +3939,9 @@ impl SqlStore {
         Ok(read_secondary_prefixes(&self.conn)?.unwrap_or_default())
     }
 
+    /// The file's current committed pin (`gen > 0`), `None` for a fresh
+    /// (never-appended) file carrying only the `gen = 0` schema sentinel.
+    ///
     /// # Errors
     /// The pin ledger cannot be read (treated by [`SqlStore::open`] as a
     /// delete-and-recreate condition).
@@ -3999,9 +4003,7 @@ impl SqlStore {
         base: Option<&BaseWalk<'_>>,
     ) -> Result<Option<AppendCounts>, ViewError> {
         let mut catalog = model::catalog::EagerCatalog::new(docs);
-        if let Some(domain) = corpus.hash_domain()
-            && !domain.secondary_prefixes().is_empty()
-        {
+        if let Some(domain) = corpus.hash_domain() {
             catalog = catalog.with_secondary_prefixes(domain.secondary_prefixes());
         }
         self.sync_catalog(&catalog, corpus, mounts, exclusion, fingerprint, base)
@@ -5104,13 +5106,21 @@ impl SqlStore {
 
     fn begin_read_for(&self, peer_pid: Option<u32>) -> Result<SqlRead, ViewError> {
         self.policy.check()?;
-        Self::pin_read(self.conn.try_clone()?, &self.policy, peer_pid)
+        Self::pin_read(
+            self.conn.try_clone()?,
+            &self.policy,
+            peer_pid,
+            self.manifest
+                .as_ref()
+                .map(|m| m.secondary_prefixes.as_slice()),
+        )
     }
 
     fn pin_read(
         conn: Connection,
         policy: &Arc<InstancePolicy>,
         peer_pid: Option<u32>,
+        known_secondary: Option<&[String]>,
     ) -> Result<SqlRead, ViewError> {
         // `try_clone` shares the attached database instance but does not
         // inherit this connection's current catalog.
@@ -5136,6 +5146,14 @@ impl SqlStore {
         } else {
             None
         };
+        let secondary_prefixes = if pinned_gen > 0 {
+            match known_secondary {
+                Some(sec) => sec.to_vec(),
+                None => read_secondary_prefixes(&conn)?.unwrap_or_default(),
+            }
+        } else {
+            Vec::new()
+        };
         let interrupt = conn.interrupt_handle();
         let read_id = policy.register_read(&interrupt, peer_pid);
         let read = SqlRead {
@@ -5144,6 +5162,7 @@ impl SqlStore {
             pinned_gen,
             fingerprint,
             sampled_utc_ms,
+            secondary_prefixes,
             policy: Arc::clone(policy),
             hold: None,
         };
@@ -5665,6 +5684,7 @@ pub struct SqlRead {
     pinned_gen: i64,
     fingerprint: String,
     sampled_utc_ms: Option<i64>,
+    secondary_prefixes: Vec<String>,
     policy: Arc<InstancePolicy>,
     /// The shared store this read was opened on
     /// ([`SqlStore::begin_held_read`]); declared after `conn`, so the read's
@@ -5700,6 +5720,13 @@ impl SqlRead {
     #[must_use]
     pub fn sampled_utc_ms(&self) -> Option<i64> {
         self.sampled_utc_ms
+    }
+
+    /// Committed `secondary:` prefixes visible inside this pinned read
+    /// transaction.
+    #[must_use]
+    pub fn secondary_prefixes(&self) -> &[String] {
+        &self.secondary_prefixes
     }
 
     /// Finish the rollback lane: `statement → collect → ROLLBACK → restore
