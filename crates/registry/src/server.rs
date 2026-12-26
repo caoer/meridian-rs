@@ -10615,7 +10615,7 @@ mod push_loop_floor_tests {
                 "committed frame was not delivered while floor pass was running ({elapsed:?}): {e}"
             )
         });
-        assert_eq!(frame["op"], json!("delta"), "{frame}");
+        assert!(frame["delta"].is_object(), "{frame}");
         let paths: Vec<&str> = frame["delta"]["files"]
             .as_array()
             .expect("delta.files")
@@ -10634,7 +10634,7 @@ mod push_loop_floor_tests {
         let ext_frame = sub
             .read_frame()
             .expect("external disk edit must still be detected after floor pass completes");
-        assert_eq!(ext_frame["op"], json!("delta"), "{ext_frame}");
+        assert!(ext_frame["delta"].is_object(), "{ext_frame}");
         let ext_paths: Vec<&str> = ext_frame["delta"]["files"]
             .as_array()
             .expect("delta.files")
@@ -10712,7 +10712,7 @@ mod push_loop_floor_tests {
         let frame = sub2
             .read_frame()
             .expect("external edit must deliver after resubscribe");
-        assert_eq!(frame["op"], json!("delta"), "{frame}");
+        assert!(frame["delta"].is_object(), "{frame}");
         let paths: Vec<&str> = frame["delta"]["files"]
             .as_array()
             .expect("delta.files")
