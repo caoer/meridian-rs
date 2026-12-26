@@ -267,6 +267,21 @@ struct SqlOpenFlight {
     unregistered: AtomicBool,
 }
 
+/// Error from [`Registry::sql_store_until`], distinguishing caller departure
+/// and wait-bound expiry from underlying `DuckDB` / I/O open failures.
+#[derive(Debug)]
+pub(crate) enum SqlStoreError {
+    CallerLeft,
+    TimedOut,
+    View(view::ViewError),
+}
+
+impl From<view::ViewError> for SqlStoreError {
+    fn from(err: view::ViewError) -> Self {
+        Self::View(err)
+    }
+}
+
 impl SqlOpenFlight {
     fn wait(&self) {
         let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
@@ -278,13 +293,28 @@ impl SqlOpenFlight {
         }
     }
 
-    fn wait_for_caller(&self) -> io::Result<FlightOutcome> {
+    fn wait_for_caller(
+        &self,
+        caller_left: &(dyn Fn() -> bool + Sync),
+        deadline: Option<Instant>,
+    ) -> Result<FlightOutcome, SqlStoreError> {
         let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
         while matches!(*outcome, FlightOutcome::Pending) {
-            fs::caller::check()?;
+            if caller_left() || fs::caller::check().is_err() {
+                return Err(SqlStoreError::CallerLeft);
+            }
+            let step = match deadline {
+                Some(end) => {
+                    let Some(rem) = end.checked_duration_since(Instant::now()) else {
+                        return Err(SqlStoreError::TimedOut);
+                    };
+                    rem.min(Duration::from_millis(25))
+                }
+                None => Duration::from_millis(25),
+            };
             let (guard, _) = self
                 .cv
-                .wait_timeout(outcome, Duration::from_millis(25))
+                .wait_timeout(outcome, step)
                 .unwrap_or_else(PoisonError::into_inner);
             outcome = guard;
         }
@@ -1632,6 +1662,13 @@ pub(crate) fn apply_pending(
     Some(outcome)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplyMode {
+    Full,
+    SkipOnPendingLoss,
+    NonCollapsing,
+}
+
 /// Standalone unlocked take-and-apply + memo lock for callers without
 /// `&Registry` (e.g. `ring.rs` settle / `lock_current`). Takes
 /// `feed.apply_gate -> Mutex<DomainCache>` with all disk I/O off
@@ -1664,7 +1701,7 @@ pub(crate) fn apply_pending_and_lock_memo<'a>(
         cache,
         feed,
         budget,
-        false,
+        ApplyMode::Full,
         #[cfg(test)]
         None,
     )
@@ -1689,7 +1726,7 @@ pub(crate) fn apply_pending_if_no_losses_and_lock_memo<'a>(
         cache,
         feed,
         budget,
-        true,
+        ApplyMode::SkipOnPendingLoss,
         #[cfg(test)]
         None,
     )
@@ -1697,18 +1734,21 @@ pub(crate) fn apply_pending_if_no_losses_and_lock_memo<'a>(
 
 const MAX_UNLOCKED_APPLY_ATTEMPTS: usize = 4;
 
+#[allow(clippy::too_many_lines)]
 fn apply_pending_and_lock_inner<'a>(
     workspace: &Path,
     cache: &'a Mutex<fs::DomainCache>,
     feed: &feed::WorkspaceFeed,
     budget: Option<Duration>,
-    skip_on_pending_loss: bool,
+    mode: ApplyMode,
     #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
 ) -> io::Result<(
     fs::MemoGuard<'a, fs::DomainCache>,
     Option<feed::Applied>,
     feed::ApplyCleanup,
 )> {
+    let skip_on_pending_loss = mode == ApplyMode::SkipOnPendingLoss;
+    let refuse_collapse = mode == ApplyMode::NonCollapsing;
     let started = Instant::now();
     let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
     // `_apply_guard` stays live through take, off-lock disk I/O, and
@@ -1717,11 +1757,44 @@ fn apply_pending_and_lock_inner<'a>(
     let _apply_guard = feed.lock_apply(left())?;
     let (mut held_memo, looked, pending) = if feed.has_unwatched_looked() {
         let mut memo = fs::lock_within(cache, left())?;
-        if skip_on_pending_loss && memo.pending_losses() > 0 {
-            return Ok((memo, None, feed::ApplyCleanup::default()));
+        if memo.pending_losses() > 0 {
+            if refuse_collapse {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "refusing quiesced apply on memo with pending losses",
+                ));
+            }
+            if skip_on_pending_loss {
+                return Ok((memo, None, feed::ApplyCleanup::default()));
+            }
         }
+        // Refuse an already-queued collapsing event before `enter_unlisted` so
+        // `NonCollapsing` does not drain `unwatched.looked` on a fast refusal.
+        if refuse_collapse && let Some(cause) = feed.pending_doubt() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "refusing collapsing feed event ({}) under quiesce",
+                    cause.name()
+                ),
+            ));
+        }
+        // `enter_unlisted` diffs unwatched directories against `memo` and
+        // injects differing paths into `feed` (or overflows `doubt`), so it
+        // MUST run before `feed.take()`.
         let looked = feed.enter_unlisted(&mut memo);
         let pending = feed.take();
+        if refuse_collapse && let feed::Pending::All(cause) = pending {
+            feed.restore_unwatched_looked(looked);
+            feed.requeue_pending(feed::Pending::All(cause));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "refusing collapsing feed event ({}) under quiesce",
+                    cause.name()
+                ),
+            ));
+        }
         if pending == feed::Pending::Clean {
             looked.note_prefixes(&mut memo);
             return Ok((memo, None, feed::ApplyCleanup::default()));
@@ -1729,8 +1802,24 @@ fn apply_pending_and_lock_inner<'a>(
         (Some(memo), looked, pending)
     } else {
         let pending = feed.take();
+        if refuse_collapse && let feed::Pending::All(cause) = pending {
+            feed.requeue_pending(feed::Pending::All(cause));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "refusing collapsing feed event ({}) under quiesce",
+                    cause.name()
+                ),
+            ));
+        }
         if pending == feed::Pending::Clean {
             let memo = fs::lock_within(cache, left())?;
+            if refuse_collapse && memo.pending_losses() > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "refusing quiesced apply on memo with pending losses",
+                ));
+            }
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
         (None, feed::UnwatchedLooked::default(), pending)
@@ -3617,16 +3706,30 @@ impl Registry {
                 feed::VouchProbe::NeedsUnquiescedFloor => {
                     match ring.prepare_unvouchable_unquiesced(&fs::WorkspaceRoot(ws.clone()), self)
                     {
-                        Ok(_) => {
+                        Ok(crate::ring::UnquiescedPrep::Unprimed) => {}
+                        Ok(crate::ring::UnquiescedPrep::Prepared) => {
                             // If the pre-walk restored a healthy vouchable feed and a
                             // trusted memo (e.g. absorbed a standing doubt collapse on
-                            // an otherwise healthy watcher whose cookie dir is writable),
-                            // let quiesced settle take the fast vouched `flush_detect`
-                            // path instead of skipping the cookie barrier.
-                            if self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT)
-                                != feed::VouchProbe::Vouched
-                            {
-                                prepared.prewalked.insert(ws);
+                            // an otherwise healthy watcher whose cookie dir is writable,
+                            // or re-armed after `root_lost`), let quiesced settle take
+                            // the fast vouched `flush_detect` path instead of skipping
+                            // the cookie barrier. A post-walk transient holdoff or
+                            // probe timeout refuses before quiesce rather than folding
+                            // into `prewalked`; persistent `LookTimedOut` maps to
+                            // `NeedsUnquiescedFloor` and enters `prewalked`.
+                            match self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT) {
+                                feed::VouchProbe::Vouched => {}
+                                feed::VouchProbe::TransientHoldoff => {
+                                    return Err(format!(
+                                        "subscribed workspace {} feed entered transient cookie \
+                                         holdoff or probe timeout after pre-quiesce walk; \
+                                         refusing before quiesce",
+                                        ws.display()
+                                    ));
+                                }
+                                feed::VouchProbe::NeedsUnquiescedFloor => {
+                                    prepared.prewalked.insert(ws);
+                                }
                             }
                         }
                         Err(e) if e.code == wire::ErrorCode::WorkspaceBusy => {
@@ -4779,6 +4882,64 @@ impl Registry {
         }
     }
 
+    /// Verify that `cache` is still the workspace's published memo and that
+    /// `workspace` on disk still matches its recorded root `(dev, ino)` (and
+    /// any live feed's watched root).
+    ///
+    /// Fails closed (`Err(())`) whenever `cache` is no longer the published
+    /// memo (e.g. concurrently retired by [`Self::retire_lost_feed`] or
+    /// [`Self::retire_replaced_memo`], or evicted), its recorded `(dev, ino)`
+    /// is missing, or `dir_identity(workspace)` no longer matches — collapsing
+    /// any live feed via [`feed::WorkspaceFeed::detect_root_lost`].
+    ///
+    /// Returns `Ok(Some(id))` on Unix so callers can re-verify
+    /// [`feed::dir_identity`] after acquiring `Mutex<DomainCache>` without
+    /// taking any registry map lock inside the memo lock, and `Ok(None)` on
+    /// non-Unix once published membership and live-feed status pass.
+    pub(crate) fn require_published_cache_root(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> Result<Option<(u64, u64)>, ()> {
+        let Some((published, feed)) = self.published_memo(workspace) else {
+            return Err(());
+        };
+        if !Arc::ptr_eq(&published, cache) {
+            return Err(());
+        }
+        if feed.as_ref().is_some_and(|feed| feed.detect_root_lost()) {
+            return Err(());
+        }
+        #[cfg(unix)]
+        {
+            let recorded = {
+                let root_ids = self
+                    .memo_root_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match root_ids.get(workspace) {
+                    Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
+                    _ => return Err(()),
+                }
+            };
+            let current = feed::dir_identity(workspace).ok();
+            match (recorded, current) {
+                (Some(expected), Some(now)) if expected == now => Ok(Some(expected)),
+                _ => {
+                    if let Some(feed) = feed {
+                        feed.force_lose_root();
+                    }
+                    Err(())
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = feed;
+            Ok(None)
+        }
+    }
+
     /// Return the resident engine and the chain's current head root for a
     /// named-document read (`toc`, `cat`, `extract`, `read`) whenever the
     /// named document, `meridian/domain.md`, and (for `read`) any ambient pin
@@ -5047,11 +5208,31 @@ impl Registry {
     ///
     /// # Errors
     /// The file cannot be opened or initialised ([`view::store::SqlStore::open`]).
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn sql_store(
         &self,
         workspace: &Path,
     ) -> Result<Arc<Mutex<view::store::SqlStore>>, view::ViewError> {
+        self.sql_store_until(workspace, &|| false, None)
+            .map_err(|err| match err {
+                SqlStoreError::CallerLeft => view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "caller departed while waiting for sql store open",
+                )),
+                SqlStoreError::TimedOut => view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for sql store open",
+                )),
+                SqlStoreError::View(err) => err,
+            })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn sql_store_until(
+        &self,
+        workspace: &Path,
+        caller_left: &(dyn Fn() -> bool + Sync),
+        deadline: Option<Instant>,
+    ) -> Result<Arc<Mutex<view::store::SqlStore>>, SqlStoreError> {
         let budget = self.sql_budget;
         loop {
             let tick = self.sql_clock.fetch_add(1, Ordering::Relaxed);
@@ -5073,8 +5254,10 @@ impl Registry {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(store) = hit {
+                    let opening_len = opening.len();
+                    drop(opening);
                     if let Some(budget) = budget {
-                        Self::evict_idle_sql_stores(&mut stores, budget, opening.len());
+                        Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
                     }
                     return Ok(store);
                 }
@@ -5083,37 +5266,52 @@ impl Registry {
                     drop(opening);
                     drop(stores);
                     let wait_span = timing::op::phase("sql.store.open_wait");
-                    let wait_outcome =
-                        wait_flight.wait_for_caller().map_err(view::ViewError::Io)?;
+                    let wait_outcome = wait_flight.wait_for_caller(caller_left, deadline)?;
                     wait_span.stop();
                     match wait_outcome {
-                        FlightOutcome::Succeeded => continue,
-                        FlightOutcome::Cancelled { unregistered: true } => {
-                            return Err(view::ViewError::Io(io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "sql store open cancelled: workspace unregistered",
-                            )));
-                        }
-                        FlightOutcome::Cancelled {
+                        FlightOutcome::Succeeded
+                        | FlightOutcome::Cancelled {
                             unregistered: false,
                         } => {
-                            fs::caller::check().map_err(view::ViewError::Io)?;
+                            if caller_left() || fs::caller::check().is_err() {
+                                return Err(SqlStoreError::CallerLeft);
+                            }
+                            if deadline.is_some_and(|end| Instant::now() >= end) {
+                                return Err(SqlStoreError::TimedOut);
+                            }
                             continue;
                         }
+                        FlightOutcome::Cancelled { unregistered: true } => {
+                            return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "sql store open cancelled: workspace unregistered",
+                            ))));
+                        }
                         FlightOutcome::Failed(msg) => {
-                            return Err(view::ViewError::Io(io::Error::other(msg)));
+                            return Err(SqlStoreError::View(view::ViewError::Io(
+                                io::Error::other(msg),
+                            )));
                         }
                         FlightOutcome::Pending => unreachable!("wait_for_caller returned pending"),
                     }
                 }
-                if let Some(budget) = budget {
-                    // Close LRU idle caches under `sql_stores` before spawning
-                    // the open: the closed instance is gone before anyone can
-                    // reattach its file, so no file gets two instances.
-                    Self::evict_idle_sql_stores(&mut stores, budget, opening.len() + 1);
+                if caller_left() || fs::caller::check().is_err() {
+                    return Err(SqlStoreError::CallerLeft);
+                }
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    return Err(SqlStoreError::TimedOut);
                 }
                 let flight = Arc::new(SqlOpenFlight::default());
                 opening.insert(workspace.to_path_buf(), Arc::clone(&flight));
+                let opening_len = opening.len();
+                drop(opening);
+                if let Some(budget) = budget {
+                    // Close LRU idle caches under `sql_stores` (with `sql_opening`
+                    // released so DuckDB teardown never blocks unrelated opens)
+                    // before spawning the open: the closed instance is gone before
+                    // anyone can reattach its file, so no file gets two instances.
+                    Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
+                }
                 flight
             };
 
@@ -5147,7 +5345,7 @@ impl Registry {
                 Ok(pair) => pair,
                 Err(err) => {
                     finish_guard.outcome = Some(FlightOutcome::Failed(err.to_string()));
-                    return Err(err);
+                    return Err(SqlStoreError::View(err));
                 }
             };
 
@@ -5189,19 +5387,38 @@ impl Registry {
             }
             // Cancelled while opening (evict/reap/unregister): drop DuckDB
             // handles BEFORE removing `flight` from `sql_opening` and waking
-            // waiters / `unregister`, so no second in-process instance can
-            // ATTACH the file and `unregister` never races a live handle.
-            let unregistered = flight.unregistered.load(Ordering::Acquire);
+            // waiters / `unregister`, then read `unregistered` under the same
+            // `sql_opening` lock that removes `flight` so any `unregister` that
+            // observed `flight` in `sql_opening` has already stored
+            // `unregistered = true`.
             drop(pending);
-            finish_guard.outcome = Some(FlightOutcome::Cancelled { unregistered });
-            drop(finish_guard);
+            let unregistered = {
+                let mut opening = self
+                    .sql_opening
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if opening
+                    .get(workspace)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+                {
+                    opening.remove(workspace);
+                }
+                flight.unregistered.load(Ordering::Acquire)
+            };
+            finish_guard.finished = true;
+            flight.finish(FlightOutcome::Cancelled { unregistered });
             if unregistered {
-                return Err(view::ViewError::Io(io::Error::new(
+                return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "sql store open cancelled: workspace unregistered",
-                )));
+                ))));
             }
-            fs::caller::check().map_err(view::ViewError::Io)?;
+            if caller_left() || fs::caller::check().is_err() {
+                return Err(SqlStoreError::CallerLeft);
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(SqlStoreError::TimedOut);
+            }
         }
     }
 
@@ -5363,6 +5580,125 @@ impl Registry {
         budget: Duration,
     ) -> io::Result<Arc<Mutex<fs::DomainCache>>> {
         Ok(self.patched_cache_within(workspace, Some(budget))?.0)
+    }
+
+    /// Borrow an already-published [`fs::DomainCache`] without ever triggering
+    /// `enter_cold` (for quiesced handover flush paths where running cold entry
+    /// would hold every caller).
+    pub(crate) fn existing_domain_cache(
+        &self,
+        workspace: &Path,
+    ) -> Option<Arc<Mutex<fs::DomainCache>>> {
+        let caches = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        caches.get(workspace).cloned()
+    }
+
+    /// Borrow an already-published [`fs::DomainCache`] for a quiesced
+    /// pre-walked flush without ever triggering `enter_cold`: refuses
+    /// `WouldBlock` when absent, detached from `ring`, or on `feed.root_lost()`,
+    /// and applies any pending non-collapsing feed events (`Paths` / `Updates`)
+    /// within `budget` (requeueing and refusing `WouldBlock` on a collapsing
+    /// `Pending::All` so no full-tree rebaseline walk runs under `quiesce`).
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] when no published memo exists, `(ring,
+    /// cache)` is detached, `feed.root_lost()`, a collapsing `Pending::All` is
+    /// queued, or lock acquisition exceeds `budget`; or the error of
+    /// `fs::caller::check`.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn existing_patched_cache_within(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+        budget: Duration,
+    ) -> io::Result<Arc<Mutex<fs::DomainCache>>> {
+        let started = Instant::now();
+        let left = || budget.saturating_sub(started.elapsed());
+        let Some((cache, feed)) = self.published_memo(workspace) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace has no published memo under quiesce",
+            ));
+        };
+        if !self.is_published_prime_pair(workspace, ring, &cache) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace cache or ring detached",
+            ));
+        }
+        let live_ring = {
+            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            rings.get(workspace).cloned()
+        };
+        if let Some(feed) = &feed {
+            if feed.detect_root_lost() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace feed lost root under quiesce",
+                ));
+            }
+            let applying = timing::op::phase("memo.apply");
+            let (mut memo, applied, cleanup) = apply_pending_and_lock_inner(
+                workspace,
+                &cache,
+                feed,
+                Some(left()),
+                ApplyMode::NonCollapsing,
+                #[cfg(test)]
+                Some(&self.pause_in_feed_apply),
+            )?;
+            applying.stop();
+            let collapsed = applied.as_ref().is_some_and(feed::Applied::collapses_doubt)
+                || memo.pending_losses() > 0;
+            Self::bind_memo_stamps(&mut memo, live_ring);
+            drop(memo);
+            drop(cleanup);
+            if collapsed {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace memo collapsed or has pending losses under quiesce",
+                ));
+            }
+            if feed.detect_root_lost() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace feed lost root during quiesced apply",
+                ));
+            }
+        } else {
+            if self.published_memo_root_replaced(workspace, &cache) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced under quiesce",
+                ));
+            }
+            let mut memo = fs::lock_within(&cache, Some(left()))?;
+            let has_losses = memo.pending_losses() > 0;
+            Self::bind_memo_stamps(&mut memo, live_ring);
+            drop(memo);
+            if has_losses {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace memo has pending losses under quiesce",
+                ));
+            }
+            if self.published_memo_root_replaced(workspace, &cache) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced during quiesced settle",
+                ));
+            }
+        }
+        if !self.is_published_prime_pair(workspace, ring, &cache) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace cache or ring detached during quiesced apply",
+            ));
+        }
+        Ok(cache)
     }
 
     /// The write door's bounded memo borrow (C1 Option 1, SA R2714): enters
@@ -5532,7 +5868,7 @@ impl Registry {
             cache,
             feed,
             budget,
-            false,
+            ApplyMode::Full,
             #[cfg(test)]
             Some(&self.pause_in_feed_apply),
         )
@@ -7644,7 +7980,7 @@ impl Registry {
         let Some(feed) = self.feed_of(workspace, cache) else {
             return VouchedProbe::Unproven;
         };
-        if !self.stream_ordered(Some(&feed)) {
+        if !self.stream_ordered(Some(&feed)) || feed.detect_root_lost() {
             return VouchedProbe::Unproven;
         }
         match feed.cookie_probe_outcome(workspace, budget) {
@@ -7655,23 +7991,33 @@ impl Registry {
                 else {
                     return VouchedProbe::Unproven;
                 };
+                let root_lost = feed.detect_root_lost();
                 let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-                let probe = match vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo) {
-                    Ok(root) => VouchedProbe::Vouched(root),
-                    Err(_) => VouchedProbe::Unproven,
+                let probe = if root_lost {
+                    VouchedProbe::Unproven
+                } else {
+                    match vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo) {
+                        Ok(root) => VouchedProbe::Vouched(root),
+                        Err(_) => VouchedProbe::Unproven,
+                    }
                 };
                 drop(memo);
                 drop(cleanup);
                 probe
             }
             feed::ProbeOutcome::LookTimedOut => {
-                if let Ok((memo, _, cleanup)) =
-                    self.apply_pending_and_lock(workspace, cache, &feed, Some(Duration::ZERO))
+                if !feed.detect_root_lost()
+                    && let Ok((memo, _, cleanup)) =
+                        self.apply_pending_and_lock(workspace, cache, &feed, Some(Duration::ZERO))
                 {
                     drop(memo);
                     drop(cleanup);
                 }
-                VouchedProbe::LookTimedOut
+                if feed.detect_root_lost() {
+                    VouchedProbe::Unproven
+                } else {
+                    VouchedProbe::LookTimedOut
+                }
             }
             feed::ProbeOutcome::Unproven => VouchedProbe::Unproven,
         }
@@ -7698,7 +8044,10 @@ impl Registry {
         let Some(feed) = self.feed_of(workspace, cache) else {
             return false;
         };
-        if !self.stream_ordered(Some(&feed)) || feed.degraded_cause().is_some() {
+        if !self.stream_ordered(Some(&feed))
+            || feed.degraded_cause().is_some()
+            || feed.detect_root_lost()
+        {
             return false;
         }
         // Quick pre-check before cookie I/O or feed.take(): bail if already
@@ -7807,6 +8156,7 @@ impl Registry {
         let mut memo = memo;
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         let ok = feed.degraded_cause().is_none()
+            && !feed.detect_root_lost()
             && vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo).is_ok()
             && !memo.has_collisions()
             && memo.instance_id() == expected.instance_id
@@ -8500,6 +8850,42 @@ impl Registry {
         })
     }
 
+    /// Pre-warm the feed-maintained `.base` snapshot and out-of-domain link
+    /// fallback index beside a serving resident during succession
+    /// (`tasks/first-sql-after-takeover-slow`).
+    ///
+    /// Runs only for workspaces with a live feed and an existing on-disk
+    /// `sql.duckdb` cache (never opens `DuckDB` before handover), using a
+    /// non-doubting cookie probe so a slow desk cannot trip §6.7 holdoff.
+    /// Latency only: errors are ignored so succession never fails on it.
+    pub(crate) fn prewarm_sql_planes(&self, workspace: &Path) {
+        if fs::caller::check().is_err() || self.live_feed(workspace).is_none() {
+            return;
+        }
+        let sql_path =
+            cache::drawer_dir(&self.cache_root, workspace).join(view::store::SQL_CACHE_FILENAME);
+        if !sql_path.is_file() {
+            return;
+        }
+        let root = fs::WorkspaceRoot(workspace.to_path_buf());
+        let Ok(domain) = fs::domain::Domain::load(&root) else {
+            return;
+        };
+        let barrier = self.cookie_barrier_as(workspace, DOOR_COOKIE_TIMEOUT, false);
+        if barrier != Some(feed::CookieOutcome::Seen) || fs::caller::check().is_err() {
+            return;
+        }
+        let base_span = timing::op::phase("warm.base_walk");
+        let _ = self.base_walk_with_barrier(workspace, &domain, barrier, false);
+        base_span.stop();
+        if fs::caller::check().is_err() {
+            return;
+        }
+        let excl_span = timing::op::phase("warm.exclusion");
+        let _ = self.exclusion_index_with_barrier(workspace, &domain, barrier, false);
+        excl_span.stop();
+    }
+
     #[cfg(test)]
     pub(crate) fn base_flight_waits(&self) -> u64 {
         self.base_flights.waits.load(Ordering::SeqCst)
@@ -8836,15 +9222,19 @@ impl Registry {
                 .collect()
         };
         for (ws, ring) in live {
-            if prepared.skipped_io.contains(&ws) {
-                continue;
-            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err("flushing subscribed workspace changes".to_owned());
             }
             let ws_root = fs::WorkspaceRoot(ws.clone());
-            let res = if prepared.prewalked.contains(&ws) {
+            let res = if prepared.skipped_io.contains(&ws) {
+                // Pre-quiesce floor walk hit a persistent I/O error (e.g. an
+                // unreadable member), so do not re-walk disk or observe the
+                // memo under quiesce — still drain any untold door holes
+                // opened during the unquiesced gap so committed changes are
+                // never silently lost.
+                ring.flush_drain_only(&ws_root, rem)
+            } else if prepared.prewalked.contains(&ws) {
                 ring.flush_detect_prewalked(&ws_root, self, rem)
             } else {
                 ring.flush_detect(&ws_root, self, rem)
@@ -9200,14 +9590,18 @@ impl Registry {
                 .sql_stores
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let opening = self
-                .sql_opening
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for key in &candidates {
-                if let Some(flight) = opening.get(key) {
-                    flight.cancelled.store(true, Ordering::Release);
+            {
+                let opening = self
+                    .sql_opening
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for key in &candidates {
+                    if let Some(flight) = opening.get(key) {
+                        flight.cancelled.store(true, Ordering::Release);
+                    }
                 }
+            }
+            for key in &candidates {
                 if stores.remove(key).is_some() {
                     demoted.insert(key.clone());
                 }
@@ -16160,7 +16554,7 @@ mod engine_tests {
                     &cache,
                     &feed,
                     Some(Duration::from_millis(20)),
-                    false,
+                    ApplyMode::Full,
                     Some(&reg.pause_in_feed_apply),
                 )?;
                 let fold = memo.fold_at(Path::new("a.md"));
@@ -17243,6 +17637,86 @@ mod engine_tests {
                 feed::Pending::All(feed::RescanCause::InstanceChange)
             ),
             "Pending::All(InstanceChange) must remain requeued for an unlocked pass"
+        );
+    }
+
+    /// `prewarm_sql_planes` skips workspaces without an on-disk `sql.duckdb`,
+    /// and when `sql.duckdb` exists populates both feed-maintained secondary
+    /// planes (`.base` snapshot and out-of-domain link fallback index) so the
+    /// first post-takeover `sql` call hits `PlanePlan::Reuse` without walking.
+    #[test]
+    fn prewarm_sql_planes_populates_base_and_exclusion_when_sql_cache_exists_and_skips_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            ws.join("notes.base"),
+            "views:\n  - type: table\n    name: all\n",
+        )
+        .unwrap();
+        fs::write(ws.join("extra.txt"), "non-markdown\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let root = ::fs::WorkspaceRoot(canonical.clone());
+        let domain = ::fs::domain::Domain::load(&root).unwrap();
+
+        // 1. Without an on-disk `sql.duckdb`, `prewarm_sql_planes` must be a no-op.
+        let reg1 = Registry::new(
+            crate::state::StateStore::new(dir.path().join("state1.json")),
+            cache_dir.clone(),
+            Vec::new(),
+        );
+        reg1.register(&canonical);
+        reg1.warm_or_build(&canonical).unwrap();
+        reg1.prewarm_sql_planes(&canonical);
+        let feed1 = reg1.live_feed(&canonical).expect("live feed after warm");
+        assert!(
+            matches!(
+                feed1.plan_base_walk(&domain),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "prewarm_sql_planes must skip base walk when sql.duckdb does not exist"
+        );
+        assert!(
+            matches!(
+                feed1.plan_exclusion_index(&domain),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "prewarm_sql_planes must skip exclusion walk when sql.duckdb does not exist"
+        );
+
+        // Create `sql.duckdb` on disk and close it (simulating prior daemon).
+        let _ = reg1.sql_store(&canonical).unwrap();
+        assert!(reg1.close_sql_stores());
+        drop(reg1);
+
+        // 2. On a fresh successor registry sharing `cache_dir`, `prewarm_sql_planes`
+        //    must populate both planes to `PlanePlan::Reuse` before any `sql` call.
+        let reg2 = Registry::new(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+        );
+        reg2.register(&canonical);
+        reg2.warm_or_build(&canonical).unwrap();
+        reg2.prewarm_sql_planes(&canonical);
+        let feed2 = reg2.live_feed(&canonical).expect("live feed on successor");
+        assert!(
+            matches!(feed2.plan_base_walk(&domain), feed::PlanePlan::Reuse { .. }),
+            "prewarm_sql_planes must leave base_walk in PlanePlan::Reuse"
+        );
+        assert!(
+            matches!(
+                feed2.plan_exclusion_index(&domain),
+                feed::PlanePlan::Reuse { .. }
+            ),
+            "prewarm_sql_planes must leave exclusion_index in PlanePlan::Reuse"
+        );
+        assert!(
+            reg2.open_sql_workspaces().is_empty(),
+            "prewarm_sql_planes must never open DuckDB before handover"
         );
     }
 }

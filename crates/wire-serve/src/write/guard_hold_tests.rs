@@ -10,10 +10,12 @@ use wire::{
 };
 
 use super::{
-    CreateArgs, DoorFeed, GUARDED_READS_IN_HOLD, LockWriteArgs, ReferrerCheck, RemoveArgs,
+    Admission, CommitRequest, CommitSetEntry, CommitSetRequest, CreateArgs, DoorFeed,
+    GUARDED_READS_IN_HOLD, Guards, LockWriteArgs, PendingPromotion, ReferrerCheck, RemoveArgs,
     RemoveGuardOutcome, ResidentDoor, ResidentRemoveGuard, SpliceArgs, SpliceSetArgs, WriteCache,
-    before_guarded_fallback_read, before_memo_hold, create_with_cache, lock_write_with_cache,
-    remove_with_guard, splice, splice_set_with_cache,
+    before_guarded_fallback_read, before_memo_hold, commit_batch, commit_set, create_with_cache,
+    door_cache, lock_write_with_cache, mint_fingerprint, remove_with_guard, span_range, splice,
+    splice_set_with_cache, splice_until,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -729,14 +731,14 @@ fn no_door_waits_past_its_budget_for_the_memo() {
 
 /// Assert that `run` performs exactly `expected_dirs` parent-dir fsyncs, all
 /// AFTER `Mutex<DomainCache>` is released and WHILE `.meridian/write.lock` is
-/// still held.
+/// still held, returning the synced directories in call order.
 fn assert_dir_fsyncs_off_memo_under_flock(
     door: &str,
     root: &fs::WorkspaceRoot,
     cache: &WriteCache,
     expected_dirs: usize,
     run: impl FnOnce(),
-) {
+) -> Vec<PathBuf> {
     let synced = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let memo_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flock_missing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -763,7 +765,7 @@ fn assert_dir_fsyncs_off_memo_under_flock(
         run,
     );
 
-    let dirs = synced.lock().unwrap();
+    let dirs = synced.lock().unwrap().clone();
     assert!(
         !memo_held.load(std::sync::atomic::Ordering::SeqCst),
         "{door}: fsync_dir ran while Mutex<DomainCache> was held (synced {dirs:?})"
@@ -777,6 +779,7 @@ fn assert_dir_fsyncs_off_memo_under_flock(
         expected_dirs,
         "{door}: expected {expected_dirs} deduplicated dir fsync(s), got {dirs:?}"
     );
+    dirs
 }
 
 /// PR 558 review row 7: `splice_set` must deduplicate parent-dir fsyncs and
@@ -920,6 +923,607 @@ fn single_file_doors_defer_dir_fsyncs_off_memo() {
     assert_dir_fsyncs_off_memo_under_flock("remove", &root, &cache, 1, || {
         remove_with_guard(&root, None, &death, &[], resident(), None).expect("remove");
     });
+}
+
+fn init_git_repo(dir: &std::path::Path) {
+    for git_args in [
+        &["init", "-q"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args(git_args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {git_args:?}: {out:?}");
+    }
+}
+
+/// PR #678 R1 P1 (b): leading anchor-promotion G3 barrier in `commit_batch`
+/// (`splice` with pin) must flush the promoted target directory OFF
+/// `Mutex<DomainCache>` while `.meridian/write.lock` stays held, strictly
+/// before the pinning page's parent directory.
+#[test]
+fn commit_batch_leading_promotion_barrier_runs_off_memo_under_flock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    std::fs::create_dir_all(dir.path().join("a_pin")).expect("mkdir a_pin");
+    std::fs::create_dir_all(dir.path().join("z_target")).expect("mkdir z_target");
+    std::fs::write(dir.path().join("a_pin/card.md"), "# Card\n\nbody.\n").expect("seed card");
+    std::fs::write(dir.path().join("z_target/spec.md"), "# Spec\n\nlaw.\n").expect("seed spec");
+    init_git_repo(dir.path());
+
+    let cache = Arc::new(Mutex::new(fs::DomainCache::default()));
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+
+    let spec_doc = crate::load_doc(&root, &Path("z_target/spec.md".into())).expect("load spec");
+    let spec_facts =
+        wire_map::facts::read_facts(&wire_map::project_toc(&spec_doc), spec_doc.raw.as_bytes());
+    let spec_fact = &spec_facts[0];
+    let proof = mint_fingerprint(
+        &spec_doc,
+        &span_range(spec_fact.span),
+        &Path("z_target/spec.md".into()),
+        "Spec",
+    )
+    .expect("mint proof");
+    let pin_args = SpliceArgs {
+        id: None,
+        origin: Origin::InProcess,
+        path: Path("a_pin/card.md".into()),
+        actor: Some("test-pin".into()),
+        now: Some("2026-12-25T22:00:00Z".into()),
+        receipt: None,
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: Path("z_target/spec.md".into()),
+            selector: wire::ReadSel::Hpath {
+                hpath: vec![HpathSeg {
+                    h: "Spec".into(),
+                    n: None,
+                }],
+            },
+            fingerprint: Some(proof),
+            sec_rev: None,
+            vibe: None,
+            retire: None,
+        }),
+        fields: BTreeMap::new(),
+    };
+    let batch_dirs = assert_dir_fsyncs_off_memo_under_flock(
+        "commit_batch_leading_promotion",
+        &root,
+        &cache,
+        2,
+        || {
+            splice(&root, None, &pin_args, &[], resident).expect("splice pin");
+        },
+    );
+    assert_eq!(
+        batch_dirs,
+        vec![dir.path().join("z_target"), dir.path().join("a_pin")],
+        "commit_batch must fsync promoted target dir z_target before pinning dir a_pin"
+    );
+}
+
+fn append_engine_request(doc: &model::Document, text: &str) -> model::SpliceRequest {
+    model::SpliceRequest {
+        if_root: None,
+        edits: Vec::new(),
+        engine: Some(model::EngineEdit {
+            span: model::ByteSpan {
+                start: doc.raw.len(),
+                end: doc.raw.len(),
+            },
+            text: text.into(),
+        }),
+    }
+}
+
+/// PR #678 R1 P1 (a)+(b): standalone `PendingPromotion` in `commit_set`
+/// (`prepend_replace`) must fire the G3 barrier OFF `Mutex<DomainCache>` while
+/// `.meridian/write.lock` stays held, flushing the promoted target dir before
+/// member dirs.
+#[test]
+fn commit_set_leading_promotion_barrier_runs_off_memo_under_flock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    for sub in ["a_pin", "b_peer", "z_target"] {
+        std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir");
+    }
+    std::fs::write(dir.path().join("a_pin/card.md"), "# Card\n\nbody.\n").expect("seed card");
+    std::fs::write(dir.path().join("b_peer/peer.md"), "# Peer\n\nold.\n").expect("seed peer");
+    std::fs::write(dir.path().join("z_target/spec.md"), "# Spec\n\nlaw.\n").expect("seed spec");
+
+    let cache = Arc::new(Mutex::new(fs::DomainCache::default()));
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let door = door_cache(
+        &root,
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    );
+    let card_doc = crate::load_doc(&root, &Path("a_pin/card.md".into())).expect("load card");
+    let peer_doc = crate::load_doc(&root, &Path("b_peer/peer.md".into())).expect("load peer");
+    let target_doc = crate::load_doc(&root, &Path("z_target/spec.md".into())).expect("load spec");
+    let promo = PendingPromotion {
+        root: root.clone(),
+        target: Path("z_target/spec.md".into()),
+        before: target_doc,
+        candidate: super::birth_candidate("z_target/spec.md", "# Spec\n^spec\n\nlaw.\n".into()),
+        armed_snapshot: crate::armed_disk::ArmedLawSnapshot::resolve_at(&root, "z_target/spec.md"),
+    };
+    let req = CommitSetRequest {
+        entries: vec![
+            CommitSetEntry::Edit {
+                content_path: "a_pin/card.md".into(),
+                planned: Box::new(card_doc.clone()),
+                batch: append_engine_request(&card_doc, "\nmore.\n"),
+            },
+            CommitSetEntry::Edit {
+                content_path: "b_peer/peer.md".into(),
+                planned: Box::new(peer_doc.clone()),
+                batch: append_engine_request(&peer_doc, "\nmore.\n"),
+            },
+        ],
+        receipt: None,
+        actor: Some("test-set-promo".into()),
+        now: Some("2026-12-25T22:00:00Z".into()),
+        promotion: None,
+    };
+    let card_path = Path("a_pin/card.md".into());
+    let peer_path = Path("b_peer/peer.md".into());
+    let target_path = Path("z_target/spec.md".into());
+    let set_dirs = assert_dir_fsyncs_off_memo_under_flock(
+        "commit_set_leading_promotion",
+        &root,
+        &cache,
+        3,
+        || {
+            let flock = fs::WriteLock::acquire(&root).expect("flock");
+            let admission = Admission {
+                door: &door,
+                guards: Guards {
+                    if_root: None,
+                    premises: &[],
+                },
+                targets: vec![&card_path, &peer_path, &target_path],
+            };
+            commit_set(
+                None,
+                &flock,
+                &req,
+                &Root(head.0.clone()),
+                admission,
+                Some(&promo),
+            )
+            .expect("commit_set with promotion");
+        },
+    );
+    assert_eq!(
+        set_dirs,
+        vec![
+            dir.path().join("z_target"),
+            dir.path().join("a_pin"),
+            dir.path().join("b_peer"),
+        ],
+        "commit_set must fsync promoted target dir z_target before member dirs"
+    );
+}
+
+/// PR #678 R1 P1 (b): cross-mount receipt barriers in `splice`
+/// (`splice_commit_only_lock`) and `splice_set` (`commit_set`) must flush
+/// prerequisite content directories OFF `Mutex<DomainCache>` while
+/// `.meridian/write.lock` stays held, strictly before the receipt directory.
+#[test]
+fn splice_and_set_cross_mount_receipt_barrier_runs_off_memo_under_flock() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = || {
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        })
+    };
+
+    fs::with_force_cross_mount_receipt(|| {
+        let mut sp = args(Premise {
+            scope: None,
+            value: PremiseValue::Absent,
+        });
+        sp.premises.clear();
+        sp.force = true;
+        sp.receipt = Some(ReceiptAddr {
+            path: Path("a_receipts/log.md".into()),
+            anchor: "r-000010".into(),
+        });
+        let sp_dirs = assert_dir_fsyncs_off_memo_under_flock(
+            "splice_cross_mount_receipt",
+            &root,
+            &cache,
+            2,
+            || {
+                splice(&root, None, &sp, &[], resident()).expect("splice with receipt");
+            },
+        );
+        assert_eq!(
+            sp_dirs,
+            vec![root.0.join("area"), root.0.join("a_receipts")],
+            "splice cross-mount receipt must fsync content dir before receipt dir"
+        );
+
+        let forced = |rel: &str| SpliceFile {
+            path: Path(rel.into()),
+            edits: edits(),
+            plan_edits: Vec::new(),
+        };
+        let set = SpliceSetArgs {
+            id: None,
+            files: vec![forced("area/target.md"), forced("area/second.md")],
+            origin: Origin::Wire,
+            actor: None,
+            now: None,
+            receipt: Some(ReceiptAddr {
+                path: Path("a_receipts/log.md".into()),
+                anchor: "r-000011".into(),
+            }),
+            if_root: None,
+            premises: Vec::new(),
+            dry: false,
+            force: true,
+        };
+        let set_dirs = assert_dir_fsyncs_off_memo_under_flock(
+            "commit_set_cross_mount_receipt",
+            &root,
+            &cache,
+            2,
+            || {
+                splice_set_with_cache(&root, None, &set, &[], resident())
+                    .expect("splice_set with receipt");
+            },
+        );
+        assert_eq!(
+            set_dirs,
+            vec![root.0.join("area"), root.0.join("a_receipts")],
+            "commit_set cross-mount receipt must fsync content dir before receipt dir"
+        );
+    });
+}
+
+/// PR #678 R1 P1 (b): cross-mount receipt barrier in `commit_batch` must flush
+/// prerequisite content directories OFF `Mutex<DomainCache>` while
+/// `.meridian/write.lock` stays held, strictly before the receipt directory.
+#[test]
+fn commit_batch_cross_mount_receipt_barrier_runs_off_memo_under_flock() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let door = door_cache(
+        &root,
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    );
+
+    fs::with_force_cross_mount_receipt(|| {
+        let doc = crate::load_doc(&root, &Path("area/target.md".into())).expect("load target");
+        let receipt_before =
+            crate::load_doc(&root, &Path("a_receipts/log.md".into())).expect("load receipt");
+        let target_path = Path("area/target.md".into());
+        let receipt_path = Path("a_receipts/log.md".into());
+        let req = CommitRequest {
+            content_path: "area/target.md".into(),
+            planned_on: Arc::clone(&doc.raw),
+            batch: model::SpliceRequest {
+                if_root: None,
+                edits: Vec::new(),
+                engine: Some(model::EngineEdit {
+                    span: model::ByteSpan {
+                        start: doc.raw.len(),
+                        end: doc.raw.len(),
+                    },
+                    text: "\nvia commit_batch.\n".into(),
+                }),
+            },
+            receipt: Some((
+                "a_receipts/log.md".into(),
+                model::ReceiptAppend {
+                    span: model::ByteSpan {
+                        start: receipt_before.raw.len(),
+                        end: receipt_before.raw.len(),
+                    },
+                    text: "- batch receipt line\n".into(),
+                },
+            )),
+            actor: Some("test-batch".into()),
+            now: Some("2026-12-25T22:00:00Z".into()),
+            promotion: None,
+        };
+        let batch_dirs = assert_dir_fsyncs_off_memo_under_flock(
+            "commit_batch_cross_mount_receipt",
+            &root,
+            &cache,
+            2,
+            || {
+                let flock = fs::WriteLock::acquire(&root).expect("flock");
+                let admission = Admission {
+                    door: &door,
+                    guards: Guards {
+                        if_root: None,
+                        premises: &[],
+                    },
+                    targets: vec![&target_path, &receipt_path],
+                };
+                commit_batch(None, &flock, &req, &Root(head.0.clone()), admission, None)
+                    .expect("commit_batch with receipt");
+            },
+        );
+        assert_eq!(
+            batch_dirs,
+            vec![root.0.join("area"), root.0.join("a_receipts")],
+            "commit_batch cross-mount receipt must fsync content dir before receipt dir"
+        );
+    });
+}
+
+struct StoppingAfterFirstLockFeed {
+    locked_once: std::sync::atomic::AtomicBool,
+}
+
+impl DoorFeed for StoppingAfterFirstLockFeed {
+    fn refresh(&self, _if_root: Option<&Root>, _premises: &[Premise]) -> std::io::Result<bool> {
+        Ok(true)
+    }
+    fn lock<'c>(
+        &self,
+        cache: &'c WriteCache,
+        budget: std::time::Duration,
+    ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+        if self
+            .locked_once
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "daemon stopping",
+            ));
+        }
+        fs::lock_within(cache, Some(budget))
+    }
+}
+
+/// PR #686 R1 P1 #1: once the leading anchor promotion has renamed on disk,
+/// re-acquiring `Mutex<DomainCache>` after the durability barrier must never
+/// call `feed.lock()` or abort on deadline expiry / daemon stopping.
+#[test]
+fn leading_promotion_barrier_finishes_when_feed_stops_and_deadline_expires() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    std::fs::create_dir_all(dir.path().join("a_pin")).expect("mkdir a_pin");
+    std::fs::create_dir_all(dir.path().join("z_target")).expect("mkdir z_target");
+    std::fs::write(dir.path().join("a_pin/card.md"), "# Card\n\nbody.\n").expect("seed card");
+    std::fs::write(dir.path().join("z_target/spec.md"), "# Spec\n\nlaw.\n").expect("seed spec");
+    init_git_repo(dir.path());
+
+    let cache = Arc::new(Mutex::new(fs::DomainCache::default()));
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let feed = StoppingAfterFirstLockFeed {
+        locked_once: std::sync::atomic::AtomicBool::new(false),
+    };
+    let spec_doc = crate::load_doc(&root, &Path("z_target/spec.md".into())).expect("load spec");
+    let spec_facts =
+        wire_map::facts::read_facts(&wire_map::project_toc(&spec_doc), spec_doc.raw.as_bytes());
+    let proof = mint_fingerprint(
+        &spec_doc,
+        &span_range(spec_facts[0].span),
+        &Path("z_target/spec.md".into()),
+        "Spec",
+    )
+    .expect("mint proof");
+    let pin_args = SpliceArgs {
+        id: None,
+        origin: Origin::InProcess,
+        path: Path("a_pin/card.md".into()),
+        actor: Some("test-pin".into()),
+        now: Some("2026-12-25T22:00:00Z".into()),
+        receipt: None,
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: true,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: Path("z_target/spec.md".into()),
+            selector: wire::ReadSel::Hpath {
+                hpath: vec![HpathSeg {
+                    h: "Spec".into(),
+                    n: None,
+                }],
+            },
+            fingerprint: Some(proof),
+            sec_rev: None,
+            vibe: None,
+            retire: None,
+        }),
+        fields: BTreeMap::new(),
+    };
+    // Sleep past deadline during the G3 barrier fsync while the feed would
+    // refuse a second `feed.lock()` (simulating graceful shutdown + deadline).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+    let synced = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let synced_h = Arc::clone(&synced);
+    let slept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slept_h = Arc::clone(&slept);
+    fs::with_on_fsync_dir(
+        move |p| {
+            synced_h.lock().unwrap().push(p.to_path_buf());
+            if !slept_h.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(remaining + std::time::Duration::from_millis(30));
+            }
+        },
+        || {
+            splice_until(
+                &root,
+                None,
+                &pin_args,
+                &[],
+                Some(ResidentDoor {
+                    cache: &cache,
+                    observe: &observe,
+                    sql_world: None,
+                    feed: Some(&feed),
+                }),
+                Some(deadline),
+            )
+            .expect("post-rename barrier must finish despite deadline and stopping feed");
+        },
+    );
+    assert_eq!(
+        *synced.lock().unwrap(),
+        vec![dir.path().join("z_target"), dir.path().join("a_pin")],
+        "both dirs must still fsync in G3 order"
+    );
+    assert!(
+        std::fs::read_to_string(dir.path().join("a_pin/card.md"))
+            .unwrap()
+            .contains("meridian-lock")
+    );
+}
+
+/// PR #686 R1 P1 #2: if a concurrent reader observes already-renamed files into
+/// `DomainCache` during a cross-mount receipt barrier and the subsequent
+/// receipt verify fails and rolls back, `DomainCache` must reconcile to the
+/// restored pre-image (never retaining the rolled-back digest) and rollback
+/// `fsync_dir` must run OFF `Mutex<DomainCache>`.
+#[test]
+fn cross_mount_receipt_rollback_reconciles_memo_off_lock() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.receipt = Some(ReceiptAddr {
+        path: Path("a_receipts/log.md".into()),
+        anchor: "r-000099".into(),
+    });
+
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let memo_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_h = Arc::clone(&fired);
+    let memo_held_h = Arc::clone(&memo_held);
+    let cache_h = Arc::clone(&cache);
+    let root_h = root.clone();
+
+    let err = fs::with_force_cross_mount_receipt(|| {
+        fs::with_on_fsync_dir(
+            move |_dir| {
+                if cache_h.try_lock().is_err() {
+                    memo_held_h.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if !fired_h.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Concurrent reader observes renamed `area/target.md` into
+                    // `DomainCache` during the barrier, and an outsider edits
+                    // the receipt so `verify_receipt` fails and rolls back.
+                    cache_h.lock().unwrap().root(&root_h).expect("reader root");
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                }
+            },
+            || {
+                splice(&root, None, &sp, &[], resident)
+                    .expect_err("outsider receipt edit must conflict and roll back")
+            },
+        )
+    });
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+    assert!(
+        !memo_held.load(std::sync::atomic::Ordering::SeqCst),
+        "neither barrier nor rollback fsync_dir may run under Mutex<DomainCache>"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.0.join("area/target.md")).unwrap(),
+        READ,
+        "area/target.md must be restored to its pre-image"
+    );
+    let memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("area/target.md")),
+        Some(model::leaf_digest(READ.as_bytes())),
+        "DomainCache must reconcile area/target.md back to its restored pre-image digest"
+    );
 }
 
 struct RefreshFeed {
@@ -1466,4 +2070,294 @@ fn splice_set_with_in_domain_receipt_absorbs_receipt_in_hold() {
     assert_eq!(text(&root, "area/target.md"), READ);
     assert_eq!(text(&root, "area/second.md"), READ);
     assert_eq!(text(&root, "area/receipt.md"), outside);
+}
+
+/// PR #686 R2 P1 #1: a same-mount (non-barrier) commit rollback drops
+/// `Mutex<DomainCache>` on `BeforeRollback` before `restore_renamed` runs; if a
+/// concurrent reader observes the already-renamed file during rollback,
+/// `reconcile_memo_after_rollback` must STILL run (not be skipped because no
+/// `Barrier` fired) so neither `DomainCache` nor `served_mirror` retains the
+/// rolled-back state.
+#[test]
+fn non_barrier_rollback_reconciles_memo_and_mirror() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.receipt = Some(ReceiptAddr {
+        path: Path("a_receipts/log.md".into()),
+        anchor: "r-000101".into(),
+    });
+
+    let rename_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let memo_unlocked_in_rollback = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rename_calls_h = Arc::clone(&rename_calls);
+    let memo_unlocked_h = Arc::clone(&memo_unlocked_in_rollback);
+    let cache_h = Arc::clone(&cache);
+    let root_h = root.clone();
+
+    let err = fs::with_before_rename(
+        move |dst| {
+            if dst.ends_with("area/target.md") {
+                let n = rename_calls_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // Forward rename of area/target.md is about to land; mutate
+                    // the receipt so same-mount verify_receipt fails and enters
+                    // BeforeRollback with NO prior Barrier.
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                } else if n == 1 {
+                    // Rollback restore rename of area/target.md: BeforeRollback
+                    // has dropped Mutex<DomainCache>, and disk still holds the
+                    // renamed bytes. Simulate a concurrent reader observing them.
+                    if let Ok(mut memo) = cache_h.try_lock() {
+                        memo_unlocked_h.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = memo.root(&root_h).expect("reader root during rollback");
+                    }
+                }
+            }
+        },
+        || {
+            splice(&root, None, &sp, &[], resident)
+                .expect_err("outsider receipt edit must conflict and roll back")
+        },
+    );
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+    assert!(
+        memo_unlocked_in_rollback.load(std::sync::atomic::Ordering::SeqCst),
+        "BeforeRollback must drop Mutex<DomainCache> before restore_renamed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.0.join("area/target.md")).unwrap(),
+        READ,
+        "area/target.md must be restored on disk"
+    );
+    let memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("area/target.md")),
+        Some(model::leaf_digest(READ.as_bytes())),
+        "non-barrier rollback must reconcile area/target.md in DomainCache"
+    );
+    let expected_live = fs::DomainCache::default()
+        .root(&root)
+        .expect("fresh live root");
+    let mirrored = memo.served_mirror().read().unwrap().clone();
+    assert_eq!(
+        mirrored,
+        Some(expected_live),
+        "non-barrier rollback must refresh served_mirror to the live restored root"
+    );
+}
+
+/// PR #686 R2 P1 #2: `reconcile_memo_after_rollback` must refresh
+/// `served_mirror` (via `overlay_root()`) after re-absorbing restored leaves so
+/// lock-free readers (`mirrored_head` / `door.refuse_stale_root`) never see the
+/// rolled-back phantom root.
+#[test]
+fn cross_mount_receipt_rollback_refreshes_served_mirror() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.receipt = Some(ReceiptAddr {
+        path: Path("a_receipts/log.md".into()),
+        anchor: "r-000102".into(),
+    });
+
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_h = Arc::clone(&fired);
+    let cache_h = Arc::clone(&cache);
+    let root_h = root.clone();
+    let head_h = head.clone();
+
+    let err = fs::with_force_cross_mount_receipt(|| {
+        fs::with_on_fsync_dir(
+            move |_dir| {
+                if !fired_h.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Concurrent reader observes renamed area/target.md into
+                    // DomainCache and stamps served_mirror with the phantom root.
+                    let phantom = cache_h.lock().unwrap().root(&root_h).expect("reader root");
+                    assert_ne!(phantom, head_h, "reader must observe phantom root");
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                }
+            },
+            || {
+                splice(&root, None, &sp, &[], resident)
+                    .expect_err("outsider receipt edit must conflict and roll back")
+            },
+        )
+    });
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+    let expected_live = fs::DomainCache::default()
+        .root(&root)
+        .expect("fresh live root");
+    let mirrored = cache
+        .lock()
+        .unwrap()
+        .served_mirror()
+        .read()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        mirrored,
+        Some(expected_live),
+        "reconcile_memo_after_rollback must update served_mirror off the rolled-back phantom root"
+    );
+}
+
+/// PR #686 R2 P1 #2 (scope case): when a rolled-back commit touched
+/// `meridian/domain.md` and a concurrent reader observed the rolled-back scope
+/// (pruning previously attested leaves), `reconcile_memo_after_rollback` must
+/// re-observe the restored scope so domain membership and `served_mirror` both
+/// return to the pre-commit state.
+#[test]
+fn domain_config_rollback_restores_scope_and_mirror() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let door = door_cache(
+        &root,
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    );
+
+    let cfg_path = Path(fs::domain::DOMAIN_CONFIG_PATH.into());
+    let born_path = Path("area/born.md".into());
+    let receipt_path = Path("a_receipts/log.md".into());
+    let narrowed_raw = "---\nignore:\n  - \"area/**\"\n---\n\n# Domain\n\nbody.\n";
+    let append = model::ReceiptAppend {
+        span: model::ByteSpan { start: 11, end: 11 },
+        text: "- r-000103 test\n".into(),
+    };
+    let req = CommitSetRequest {
+        entries: vec![
+            CommitSetEntry::Birth {
+                content_path: cfg_path.0.clone(),
+                body: narrowed_raw.into(),
+            },
+            CommitSetEntry::Birth {
+                content_path: born_path.0.clone(),
+                body: "# Born\n".into(),
+            },
+        ],
+        receipt: Some((receipt_path.0.clone(), append)),
+        actor: Some("agent:test".into()),
+        now: Some("2026-12-25T23:45:00Z".into()),
+        promotion: None,
+    };
+
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_h = Arc::clone(&fired);
+    let cache_h = Arc::clone(&cache);
+    let root_h = root.clone();
+
+    let err = fs::with_force_cross_mount_receipt(|| {
+        fs::with_on_fsync_dir(
+            move |_dir| {
+                if !fired_h.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Concurrent reader observes the newly born meridian/domain.md
+                    // (which ignores area/**) during the barrier, pruning
+                    // area/target.md from DomainCache and updating served_mirror.
+                    let mut memo = cache_h.lock().unwrap();
+                    let _ = memo.root(&root_h).expect("reader root with narrowed scope");
+                    assert!(
+                        memo.leaf_digest(std::path::Path::new("area/target.md"))
+                            .is_none(),
+                        "reader must have pruned area/target.md under the narrowed scope"
+                    );
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                }
+            },
+            || {
+                let flock = fs::WriteLock::acquire(&root).expect("flock");
+                let admission = Admission {
+                    door: &door,
+                    guards: Guards {
+                        if_root: None,
+                        premises: &[],
+                    },
+                    targets: vec![&cfg_path, &born_path, &receipt_path],
+                };
+                match commit_set(None, &flock, &req, &Root(head.0.clone()), admission, None) {
+                    Ok(_) => panic!("outsider receipt edit must conflict and roll back"),
+                    Err(e) => e,
+                }
+            },
+        )
+    });
+    assert!(matches!(err, super::CommitSetError::Io(_)), "{err:?}");
+    assert!(
+        !root.0.join(fs::domain::DOMAIN_CONFIG_PATH).exists(),
+        "meridian/domain.md birth must be rolled back on disk"
+    );
+    let memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("area/target.md")),
+        Some(model::leaf_digest(READ.as_bytes())),
+        "reconcile_memo_after_rollback must restore domain membership after domain config rollback"
+    );
+    let expected_live = fs::DomainCache::default()
+        .root(&root)
+        .expect("fresh live root");
+    let mirrored = memo.served_mirror().read().unwrap().clone();
+    assert_eq!(
+        mirrored,
+        Some(expected_live),
+        "reconcile_memo_after_rollback must restore served_mirror after domain config rollback"
+    );
 }

@@ -1598,10 +1598,13 @@ fn r2_p1_4_pre_handover_flushes_do_not_skip_pending_debt() {
                     .ring
                     .flush_detect_prewalked(&world.root, &world.registry, Duration::from_secs(10))
                     .unwrap(),
-                "prepare_unvouchable" => world
-                    .ring
-                    .prepare_unvouchable_unquiesced(&world.root, &world.registry)
-                    .unwrap(),
+                "prepare_unvouchable" => {
+                    world
+                        .ring
+                        .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                        .unwrap()
+                        == UnquiescedPrep::Prepared
+                }
                 _ => unreachable!(),
             };
             blocker.join().unwrap();
@@ -1729,13 +1732,14 @@ fn r2_p1_5b_settle_step_does_not_publish_stale_staged_frame_after_debt_settles()
         let (s_resume, s_resumed) = std::sync::mpsc::channel();
         *world.ring.pause_after_settle_stage.lock().unwrap() = Some((s_announce, s_resumed));
 
+        let reg_s = &world.registry;
         let ring_s = Arc::clone(&world.ring);
         let ws_s = world.root.clone();
         let cache_s = Arc::clone(&cache);
         let settler = scope.spawn(move || {
             let _flock = fs::WriteLock::acquire(&ws_s).unwrap();
             ring_s
-                .settle(&ws_s, &cache_s, None, None, &Bodies::new())
+                .settle(reg_s, &ws_s, &cache_s, None, None, &Bodies::new())
                 .unwrap()
         });
         s_announced.recv_timeout(Duration::from_secs(10)).unwrap();
