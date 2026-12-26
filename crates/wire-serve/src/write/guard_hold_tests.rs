@@ -1518,12 +1518,29 @@ fn cross_mount_receipt_rollback_reconciles_memo_off_lock() {
         READ,
         "area/target.md must be restored to its pre-image"
     );
-    let memo = cache.lock().unwrap();
-    assert_eq!(
-        memo.leaf_digest(std::path::Path::new("area/target.md")),
-        Some(model::leaf_digest(READ.as_bytes())),
-        "DomainCache must reconcile area/target.md back to its restored pre-image digest"
-    );
+    {
+        let mut memo = cache.lock().unwrap();
+        assert!(
+            memo.overlay_root().is_err(),
+            "post-rename rollback must invalidate DomainCache baseline in O(paths)"
+        );
+        assert!(
+            memo.leaf_digest(std::path::Path::new("area/target.md"))
+                .is_none(),
+            "post-rename rollback must strip rolled-back target from DomainCache"
+        );
+        assert_eq!(
+            memo.served_mirror().read().unwrap().clone(),
+            None,
+            "post-rename rollback must clear served_mirror off the rolled-back phantom root"
+        );
+        let _ = memo.root(&root).expect("next observation re-baselines");
+        assert_eq!(
+            memo.leaf_digest(std::path::Path::new("area/target.md")),
+            Some(model::leaf_digest(READ.as_bytes())),
+            "next observation after rollback must restore pre-image digest"
+        );
+    }
 }
 
 struct RefreshFeed {
@@ -2152,21 +2169,33 @@ fn non_barrier_rollback_reconciles_memo_and_mirror() {
         READ,
         "area/target.md must be restored on disk"
     );
-    let memo = cache.lock().unwrap();
-    assert_eq!(
-        memo.leaf_digest(std::path::Path::new("area/target.md")),
-        Some(model::leaf_digest(READ.as_bytes())),
-        "non-barrier rollback must reconcile area/target.md in DomainCache"
-    );
-    let expected_live = fs::DomainCache::default()
-        .root(&root)
-        .expect("fresh live root");
-    let mirrored = memo.served_mirror().read().unwrap().clone();
-    assert_eq!(
-        mirrored,
-        Some(expected_live),
-        "non-barrier rollback must refresh served_mirror to the live restored root"
-    );
+    {
+        let mut memo = cache.lock().unwrap();
+        assert!(
+            memo.overlay_root().is_err(),
+            "non-barrier rollback must invalidate DomainCache baseline"
+        );
+        assert!(
+            memo.leaf_digest(std::path::Path::new("area/target.md"))
+                .is_none(),
+            "non-barrier rollback must strip rolled-back target from DomainCache"
+        );
+        let mirrored = memo.served_mirror().read().unwrap().clone();
+        assert_eq!(
+            mirrored, None,
+            "non-barrier rollback must clear served_mirror off the rolled-back phantom root"
+        );
+        let expected_live = fs::DomainCache::default()
+            .root(&root)
+            .expect("fresh live root");
+        let reobserved = memo.root(&root).expect("next observation re-baselines");
+        assert_eq!(reobserved, expected_live);
+        assert_eq!(
+            memo.served_mirror().read().unwrap().clone(),
+            Some(expected_live),
+            "next observation after non-barrier rollback must restore served_mirror"
+        );
+    }
 }
 
 /// PR #686 R2 P1 #2: `reconcile_memo_after_rollback` must refresh
@@ -2232,17 +2261,20 @@ fn cross_mount_receipt_rollback_refreshes_served_mirror() {
     let expected_live = fs::DomainCache::default()
         .root(&root)
         .expect("fresh live root");
-    let mirrored = cache
-        .lock()
-        .unwrap()
-        .served_mirror()
-        .read()
-        .unwrap()
-        .clone();
+    let mut memo = cache.lock().unwrap();
+    let mirrored = memo.served_mirror().read().unwrap().clone();
     assert_eq!(
-        mirrored,
+        mirrored, None,
+        "reconcile_memo_after_rollback must clear served_mirror off the rolled-back phantom root"
+    );
+    assert_eq!(
+        memo.root(&root).expect("next observation re-baselines"),
+        expected_live
+    );
+    assert_eq!(
+        memo.served_mirror().read().unwrap().clone(),
         Some(expected_live),
-        "reconcile_memo_after_rollback must update served_mirror off the rolled-back phantom root"
+        "next observation after rollback must restore served_mirror to the live restored root"
     );
 }
 
@@ -2570,26 +2602,43 @@ fn rollback_roundtrip_blocks_inflight_unlocked_sweep_from_committing_phantom() {
     );
 
     let out = out_slot.lock().unwrap().take().expect("sweep output");
-    let _ = cache
+    let res = cache
         .lock()
         .unwrap()
         .try_commit_root_sweep(out)
         .expect("try_commit_root_sweep");
+    assert!(
+        matches!(res, fs::SweepCommit::Retry),
+        "in-flight unlocked sweep across rollback must Retry instead of committing phantom D2, got {res:?}"
+    );
 
-    let memo = cache.lock().unwrap();
-    assert_eq!(
-        memo.leaf_digest(std::path::Path::new("area/target.md")),
-        Some(model::leaf_digest(READ.as_bytes())),
+    let mut memo = cache.lock().unwrap();
+    assert!(
+        memo.leaf_digest(std::path::Path::new("area/target.md"))
+            .is_none(),
         "in-flight unlocked sweep must never commit rolled-back phantom D2 into DomainCache"
+    );
+    assert_eq!(
+        memo.served_mirror().read().unwrap().clone(),
+        None,
+        "served_mirror must be cleared off any rolled-back phantom root"
     );
     let expected_live = fs::DomainCache::default()
         .root(&root)
         .expect("fresh live root");
-    let mirrored = memo.served_mirror().read().unwrap().clone();
     assert_eq!(
-        mirrored,
+        memo.root(&root).expect("next observation re-baselines"),
+        expected_live
+    );
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("area/target.md")),
+        Some(model::leaf_digest(READ.as_bytes())),
+        "next observation after rollback must restore D1"
+    );
+    assert_eq!(
+        memo.served_mirror().read().unwrap().clone(),
         Some(expected_live),
-        "served_mirror must reflect live restored root, not rolled-back phantom D2"
+        "served_mirror must reflect live restored root after re-observation"
     );
 }
 

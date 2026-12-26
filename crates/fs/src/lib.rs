@@ -2103,6 +2103,10 @@ pub struct RootSweepOutput {
 /// zero.
 #[derive(Debug)]
 pub struct PartialSweep {
+    instance_id: u64,
+    observe_seq: u64,
+    membership_seq: u64,
+    mut_seq: u64,
     moved: Vec<(PathBuf, LeafSeen)>,
     calibration: Option<stable::Calibration>,
     reads: u64,
@@ -2233,6 +2237,10 @@ impl RootSweepPrep {
             let err = plain_refusal(refusal);
             let partial = (is_caller_left(&err) && moved.iter().any(|(_, e)| e.seen.is_some()))
                 .then_some(PartialSweep {
+                    instance_id: self.instance_id,
+                    observe_seq: self.observe_seq,
+                    membership_seq: self.membership_seq,
+                    mut_seq: self.mut_seq,
                     moved,
                     calibration: self.calibration,
                     reads,
@@ -2790,9 +2798,11 @@ impl DomainCache {
     /// Keep the settled, fence-clean member reads from a dropped first sweep
     /// so the next caller starts where this one stopped instead of re-reading
     /// the corpus from zero. Never publishes a baseline (`scope_seen` stays
-    /// `None`) and does nothing if a baseline has already landed or another
-    /// unlocked sweep is concurrently in flight (so an abandoned reader never
-    /// forces a live sibling's sweep to retry).
+    /// `None`) and discards `partial.moved` if a baseline has already landed,
+    /// another unlocked sweep is concurrently in flight, or any of
+    /// `(instance_id, observe_seq, membership_seq, mut_seq)` advanced since
+    /// the sweep started (e.g., `invalidate_for_reobserve` or
+    /// `note_concurrent_membership`).
     pub fn retain_unobserved_reads(&mut self, mut partial: PartialSweep) {
         self.reads += partial.reads;
         if self.calibration.is_none()
@@ -2800,7 +2810,13 @@ impl DomainCache {
         {
             self.calibration = Some(cal);
         }
-        if self.scope_seen.is_none() && self.active_sweeps.load(Ordering::Acquire) == 1 {
+        if self.scope_seen.is_none()
+            && self.active_sweeps.load(Ordering::Acquire) == 1
+            && self.instance_id == partial.instance_id
+            && self.observe_seq == partial.observe_seq
+            && self.membership_seq == partial.membership_seq
+            && self.mut_seq == partial.mut_seq
+        {
             self.retain_partial_leaves(partial.moved);
         }
         self.release_sweep_guard(partial.guard);
@@ -3132,6 +3148,14 @@ impl DomainCache {
             self.membership_seq += 1;
             self.mut_seq += 1;
         }
+    }
+
+    /// Sequence triple `(observe_seq, membership_seq, mut_seq)` used to detect
+    /// concurrent memo mutations across a temporary lock release (e.g., a
+    /// durability barrier during a multi-file commit).
+    #[must_use]
+    pub const fn mutation_seqs(&self) -> (u64, u64, u64) {
+        (self.observe_seq, self.membership_seq, self.mut_seq)
     }
 
     /// Invalidate cached scope, served root, mirror, leaf log, and overlay

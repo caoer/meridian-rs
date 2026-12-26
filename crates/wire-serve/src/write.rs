@@ -147,6 +147,13 @@ pub trait DoorFeed {
     ) -> bool {
         false
     }
+
+    /// Hint dirty workspace-relative paths to the live feed (outside-edit
+    /// primitive). Used after a mid-commit durability barrier so any outside
+    /// edit to an already-landed target absorbed during the barrier is
+    /// re-checked promptly on the next `detect()` instead of masked by
+    /// `overlay_reserved`. Default is a no-op when no live feed exists.
+    fn note_dirty(&self, _paths: &[&FsPath]) {}
 }
 
 /// How long a door without a deadline of its own waits for the memo.
@@ -428,6 +435,14 @@ impl<'a> WriteCacheHandle<'a> {
     }
 }
 
+/// State tracked across a mid-commit [`fs::SetCommitEvent`] sequence.
+#[derive(Default, Clone, Copy)]
+struct SetCommitState {
+    memo_dropped: bool,
+    barrier_ran: bool,
+    barrier_membership_moved: bool,
+}
+
 /// Handle a mid-commit [`fs::SetCommitEvent`] off `Mutex<DomainCache>`:
 /// - On [`fs::SetCommitEvent::Barrier`], drop `memo`, flush prerequisite
 ///   parent directories while `.meridian/write.lock` stays held, and
@@ -437,88 +452,47 @@ impl<'a> WriteCacheHandle<'a> {
 ///   aborting mid-sequence on graceful shutdown or deadline expiry.
 /// - On [`fs::SetCommitEvent::BeforeRollback`], mark `memo_dropped` and drop
 ///   `memo` so rollback `honest_sync` + `fsync_dir` never run under
-///   `Mutex<DomainCache>` and the error path reconciles any observation that
-///   landed while `memo` was unlocked.
+///   `Mutex<DomainCache>` and the error path invalidates the memo in O(paths).
 fn handle_set_commit_event<'d>(
     memo: &mut Option<fs::MemoGuard<'d, fs::DomainCache>>,
     door: &'d WriteCacheHandle<'_>,
-    memo_dropped: &mut bool,
+    state: &mut SetCommitState,
     event: fs::SetCommitEvent,
 ) {
     match event {
         fs::SetCommitEvent::Barrier(syncs) => {
-            *memo_dropped = true;
+            state.memo_dropped = true;
+            state.barrier_ran = true;
+            let before = memo.as_ref().map(|m| m.mutation_seqs());
             drop(memo.take());
             syncs.flush();
-            *memo = Some(fs::lock_memo(&door.cache));
+            let reacquired = fs::lock_memo(&door.cache);
+            let after = reacquired.mutation_seqs();
+            if before.is_none_or(|b| b.1 != after.1) {
+                state.barrier_membership_moved = true;
+            }
+            *memo = Some(reacquired);
         }
         fs::SetCommitEvent::BeforeRollback => {
-            *memo_dropped = true;
+            state.memo_dropped = true;
             drop(memo.take());
         }
     }
 }
 
-/// Reconcile `DomainCache` after a post-rename commit rollback off-lock:
-/// - Domain-config rollbacks (`DOMAIN_CONFIG_PATH` / `CONFIG_FILE_NAME`):
-///   invalidate in O(paths) under `Mutex<DomainCache>` (zero disk I/O; never
-///   runs `memo.root(root)` under the mutex) so the next observer re-baselines
-///   off-lock under the restored scope.
-/// - Non-config rollbacks: read restored live bytes for candidate `paths` OFF
-///   `Mutex<DomainCache>` while `.meridian/write.lock` stays held, then under
-///   raw `fs::lock_memo` unconditionally note every candidate path via
-///   `note_concurrent_path` (closing the `D1 -> D2 -> D1` unlocked-sweep race),
-///   apply live digests/removals in memory, and fold `overlay_root()` to update
-///   `served_mirror`. If any read/absorb/fold errors or `memo` has no baseline
-///   (`scope_seen.is_none()`, cold-sweep edge), route straight to
-///   `invalidate_for_reobserve` instead of swallowing an error.
-fn reconcile_memo_after_rollback(root: &fs::WorkspaceRoot, cache: &WriteCache, paths: &[&Path]) {
+/// Invalidate `DomainCache` after any post-rename commit rollback in O(paths)
+/// under `Mutex<DomainCache>` (infallible, zero disk I/O, no off-lock reads):
+/// clears `scope_seen`, `served`, `served_mirror`, `overlay_journal`, and
+/// `leaf_log`, removes candidate `paths` from `leaves`/`tree` (stripping their
+/// ancestor `dirs` while keeping untouched warm leaves), bumps
+/// `observe_seq`/`membership_seq`/`mut_seq` (fencing in-flight unlocked
+/// sweeps, unlocked feed applies, and aborted `PartialSweep`s), and notes
+/// `"write-door-commit-rollback"`. The next observer pays the off-lock
+/// re-baseline on this rare failure path.
+fn reconcile_memo_after_rollback(cache: &WriteCache, paths: &[&Path]) {
     let rel_paths: Vec<&FsPath> = paths.iter().map(|p| FsPath::new(&p.0)).collect();
-    if paths
-        .iter()
-        .any(|p| p.0 == fs::domain::DOMAIN_CONFIG_PATH || p.0 == fs::domain::CONFIG_FILE_NAME)
-    {
-        let mut memo = fs::lock_memo(cache);
-        memo.invalidate_for_reobserve(&rel_paths);
-        return;
-    }
-
-    let mut live_digests: Vec<Option<[u8; 32]>> = Vec::with_capacity(rel_paths.len());
-    let mut read_err = false;
-    for &rel in &rel_paths {
-        match fs::read_member_nofollow(&root.0, rel) {
-            Ok(Some(bytes)) => live_digests.push(Some(model::leaf_digest(&bytes))),
-            Ok(None) => live_digests.push(None),
-            Err(e) if e.kind() == ErrorKind::IsADirectory => live_digests.push(None),
-            Err(_) => {
-                read_err = true;
-                break;
-            }
-        }
-    }
-
     let mut memo = fs::lock_memo(cache);
-    if read_err || memo.overlay_scope().is_err() {
-        memo.invalidate_for_reobserve(&rel_paths);
-        return;
-    }
-    memo.feed_gen().note_loss("write-door-commit-rollback");
-    for (&rel, live_digest) in rel_paths.iter().zip(live_digests) {
-        memo.note_concurrent_path(rel);
-        if live_digest != memo.leaf_digest(rel) {
-            let res = match live_digest {
-                Some(digest) => memo.absorb_leaf(rel, digest),
-                None => memo.absorb_remove(rel),
-            };
-            if res.is_err() {
-                memo.invalidate_for_reobserve(&rel_paths);
-                return;
-            }
-        }
-    }
-    if memo.overlay_root().is_err() {
-        memo.invalidate_for_reobserve(&rel_paths);
-    }
+    memo.invalidate_for_reobserve(&rel_paths);
 }
 
 /// How a commit gets its hold: taken by the seam right before the renames,
@@ -548,6 +522,35 @@ fn close_hold<'s>(
     let root_after = Root(memo.chain_root().map_err(|e| io_refusal(e.to_string()))?.0);
     let publish = seq.map(|sink| sink.prepare_commit_written(&mut memo, written));
     Ok((root_after, publish))
+}
+
+/// [`close_hold`] paired with post-barrier notification: when a mid-commit
+/// [`fs::SetCommitEvent::Barrier`] temporarily released `Mutex<DomainCache>`,
+/// an outside edit to an already-landed target (including an ABA bounce back to
+/// pre-commit bytes) may have been absorbed by the live feed during the barrier
+/// and then overwritten in the memo by `overlay_reserved`. Re-hinting `written`
+/// through [`DoorFeed::note_dirty`] keeps subscribers prompt (<= 250 ms) with
+/// zero extra work when untouched (echo no-op); standalone/unwatched caches or
+/// concurrent membership changes note a loss instead.
+fn close_hold_after_commit<'s>(
+    memo: fs::MemoGuard<'_, fs::DomainCache>,
+    door: &WriteCacheHandle<'_>,
+    seq: Option<&'s dyn crate::seq::SeqSink>,
+    written: &[(&str, &str)],
+    state: SetCommitState,
+) -> Result<(Root, Option<crate::seq::Publish<'s>>), Box<ErrorBody>> {
+    if state.barrier_ran && (door.feed.is_none() || state.barrier_membership_moved) {
+        memo.feed_gen()
+            .note_loss("write-door-barrier-concurrent-apply");
+    }
+    let closed = close_hold(memo, seq, written)?;
+    if state.barrier_ran
+        && let Some(feed) = door.feed
+    {
+        let dirty_paths: Vec<&FsPath> = written.iter().map(|(p, _)| FsPath::new(p)).collect();
+        feed.note_dirty(&dirty_paths);
+    }
+    Ok(closed)
 }
 
 /// The workspace's write-plane fallback cache, created on first use.
@@ -2399,18 +2402,18 @@ fn splice_commit_only_lock(
             list
         });
         let mut memo = Some(memo);
-        let mut memo_dropped = false;
+        let mut commit_state = SetCommitState::default();
         pending_syncs = match guard
             .take()
             .expect("staged commit present")
             .commit_with_defer_dir_sync_with_hook(staged_members, births, |event| {
-                handle_set_commit_event(&mut memo, door, &mut memo_dropped, event);
+                handle_set_commit_event(&mut memo, door, &mut commit_state, event);
             }) {
             Ok(syncs) => syncs,
             Err(e) => {
                 drop(memo);
-                if memo_dropped {
-                    reconcile_memo_after_rollback(root, &door.cache, &targets);
+                if commit_state.memo_dropped {
+                    reconcile_memo_after_rollback(&door.cache, &targets);
                 }
                 return Err(commit_io_to_wire_in_root(root, &e, &args.path));
             }
@@ -2439,7 +2442,8 @@ fn splice_commit_only_lock(
             written.push((rp, composed));
         }
         overlay_reserved(&mut memo, &written)?;
-        let (root_after, publish) = close_hold(memo, seq, &written)?;
+        let (root_after, publish) =
+            close_hold_after_commit(memo, door, seq, &written, commit_state)?;
         pending_syncs.flush();
 
         let mut files: Vec<DeltaFile> = Vec::new();
@@ -4632,15 +4636,15 @@ fn commit_set<'s>(
         }
         list
     });
-    let mut memo_dropped = false;
+    let mut commit_state = SetCommitState::default();
     pending_syncs = match staged.commit_defer_dir_sync_with_hook(|event| {
-        handle_set_commit_event(&mut memo, door, &mut memo_dropped, event);
+        handle_set_commit_event(&mut memo, door, &mut commit_state, event);
     }) {
         Ok(syncs) => syncs,
         Err(e) => {
             drop(memo);
-            if memo_dropped {
-                reconcile_memo_after_rollback(root, &door.cache, &rollback_targets);
+            if commit_state.memo_dropped {
+                reconcile_memo_after_rollback(&door.cache, &rollback_targets);
             }
             return Err(CommitSetError::Io(e));
         }
@@ -4690,7 +4694,8 @@ fn commit_set<'s>(
     if let Some((path, raw)) = &promo_written {
         written.push((path.as_str(), raw));
     }
-    let (root_after, publish) = close_hold(memo, seq, &written).map_err(CommitSetError::Env)?;
+    let (root_after, publish) = close_hold_after_commit(memo, door, seq, &written, commit_state)
+        .map_err(CommitSetError::Env)?;
     pending_syncs.flush();
     let mut files: Vec<DeltaFile> = Vec::new();
     for (idx, (entry, (before, (_, candidate)))) in req
@@ -11352,18 +11357,18 @@ fn commit_batch<'s>(
         }
         list
     });
-    let mut memo_dropped = false;
+    let mut commit_state = SetCommitState::default();
     pending_syncs = match staged
         .take()
         .expect("staged commit present")
         .commit_with_leading_defer_dir_sync_with_hook(replaces, Vec::new(), Vec::new(), |event| {
-            handle_set_commit_event(&mut memo, door, &mut memo_dropped, event);
+            handle_set_commit_event(&mut memo, door, &mut commit_state, event);
         }) {
         Ok(syncs) => syncs,
         Err(e) => {
             drop(memo);
-            if memo_dropped {
-                reconcile_memo_after_rollback(root, &door.cache, &rollback_targets);
+            if commit_state.memo_dropped {
+                reconcile_memo_after_rollback(&door.cache, &rollback_targets);
             }
             return Err(CommitError::Io(e));
         }
@@ -11408,7 +11413,8 @@ fn commit_batch<'s>(
     if let Some((path, raw)) = &promo_written {
         written.push((path.as_str(), raw));
     }
-    let (root_after, publish) = close_hold(memo, seq, &written).map_err(CommitError::Env)?;
+    let (root_after, publish) = close_hold_after_commit(memo, door, seq, &written, commit_state)
+        .map_err(CommitError::Env)?;
     pending_syncs.flush();
     let after_receipt = receipt_state.map(|(rp, composed)| build_doc(&Path(rp.clone()), &composed));
 

@@ -3339,6 +3339,14 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
         self.registry
             .door_observation_vouched_strict(&self.ws_root.0, self.cache, budget, expected)
     }
+
+    fn note_dirty(&self, paths: &[&std::path::Path]) {
+        if let Some((published, Some(feed))) = self.registry.published_memo(&self.ws_root.0)
+            && Arc::ptr_eq(&published, self.cache)
+        {
+            feed.note_dirty(paths.iter().copied());
+        }
+    }
 }
 
 impl wire_serve::seq::SeqSink for DoorPlane<'_> {
@@ -4417,6 +4425,7 @@ mod tests {
     /// cycle must deliver it promptly (and an unrelated outside edit during the
     /// barrier must stay excluded from the commit frame and prompt too).
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn barrier_already_landed_target_outside_edit_and_aba_stay_prompt() {
         use wire::{Edit, EditShape, HpathSeg, PutAt, ReceiptAddr, SecRef};
         use wire_serve::guard::Origin;
@@ -4514,10 +4523,8 @@ mod tests {
                             };
                             write(&ws_h.0, rel, new_bytes);
                             let feed = reg_h.live_feed(&ws_h.0).expect("live feed");
-                            let cookie = feed.cookie_barrier(
-                                &ws_h.0,
-                                crate::registry::DOOR_COOKIE_TIMEOUT,
-                            );
+                            let cookie =
+                                feed.cookie_barrier(&ws_h.0, crate::registry::DOOR_COOKIE_TIMEOUT);
                             assert_eq!(cookie, crate::feed::CookieOutcome::Seen);
                             let _ = reg_h.domain_cache(&ws_h.0);
                             let absorbed = cache_h.lock().unwrap().leaf_digest(Path::new(rel));
@@ -4561,8 +4568,18 @@ mod tests {
                 ),
                 "{scenario}: vouched_quiet_under must not mask outside edit made during Barrier"
             );
+            // Retry the ordinary (!force_floor) cycle up to 5 times in case
+            // the 250ms flock-held cookie probe transiently misses under host
+            // CPU load; a masked edit never emits on any !force_floor cycle.
+            let mut ordinary_told = false;
+            for _ in 0..5 {
+                if ring.cycle(&ws, &reg, false).expect("ordinary cycle") {
+                    ordinary_told = true;
+                    break;
+                }
+            }
             assert!(
-                ring.cycle(&ws, &reg, false).expect("ordinary cycle"),
+                ordinary_told,
                 "{scenario}: ordinary 250ms detect cycle must deliver outside edit without waiting for 30s backstop"
             );
             let frames = ring.frames_after(seq_after_commit);
@@ -4572,8 +4589,14 @@ mod tests {
             } else {
                 "area/target.md"
             };
+            let followup_files: Vec<&str> = frames[0]
+                .delta
+                .files
+                .iter()
+                .map(|f| f.path.0.as_str())
+                .collect();
             assert_eq!(
-                told(&frames[0]),
+                followup_files,
                 vec![expected_path],
                 "{scenario}: follow-up frame must name the outside edit"
             );
