@@ -1352,16 +1352,7 @@ pub fn apply_under(
     })?;
 
     // 3. Plan edits, self-guarded with load-time revs.
-    let mut planned = Vec::with_capacity(page_effects.len());
-    for effect in &page_effects {
-        // The descriptor's index in the WHOLE batch, so a `section_not_found`
-        // names the same row a caller sees.
-        let index = effects
-            .iter()
-            .position(|e| std::ptr::eq(e, *effect))
-            .unwrap_or(0);
-        planned.push(plan_edit(&doc, effect).map_err(|e| e.at(index))?);
-    }
+    let mut planned = plan_page_edits(&doc, effects, &page_effects)?;
 
     // 3a′. ONE APPLY, ONE LAW. The armed law is resolved from disk exactly
     // ONCE here and shared by BOTH armed legs below — the middleware door at
@@ -2083,6 +2074,28 @@ fn opt_str_arg(effect: &Effect, key: &str) -> Result<Option<String>, ExecError> 
             index: None,
         }),
     }
+}
+
+/// Plan every page edit of the batch, each self-guarded with its load-time rev.
+///
+/// # Errors
+/// The first [`plan_edit`] refusal, naming that descriptor's index in the
+/// WHOLE batch, so a `section_not_found` names the same row a caller sees.
+fn plan_page_edits(
+    doc: &Document,
+    effects: &[Effect],
+    page_effects: &[&Effect],
+) -> Result<Vec<PlannedEdit>, ExecError> {
+    page_effects
+        .iter()
+        .map(|effect| {
+            let index = effects
+                .iter()
+                .position(|e| std::ptr::eq(e, *effect))
+                .unwrap_or(0);
+            plan_edit(doc, effect).map_err(|e| e.at(index))
+        })
+        .collect()
 }
 
 /// Plan one md.* descriptor as a self-guarded model edit.
