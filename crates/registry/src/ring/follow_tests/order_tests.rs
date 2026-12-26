@@ -5722,8 +5722,10 @@ fn pr742_r2_p2_1_prime_door_observation_transient_busy_returns_workspace_busy() 
 
     let ring = registry.ring(&ws_root.0);
     let _sub = registry.subscribe(&ws_root.0);
-    let pre_id = live_root_id(&ws_root.0);
-    let future_deadline = Instant::now() + Duration::from_secs(5);
+    let attempt_checked = registry
+        .require_published_cache_root(&ws_root.0, &cache)
+        .expect("R1 cache checked root");
+    let budget_left = Duration::from_secs(5);
 
     // 1. Transient WouldBlock / TimedOut / ConnectionAborted on intact root -> WorkspaceBusy (no retry).
     for kind in [
@@ -5735,11 +5737,12 @@ fn pr742_r2_p2_1_prime_door_observation_transient_busy_returns_workspace_busy() 
         match ring.classify_prime_door_obs_err(
             &ws_root,
             &registry,
+            &cache,
+            &attempt_checked,
             &io_err,
-            pre_id,
             0,
             3,
-            future_deadline,
+            budget_left,
         ) {
             PrimeObsErrOutcome::Fail(err) => assert_eq!(
                 err.code,
@@ -5759,11 +5762,12 @@ fn pr742_r2_p2_1_prime_door_observation_transient_busy_returns_workspace_busy() 
     match ring.classify_prime_door_obs_err(
         &ws_root,
         &registry,
+        &cache,
+        &attempt_checked,
         &perm_err,
-        pre_id,
         0,
         3,
-        future_deadline,
+        budget_left,
     ) {
         PrimeObsErrOutcome::Fail(err) => assert_eq!(
             err.code,
@@ -5786,11 +5790,12 @@ fn pr742_r2_p2_1_prime_door_observation_transient_busy_returns_workspace_busy() 
             ring.classify_prime_door_obs_err(
                 &ws_root,
                 &registry,
+                &cache,
+                &attempt_checked,
                 &swap_err,
-                pre_id,
                 0,
                 3,
-                future_deadline,
+                budget_left,
             ),
             PrimeObsErrOutcome::Retry
         ),
@@ -5801,40 +5806,66 @@ fn pr742_r2_p2_1_prime_door_observation_transient_busy_returns_workspace_busy() 
         "completed R1->R2 swap during door_observation must retire stale R1 live feed"
     );
 
-    // 4. Expired shared deadline on completed swap -> WorkspaceBusy (no retry).
-    let expired_deadline = Instant::now()
-        .checked_sub(Duration::from_millis(10))
-        .unwrap();
+    // 3b (PR #751 R1 P1 #3): even AFTER Cache(R1) was already retired (so
+    // retire_if_published_root_invalid returns false) and door_observation
+    // returned WouldBlock, pinned attempt_checked + !is_published_prime_pair
+    // still classifies it as Retry on R2 (never WorkspaceBusy).
+    assert!(
+        !registry.retire_if_published_root_invalid(&ws_root.0),
+        "precondition: R1 cache already retired"
+    );
+    assert!(
+        matches!(
+            ring.classify_prime_door_obs_err(
+                &ws_root,
+                &registry,
+                &cache,
+                &attempt_checked,
+                &swap_err,
+                0,
+                3,
+                budget_left,
+            ),
+            PrimeObsErrOutcome::Retry
+        ),
+        "PR #751 R1 P1 #3: already-retired Cache(R1) on completed R1->R2 swap must still retry on R2"
+    );
+
+    // 4. Exhausted shared wait budget on completed swap -> WorkspaceBusy (no retry).
     match ring.classify_prime_door_obs_err(
         &ws_root,
         &registry,
+        &cache,
+        &attempt_checked,
         &swap_err,
-        pre_id,
         0,
         3,
-        expired_deadline,
+        Duration::ZERO,
     ) {
         PrimeObsErrOutcome::Fail(err) => assert_eq!(
             err.code,
             ErrorCode::WorkspaceBusy,
-            "expired shared deadline on swap must return WorkspaceBusy; got {err:?}"
+            "exhausted shared wait budget on swap must return WorkspaceBusy; got {err:?}"
         ),
-        PrimeObsErrOutcome::Retry => panic!("expired shared deadline must not retry"),
+        PrimeObsErrOutcome::Retry => panic!("exhausted shared wait budget must not retry"),
     }
 }
 
-/// PR #742 R2 P2 #3 + tightening #1 (`ring.rs:2829`):
-/// All `MAX_PRIME_ATTEMPTS` share one `prime_deadline = Instant::now() + self.prime_budget`
-/// (no budget multiplication across retries), while `attempt == 0` stays non-failing
-/// on zero/tight `prime_budget` when uncontended.
+/// PR #742 R2 P2 #3 + PR #751 R1 P1 #1 + tightening #1:
+/// (A) Off-lock O(corpus) `PrimeSnapshot` time exceeding `prime_budget` does NOT
+/// starve `WriteLock::acquire_within` or suppress Attempt-1 `PrimeRaced` retry;
+/// (B) Cumulative `WriteLock` wait across Attempt 0 + Attempt 1 is bounded by
+/// `prime_budget` (no budget multiplication);
+/// (C) Zero `prime_budget` on Attempt 0 stays non-failing when uncontended.
 #[cfg(unix)]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn pr742_r2_p2_3_shared_prime_deadline_and_attempt0_zero_budget_uncontended() {
-    // Sub-case A: attempt 0 spends past prime_budget and hits PrimeRaced -> must NOT
-    // start attempt 1 with a fresh budget; returns WorkspaceBusy immediately.
+    // Sub-case A (PR #751 R1 P1 #1): off-lock snapshot takes > prime_budget (120ms > 80ms)
+    // and hits PrimeRaced -> wait_remaining is still ~80ms, so Attempt 1 RETRIES and SUCCEEDS!
     {
         let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws-deadline");
+        let ws = dir.path().join("ws-large-snap");
         std::fs::create_dir_all(&ws).unwrap();
         let a = ws.join("a.md");
         std::fs::write(&a, body("a.md", 0)).unwrap();
@@ -5865,7 +5896,7 @@ fn pr742_r2_p2_3_shared_prime_deadline_and_attempt0_zero_budget_uncontended() {
             snap_announced
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap();
-            // Spend beyond the 80ms shared prime_budget during attempt 0.
+            // Simulate slow off-lock O(corpus) snapshot exceeding prime_budget (120ms > 80ms).
             std::thread::sleep(Duration::from_millis(120));
             std::fs::write(&a, body("a.md", 1)).unwrap();
             let _ = observe(reg_ref, ws_ref, &cache);
@@ -5880,17 +5911,86 @@ fn pr742_r2_p2_3_shared_prime_deadline_and_attempt0_zero_budget_uncontended() {
             handle.join().unwrap()
         });
 
-        let err = res.expect_err(
-            "prime() must not start attempt 1 after shared prime_deadline has already expired",
-        );
-        assert_eq!(
-            err.code,
-            ErrorCode::WorkspaceBusy,
-            "expired shared prime_deadline must return WorkspaceBusy; got {err:?}"
+        res.expect(
+            "PR #751 R1 P1 #1: slow off-lock PrimeSnapshot exceeding prime_budget must not \
+             starve flock wait or suppress Attempt-1 PrimeRaced retry",
         );
     }
 
-    // Sub-case B (tightening #1): zero prime_budget on attempt 0 still succeeds when uncontended.
+    // Sub-case B: cumulative WriteLock wait budget is shared across Attempt 0 -> Attempt 1
+    // (attempt 0 waits ~100ms of a 140ms budget, then hits PrimeRaced -> attempt 1 gets
+    // only ~40ms, NOT a fresh 140ms, so a 200ms flock hold fails well below 2*prime_budget).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws-cum-budget");
+        std::fs::create_dir_all(&ws).unwrap();
+        let a = ws.join("a.md");
+        std::fs::write(&a, body("a.md", 0)).unwrap();
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        let cache = registry.domain_cache(&ws_root.0);
+        let _ = observe(&registry, &ws_root, &cache);
+
+        let mut ring = WorkspaceRing::new(&ws_root);
+        ring.prime_budget = Duration::from_millis(140);
+        let ring = Arc::new(ring);
+        let _sub = ring.subscribe();
+
+        let (snap_announced, snap_resume) = ring.pause_next_prime_snapshot();
+        let (memo_announce, memo_announced) = std::sync::mpsc::channel();
+        let (memo_resume, memo_resumed) = std::sync::mpsc::channel();
+        *ring.pause_after_memo_observation.lock().unwrap() = Some((memo_announce, memo_resumed));
+
+        let (res, attempt1_wait) = std::thread::scope(|scope| {
+            let ring_ref = &ring;
+            let ws_ref = &ws_root;
+            let reg_ref = &registry;
+            let handle = scope.spawn(move || ring_ref.prime(ws_ref, reg_ref));
+
+            snap_announced
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            std::fs::write(&a, body("a.md", 1)).unwrap();
+            let _ = observe(reg_ref, ws_ref, &cache);
+            // Hold write.lock for 100ms across attempt 0's acquire_within (~40ms left).
+            let lock0 = fs::WriteLock::acquire(ws_ref).unwrap();
+            snap_resume.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            drop(lock0);
+
+            memo_announced
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            std::fs::write(&a, body("a.md", 2)).unwrap();
+            // Arm pause before attempt 1 reaches WriteLock::acquire_within so
+            // we deterministically hold write.lock across attempt 1's wait.
+            let (retry_announced, retry_resume) = ring_ref.pause_next_prime_snapshot();
+            memo_resume.send(()).unwrap();
+            retry_announced
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let lock1 = fs::WriteLock::acquire(ws_ref).unwrap();
+            let t1 = Instant::now();
+            retry_resume.send(()).unwrap();
+            let res = handle.join().unwrap();
+            let elapsed1 = t1.elapsed();
+            drop(lock1);
+            (res, elapsed1)
+        });
+
+        let err = res.expect_err("attempt 1 under contended write.lock must time out");
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{err:?}");
+        assert!(
+            attempt1_wait < Duration::from_millis(120),
+            "attempt 1 must share remaining wait budget (~40ms), not a fresh 140ms budget \
+             (attempt1_wait={attempt1_wait:?})"
+        );
+    }
+
+    // Sub-case C (tightening #1): zero prime_budget on attempt 0 still succeeds when uncontended.
     {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws-zero-budget");
@@ -5913,18 +6013,26 @@ fn pr742_r2_p2_3_shared_prime_deadline_and_attempt0_zero_budget_uncontended() {
     }
 }
 
-/// PR #742 R2 P2 #2 + tightening #3 (`ring.rs:888-955`):
-/// When `R1 -> R2` happens AND a concurrent reader already retired `R1` and
-/// published a valid `Cache(R2)` (so `retire_if_published_root_invalid` returns
-/// `false`), a non-`NotFound` error from `WriteLock::acquire_within` during
-/// handover abandon (`try_abandon_replaced_root_under_flock`) MUST still map to
-/// `WorkspaceBusy` (via `pre_root_id` / `expected` root comparison), never `IoError`.
+/// PR #742 R2 P2 #2 + PR #751 R1 P1 #2 + tightening #3 (`ring.rs:888-955`):
+/// (A) When a handover caller holds `CheckedRoot(R1)` and `R1 -> R2` + concurrent
+/// `Cache(R2)` re-publication happens (so `retire_if_published_root_invalid` is
+/// `false`), a non-`NotFound` `WriteLock` error maps to `WorkspaceBusy`;
+/// (B) In `try_abandon_replaced_root_under_flock` (locking a STABLE `R2` while
+/// `state.root_id` is still `R1`), a persistent `.meridian` fault on `R2` maps
+/// to `IoError` (`skipped_io`), NEVER wedging daemon succession in `WorkspaceBusy`;
+/// (C) `map_prep_obs_err` retires stale published state even on `WouldBlock` and
+/// compares `pre_root_id` / `CheckedRoot` against concurrent `R2` re-publication.
 #[cfg(unix)]
 #[test]
 fn pr742_r2_p2_2_handover_write_lock_concurrent_r2_republication_returns_busy() {
     let mut world = World::new(false);
     let _ = numbered_review(&mut world);
     assert!(world.ring.has_untold(), "precondition: R1 open hole exists");
+    let (cache_r1, _) = world.registry.published_memo(&world.root.0).unwrap();
+    let checked_r1 = world
+        .registry
+        .require_published_cache_root(&world.root.0, &cache_r1)
+        .expect("R1 checked root");
 
     // Replace R1 with R2 where `.meridian` is a regular file (so WriteLock::acquire_within
     // fails with AlreadyExists — NOT NotFound and NOT WouldBlock), AND warm Cache(R2) so
@@ -5953,32 +6061,62 @@ fn pr742_r2_p2_2_handover_write_lock_concurrent_r2_republication_returns_busy() 
         "precondition: Cache(R2) is published and valid for R2, so retire_if_published_root_invalid is false"
     );
 
-    let err = world
+    // (A) Handover caller holding CheckedRoot(R1): concurrent R2 re-publication -> WorkspaceBusy.
+    let checked_err = WorkspaceRing::acquire_handover_write_lock(
+        &world.root,
+        &world.registry,
+        Duration::from_millis(50),
+        "flock.hold.handover",
+        "test checked root",
+        HandoverRootExpectation::Checked(&checked_r1),
+    )
+    .expect_err("acquire_handover_write_lock must fail when R2 .meridian is a file");
+    assert_eq!(
+        checked_err.code,
+        ErrorCode::WorkspaceBusy,
+        "tightening #3: handover WriteLock with CheckedRoot(R1) after R1->R2 + concurrent R2 \
+         re-publication must return WorkspaceBusy (not IoError); got {checked_err:?}"
+    );
+
+    // (B) PR #751 R1 P1 #2: try_abandon_replaced_root_under_flock locks STABLE R2 (not stale R1),
+    // so a persistent `.meridian` fault on stable R2 must surface IoError (not wedge in WorkspaceBusy).
+    let abandon_err = world
         .ring
         .try_abandon_replaced_root_under_flock(&world.root, &world.registry)
         .expect_err("try_abandon_replaced_root_under_flock must fail when R2 .meridian is a file");
     assert_eq!(
-        err.code,
-        ErrorCode::WorkspaceBusy,
-        "tightening #3: handover WriteLock non-NotFound error after R1->R2 + concurrent R2 \
-         re-publication must return WorkspaceBusy (not IoError); got {err:?}"
+        abandon_err.code,
+        ErrorCode::IoError,
+        "PR #751 R1 P1 #2: persistent .meridian fault on stable R2 in \
+         try_abandon_replaced_root_under_flock must return IoError (skipped_io), never wedge \
+         daemon succession in WorkspaceBusy; got {abandon_err:?}"
     );
 
-    // Direct check of map_prep_obs_err under concurrent R2 re-publication:
-    // retire_if_published_root_invalid is false (Cache(R2) matches R2), yet
-    // pre_root_id (R1) != live R2 -> must map non-NotFound error to WorkspaceBusy,
-    // while an intact root (pre_root_id == live R2) preserves IoError.
+    // (C) Direct check of map_prep_obs_err under concurrent R2 re-publication.
     let r1_id = crate::feed::dir_identity(&moved).ok();
     let r2_id = crate::feed::dir_identity(&world.root.0).ok();
     assert_ne!(r1_id, r2_id);
     let perm_err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-    let busy =
-        WorkspaceRing::map_prep_obs_err(&world.root, &world.registry, &perm_err, None, r1_id);
+    let busy = WorkspaceRing::map_prep_obs_err(
+        &world.root,
+        &world.registry,
+        &perm_err,
+        Some(&checked_r1),
+        r2_id,
+    );
     assert_eq!(
         busy.code,
         ErrorCode::WorkspaceBusy,
-        "tightening #3: map_prep_obs_err with stale pre_root_id after concurrent R2 \
+        "tightening #3: map_prep_obs_err with stale CheckedRoot(R1) after concurrent R2 \
          re-publication must return WorkspaceBusy; got {busy:?}"
+    );
+    let busy_pre =
+        WorkspaceRing::map_prep_obs_err(&world.root, &world.registry, &perm_err, None, r1_id);
+    assert_eq!(
+        busy_pre.code,
+        ErrorCode::WorkspaceBusy,
+        "tightening #3: map_prep_obs_err with stale pre_root_id after concurrent R2 \
+         re-publication must return WorkspaceBusy; got {busy_pre:?}"
     );
     let intact =
         WorkspaceRing::map_prep_obs_err(&world.root, &world.registry, &perm_err, None, r2_id);

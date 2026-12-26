@@ -647,36 +647,47 @@ engine-side.
   `cycle_locked(Work::Prime)` stamps `state.root_id` strictly from a
   `CheckedRoot` minted by `lock_published_memo`, never falling back to live-disk
   `dir_identity`; all priming attempts in `cycle_unless(was_unprimed)` share one
-  `prime_deadline = Instant::now() + self.prime_budget` (no budget multiplication
-  across retries: `attempt > 0` bounds `door_observation` by
-  `remaining.min(DOOR_COOKIE_TIMEOUT)` and `WriteLock::acquire_within` by
-  `remaining`, while `attempt == 0` keeps `DOOR_COOKIE_TIMEOUT` and tries
-  non-blocking flock first so zero/tight `prime_budget` stays non-failing when
-  uncontended); across all attempts (attempt 0 included), `domain_cache_for_ring`
-  `NotFound`/root-invalid maps to `WorkspaceBusy`, `door_observation` transient
-  busy (`WouldBlock`/`TimedOut`/`ConnectionAborted`) maps to `WorkspaceBusy`
-  while root absence/swap/invalidation retires stale state and retries on `R2`
-  within the shared deadline (or returns `WorkspaceBusy`), `PrimeSnapshot::take*`
-  captures `pre_root_id` before walking and on `Err` evaluates `absent`,
-  `swapped` (`dir_identity != pre_root_id`), and `retire_if_published_root_invalid`
-  unconditionally (never short-circuited) so completed `R1 -> R2` swaps retire
-  stale state and retry on `R2` within the shared deadline (or return
-  `WorkspaceBusy` on swap gap / budget exhaustion, returning `IoError` only on
-  intact-root faults), `cycle_locked(Work::Prime)` `WriteLock::acquire_within`
-  `NotFound`/root-invalid/swapped retires stale state and returns
-  `Locked::StalePair`, and on a mover race or root swap where
-  `wire_serve::watch::prime` leaves the watch unprimed, `cycle_locked` drops
-  `.meridian/write.lock` immediately and returns `Locked::PrimeRaced` or
-  `Locked::StalePair` so priming re-observes and re-captures `PrimeSnapshot`
-  off-lock (never walking the full corpus under `.meridian/write.lock`);
-  `reconcile_seen` refuses unprimed or mismatched rings and re-verifies
-  `matches_checked` after its off-lock mover disk walk before publishing;
-  handover `acquire_handover_write_lock` and `map_prep_obs_err` evaluate
-  `retire_if_published_root_invalid` unconditionally and compare `pre_root_id`
-  and the expected `CheckedRoot` / ring root identity so `NotFound`, an invalid
-  published root, or a concurrent `R2` re-publication maps to `WorkspaceBusy`
-  after retiring/collapsing any live feed rather than leaking `IoError` into
-  handover `skipped_io`).
+  cumulative flock-wait / retry budget `wait_remaining = self.prime_budget`
+  (no budget multiplication across retries, and off-lock O(corpus) walks and
+  `PrimeSnapshot` captures are never charged against `wait_remaining` so large
+  trees keep full flock-wait budget and attempt-1 mover-race retries; `attempt > 0`
+  bounds `door_observation` by `wait_remaining.min(DOOR_COOKIE_TIMEOUT)` and
+  `WriteLock::acquire_within` by `wait_remaining`, while `attempt == 0` keeps
+  `DOOR_COOKIE_TIMEOUT` and tries non-blocking flock first so zero/tight
+  `prime_budget` stays non-failing when uncontended); each attempt pins
+  `attempt_checked = require_published_cache_root` (checking
+  `is_published_prime_pair` before `door_observation` so a detached/replaced
+  memo retries immediately without a wasted floor sweep) and carries that
+  pinned `CheckedRoot` across backstop, `door_observation`, `PrimeSnapshot::take*`,
+  and `cycle_locked(Work::Prime)`; across all attempts (attempt 0 included),
+  `domain_cache_for_ring` `NotFound`/root-invalid maps to `WorkspaceBusy`,
+  `door_observation` transient busy (`WouldBlock`/`TimedOut`/`ConnectionAborted`)
+  maps to `WorkspaceBusy` on an intact pair while root absence/swap/detachment/invalidation
+  retires stale state and retries on `R2` while `!wait_remaining.is_zero()`
+  (or returns `WorkspaceBusy`), `PrimeSnapshot::take*` on `Err` evaluates
+  `absent`, `swapped` (`!attempt_checked.still_matches || !is_published_prime_pair`),
+  and `retire_if_published_root_invalid` unconditionally (never short-circuited)
+  so completed `R1 -> R2` swaps retire stale state and retry on `R2` while wait
+  budget remains (or return `WorkspaceBusy` on swap gap / budget exhaustion,
+  returning `IoError` only on intact-root faults), `cycle_locked(Work::Prime)`
+  `WriteLock::acquire_within` `NotFound`/root-invalid/swapped retires stale
+  state and returns `Locked::StalePair`, terminal `StalePair` / budget-exhausted
+  exits also call `retire_if_published_root_invalid`, and on a mover race or
+  root swap where `wire_serve::watch::prime` leaves the watch unprimed,
+  `cycle_locked` drops `.meridian/write.lock` immediately and returns
+  `Locked::PrimeRaced` or `Locked::StalePair` so priming re-observes and
+  re-captures `PrimeSnapshot` off-lock (never walking the full corpus under
+  `.meridian/write.lock`); `reconcile_seen` refuses unprimed or mismatched
+  rings and re-verifies `matches_checked` after its off-lock mover disk walk
+  before publishing; handover `acquire_handover_write_lock` and
+  `map_prep_obs_err` evaluate `retire_if_published_root_invalid` unconditionally
+  (even on `WouldBlock`/`TimedOut`/`ConnectionAborted`) and compare
+  `pre_root_id` and the expected `CheckedRoot` (with `try_abandon_replaced_root_under_flock`
+  checking live `R2` via `LiveOnly`, not stale `R1`, so a persistent fault on a
+  stable `R2` still surfaces `IoError` for `skipped_io`) so `NotFound`, an
+  invalid published root, or a concurrent `R2` re-publication maps to
+  `WorkspaceBusy` after retiring/collapsing any live feed rather than leaking
+  `IoError` into handover `skipped_io`).
   Steady-state `drain_inner` (`checked == None`) pins `snapshotted_root_id` /
   `behind_root_id` (`is_some()`) when reading a hole or `behind` and enforces
   BOTH `state.root_id == pinned` and live disk identity before `watch::fill`,

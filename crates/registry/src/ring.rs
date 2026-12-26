@@ -885,17 +885,6 @@ impl WorkspaceRing {
         }
     }
 
-    fn ring_root_id_or_live(&self, path: &std::path::Path) -> LiveRootId {
-        #[cfg(unix)]
-        {
-            self.state().root_id.or_else(|| live_root_id(path))
-        }
-        #[cfg(not(unix))]
-        {
-            live_root_id(path)
-        }
-    }
-
     fn acquire_handover_write_lock(
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
@@ -908,6 +897,7 @@ impl WorkspaceRing {
         fs::WriteLock::acquire_within(ws_root, budget)
             .map(|lock| lock.timed(phase))
             .map_err(|e| {
+                let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
                 if e.kind() == std::io::ErrorKind::WouldBlock {
                     let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
                     busy.message = Some(format!(
@@ -915,7 +905,6 @@ impl WorkspaceRing {
                     ));
                     Box::new(busy)
                 } else {
-                    let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
                     let swapped = live_root_id_changed(&ws_root.0, pre_root_id)
                         || expected.lost(&ws_root.0);
                     if e.kind() == std::io::ErrorKind::NotFound || invalid || swapped {
@@ -939,6 +928,7 @@ impl WorkspaceRing {
         expected_checked: Option<&crate::registry::CheckedRoot>,
         pre_root_id: LiveRootId,
     ) -> Box<ErrorBody> {
+        let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
         if matches!(
             e.kind(),
             std::io::ErrorKind::WouldBlock
@@ -949,7 +939,6 @@ impl WorkspaceRing {
             busy.message = Some(format!("pre-quiesce unvouchable observation busy: {e}"));
             Box::new(busy)
         } else {
-            let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
             let swapped = live_root_id_changed(&ws_root.0, pre_root_id)
                 || expected_checked.is_some_and(|checked| !checked.still_matches(&ws_root.0));
             if e.kind() == std::io::ErrorKind::NotFound || invalid || swapped {
@@ -1121,7 +1110,7 @@ impl WorkspaceRing {
             crate::registry::DOOR_COOKIE_TIMEOUT,
             "flock.hold.handover_abandon",
             "pre-quiesce subscribe abandon",
-            HandoverRootExpectation::RingRoot(self.ring_root_id_or_live(&ws_root.0)),
+            HandoverRootExpectation::LiveOnly,
         )?;
         let abandoned = self.abandon_replaced_root_pending_under_flock(ws_root, &write_lock);
         drop(write_lock);
@@ -2708,20 +2697,22 @@ impl WorkspaceRing {
         &self,
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        attempt_checked: &crate::registry::CheckedRoot,
         e: &std::io::Error,
-        pre_obs_root: LiveRootId,
         attempt: usize,
         max_attempts: usize,
-        prime_deadline: Instant,
+        wait_remaining: Duration,
     ) -> PrimeObsErrOutcome {
         let absent = !ws_root.0.exists();
-        let swapped = live_root_id_changed(&ws_root.0, pre_obs_root);
+        let swapped = !attempt_checked.still_matches(&ws_root.0)
+            || !registry.is_published_prime_pair(&ws_root.0, self, cache);
         let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
         if e.kind() == std::io::ErrorKind::NotFound || absent || swapped || invalid {
             if !absent
                 && attempt + 1 < max_attempts
                 && registry.is_live_prime_ring(&ws_root.0, self)
-                && Instant::now() < prime_deadline
+                && !wait_remaining.is_zero()
             {
                 return PrimeObsErrOutcome::Retry;
             }
@@ -2754,18 +2745,21 @@ impl WorkspaceRing {
         pause: &impl Fn() -> bool,
     ) -> Result<bool, Box<ErrorBody>> {
         const MAX_PRIME_ATTEMPTS: usize = 3;
-        let prime_deadline = Instant::now() + self.prime_budget;
+        // Cumulative flock-wait / retry budget shared across all attempts.
+        // Off-lock O(corpus) walks and PrimeSnapshot captures are NOT charged
+        // against `wait_remaining` so large trees keep full flock-wait budget
+        // and attempt-1 mover-race retries.
+        let mut wait_remaining = self.prime_budget;
 
         for attempt in 0..MAX_PRIME_ATTEMPTS {
             if attempt > 0 {
-                let remaining = prime_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+                if wait_remaining.is_zero() {
                     return Err(Self::busy_err(
                         "priming exhausted shared budget across retries — no baseline was \
                          observed and nothing was acked; transient, retry",
                     ));
                 }
-                let _ = registry.retire_if_published_root_invalid(&ws_root.0);
             }
 
             let pre_cache_root = live_root_id(&ws_root.0);
@@ -2796,53 +2790,80 @@ impl WorkspaceRing {
                 }
             };
 
-            if force_floor && attempt == 0 {
-                let pre_backstop_root = live_root_id(&ws_root.0);
-                if let Err(e) = registry.backstop(&ws_root.0, &cache) {
-                    let absent = !ws_root.0.exists();
-                    let swapped = live_root_id_changed(&ws_root.0, pre_backstop_root);
-                    let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
-                    if e.kind() == std::io::ErrorKind::NotFound || absent || swapped || invalid {
-                        if !absent
-                            && attempt + 1 < MAX_PRIME_ATTEMPTS
-                            && registry.is_live_prime_ring(&ws_root.0, self)
-                            && Instant::now() < prime_deadline
-                        {
-                            continue;
-                        }
-                        return Err(Self::busy_err(format!(
-                            "workspace root absent or replaced during prime backstop — \
-                             transient, retry: {e}"
-                        )));
-                    }
-                    return Err(io_error_body(&e));
+            // Pin the borrowed cache's published root identity for the whole
+            // attempt before running backstop / door_observation / PrimeSnapshot
+            // so a swap between `domain_cache_for_ring` and `door_observation`
+            // retries immediately on R2 without a wasted floor sweep.
+            let attempt_checked = if registry.is_published_prime_pair(&ws_root.0, self, &cache) {
+                registry
+                    .require_published_cache_root(&ws_root.0, &cache)
+                    .ok()
+            } else {
+                None
+            };
+            let Some(attempt_checked) = attempt_checked else {
+                let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+                if ws_root.0.exists()
+                    && attempt + 1 < MAX_PRIME_ATTEMPTS
+                    && registry.is_live_prime_ring(&ws_root.0, self)
+                    && !wait_remaining.is_zero()
+                {
+                    continue;
                 }
+                return Err(Self::busy_err(
+                    "workspace memo was detached or replaced before prime observation — \
+                     no baseline was observed and nothing was acked; transient, retry",
+                ));
+            };
+
+            if force_floor
+                && attempt == 0
+                && let Err(e) = registry.backstop(&ws_root.0, &cache)
+            {
+                let absent = !ws_root.0.exists();
+                let swapped = !attempt_checked.still_matches(&ws_root.0)
+                    || !registry.is_published_prime_pair(&ws_root.0, self, &cache);
+                let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
+                if e.kind() == std::io::ErrorKind::NotFound || absent || swapped || invalid {
+                    if !absent
+                        && attempt + 1 < MAX_PRIME_ATTEMPTS
+                        && registry.is_live_prime_ring(&ws_root.0, self)
+                        && !wait_remaining.is_zero()
+                    {
+                        continue;
+                    }
+                    return Err(Self::busy_err(format!(
+                        "workspace root absent or replaced during prime backstop — \
+                         transient, retry: {e}"
+                    )));
+                }
+                return Err(io_error_body(&e));
             }
 
             // Attempt 0 keeps DOOR_COOKIE_TIMEOUT so zero/tight prime_budget stays
-            // non-failing when uncontended; retries bound by remaining prime_deadline.
+            // non-failing when uncontended; retries bound by remaining wait budget.
             let obs_timeout = if attempt == 0 {
                 crate::registry::DOOR_COOKIE_TIMEOUT
             } else {
-                let remaining = prime_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if wait_remaining.is_zero() {
+                    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
                     return Err(Self::busy_err(
                         "priming exhausted shared budget before observation retry — \
                          no baseline was observed and nothing was acked; transient, retry",
                     ));
                 }
-                remaining.min(crate::registry::DOOR_COOKIE_TIMEOUT)
+                wait_remaining.min(crate::registry::DOOR_COOKIE_TIMEOUT)
             };
-            let pre_obs_root = live_root_id(&ws_root.0);
             if let Err(e) = registry.door_observation(&ws_root.0, &cache, obs_timeout) {
                 match self.classify_prime_door_obs_err(
                     ws_root,
                     registry,
+                    &cache,
+                    &attempt_checked,
                     &e,
-                    pre_obs_root,
                     attempt,
                     MAX_PRIME_ATTEMPTS,
-                    prime_deadline,
+                    wait_remaining,
                 ) {
                     PrimeObsErrOutcome::Retry => continue,
                     PrimeObsErrOutcome::Fail(err) => return Err(err),
@@ -2858,7 +2879,6 @@ impl WorkspaceRing {
             {
                 held
             } else {
-                let pre_snap_root = live_root_id(&ws_root.0);
                 let taken = self.retention.as_ref().map_or_else(
                     || PrimeSnapshot::take(ws_root),
                     |retention| PrimeSnapshot::take_with_retention(ws_root, retention.clone()),
@@ -2869,13 +2889,14 @@ impl WorkspaceRing {
                         // Evaluate all three unconditionally so
                         // retire_if_published_root_invalid is never short-circuited away.
                         let absent = !ws_root.0.exists();
-                        let swapped = live_root_id_changed(&ws_root.0, pre_snap_root);
+                        let swapped = !attempt_checked.still_matches(&ws_root.0)
+                            || !registry.is_published_prime_pair(&ws_root.0, self, &cache);
                         let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
                         if absent || swapped || invalid {
                             if !absent
                                 && attempt + 1 < MAX_PRIME_ATTEMPTS
                                 && registry.is_live_prime_ring(&ws_root.0, self)
-                                && Instant::now() < prime_deadline
+                                && !wait_remaining.is_zero()
                             {
                                 continue;
                             }
@@ -2893,15 +2914,17 @@ impl WorkspaceRing {
             #[cfg(test)]
             self.park_after_prime_snapshot(true);
 
-            let lock_budget = prime_deadline.saturating_duration_since(Instant::now());
-            if attempt > 0 && lock_budget.is_zero() {
+            if attempt > 0 && wait_remaining.is_zero() {
+                let _ = registry.retire_if_published_root_invalid(&ws_root.0);
                 return Err(Self::busy_err(
                     "priming exhausted shared budget before acquiring .meridian/write.lock — \
                      no baseline was observed and nothing was acked; transient, retry",
                 ));
             }
+            let lock_budget = wait_remaining;
             let work = Work::Prime {
                 snapshot,
+                attempt_checked,
                 lock_budget,
             };
             match self.cycle_locked(
@@ -2911,6 +2934,7 @@ impl WorkspaceRing {
                 force_floor,
                 floor_started,
                 work,
+                Some(&mut wait_remaining),
                 pause,
             )? {
                 Locked::Done { told, .. } => return Ok(told),
@@ -2918,8 +2942,9 @@ impl WorkspaceRing {
                     if ws_root.0.exists()
                         && attempt + 1 < MAX_PRIME_ATTEMPTS
                         && registry.is_live_prime_ring(&ws_root.0, self)
-                        && Instant::now() < prime_deadline => {}
+                        && !wait_remaining.is_zero() => {}
                 Locked::StalePair | Locked::PrimeRaced => {
+                    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
                     return Err(Self::busy_err(
                         "workspace was evicted, replaced, or raced by external edits while \
                          priming — no baseline was observed and nothing was acked; transient, \
@@ -3117,6 +3142,7 @@ impl WorkspaceRing {
                 force_floor,
                 floor_started,
                 work,
+                None,
                 pause,
             )? {
                 Locked::Done { told: now, left } => {
@@ -3653,11 +3679,16 @@ impl WorkspaceRing {
         force_floor: bool,
         floor_started: Instant,
         work: Work,
+        prime_wait_remaining: Option<&mut Duration>,
         pause: &impl Fn() -> bool,
     ) -> Result<Locked, Box<ErrorBody>> {
-        let (priming, prime_lock_budget) = match &work {
-            Work::Prime { lock_budget, .. } => (true, Some(*lock_budget)),
-            Work::Tell { .. } => (false, None),
+        let (priming, prime_lock_budget, prime_checked) = match &work {
+            Work::Prime {
+                attempt_checked,
+                lock_budget,
+                ..
+            } => (true, Some(*lock_budget), Some(attempt_checked)),
+            Work::Tell { .. } => (false, None, None),
         };
         let full = force_floor || priming;
         let holder = if priming {
@@ -3679,12 +3710,23 @@ impl WorkspaceRing {
         if !priming && pause() {
             return Ok(unpublished(work));
         }
-        let pre_lock_root = priming.then(|| live_root_id(&ws_root.0));
+        if priming
+            && (!registry.is_published_prime_pair(&ws_root.0, self, cache)
+                || prime_checked.is_some_and(|checked| !checked.still_matches(&ws_root.0)))
+        {
+            let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+            return Ok(Locked::StalePair);
+        }
         let acquired = if let Some(lock_budget) = prime_lock_budget {
             // Priming waits for the flock: the slow-op ledger's `flock.wait`.
             let wait = timing::op::phase("flock.wait");
+            let wait_started = Instant::now();
             let acquired = fs::WriteLock::acquire_within(ws_root, lock_budget);
+            let waited = wait_started.elapsed();
             wait.stop();
+            if let Some(rem) = prime_wait_remaining {
+                *rem = rem.saturating_sub(waited);
+            }
             acquired
         } else {
             fs::WriteLock::acquire(ws_root)
@@ -3703,8 +3745,9 @@ impl WorkspaceRing {
             }
             Err(e) if priming => {
                 let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
-                let swapped =
-                    pre_lock_root.is_some_and(|pre| live_root_id_changed(&ws_root.0, pre));
+                let swapped = prime_checked
+                    .is_some_and(|checked| !checked.still_matches(&ws_root.0))
+                    || !registry.is_published_prime_pair(&ws_root.0, self, cache);
                 if e.kind() == std::io::ErrorKind::NotFound || invalid || swapped {
                     return Ok(Locked::StalePair);
                 }
@@ -5722,14 +5765,14 @@ fn live_root_id_changed(path: &std::path::Path, expected: LiveRootId) -> bool {
 #[derive(Clone, Copy)]
 enum HandoverRootExpectation<'a> {
     Checked(&'a crate::registry::CheckedRoot),
-    RingRoot(LiveRootId),
+    LiveOnly,
 }
 
 impl HandoverRootExpectation<'_> {
-    fn lost(&self, path: &std::path::Path) -> bool {
+    fn lost(self, path: &std::path::Path) -> bool {
         match self {
             Self::Checked(checked) => !checked.still_matches(path),
-            Self::RingRoot(expected) => live_root_id_changed(path, *expected),
+            Self::LiveOnly => false,
         }
     }
 }
@@ -5742,6 +5785,7 @@ enum PrimeObsErrOutcome {
 enum Work {
     Prime {
         snapshot: PrimeSnapshot,
+        attempt_checked: crate::registry::CheckedRoot,
         lock_budget: Duration,
     },
     Tell {
