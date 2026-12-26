@@ -18219,52 +18219,6 @@ mod engine_tests {
             "post-warm sql planes must finish inside drain_cold_builds"
         );
 
-        // Once `cancel_post_warm` is set, a subsequent cold rebuild skips
-        // post-warm SQL plane walks promptly on shutdown.
-        let ws_cancelled = dir.path().join("ws_cancelled");
-        fs::create_dir_all(&ws_cancelled).unwrap();
-        fs::write(ws_cancelled.join("a.md"), "# A\n").unwrap();
-        fs::write(
-            ws_cancelled.join("notes.base"),
-            "views:\n  - type: table\n    name: all\n",
-        )
-        .unwrap();
-        let can_cancel = workspace::canonicalize(&ws_cancelled).unwrap();
-        let dom_cancel =
-            ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can_cancel.clone())).unwrap();
-        {
-            let prior = Registry::new(
-                crate::state::StateStore::new(dir.path().join("state3.json")),
-                cold.cache_root.clone(),
-                Vec::new(),
-            );
-            prior.register(&can_cancel);
-            prior.warm_or_build(&can_cancel).unwrap();
-            let _ = prior.sql_store(&can_cancel).unwrap();
-            assert!(prior.close_sql_stores());
-        }
-        cold.register(&can_cancel);
-        cold.cancel_post_warm();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while cold.cold_gate(&can_cancel).unwrap() != ColdGate::Serve {
-            assert!(
-                Instant::now() < deadline,
-                "cancelled cold_gate never served"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(cold.drain_cold_builds(Duration::from_secs(10)));
-        let feed_cancel = cold
-            .live_feed(&can_cancel)
-            .expect("live feed after cancelled post-warm");
-        assert!(
-            matches!(
-                feed_cancel.plan_base_walk(&dom_cancel),
-                feed::PlanePlan::FullWalk { .. }
-            ),
-            "cancel_post_warm must skip post-warm base_walk"
-        );
-
         let feed_sql = cold
             .live_feed(&can_sql)
             .expect("live feed after cold_gate rebuild");
@@ -18303,6 +18257,61 @@ mod engine_tests {
                 feed::PlanePlan::FullWalk { .. }
             ),
             "cold_gate drawer-rebuild must skip exclusion_index when sql.duckdb is absent"
+        );
+    }
+
+    /// Once `cancel_post_warm` is set (daemon shutdown), a cold `drawer-rebuild`
+    /// skips optional post-warm SQL plane walks promptly.
+    #[test]
+    fn cold_gate_cancel_post_warm_skips_sql_plane_prewarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws_cancelled");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            ws.join("notes.base"),
+            "views:\n  - type: table\n    name: all\n",
+        )
+        .unwrap();
+        let can = workspace::canonicalize(&ws).unwrap();
+        let dom = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can.clone())).unwrap();
+        {
+            let prior = Registry::new(
+                crate::state::StateStore::new(dir.path().join("state1.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            prior.register(&can);
+            prior.warm_or_build(&can).unwrap();
+            let _ = prior.sql_store(&can).unwrap();
+            assert!(prior.close_sql_stores());
+        }
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+        cold.cancel_post_warm();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(
+                Instant::now() < deadline,
+                "cancelled cold_gate never served"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cold.drain_cold_builds(Duration::from_secs(10)));
+        let feed = cold
+            .live_feed(&can)
+            .expect("live feed after cancelled post-warm");
+        assert!(
+            matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
+            "cancel_post_warm must skip post-warm base_walk"
         );
     }
 }
