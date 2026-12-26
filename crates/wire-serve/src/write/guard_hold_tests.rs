@@ -3330,3 +3330,370 @@ fn domain_md_outside_rule_change_invalidates_off_lock_and_symlink_does_not_false
         );
     }
 }
+
+/// PR #695 R2 P1 (a)+(b)+(c) regression:
+/// (a) When `Mutex<DomainCache>` mutates during a mid-commit `Barrier` (an
+/// outside edit absorbed while `memo` was dropped, then overwritten by
+/// `overlay_reserved`), `close_hold_after_commit` must queue `note_dirty` UNDER
+/// `Mutex<DomainCache>` BEFORE releasing `memo` (captured off-lock during
+/// `Barrier` via `DoorFeed::barrier_dirty_hint`), eliminating the
+/// drop-to-`note_dirty` stale-vouch window without putting a healthy live feed
+/// into 30 s backstop loss mode.
+/// (b) When `door.feed` is `Some` but its `DoorFeed` has no live feed
+/// (`FeedSlot::Failed` / retired / default no-op `DoorFeed`), Barrier
+/// invalidation must call `note_loss` under `Mutex<DomainCache>` before
+/// releasing `memo`.
+/// (c) On an uncontended Barrier with a healthy live `DoorFeed`,
+/// `note_dirty_under_memo` runs while `Mutex<DomainCache>` is held and
+/// `pending_losses()` stays `0`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn barrier_close_hold_notes_loss_before_unlock_on_concurrent_apply_and_dead_feed() {
+    use super::BarrierDirtyHint;
+    use std::path::Path as FsPath;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    struct LiveProbeHint {
+        cache: WriteCache,
+        dirty_calls: Arc<AtomicU64>,
+        memo_held_at_note_dirty: Arc<AtomicBool>,
+        seen_paths: Arc<Mutex<Vec<String>>>,
+    }
+    impl BarrierDirtyHint for LiveProbeHint {
+        fn note_dirty_under_memo(&self, paths: &[&FsPath]) {
+            self.dirty_calls.fetch_add(1, Ordering::Relaxed);
+            // `try_lock` must fail with `WouldBlock` because `close_hold_after_commit`
+            // still holds `Mutex<DomainCache>` when hinting dirty paths.
+            if matches!(
+                self.cache.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ) {
+                self.memo_held_at_note_dirty.store(true, Ordering::Release);
+            }
+            self.seen_paths
+                .lock()
+                .unwrap()
+                .extend(paths.iter().map(|p| p.to_string_lossy().into_owned()));
+        }
+    }
+
+    struct LiveProbeFeed {
+        cache: WriteCache,
+        dirty_calls: Arc<AtomicU64>,
+        memo_held_at_note_dirty: Arc<AtomicBool>,
+        memo_free_at_capture: Arc<AtomicBool>,
+        seen_paths: Arc<Mutex<Vec<String>>>,
+    }
+    impl DoorFeed for LiveProbeFeed {
+        fn refresh(&self, _: Option<&Root>, _: &[Premise]) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn lock<'c>(
+            &self,
+            cache: &'c WriteCache,
+            _: Duration,
+        ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+            Ok(fs::lock_memo(cache))
+        }
+        fn barrier_dirty_hint(&self) -> Option<Box<dyn BarrierDirtyHint>> {
+            // `barrier_dirty_hint` must run off `Mutex<DomainCache>` (lock order).
+            if let Ok(_guard) = self.cache.try_lock() {
+                self.memo_free_at_capture.store(true, Ordering::Release);
+            }
+            Some(Box::new(LiveProbeHint {
+                cache: Arc::clone(&self.cache),
+                dirty_calls: Arc::clone(&self.dirty_calls),
+                memo_held_at_note_dirty: Arc::clone(&self.memo_held_at_note_dirty),
+                seen_paths: Arc::clone(&self.seen_paths),
+            }))
+        }
+    }
+
+    struct DeadNoopFeed;
+    impl DoorFeed for DeadNoopFeed {
+        fn refresh(&self, _: Option<&Root>, _: &[Premise]) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn lock<'c>(
+            &self,
+            cache: &'c WriteCache,
+            _: Duration,
+        ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+            Ok(fs::lock_memo(cache))
+        }
+    }
+
+    let make_sp = || {
+        let mut sp = args(Premise {
+            scope: None,
+            value: PremiseValue::Absent,
+        });
+        sp.premises.clear();
+        sp.force = true;
+        sp.receipt = Some(ReceiptAddr {
+            path: Path("a_receipts/log.md".into()),
+            anchor: "r-000099".into(),
+        });
+        sp
+    };
+
+    // Case (a): memo mutates during real cross-mount receipt Barrier
+    // (simulating live feed absorbing an outside edit to already-landed
+    // `area/target.md` while `memo` was dropped, then clobbered by
+    // `overlay_reserved`), with a live DoorFeed.
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).unwrap();
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").unwrap();
+    let _ = cache.lock().unwrap().root(&root).unwrap();
+    let observe = || cache.lock().unwrap().overlay_root();
+    let dirty_calls = Arc::new(AtomicU64::new(0));
+    let memo_held = Arc::new(AtomicBool::new(false));
+    let memo_free = Arc::new(AtomicBool::new(false));
+    let seen_paths = Arc::new(Mutex::new(Vec::new()));
+    let feed = LiveProbeFeed {
+        cache: Arc::clone(&cache),
+        dirty_calls: Arc::clone(&dirty_calls),
+        memo_held_at_note_dirty: Arc::clone(&memo_held),
+        memo_free_at_capture: Arc::clone(&memo_free),
+        seen_paths: Arc::clone(&seen_paths),
+    };
+    let sp = make_sp();
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_h = Arc::clone(&fired);
+    let cache_h = Arc::clone(&cache);
+    fs::with_force_cross_mount_receipt(|| {
+        fs::with_on_fsync_dir(
+            move |_dir| {
+                if !fired_h.swap(true, Ordering::SeqCst) {
+                    let outside = b"# Target\n\noutside during barrier\n";
+                    let mut m = cache_h.lock().unwrap();
+                    let _ =
+                        m.absorb_leaf(FsPath::new("area/target.md"), model::leaf_digest(outside));
+                }
+            },
+            || {
+                splice(
+                    &root,
+                    None,
+                    &sp,
+                    &[],
+                    Some(ResidentDoor {
+                        cache: &cache,
+                        observe: &observe,
+                        sql_world: None,
+                        feed: Some(&feed),
+                    }),
+                )
+                .expect("contended barrier splice succeeds");
+            },
+        );
+    });
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "barrier fsync must have fired"
+    );
+    assert!(
+        memo_free.load(Ordering::Acquire),
+        "barrier_dirty_hint must be captured off Mutex<DomainCache>"
+    );
+    assert_eq!(dirty_calls.load(Ordering::Relaxed), 1);
+    assert!(
+        memo_held.load(Ordering::Acquire),
+        "close_hold_after_commit must queue note_dirty UNDER Mutex<DomainCache> BEFORE releasing memo"
+    );
+    let paths = seen_paths.lock().unwrap();
+    assert!(
+        paths.iter().any(|p| p == "area/target.md"),
+        "written target must be hinted dirty: {paths:?}"
+    );
+    assert_eq!(
+        cache.lock().unwrap().pending_losses(),
+        0,
+        "live feed with under-memo note_dirty must not trigger 30s backstop loss"
+    );
+
+    // Case (b): Barrier with a DoorFeed whose live feed is dead / default no-op.
+    let (_dir2, root2, cache2) = ws();
+    std::fs::create_dir_all(root2.0.join("a_receipts")).unwrap();
+    std::fs::write(root2.0.join("a_receipts/log.md"), "# Receipts\n").unwrap();
+    let _ = cache2.lock().unwrap().root(&root2).unwrap();
+    let observe2 = || cache2.lock().unwrap().overlay_root();
+    let dead_feed = DeadNoopFeed;
+    let sp2 = make_sp();
+    fs::with_force_cross_mount_receipt(|| {
+        splice(
+            &root2,
+            None,
+            &sp2,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache2,
+                observe: &observe2,
+                sql_world: None,
+                feed: Some(&dead_feed),
+            }),
+        )
+        .expect("dead-feed barrier splice succeeds");
+    });
+    assert!(
+        cache2.lock().unwrap().pending_losses() > 0,
+        "Barrier with dead/no-op DoorFeed must note_loss before releasing memo"
+    );
+
+    // Case (c): Uncontended Barrier with a healthy live DoorFeed keeps
+    // pending_losses() == 0 while still hinting dirty paths under memo.
+    let (_dir3, root3, cache3) = ws();
+    std::fs::create_dir_all(root3.0.join("a_receipts")).unwrap();
+    std::fs::write(root3.0.join("a_receipts/log.md"), "# Receipts\n").unwrap();
+    let _ = cache3.lock().unwrap().root(&root3).unwrap();
+    let observe3 = || cache3.lock().unwrap().overlay_root();
+    let dirty_calls3 = Arc::new(AtomicU64::new(0));
+    let memo_held3 = Arc::new(AtomicBool::new(false));
+    let memo_free3 = Arc::new(AtomicBool::new(false));
+    let seen_paths3 = Arc::new(Mutex::new(Vec::new()));
+    let healthy_feed = LiveProbeFeed {
+        cache: Arc::clone(&cache3),
+        dirty_calls: Arc::clone(&dirty_calls3),
+        memo_held_at_note_dirty: Arc::clone(&memo_held3),
+        memo_free_at_capture: Arc::clone(&memo_free3),
+        seen_paths: Arc::clone(&seen_paths3),
+    };
+    let sp3 = make_sp();
+    fs::with_force_cross_mount_receipt(|| {
+        splice(
+            &root3,
+            None,
+            &sp3,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache3,
+                observe: &observe3,
+                sql_world: None,
+                feed: Some(&healthy_feed),
+            }),
+        )
+        .expect("uncontended healthy-feed barrier splice succeeds");
+    });
+    assert!(memo_free3.load(Ordering::Acquire));
+    assert_eq!(dirty_calls3.load(Ordering::Relaxed), 1);
+    assert!(memo_held3.load(Ordering::Acquire));
+    assert_eq!(
+        cache3.lock().unwrap().pending_losses(),
+        0,
+        "uncontended Barrier with healthy live feed must not note a spurious loss"
+    );
+}
+
+/// PR #728 R2 P1 regression (`write.rs:508`): `handle_set_commit_event` must
+/// include `memo.instance_id()` alongside `(observe_seq, membership_seq)`.
+/// When a concurrent `Rung::Rebaseline` swaps in a fresh `DomainCache` during a
+/// mid-commit `Barrier`, the fresh steady-state cache can reset back to the
+/// exact same `(observe_seq, membership_seq) == (1, 0)`; without comparing
+/// `instance_id()`, `handle_set_commit_event` misses the swap and fails to
+/// note a loss under `Mutex<DomainCache>`.
+#[test]
+fn barrier_rebaseline_with_same_mutation_seqs_must_note_loss_via_instance_id() {
+    use super::BarrierDirtyHint;
+    use std::path::Path as FsPath;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct NoopLiveHint;
+    impl BarrierDirtyHint for NoopLiveHint {
+        fn note_dirty_under_memo(&self, _paths: &[&FsPath]) {}
+    }
+
+    struct LiveHintFeed;
+    impl DoorFeed for LiveHintFeed {
+        fn refresh(&self, _: Option<&Root>, _: &[Premise]) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn lock<'c>(
+            &self,
+            cache: &'c WriteCache,
+            _: Duration,
+        ) -> std::io::Result<fs::MemoGuard<'c, fs::DomainCache>> {
+            Ok(fs::lock_memo(cache))
+        }
+        fn barrier_dirty_hint(&self) -> Option<Box<dyn BarrierDirtyHint>> {
+            Some(Box::new(NoopLiveHint))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("area")).unwrap();
+    std::fs::create_dir_all(dir.path().join("a_receipts")).unwrap();
+    std::fs::write(dir.path().join("area/target.md"), READ).unwrap();
+    std::fs::write(dir.path().join("area/second.md"), READ).unwrap();
+    std::fs::write(dir.path().join("area/sibling.md"), "# Sibling\n").unwrap();
+    std::fs::write(dir.path().join("a_receipts/log.md"), "# Receipts\n").unwrap();
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+
+    // Initial steady-state cache: single `root()` call -> `(observe_seq=1, membership_seq=0)`.
+    let mut initial_memo = fs::DomainCache::new();
+    let _ = initial_memo.root(&root).unwrap();
+    let before_id = initial_memo.instance_id();
+    let before_seqs = initial_memo.mutation_seqs();
+    let feed_gen = initial_memo.feed_gen();
+    let cache: WriteCache = Arc::new(Mutex::new(initial_memo));
+
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.receipt = Some(ReceiptAddr {
+        path: Path("a_receipts/log.md".into()),
+        anchor: "r-000100".into(),
+    });
+
+    let observe = || cache.lock().unwrap().overlay_root();
+    let feed = LiveHintFeed;
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_h = Arc::clone(&swapped);
+    let cache_h = Arc::clone(&cache);
+    let root_h = root.clone();
+    fs::with_force_cross_mount_receipt(|| {
+        fs::with_on_fsync_dir(
+            move |_dir| {
+                if !swapped_h.swap(true, Ordering::SeqCst) {
+                    // Simulate `commit_rebaseline` replacing `*cache` with a
+                    // fresh `DomainCache` sharing `feed_gen`, whose steady-state
+                    // `(observe_seq, membership_seq)` matches `before_seqs`
+                    // `(1, 0)` while `instance_id()` differs.
+                    let mut fresh = fs::DomainCache::with_feed(feed_gen.clone());
+                    let _ = fresh.root(&root_h).unwrap();
+                    assert_ne!(fresh.instance_id(), before_id);
+                    assert_eq!(fresh.mutation_seqs().0, before_seqs.0);
+                    assert_eq!(fresh.mutation_seqs().1, before_seqs.1);
+                    *cache_h.lock().unwrap() = fresh;
+                }
+            },
+            || {
+                splice(
+                    &root,
+                    None,
+                    &sp,
+                    &[],
+                    Some(ResidentDoor {
+                        cache: &cache,
+                        observe: &observe,
+                        sql_world: None,
+                        feed: Some(&feed),
+                    }),
+                )
+                .expect("barrier splice succeeds across concurrent rebaseline");
+            },
+        );
+    });
+    assert!(
+        swapped.load(Ordering::SeqCst),
+        "barrier fsync must have fired"
+    );
+    assert!(
+        cache.lock().unwrap().pending_losses() > 0,
+        "concurrent Rung::Rebaseline during Barrier with identical (observe_seq, membership_seq) MUST note_loss via instance_id mismatch"
+    );
+}

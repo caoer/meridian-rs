@@ -110,6 +110,21 @@ pub struct PremiseVouchExpectation<'a> {
     pub scope: &'a fs::domain::Scope,
 }
 
+/// Handle to a live watcher feed captured off `Mutex<DomainCache>` during a
+/// mid-commit durability barrier ([`DoorFeed::barrier_dirty_hint`]).
+///
+/// Calling [`Self::note_dirty_under_memo`] while `Mutex<DomainCache>` is still
+/// held only locks the feed's inner event state (strictly obeying
+/// `Mutex<DomainCache> -> sync.state`), closing the drop-to-`note_dirty`
+/// stale-vouch window without putting a healthy live feed into 30 s backstop
+/// loss mode.
+pub trait BarrierDirtyHint {
+    /// Queue workspace-relative `paths` into the live feed's dirty set while
+    /// `Mutex<DomainCache>` is still held. Implementations must NOT acquire
+    /// registry map locks (`feeds`, `domain_caches`, `rings`).
+    fn note_dirty_under_memo(&self, paths: &[&FsPath]);
+}
+
 /// Outcome of vouching an ordered live feed under the write lock for a wide
 /// guard (`if_root` or folder premise).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,12 +189,15 @@ pub trait DoorFeed {
         false
     }
 
-    /// Hint dirty workspace-relative paths to the live feed (outside-edit
-    /// primitive). Used after a mid-commit durability barrier so any outside
-    /// edit to an already-landed target absorbed during the barrier is
-    /// re-checked promptly on the next `detect()` instead of masked by
-    /// `overlay_reserved`. Default is a no-op when no live feed exists.
-    fn note_dirty(&self, _paths: &[&FsPath]) {}
+    /// Capture a live-feed dirty-hint handle while `Mutex<DomainCache>` is NOT
+    /// held (during a mid-commit durability barrier). Returns `None` when no
+    /// live feed is bound to this door's published memo (`FeedSlot::Failed`,
+    /// retired memo, or standalone/no-op feed), causing
+    /// `close_hold_after_commit` to call `note_loss` under
+    /// `Mutex<DomainCache>` before releasing `memo`.
+    fn barrier_dirty_hint(&self) -> Option<Box<dyn BarrierDirtyHint>> {
+        None
+    }
 }
 
 /// How long a door without a deadline of its own waits for the memo.
@@ -520,17 +538,19 @@ impl<'a> WriteCacheHandle<'a> {
 }
 
 /// State tracked across a mid-commit [`fs::SetCommitEvent`] sequence.
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct SetCommitState {
     memo_dropped: bool,
     barrier_ran: bool,
-    barrier_membership_moved: bool,
+    barrier_note_loss: bool,
+    barrier_hint: Option<Box<dyn BarrierDirtyHint>>,
 }
 
 /// Handle a mid-commit [`fs::SetCommitEvent`] off `Mutex<DomainCache>`:
 /// - On [`fs::SetCommitEvent::Barrier`], drop `memo`, flush prerequisite
-///   parent directories while `.meridian/write.lock` stays held, and
-///   unconditionally re-acquire the raw memo mutex without calling
+///   parent directories while `.meridian/write.lock` stays held, capture a
+///   [`BarrierDirtyHint`] off `Mutex<DomainCache>` (preserving lock order),
+///   and unconditionally re-acquire the raw memo mutex without calling
 ///   `feed.lock()` or checking deadline/stopping — once the first rename has
 ///   landed (`caller::landed`), an in-flight commit must finish rather than
 ///   aborting mid-sequence on graceful shutdown or deadline expiry.
@@ -547,13 +567,20 @@ fn handle_set_commit_event<'d>(
         fs::SetCommitEvent::Barrier(syncs) => {
             state.memo_dropped = true;
             state.barrier_ran = true;
-            let before = memo.as_ref().map(|m| m.mutation_seqs());
+            let before = memo.as_ref().map(|m| (m.instance_id(), m.mutation_seqs()));
             drop(memo.take());
             syncs.flush();
+            let hint = door.feed.and_then(DoorFeed::barrier_dirty_hint);
+            if hint.is_none() {
+                state.barrier_note_loss = true;
+            }
+            state.barrier_hint = hint;
             let reacquired = fs::lock_memo(&door.cache);
-            let after = reacquired.mutation_seqs();
-            if before.is_none_or(|b| b.1 != after.1) {
-                state.barrier_membership_moved = true;
+            let after = (reacquired.instance_id(), reacquired.mutation_seqs());
+            if before.is_none_or(|(id, seqs)| {
+                id != after.0 || seqs.0 != after.1.0 || seqs.1 != after.1.1
+            }) {
+                state.barrier_note_loss = true;
             }
             *memo = Some(reacquired);
         }
@@ -608,33 +635,41 @@ fn close_hold<'s>(
     Ok((root_after, publish))
 }
 
-/// [`close_hold`] paired with post-barrier notification: when a mid-commit
+/// [`close_hold`] paired with post-barrier invalidation: when a mid-commit
 /// [`fs::SetCommitEvent::Barrier`] temporarily released `Mutex<DomainCache>`,
 /// an outside edit to an already-landed target (including an ABA bounce back to
 /// pre-commit bytes) may have been absorbed by the live feed during the barrier
-/// and then overwritten in the memo by `overlay_reserved`. Re-hinting `written`
-/// through [`DoorFeed::note_dirty`] keeps subscribers prompt (<= 250 ms) with
-/// zero extra work when untouched (echo no-op); standalone/unwatched caches or
-/// concurrent membership changes note a loss instead.
+/// and then overwritten in the memo by `overlay_reserved`.
+///
+/// Both paths run UNDER `Mutex<DomainCache>` BEFORE `close_hold` releases
+/// `memo`, eliminating any drop-to-`note_dirty` stale-vouch window:
+/// - With a live feed handle captured off-lock during the barrier
+///   ([`BarrierDirtyHint::note_dirty_under_memo`]), `written` is queued into
+///   `feed.sync.state` before unlock (strict lock order
+///   `write.lock -> Mutex<DomainCache> -> sync.state`), keeping subscribers
+///   prompt (<= 250 ms) with zero extra work when untouched (echo no-op).
+/// - When no live feed backed the door (`door.feed.is_none()`,
+///   `FeedSlot::Failed`, retired memo, or default no-op `DoorFeed`) or domain
+///   membership moved across the barrier (`barrier_note_loss`), `note_loss`
+///   runs under `Mutex<DomainCache>` before unlock.
 fn close_hold_after_commit<'s>(
     memo: fs::MemoGuard<'_, fs::DomainCache>,
     door: &WriteCacheHandle<'_>,
     seq: Option<&'s dyn crate::seq::SeqSink>,
     written: &[(&str, &str)],
-    state: SetCommitState,
+    state: &SetCommitState,
 ) -> Result<(Root, Option<crate::seq::Publish<'s>>), Box<ErrorBody>> {
-    if state.barrier_ran && (door.feed.is_none() || state.barrier_membership_moved) {
-        memo.feed_gen()
-            .note_loss("write-door-barrier-concurrent-apply");
+    if state.barrier_ran {
+        if state.barrier_note_loss || state.barrier_hint.is_none() || door.feed.is_none() {
+            memo.feed_gen()
+                .note_loss("write-door-barrier-concurrent-apply");
+        }
+        if let Some(hint) = &state.barrier_hint {
+            let dirty_paths: Vec<&FsPath> = written.iter().map(|(p, _)| FsPath::new(p)).collect();
+            hint.note_dirty_under_memo(&dirty_paths);
+        }
     }
-    let closed = close_hold(memo, seq, written)?;
-    if state.barrier_ran
-        && let Some(feed) = door.feed
-    {
-        let dirty_paths: Vec<&FsPath> = written.iter().map(|(p, _)| FsPath::new(p)).collect();
-        feed.note_dirty(&dirty_paths);
-    }
-    Ok(closed)
+    close_hold(memo, seq, written)
 }
 
 /// The workspace's write-plane fallback cache, created on first use.
@@ -2570,7 +2605,7 @@ fn splice_commit_only_lock(
         }
         overlay_reserved(&mut memo, &written)?;
         let (root_after, publish) =
-            close_hold_after_commit(memo, door, seq, &written, commit_state)?;
+            close_hold_after_commit(memo, door, seq, &written, &commit_state)?;
         pending_syncs.flush();
 
         let mut files: Vec<DeltaFile> = Vec::new();
@@ -4859,7 +4894,7 @@ fn commit_set<'s>(
     if let Some((path, raw)) = &promo_written {
         written.push((path.as_str(), raw));
     }
-    let (root_after, publish) = close_hold_after_commit(memo, door, seq, &written, commit_state)
+    let (root_after, publish) = close_hold_after_commit(memo, door, seq, &written, &commit_state)
         .map_err(CommitSetError::Env)?;
     pending_syncs.flush();
     let mut files: Vec<DeltaFile> = Vec::new();
@@ -7700,12 +7735,21 @@ pub(crate) fn acquire_write_lock_within(
         .map_err(|e| {
             if e.kind() == ErrorKind::WouldBlock {
                 let mut w = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                let holder = match fs::WriteLock::holder(root) {
-                    Some((name, held)) => format!(
-                        " (held {:.1} s so far by this process's {name})",
+                let holder = match fs::WriteLock::peek_last_busy_holder() {
+                    Some(fs::BusyLockHolder::InProcess { holder, held }) => format!(
+                        " (held {:.1} s so far by this process's {holder})",
                         held.as_secs_f64()
                     ),
-                    None => " (holder unknown to this process)".to_owned(),
+                    Some(fs::BusyLockHolder::External) => {
+                        " (holder unknown to this process)".to_owned()
+                    }
+                    None => match fs::WriteLock::holder(root) {
+                        Some((name, held)) => format!(
+                            " (held {:.1} s so far by this process's {name})",
+                            held.as_secs_f64()
+                        ),
+                        None => " (holder unknown to this process)".to_owned(),
+                    },
                 };
                 w.message = Some(format!(
                     "another meridian writer holds .meridian/write.lock — transient; retry{holder}"
@@ -11628,7 +11672,7 @@ fn commit_batch<'s>(
     if let Some((path, raw)) = &promo_written {
         written.push((path.as_str(), raw));
     }
-    let (root_after, publish) = close_hold_after_commit(memo, door, seq, &written, commit_state)
+    let (root_after, publish) = close_hold_after_commit(memo, door, seq, &written, &commit_state)
         .map_err(CommitError::Env)?;
     pending_syncs.flush();
     let after_receipt = receipt_state.map(|(rp, composed)| build_doc(&Path(rp.clone()), &composed));
