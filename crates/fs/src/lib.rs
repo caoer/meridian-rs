@@ -1557,6 +1557,7 @@ impl LeafSnapshot {
 #[derive(Debug)]
 pub struct UnlockedApplySnap {
     instance_id: u64,
+    next_sweep_start_seq: u64,
     observe_seq: u64,
     membership_seq: u64,
     mut_seq: u64,
@@ -1730,6 +1731,10 @@ pub struct DomainCache {
     instance_id: u64,
     next_sweep_start_seq: u64,
     committed_sweep_start_seq: u64,
+    /// Cross-thread [`ObservationOrder`] of the latest full observation (or
+    /// unpatched rebaseline) committed on this memo, used to decide whether an
+    /// unlocked floor sweep may yield across an `instance_id` change.
+    committed_sweep_order: ObservationOrder,
     observe_seq: u64,
     membership_seq: u64,
     /// `membership_seq` at the last full observation. Behind it, a commit has
@@ -2103,6 +2108,10 @@ pub struct RootSweepOutput {
 /// zero.
 #[derive(Debug)]
 pub struct PartialSweep {
+    instance_id: u64,
+    observe_seq: u64,
+    membership_seq: u64,
+    mut_seq: u64,
     moved: Vec<(PathBuf, LeafSeen)>,
     calibration: Option<stable::Calibration>,
     reads: u64,
@@ -2233,6 +2242,10 @@ impl RootSweepPrep {
             let err = plain_refusal(refusal);
             let partial = (is_caller_left(&err) && moved.iter().any(|(_, e)| e.seen.is_some()))
                 .then_some(PartialSweep {
+                    instance_id: self.instance_id,
+                    observe_seq: self.observe_seq,
+                    membership_seq: self.membership_seq,
+                    mut_seq: self.mut_seq,
                     moved,
                     calibration: self.calibration,
                     reads,
@@ -2274,6 +2287,7 @@ impl Default for DomainCache {
             instance_id: NEXT_DOMAIN_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             next_sweep_start_seq: 0,
             committed_sweep_start_seq: 0,
+            committed_sweep_order: ObservationOrder::default(),
             observe_seq: 0,
             membership_seq: 0,
             observed_membership_seq: 0,
@@ -2344,6 +2358,7 @@ impl DomainCache {
             instance_id: _,
             next_sweep_start_seq: _,
             committed_sweep_start_seq: _,
+            committed_sweep_order: _,
             observe_seq: _,
             membership_seq: _,
             observed_membership_seq: _,
@@ -2723,6 +2738,7 @@ impl DomainCache {
         self.active_sweeps.fetch_add(1, Ordering::AcqRel);
         UnlockedApplySnap {
             instance_id: self.instance_id,
+            next_sweep_start_seq: self.next_sweep_start_seq,
             observe_seq: self.observe_seq,
             membership_seq: self.membership_seq,
             mut_seq: self.mut_seq,
@@ -2735,9 +2751,27 @@ impl DomainCache {
     /// Inspect what mutated on this memo since `snap` was captured and release
     /// the unlocked-apply guard under `Mutex<DomainCache>`.
     pub fn finish_unlocked_apply(&mut self, snap: UnlockedApplySnap) -> UnlockedApplyDiff {
+        self.finish_unlocked_apply_inner(snap, false)
+    }
+
+    /// Inspect what mutated on this memo since `snap` was captured for an
+    /// off-lock `Pending::Paths` / `Pending::Updates` apply, also invalidating
+    /// if a newer unlocked floor sweep started (`next_sweep_start_seq` moved)
+    /// while this apply was off-lock so pre-sweep reads never land in
+    /// `recent_overlays` ahead of that newer sweep.
+    pub fn finish_unlocked_paths_apply(&mut self, snap: UnlockedApplySnap) -> UnlockedApplyDiff {
+        self.finish_unlocked_apply_inner(snap, true)
+    }
+
+    fn finish_unlocked_apply_inner(
+        &mut self,
+        snap: UnlockedApplySnap,
+        invalidate_on_newer_sweep: bool,
+    ) -> UnlockedApplyDiff {
         if self.instance_id != snap.instance_id
             || self.observe_seq != snap.observe_seq
             || self.membership_seq != snap.membership_seq
+            || (invalidate_on_newer_sweep && self.next_sweep_start_seq != snap.next_sweep_start_seq)
         {
             let membership_changed = self.membership_seq != snap.membership_seq;
             self.release_sweep_guard(snap.guard);
@@ -2790,9 +2824,11 @@ impl DomainCache {
     /// Keep the settled, fence-clean member reads from a dropped first sweep
     /// so the next caller starts where this one stopped instead of re-reading
     /// the corpus from zero. Never publishes a baseline (`scope_seen` stays
-    /// `None`) and does nothing if a baseline has already landed or another
-    /// unlocked sweep is concurrently in flight (so an abandoned reader never
-    /// forces a live sibling's sweep to retry).
+    /// `None`) and discards `partial.moved` if a baseline has already landed,
+    /// another unlocked sweep is concurrently in flight, or any of
+    /// `(instance_id, observe_seq, membership_seq, mut_seq)` advanced since
+    /// the sweep started (e.g., `invalidate_for_reobserve` or
+    /// `note_concurrent_membership`).
     pub fn retain_unobserved_reads(&mut self, mut partial: PartialSweep) {
         self.reads += partial.reads;
         if self.calibration.is_none()
@@ -2800,7 +2836,13 @@ impl DomainCache {
         {
             self.calibration = Some(cal);
         }
-        if self.scope_seen.is_none() && self.active_sweeps.load(Ordering::Acquire) == 1 {
+        if self.scope_seen.is_none()
+            && self.active_sweeps.load(Ordering::Acquire) == 1
+            && self.instance_id == partial.instance_id
+            && self.observe_seq == partial.observe_seq
+            && self.membership_seq == partial.membership_seq
+            && self.mut_seq == partial.mut_seq
+        {
             self.retain_partial_leaves(partial.moved);
         }
         self.release_sweep_guard(partial.guard);
@@ -2855,15 +2897,20 @@ impl DomainCache {
         // Yield only when a full observation that STARTED strictly after this
         // sweep started has already committed (guaranteeing strictly fresher
         // disk truth and `acked_losses >= out.losses_at_start`), or a fresh
-        // re-baselined instance replaced this memo after we released the lock.
+        // re-baselined instance whose observation started strictly after this
+        // sweep started and absorbed at least `out.losses_at_start` replaced
+        // this memo after we released the lock.
         // Not when a commit's config moved the membership since: the memo can
         // then lack files its rules admit.
         if (self.instance_id == out.instance_id
             && self.membership_seq == out.membership_seq
             && self.committed_sweep_start_seq > out.sweep_start_seq
+            && self.acked_losses >= out.losses_at_start
             || self.instance_id != out.instance_id
                 && self.membership_seq == self.observed_membership_seq
-                && !self.restored_unobserved)
+                && !self.restored_unobserved
+                && self.committed_sweep_order > out.started_order
+                && self.acked_losses >= out.losses_at_start)
             && self.scope_seen.is_some()
         {
             let cleanup = SweepCleanup {
@@ -2929,6 +2976,7 @@ impl DomainCache {
         }
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(out.sweep_start_seq);
+        self.committed_sweep_order = self.committed_sweep_order.max(out.started_order);
         self.observe_seq += 1;
         self.observed_membership_seq = self.membership_seq;
         self.mut_seq += 1;
@@ -3131,6 +3179,49 @@ impl DomainCache {
         if self.active_sweeps.load(Ordering::Acquire) > 0 {
             self.membership_seq += 1;
             self.mut_seq += 1;
+        }
+    }
+
+    /// Sequence triple `(observe_seq, membership_seq, mut_seq)` used to detect
+    /// concurrent memo mutations across a temporary lock release (e.g., a
+    /// durability barrier during a multi-file commit).
+    #[must_use]
+    pub const fn mutation_seqs(&self) -> (u64, u64, u64) {
+        (self.observe_seq, self.membership_seq, self.mut_seq)
+    }
+
+    /// Invalidate cached scope, served root, mirror, leaf log, and overlay
+    /// journal in O(paths) under `Mutex<DomainCache>` (zero disk I/O),
+    /// removing candidate `paths` from `leaves`/`tree` (advancing `stamps`)
+    /// and stripping their ancestor entries from `dirs` while bumping
+    /// `observe_seq`, `membership_seq`, and `mut_seq` so no in-flight unlocked
+    /// sweep or unlocked feed apply can commit transient pre-rollback state.
+    /// The next observer re-baselines off-lock via [`Self::prepare_root_sweep`].
+    pub fn invalidate_for_reobserve(&mut self, paths: &[&Path]) {
+        self.scope_seen = None;
+        self.served = None;
+        *self
+            .served_mirror
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.overlay_journal = None;
+        self.reset_leaf_log();
+        self.observe_seq += 1;
+        self.membership_seq += 1;
+        self.mut_seq += 1;
+        self.feed.note_loss("write-door-commit-rollback");
+        for &rel in paths {
+            self.stamp_advance(rel);
+            self.remove_leaf_entry(rel, false);
+            self.tree.remove_leaf(rel);
+            let mut parent = rel.parent();
+            while let Some(dir) = parent {
+                self.dirs.remove(dir);
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                parent = dir.parent();
+            }
         }
     }
 
@@ -3379,6 +3470,7 @@ impl DomainCache {
         self.sweeps += 1;
         self.next_sweep_start_seq += 1;
         let sweep_start_seq = self.next_sweep_start_seq;
+        let started_order = ObservationOrder::now();
         let losses_at_start = self.feed.losses();
         let trust = self.trust_context(root);
         let (mut rels, mut offenders, fresh_dirs, listings) =
@@ -3503,6 +3595,7 @@ impl DomainCache {
         // word (§6.5).
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(sweep_start_seq);
+        self.committed_sweep_order = self.committed_sweep_order.max(started_order);
         self.observe_seq += 1;
         self.observed_membership_seq = self.membership_seq;
         self.mut_seq += 1;
@@ -4282,6 +4375,50 @@ impl DomainCache {
                 left: false,
             };
             journal.moved.insert(rel.to_path_buf(), leaf);
+        }
+    }
+
+    /// Cross-thread [`ObservationOrder`] of the latest full observation
+    /// committed on this memo.
+    #[must_use]
+    pub const fn committed_sweep_order(&self) -> ObservationOrder {
+        self.committed_sweep_order
+    }
+
+    /// Adopt instance-spanning state from `old` right before replacing
+    /// `*old = self` on `Rung::Rebaseline`:
+    /// - overlay journal ([`Self::adopt_overlay_journal`]),
+    /// - shared `served_mirror` handle (immediately publishing `self`'s folded
+    ///   root so `Registry::served_mirrors` / `mirrored_head` stays live),
+    /// - `committed_sweep_order` bounded by `rebaseline_started` (and cleared
+    ///   when concurrent write-door overlays were preserved onto `self` for
+    ///   re-verification) so an older or overlay-patched rebaseline never
+    ///   causes a newer in-flight floor sweep to yield.
+    pub fn adopt_from_rebaseline(
+        &mut self,
+        old: &mut DomainCache,
+        rebaseline_started: ObservationOrder,
+        preserved_concurrent: bool,
+    ) {
+        self.adopt_overlay_journal(old);
+        self.served_mirror = Arc::clone(&old.served_mirror);
+        if let Some((_, root)) = &self.served {
+            *self
+                .served_mirror
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Some(root.clone());
+        } else if self.scope_seen.is_some() {
+            let _ = self.overlay_root();
+        } else {
+            *self
+                .served_mirror
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        if preserved_concurrent {
+            self.committed_sweep_order = ObservationOrder::default();
+        } else {
+            self.committed_sweep_order = self.committed_sweep_order.min(rebaseline_started);
         }
     }
 
@@ -9208,6 +9345,7 @@ impl StagedSet {
         }
         let _active_set_commit = ActiveSetCommitGuard::enter();
         let mut syncs = PendingDirSyncs::default();
+        let mut any_renamed = false;
         for i in 0..self.contents.len() {
             if i == self.leading_count && self.leading_count > 0 && !syncs.dirs.is_empty() {
                 // Leading anchor promotion barrier (G3): make promoted target
@@ -9218,11 +9356,14 @@ impl StagedSet {
             before_step(i);
             let member = &self.contents[i];
             match member.land_without_dir_sync() {
-                Ok(Some(dst)) => syncs.push_parent(dst),
+                Ok(Some(dst)) => {
+                    any_renamed = true;
+                    syncs.push_parent(dst);
+                }
                 Ok(None) => {}
                 Err(e) => {
                     syncs.dirs.clear();
-                    if i > 0 {
+                    if any_renamed {
                         on_event(SetCommitEvent::BeforeRollback);
                     }
                     let restore = self.restore_renamed(i);
@@ -9247,7 +9388,7 @@ impl StagedSet {
             }
             if let Err(e) = self.verify_receipt().and_then(|()| rename_only(staged)) {
                 syncs.dirs.clear();
-                if !self.contents.is_empty() {
+                if any_renamed {
                     on_event(SetCommitEvent::BeforeRollback);
                 }
                 let restore = self.restore_renamed(self.contents.len());
@@ -11202,6 +11343,74 @@ mod tests {
                 .collect();
             assert!(tmps.is_empty(), "{sub} must have no .tmp litter: {tmps:?}");
         }
+    }
+
+    /// Rollback contract Row 1 (`any_renamed` guard): when every content member
+    /// in a set was unchanged (`land_without_dir_sync` returned `Ok(None)`) and
+    /// receipt verification fails afterwards, nothing was renamed on disk so
+    /// `SetCommitEvent::BeforeRollback` must NOT be emitted.
+    #[test]
+    fn unchanged_member_receipt_failure_skips_before_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a")).unwrap();
+        fs::create_dir_all(dir.path().join("r")).unwrap();
+
+        let cand1 = model::candidate_of_batch("a/one.md", &set_validated("unchanged"));
+        let cand2 = model::candidate_of_batch("a/two.md", &set_validated("unchanged"));
+        fs::write(dir.path().join("a/one.md"), cand1.raw()).unwrap();
+        fs::write(dir.path().join("a/two.md"), cand2.raw()).unwrap();
+        fs::write(dir.path().join("r/log.md"), "# Log\n").unwrap();
+
+        let members = vec![
+            SetMember {
+                content_path: Path::new("a/one.md"),
+                payload: SetPayload::Replace {
+                    expected_content: cand1.raw().as_bytes(),
+                    candidate: &cand1,
+                },
+            },
+            SetMember {
+                content_path: Path::new("a/two.md"),
+                payload: SetPayload::Replace {
+                    expected_content: cand2.raw().as_bytes(),
+                    candidate: &cand2,
+                },
+            },
+        ];
+        let append = model::ReceiptAppend {
+            span: model::ByteSpan { start: 6, end: 6 },
+            text: "- r-1\n".into(),
+        };
+        let staged = super::stage_set_expected(
+            &root,
+            &members,
+            Some((Path::new("r/log.md"), &append, b"# Log\n")),
+        )
+        .unwrap();
+
+        let receipt_path = dir.path().join("r/log.md");
+        let before_rollback_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let br_h = std::sync::Arc::clone(&before_rollback_fired);
+        let err = staged
+            .commit_stepped_with_hook(
+                |step| {
+                    if step == 2 {
+                        fs::write(&receipt_path, "# Log\n- outsider\n").unwrap();
+                    }
+                },
+                |event| {
+                    if matches!(event, super::SetCommitEvent::BeforeRollback) {
+                        br_h.store(true, Ordering::SeqCst);
+                    }
+                },
+            )
+            .expect_err("receipt drift must fail");
+        assert!(is_write_conflict(&err), "expected write_conflict: {err}");
+        assert!(
+            !before_rollback_fired.load(Ordering::SeqCst),
+            "BeforeRollback must not fire when no content member was renamed"
+        );
     }
 
     /// Run `body` with `hook` invoked right before each OS rename on this
@@ -15852,6 +16061,114 @@ mod stable_trust_tests {
             "second sweep re-read retained files: second={second_reads}, kept={kept}"
         );
         assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
+    }
+
+    /// PR #695 R2 (seq-gating `PartialSweep` / `retain_unobserved_reads`):
+    /// (1) an aborted warm/cold sweep whose reads were taken BEFORE
+    /// `invalidate_for_reobserve` must NOT re-insert transient pre-rollback
+    /// leaves into `self.leaves` once `scope_seen` is cleared;
+    /// (2) an aborted cold sweep across a concurrent `note_concurrent_membership`
+    /// must likewise be discarded rather than retaining reads taken under a
+    /// superseded membership generation.
+    #[test]
+    fn retain_unobserved_reads_discards_partial_sweep_after_invalidation_or_seq_move() {
+        // Case 1: warm sweep reads transient D2 and aborts with Gone::Left;
+        // rollback runs invalidate_for_reobserve (clearing scope_seen and
+        // bumping observe_seq/membership_seq/mut_seq). retain_unobserved_reads
+        // must discard partial.moved so phantom D2 never re-enters self.leaves.
+        {
+            let files: Vec<(String, Vec<u8>)> = (0..80)
+                .map(|i| (format!("f{i:02}.md"), format!("# File {i}\n").into_bytes()))
+                .collect();
+            let borrowed: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+            let (_tmp, root) = workspace(&borrowed);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            let mut cache = DomainCache::new();
+            let _ = cache.root(&root).unwrap();
+
+            // Write transient D2 on f00.md..f19.md; settle past granule so
+            // the aborted sweep stamps `seen: Some(...)` on f00.md before aborting.
+            let d2 = b"# Transient D2\n";
+            for i in 0..20 {
+                std::fs::write(root.0.join(format!("f{i:02}.md")), d2).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            let scope = crate::domain::Scope::load(&root).unwrap();
+            let prep = cache.prepare_root_sweep(&root, scope);
+            let outcome = {
+                let looks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let _watch = crate::caller::watch_every(std::time::Duration::ZERO, move || {
+                    (looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 90)
+                        .then_some(crate::caller::Gone::Left)
+                });
+                prep.run_retaining(&root)
+            };
+            let (err, partial) = outcome.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+            let partial = partial.expect("aborted sweep must carry partial reads including f00.md");
+            assert!(
+                partial
+                    .moved
+                    .iter()
+                    .any(|(p, e)| p == Path::new("f00.md") && e.seen.is_some()),
+                "aborted sweep must have read settled f00.md = D2"
+            );
+
+            // Rollback restores D1 on disk and invalidates cache.
+            for (rel_str, bytes) in &files[..20] {
+                std::fs::write(root.0.join(rel_str), bytes).unwrap();
+            }
+            cache.invalidate_for_reobserve(&[Path::new("f00.md")]);
+            assert!(cache.leaf_digest(Path::new("f00.md")).is_none());
+
+            // Now the aborted sweep returns its PartialSweep.
+            cache.retain_unobserved_reads(partial);
+            assert!(
+                cache.leaf_digest(Path::new("f00.md")).is_none(),
+                "retain_unobserved_reads must discard PartialSweep after invalidate_for_reobserve"
+            );
+        }
+
+        // Case 2: cold sweep reads members and aborts with Gone::Left after a
+        // concurrent `note_concurrent_membership` bumped membership_seq/mut_seq.
+        {
+            let files: Vec<(String, Vec<u8>)> = (0..80)
+                .map(|i| (format!("f{i:02}.md"), format!("# File {i}\n").into_bytes()))
+                .collect();
+            let borrowed: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+            let (_tmp, root) = workspace(&borrowed);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            let mut cache = DomainCache::new();
+            let scope = crate::domain::Scope::load(&root).unwrap();
+            let prep = cache.prepare_root_sweep(&root, scope);
+            let outcome = {
+                let looks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let _watch = crate::caller::watch_every(std::time::Duration::ZERO, move || {
+                    (looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 110)
+                        .then_some(crate::caller::Gone::Left)
+                });
+                prep.run_retaining(&root)
+            };
+            let (err, partial) = outcome.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+            let partial = partial.expect("cold sweep must carry partial reads");
+
+            cache.note_concurrent_membership();
+            cache.retain_unobserved_reads(partial);
+            assert!(
+                cache.leaves.is_empty(),
+                "retain_unobserved_reads must discard cold PartialSweep after note_concurrent_membership"
+            );
+        }
     }
 
     #[test]
