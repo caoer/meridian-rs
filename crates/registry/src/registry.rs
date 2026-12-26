@@ -2178,7 +2178,7 @@ fn apply_pending_and_lock_timed<'a>(
     let started = Instant::now();
     let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
     if let ApplyMode::SkipOnSweepFloor { cookie_unproven } = mode {
-        let memo = fs::lock_within(cache, left())?;
+        let memo = lock_within_timed(cache, left(), queueing_wait.as_deref_mut())?;
         if !check_apply_root(workspace, expected_root) {
             drop(memo);
             Registry::collapse_feed_root(feed);

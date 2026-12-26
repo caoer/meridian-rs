@@ -2763,12 +2763,14 @@ impl WorkspaceRing {
                 }
             }
 
+            let pre_cache_exists = ws_root.0.exists();
             let pre_cache_root = live_root_id(&ws_root.0);
             let cache = match registry.domain_cache_for_ring(&ws_root.0, self) {
                 crate::registry::RingMemo::Live(cache) => cache,
                 crate::registry::RingMemo::IoError(err) => {
                     let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
-                    let swapped = live_root_id_changed(&ws_root.0, pre_cache_root);
+                    let swapped = live_root_id_changed(&ws_root.0, pre_cache_root)
+                        || (pre_cache_exists && !ws_root.0.exists());
                     // Preserve PR #634 R4 P1 #3: an already-deleted workspace on
                     // attempt 0 (absent before `domain_cache_for_ring` and still
                     // absent, with nothing invalidated) returns `IoError` so
