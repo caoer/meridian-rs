@@ -5361,8 +5361,11 @@ impl Registry {
         engine: &WorkspaceEngine,
         root_meta: &std::fs::Metadata,
     ) -> bool {
+        if !root_meta.is_dir() {
+            return false;
+        }
         #[cfg(unix)]
-        if !engine.root_id_matches(Some(feed::dir_identity_from_meta(root_meta))) {
+        if !engine.root_id_matches(feed::dir_identity_from_meta(root_meta)) {
             return false;
         }
         #[cfg(not(unix))]
@@ -5394,6 +5397,9 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         meta: &std::fs::Metadata,
     ) -> bool {
+        let Some(current) = feed::dir_identity_from_meta(meta) else {
+            return false;
+        };
         let root_ids = self
             .memo_root_ids
             .lock()
@@ -5401,8 +5407,7 @@ impl Registry {
         root_ids
             .get(workspace)
             .is_some_and(|(published, recorded)| {
-                Arc::ptr_eq(published, cache)
-                    && *recorded == Some(feed::dir_identity_from_meta(meta))
+                Arc::ptr_eq(published, cache) && *recorded == Some(current)
             })
     }
 
@@ -7272,6 +7277,7 @@ impl Registry {
             if let Some(checked) = checked
                 && self.is_published_prime_pair(workspace, ring, &cache)
                 && checked.still_matches(workspace)
+                && feed.as_ref().is_none_or(|feed| !feed.detect_root_lost())
             {
                 return RingMemo::Live(cache);
             }
@@ -7769,11 +7775,7 @@ impl Registry {
         // EACCES, watch limit, injected failure) so residency surfaces the
         // cause; otherwise skip publish if the workspace vanished (`NotFound`)
         // or became a non-directory (`NotADirectory`) during restore.
-        let unusable_publish = if matches!(slot, Some(FeedSlot::Failed(_))) {
-            None
-        } else {
-            Self::cold_entry_unusable_root(workspace)
-        };
+        let unusable_publish = Self::cold_entry_unusable_root(workspace);
         let mut feed = None;
         let mut replaced = None;
         let outcome;

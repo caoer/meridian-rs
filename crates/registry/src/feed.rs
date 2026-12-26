@@ -1410,15 +1410,13 @@ impl WorkspaceFeed {
     /// Whether this feed's workspace root was lost or replaced on disk
     /// according to an already-fetched `metadata(workspace)`.
     pub(crate) fn root_replaced_meta(&self, meta: &std::fs::Metadata) -> bool {
-        if self.root_lost() {
+        if self.root_lost() || !meta.is_dir() {
             return true;
         }
         #[cfg(unix)]
         if let Some(expected) = self.root_id {
-            return dir_identity_from_meta(meta) != expected;
+            return dir_identity_from_meta(meta) != Some(expected);
         }
-        #[cfg(not(unix))]
-        let _ = meta;
         false
     }
 
@@ -3520,15 +3518,22 @@ fn cookie_dir_ready(dir: &Path) -> std::io::Result<bool> {
 }
 
 #[cfg(unix)]
-pub(crate) fn dir_identity_from_meta(meta: &std::fs::Metadata) -> (u64, u64) {
+pub(crate) fn dir_identity_from_meta(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
-    (meta.dev(), meta.ino())
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
 }
 
 #[cfg(unix)]
 pub(crate) fn dir_identity(dir: &Path) -> std::io::Result<(u64, u64)> {
     let meta = std::fs::metadata(dir)?;
-    Ok(dir_identity_from_meta(&meta))
+    // A file that takes a removed directory's path can also take its inode
+    // number, so the number alone would name the file as the old root.
+    dir_identity_from_meta(&meta).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("workspace root {} is not a directory", dir.display()),
+        )
+    })
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
