@@ -670,3 +670,121 @@ fn requeue_removed_prefix_does_not_note_concurrent_prefix_window() {
         "partial requeued removed-prefix apply must not suppress sub/ via note_concurrent_prefix_window"
     );
 }
+
+/// PR #728 R2 P0 regression (`registry.rs:2067` with `:2318`):
+/// `apply_pending_and_lock_inner` only re-checked `feed.take()` under
+/// `Mutex<DomainCache>` on the `Pending::Clean` leg. When an unrelated dirty
+/// path (`notes/other.md`) was already in `feed`, `apply_paths_unlocked_inner`
+/// drops `Mutex<DomainCache>` across `read_paths_off_lock` and later commits
+/// `Applied::Members(_)`; if a concurrent mid-commit `Barrier` ->
+/// `overlay_reserved` clobbered `notes/plan.md` back to stale `V_commit` and
+/// queued `BarrierDirtyHint::note_dirty_under_memo(&["notes/plan.md"])` while
+/// off-lock, `apply_paths_unlocked_inner` must NOT return non-collapsing
+/// `Applied::Members(_)` and vouch the clobbered root.
+#[test]
+fn barrier_note_dirty_under_memo_during_unrelated_paths_apply_must_not_vouch_stale_root() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let committed = plan_page("August");
+    let outsider = plan_page("September");
+    let initial_other = "# Other\n\nv0\n";
+    let moved_other = "# Other\n\nunrelated-edit\n";
+    let ws = write_two_file_ws(home.path(), "ws-pr728-r2-p0", &committed, initial_other);
+    let (_r0, cache, feed) = warm_and_vouch(&reg, &ws);
+    let scope = fs::domain::Scope::load(&fs::WorkspaceRoot(ws.clone())).unwrap();
+
+    // Outside edit to `notes/plan.md` is absorbed so disk and memo hold
+    // `outsider` and `feed` is clean.
+    std::fs::write(ws.join("notes/plan.md"), &outsider).unwrap();
+    let _ = reg.currency_refresh(&ws, WAIT).unwrap();
+    assert_eq!(
+        cache.lock().unwrap().leaf_digest(Path::new("notes/plan.md")),
+        Some(model::leaf_digest(outsider.as_bytes()))
+    );
+
+    // Sub-case A: unrelated dirty path `notes/other.md` really moved
+    // (`Applied::Members(1)`); `door_observation_probe` must return `Unproven`.
+    {
+        std::fs::write(ws.join("notes/other.md"), moved_other).unwrap();
+        feed.note_dirty([Path::new("notes/other.md")]);
+
+        let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+        let r_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let cache_bg = Arc::clone(&cache);
+        let caller =
+            std::thread::spawn(move || r_bg.door_observation_probe(&ws_bg, &cache_bg, WAIT));
+
+        arrived
+            .recv_timeout(WAIT)
+            .expect("door_observation_probe must park in apply_paths_unlocked_inner");
+        {
+            // Exact Barrier -> overlay_reserved + note_dirty_under_memo action.
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_leaf(
+                Path::new("notes/plan.md"),
+                model::leaf_digest(committed.as_bytes()),
+            )
+            .unwrap();
+            feed.note_dirty([Path::new("notes/plan.md")]);
+        }
+        release.now();
+
+        let probe = caller.join().unwrap();
+        assert_eq!(
+            probe,
+            VouchedProbe::Unproven,
+            "door_observation_probe must NOT vouch stale root when note_dirty_under_memo queued target during unrelated paths apply"
+        );
+        // Follow-up apply drains `notes/plan.md` and restores outsider bytes.
+        let _ = reg.domain_cache(&ws);
+        assert_eq!(
+            cache.lock().unwrap().leaf_digest(Path::new("notes/plan.md")),
+            Some(model::leaf_digest(outsider.as_bytes())),
+            "follow-up apply must drain late dirty hint and restore outsider bytes"
+        );
+    }
+
+    // Sub-case B: unrelated dirty path `notes/other.md` is an echo no-op
+    // (`Applied::Members(0)`); `vouched_quiet_under` must return `false`.
+    {
+        let clobbered_root = scratch_root(&committed, moved_other);
+        feed.note_dirty([Path::new("notes/other.md")]);
+
+        let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+        let r_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let expected_root = clobbered_root.clone();
+        let scope_bg = scope.clone();
+        let caller = std::thread::spawn(move || {
+            r_bg.vouched_quiet_under(&ws_bg, &expected_root, &scope_bg)
+        });
+
+        arrived
+            .recv_timeout(WAIT)
+            .expect("vouched_quiet_under must park in apply_paths_unlocked_inner");
+        {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_leaf(
+                Path::new("notes/plan.md"),
+                model::leaf_digest(committed.as_bytes()),
+            )
+            .unwrap();
+            assert_eq!(memo.overlay_root().unwrap(), clobbered_root);
+            assert_eq!(memo.served_cached(), Some(&clobbered_root));
+            feed.note_dirty([Path::new("notes/plan.md")]);
+        }
+        release.now();
+
+        assert!(
+            !caller.join().unwrap(),
+            "vouched_quiet_under must NOT vouch clobbered root when note_dirty_under_memo queued target during unrelated echo paths apply"
+        );
+        let _ = reg.domain_cache(&ws);
+        assert_eq!(
+            cache.lock().unwrap().leaf_digest(Path::new("notes/plan.md")),
+            Some(model::leaf_digest(outsider.as_bytes())),
+            "follow-up apply must restore outsider bytes after echo-apply rejection"
+        );
+    }
+}
