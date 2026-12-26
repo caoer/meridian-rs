@@ -8765,6 +8765,165 @@ mod read_during_batch_apply_tests {
         server.shutdown();
     }
 
+    fn parse_slow_op_duration_us(line: &str) -> u64 {
+        line.split_whitespace()
+            .find_map(|tok| tok.strip_prefix("duration_us="))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("missing duration_us= in slow op line: {line}"))
+    }
+
+    fn parse_slow_op_phase_us(line: &str, name: &str) -> Option<u64> {
+        let prefix = format!("{name}=");
+        let rest = line.split_whitespace().find_map(|tok| {
+            let tok = tok.trim_start_matches("phases_us[").trim_end_matches(']');
+            tok.strip_prefix(&prefix)
+        })?;
+        rest.split('x').next().unwrap_or(rest).parse::<u64>().ok()
+    }
+
+    /// A non-pin splice whose pre-lock `stage_batch` (temp write + fsync) is
+    /// slow must log that time under its own `write.stage` phase and name each
+    /// pre-lock step (`write.resolve`, `write.load`, `write.middleware`,
+    /// `write.check`, `write.stage`) so the slow-op line accounts for its whole
+    /// duration outside `flock.hold.door`.
+    #[test]
+    fn slow_op_splice_logs_stage_batch_and_prelock_phases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(&tmp, &[("note.md", "# Note\n\nv1\n")]);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let obj: Map<String, Value> = serde_json::from_value(json!({
+            "id": 1,
+            "op": "splice",
+            "path": "note.md",
+            "actor": "stage-timing-test",
+            "force": true,
+            "edits": [{
+                "target": {"hpath": [{"h": "Note"}]},
+                "edit": {"match": {"old": "v1", "new": "v2"}},
+            }],
+        }))
+        .unwrap();
+        let (resp, _) = fs::with_on_stage_file(
+            |_| std::thread::sleep(Duration::from_millis(150)),
+            || serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None),
+        );
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp.ok, "splice succeeded: {resp:?}");
+        let line = lines
+            .iter()
+            .find(|l| l.contains("slow op splice"))
+            .unwrap_or_else(|| panic!("expected slow op splice line: {lines:?}"));
+        eprintln!("SPLICE_SLOW_OP_LINE {line}");
+
+        for phase in [
+            "write.resolve=",
+            "write.load=",
+            "write.middleware=",
+            "write.check=",
+            "write.stage=",
+            "flock.hold.door=",
+        ] {
+            assert!(
+                line.contains(phase),
+                "slow op splice missing {phase}: {line}"
+            );
+        }
+
+        let duration_us = parse_slow_op_duration_us(line);
+        let stage_us = parse_slow_op_phase_us(line, "write.stage")
+            .unwrap_or_else(|| panic!("write.stage missing from {line}"));
+        let flock_us = parse_slow_op_phase_us(line, "flock.hold.door")
+            .unwrap_or_else(|| panic!("flock.hold.door missing from {line}"));
+        assert!(
+            stage_us >= 140_000,
+            "write.stage ({stage_us}us) must capture the 150ms stage_batch stall: {line}"
+        );
+        assert!(
+            stage_us <= duration_us,
+            "write.stage ({stage_us}us) must not exceed duration_us ({duration_us}us): {line}"
+        );
+        assert!(
+            flock_us + 100_000 < duration_us,
+            "flock.hold.door ({flock_us}us) must exclude pre-lock stage_batch stall (duration_us={duration_us}us): {line}"
+        );
+        server.shutdown();
+    }
+
+    /// A guarded `create` whose pre-lock staging (`stage_create_if_parent_exists`)
+    /// is slow logs its pre-lock steps (`write.resolve`, `write.middleware`,
+    /// `write.check`, `write.stage`) outside `flock.hold.door`.
+    #[test]
+    fn slow_op_create_logs_prelock_phases_including_stage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(&tmp, &[("seed.md", "# Seed\n\nbody\n")]);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let obj: Map<String, Value> = serde_json::from_value(json!({
+            "id": 2,
+            "op": "create",
+            "path": "born.md",
+            "actor": "stage-timing-test",
+            "body": "# Born\n\nhello\n",
+        }))
+        .unwrap();
+        let (resp, _) = fs::with_on_stage_file(
+            |_| std::thread::sleep(Duration::from_millis(150)),
+            || serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None),
+        );
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp.ok, "create succeeded: {resp:?}");
+        let line = lines
+            .iter()
+            .find(|l| l.contains("slow op create"))
+            .unwrap_or_else(|| panic!("expected slow op create line: {lines:?}"));
+        eprintln!("CREATE_SLOW_OP_LINE {line}");
+
+        for phase in [
+            "write.resolve=",
+            "write.middleware=",
+            "write.check=",
+            "write.stage=",
+            "flock.hold.door=",
+        ] {
+            assert!(
+                line.contains(phase),
+                "slow op create missing {phase}: {line}"
+            );
+        }
+
+        let duration_us = parse_slow_op_duration_us(line);
+        let stage_us = parse_slow_op_phase_us(line, "write.stage")
+            .unwrap_or_else(|| panic!("write.stage missing from {line}"));
+        let flock_us = parse_slow_op_phase_us(line, "flock.hold.door")
+            .unwrap_or_else(|| panic!("flock.hold.door missing from {line}"));
+        assert!(
+            stage_us >= 140_000,
+            "write.stage ({stage_us}us) must capture the 150ms pre-lock stage stall: {line}"
+        );
+        assert!(
+            stage_us <= duration_us,
+            "write.stage ({stage_us}us) must not exceed duration_us ({duration_us}us): {line}"
+        );
+        assert!(
+            flock_us + 100_000 < duration_us,
+            "flock.hold.door ({flock_us}us) must exclude pre-lock stage stall (duration_us={duration_us}us): {line}"
+        );
+        server.shutdown();
+    }
+
     /// A record-only splice tolerates a failed watcher without a sweep.
     /// A world guard needs a fresh observation even when the watcher fails.
     #[test]
