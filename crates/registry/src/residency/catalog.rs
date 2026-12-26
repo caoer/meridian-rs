@@ -289,6 +289,7 @@ impl Slot {
 
 /// Pure CPU descriptor facts extracted from a [`model::Document`] before
 /// dropping its parsed tree so controller registration can be batched.
+#[derive(Clone)]
 pub(crate) struct SlotFacts {
     revision: NodeRev,
     link_roots: Box<[addr::MountName]>,

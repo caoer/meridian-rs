@@ -316,6 +316,9 @@ impl RawStore {
             if record.len != len {
                 return Err(invalid("conflicting raw identity length"));
             }
+            if model::leaf_digest(bytes) != digest {
+                return Err(invalid("raw backing content digest mismatch"));
+            }
             let location = lock(&record.location)?.clone();
             if visit(&location, len, &digest, |_| Ok(())).is_ok() {
                 return Ok(RawHandle(Arc::clone(record)));
@@ -1344,5 +1347,14 @@ mod tests {
             .expect_err("mismatched digest must fail read-back verification");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(store.stats().unwrap().live_records, 0);
+
+        // Even when an existing record already sits at `good_digest` with the
+        // same byte length, passing different bytes must still refuse InvalidData.
+        let good = store.retain(b"real payload").unwrap();
+        let err_dup = store
+            .retain_verified(b"fake payload", good.digest())
+            .expect_err("dedup hit must still reject bytes that do not hash to digest");
+        assert_eq!(err_dup.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(good.read().unwrap(), b"real payload");
     }
 }

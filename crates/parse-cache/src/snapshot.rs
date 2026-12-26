@@ -437,6 +437,7 @@ pub fn scan_raw_batches<S: std::hash::BuildHasher>(
     wanted: &HashSet<[u8; 32], S>,
     max_records: usize,
     max_bytes: usize,
+    should_stop: impl Fn() -> bool,
     mut on_batch: impl FnMut(Vec<RawRecord>) -> io::Result<()>,
 ) -> io::Result<Scanned> {
     let (fingerprint, header) = read_header(&mut input, workspace)?;
@@ -449,6 +450,12 @@ pub fn scan_raw_batches<S: std::hash::BuildHasher>(
     let mut batch: Vec<RawRecord> = Vec::with_capacity(max_records.min(256));
     let mut batch_bytes = 0usize;
     let footer_ok = loop {
+        if should_stop() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "snapshot scan aborted",
+            ));
+        }
         let mut tag = [0];
         if input.read_exact(&mut tag).is_err() {
             break false;

@@ -766,6 +766,16 @@ fn parallel_adopt_matches_serial_on_duplicates_unserved_and_corrupt_record() {
     assert_eq!(eng2.at_fingerprint, expected_fp);
     assert_eq!(eng2.index, expected_index);
     assert!(eng2.unserved.contains_key("notes/bad-utf8.md"));
+    // PR #739 R1 P2: duplicate-content paths must each own a distinct Arc<Slot>
+    // so GenerationMap::heap_bytes_isolated never sees intra-map sharing.
+    let prior_slots = eng2.resident_prior().expect("hosted engine has slots").docs;
+    assert!(
+        !Arc::ptr_eq(
+            prior_slots.get("notes/dup-1.md").expect("dup-1 slot"),
+            prior_slots.get("notes/dup-2.md").expect("dup-2 slot"),
+        ),
+        "duplicate-content paths must hold distinct Arc<Slot> instances"
+    );
     drop(reg2);
 
     // Corrupt a byte inside the snapshot payload: parallel adopt marks incomplete
@@ -789,4 +799,41 @@ fn parallel_adopt_matches_serial_on_duplicates_unserved_and_corrupt_record() {
     let eng3 = reg3.engine_snapshot(&ws).unwrap();
     assert_eq!(eng3.at_fingerprint, expected_fp);
     assert_eq!(eng3.index, expected_index);
+}
+
+#[test]
+fn adopt_propagates_caller_cancellation_and_closed_store_without_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    disk::create_dir_all(&ws).unwrap();
+    for i in 0..8 {
+        disk::write(ws.join(format!("p{i}.md")), format!("# Page {i}\n")).unwrap();
+    }
+    let ws = workspace::canonicalize(&ws).unwrap();
+
+    let reg1 = hosted(dir.path(), "backing-cancel-1");
+    reg1.register(&ws);
+    assert_eq!(
+        reg1.warm_or_build(&ws).unwrap(),
+        WarmOutcome::Built { docs: 8 }
+    );
+    reg1.save_checkpoints();
+    let leaves = reg1.engine_snapshot(&ws).unwrap().leaves.clone();
+    let cache_root = reg1.cache_root.clone();
+    drop(reg1);
+
+    // Caller cancellation propagates as ConnectionAborted instead of Ok(None).
+    let reg2 = hosted(dir.path(), "backing-cancel-2");
+    let host2 = reg2.residency.as_ref().expect("hosted").clone();
+    let gone = fs::caller::watch(|| Some(fs::caller::Gone::Left));
+    let cancel_err = crate::parsed_cache::adopt(&cache_root, &ws, &leaves, &host2)
+        .expect_err("caller cancellation must propagate out of adopt");
+    assert_eq!(cancel_err.kind(), io::ErrorKind::ConnectionAborted);
+    drop(gone);
+
+    // Closed RawStore propagates as Interrupted instead of Ok(None).
+    host2.store.abort();
+    let closed_err = crate::parsed_cache::adopt(&cache_root, &ws, &leaves, &host2)
+        .expect_err("closed RawStore must propagate out of adopt");
+    assert_eq!(closed_err.kind(), io::ErrorKind::Interrupted);
 }

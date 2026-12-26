@@ -4603,18 +4603,20 @@ impl Registry {
 
     /// [`Self::restore_parsed_prior`] under a residency host: the snapshot
     /// adopted into slots (merkle-spec §6.9, restore under a host).
+    /// Propagates caller cancellation and closed-store errors directly without
+    /// clearing `saved_parse` or falling back to a cold build.
     fn adopt_parsed_prior(
         &self,
         workspace: &Path,
         cache: &Mutex<fs::DomainCache>,
         host: &crate::residency::Host,
-    ) -> Option<crate::parsed_cache::Adopted> {
+    ) -> io::Result<Option<crate::parsed_cache::Adopted>> {
         let snap = cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .leaves_snapshot();
         let fresh = snap.leaf_digests();
-        let prior = crate::parsed_cache::adopt(&self.cache_root, workspace, &fresh, host);
+        let prior = crate::parsed_cache::adopt(&self.cache_root, workspace, &fresh, host)?;
         self.note_restored(
             workspace,
             prior
@@ -4622,7 +4624,7 @@ impl Registry {
                 .filter(|prior| prior.complete)
                 .map(|prior| prior.fingerprint.as_str()),
         );
-        prior
+        Ok(prior)
     }
 
     /// The next generation of `root` under `host` ([`resident_update`]): on a
@@ -4635,7 +4637,7 @@ impl Registry {
         cache: &Mutex<fs::DomainCache>,
     ) -> io::Result<fs::CorpusUpdate<crate::residency::catalog::Slots>> {
         let adopted = if prior.is_none() {
-            self.adopt_parsed_prior(&root.0, cache, host)
+            self.adopt_parsed_prior(&root.0, cache, host)?
         } else {
             None
         };

@@ -6896,6 +6896,11 @@ where
             }
         }
     }
+    // `work` is sorted by `PathBuf` (component order), which can differ from
+    // `String` byte order across directories (e.g. `a/b.md` vs `a-b.md`); sort
+    // `slot_rows` by `String` so `GenerationMap::from_iter` always hits its
+    // linear bottom-up `pack` fast path.
+    slot_rows.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     let indexed = slot_rows.len();
     let owned_aliases: Vec<Vec<String>>;
     let index = if slot_rows
