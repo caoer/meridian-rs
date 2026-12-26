@@ -834,17 +834,17 @@ fn sync_and_open_read_checked_with_wait(
     let read = (|| {
         recover_retired_for_serve_within(&mut guard, drain_wait)?;
         append_escalating(registry, &mut guard, append)?;
-        guard.record_synced_seq(engine_seq);
-        registry.record_sql_synced_seq(ws, engine_seq);
         let read = guard
             .begin_held_read_for(&store, peer_pid)
             .map_err(|e| store_error("cannot open a read on the sql cache", e))?;
-        if !snapshot && read.pinned_gen() <= 0 {
+        if read.pinned_gen() <= 0 {
             return Err(io_error(
                 "sql cache read pinned generation 0 after sync — refusing to serve empty cache"
                     .to_owned(),
             ));
         }
+        guard.record_synced_seq(engine_seq);
+        registry.record_sql_synced_seq(ws, engine_seq);
         Ok(read)
     })();
     match read {
