@@ -10576,7 +10576,9 @@ mod push_loop_floor_tests {
         let _ = release_tx.send(());
 
         let frame = frame.unwrap_or_else(|e| {
-            panic!("committed frame was not delivered while floor pass was running ({elapsed:?}): {e}")
+            panic!(
+                "committed frame was not delivered while floor pass was running ({elapsed:?}): {e}"
+            )
         });
         assert_eq!(frame["op"], json!("delta"), "{frame}");
         let paths: Vec<&str> = frame["delta"]["files"]
@@ -10629,8 +10631,7 @@ mod push_loop_floor_tests {
 
         let mut sub1 = Conn::open(&sock);
         assert_eq!(
-            sub1.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))
-                ["ok"],
+            sub1.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
             json!(true)
         );
         assert_eq!(sub1.call(&json!({"op": "sub"}))["ok"], json!(true));
@@ -10667,8 +10668,7 @@ mod push_loop_floor_tests {
         // Re-subscribing starts a fresh detect worker that delivers external edits.
         let mut sub2 = Conn::open(&sock);
         assert_eq!(
-            sub2.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))
-                ["ok"],
+            sub2.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
             json!(true)
         );
         assert_eq!(sub2.call(&json!({"op": "sub"}))["ok"], json!(true));
@@ -10708,8 +10708,7 @@ mod push_loop_floor_tests {
 
         let mut sub = Conn::open(&sock);
         assert_eq!(
-            sub.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))
-                ["ok"],
+            sub.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
             json!(true)
         );
         assert_eq!(sub.call(&json!({"op": "sub"}))["ok"], json!(true));
