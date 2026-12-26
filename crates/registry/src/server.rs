@@ -11505,14 +11505,8 @@ mod push_loop_floor_tests {
             pending_frames: Vec::new(),
         }];
         let stop = AtomicBool::new(false);
-        let decision = adopt_subscribed_baselines(
-            &reg,
-            &subscribed,
-            &[],
-            true,
-            Some(Duration::ZERO),
-            &stop,
-        );
+        let decision =
+            adopt_subscribed_baselines(&reg, &subscribed, &[], true, Some(Duration::ZERO), &stop);
         assert!(
             matches!(decision, AdoptDecision::Busy(ref why) if why.contains("adopt budget")),
             "zero adopt budget must return Busy (not Resync) even with allow_resync=true, got {decision:?}"

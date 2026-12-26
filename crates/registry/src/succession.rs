@@ -2629,9 +2629,7 @@ mod tests {
         let stop = AtomicBool::new(false);
 
         let (grant_res, offer_res) = std::thread::scope(|scope| {
-            let asking = scope.spawn(|| {
-                ask(&socket, &[], &[], &stop, |_, _| AdoptDecision::Adopt)
-            });
+            let asking = scope.spawn(|| ask(&socket, &[], &[], &stop, |_, _| AdoptDecision::Adopt));
             let (conn, _) = resident_stream.accept().unwrap();
             let mut req = String::new();
             BufReader::new(&conn).read_line(&mut req).unwrap();
@@ -2743,9 +2741,7 @@ mod tests {
         let stop = AtomicBool::new(false);
 
         let offer = std::thread::scope(|scope| {
-            let asking = scope.spawn(|| {
-                ask(&sock, &[], &[], &stop, |_, _| AdoptDecision::Adopt)
-            });
+            let asking = scope.spawn(|| ask(&sock, &[], &[], &stop, |_, _| AdoptDecision::Adopt));
             let stream = asked(&listener);
             send_with_fds(
                 &stream,
@@ -2798,7 +2794,10 @@ mod tests {
         });
 
         assert!(matches!(grant_res, Ok(Granted::Handed)), "{grant_res:?}");
-        assert!(matches!(offer_res, Ok(Offer::Granted { .. })), "{offer_res:?}");
+        assert!(
+            matches!(offer_res, Ok(Offer::Granted { .. })),
+            "{offer_res:?}"
+        );
         let observed = *seen_timeout.lock().unwrap();
         assert!(
             matches!(observed, Some(d) if !d.is_zero() && d <= ADOPT_BOUND),
