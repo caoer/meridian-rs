@@ -398,13 +398,14 @@ impl<'a> WriteCacheHandle<'a> {
             // the write's targets — even under a folder-only premise whose own
             // scope does not cover it (PR #708 R1 P1 #1 / R2) — so a foreign
             // ignore-rule change never passes on stale membership.
-            for path in
-                targets
-                    .iter()
-                    .filter(|path| is_domain_config_path(&path.0))
-                    .chain(targets.iter().filter(|path| {
-                        !is_domain_config_path(&path.0) && guards.cover(path)
-                    }))
+            for path in targets
+                .iter()
+                .filter(|path| is_domain_config_path(&path.0))
+                .chain(
+                    targets
+                        .iter()
+                        .filter(|path| !is_domain_config_path(&path.0) && guards.cover(path)),
+                )
             {
                 if let Some(leaf) = absorb_live_leaf(root, &mut memo, path)? {
                     absorbed.insert(PathBuf::from(&path.0), leaf.digest);

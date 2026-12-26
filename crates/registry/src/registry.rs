@@ -1067,22 +1067,6 @@ impl PartialEq for CacheKey {
     }
 }
 
-/// Strictly-linearizable wave single-flight coordinator, keyed per workspace.
-///
-/// Unlike an epoch-checked [`PlaneFlights`] (which requires a `Seen` cookie
-/// barrier to prove no change occurred since the flight began), a wave flight
-/// stays strictly linearizable with NO trusted event stream (e.g. during
-/// `cookie_unproven` or without a live feed):
-///
-/// - Each caller takes a monotonic arrival `ticket` before waiting.
-/// - When no wave is active, the leader starts a wave with
-///   `start_ticket = state.next_ticket` BEFORE beginning disk I/O.
-/// - Any caller with `my_ticket <= slot.start_ticket` and matching `key`
-///   arrived before that wave's disk scan started, so adopting its result
-///   cannot serve a stale read.
-/// - Any caller with `my_ticket > slot.start_ticket` waits for the active wave
-///   to finish, then coalesces into the next wave together with every other
-///   caller that arrived during the first wave.
 /// Single-flight coalescer for best-effort pre-flock write-door cookie probes
 /// (`Registry::door_observation_vouched_coalesced`, PR #643 Row 8): concurrent
 /// callers on the same `(workspace, cache)` join the single active probe up to
@@ -1182,6 +1166,22 @@ impl DoorProbeFlights {
     }
 }
 
+/// Strictly-linearizable wave single-flight coordinator, keyed per workspace.
+///
+/// Unlike an epoch-checked [`PlaneFlights`] (which requires a `Seen` cookie
+/// barrier to prove no change occurred since the flight began), a wave flight
+/// stays strictly linearizable with NO trusted event stream (e.g. during
+/// `cookie_unproven` or without a live feed):
+///
+/// - Each caller takes a monotonic arrival `ticket` before waiting.
+/// - When no wave is active, the leader starts a wave with
+///   `start_ticket = state.next_ticket` BEFORE beginning disk I/O.
+/// - Any caller with `my_ticket <= slot.start_ticket` and matching `key`
+///   arrived before that wave's disk scan started, so adopting its result
+///   cannot serve a stale read.
+/// - Any caller with `my_ticket > slot.start_ticket` waits for the active wave
+///   to finish, then coalesces into the next wave together with every other
+///   caller that arrived during the first wave.
 #[derive(Debug)]
 struct WaveFlights<K, V> {
     workspaces: Mutex<HashMap<PathBuf, Arc<WaveCoord<K, V>>>>,
