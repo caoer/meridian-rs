@@ -355,17 +355,19 @@ non-blocking without following symlinks and propagating non-absence I/O errors
 on the journal file, aborting before any write if the journal cannot be
 persisted); during this pre-commit write, uncommitted Run 2+ upgrades
 (including non-minting rewrites of already-journaled files) are staged in a
-separate per-entry `pending` transition (`{ post, minted, retired }`) without
-mutating committed `(post, minted)`: on retry `read_move_journal` collapses
-`pending` into committed `(post, (minted - pending.retired) ∪ pending.minted)`
-and classifies the file as confirmed when `live == pending.post`, discards
-`pending` and classifies the file as confirmed when `live == post`, and on an
-outside edit (`live ∉ {pre, post, pending.post}`) discards `pending` when
-`((minted - pending.retired) ∪ pending.minted) == minted` (full map equality)
-and otherwise fails closed with an I/O refusal naming the path, journal file,
-and pending keys rather than guessing; on a caught partial failure,
-`sync_journal_after_failure` collapses only confirmed-committed (unrestored)
-entries and clears `pending`.
+separate per-entry `pending` transition (`{ pre, post, minted, retired }`)
+without mutating committed `(post, minted)`: on retry `read_move_journal`
+collapses `pending` into committed `(post, (minted - pending.retired) ∪
+pending.minted)` and classifies the file as confirmed when
+`live == pending.post`, discards `pending` cleanly when `live == post`
+(confirmed) or `live == pending.pre` (admitted outside-edited file untouched
+across a pre-commit crash, kept as `edited` against committed `minted`), and
+on any other outside edit (`live ∉ {pre, post, pending.pre, pending.post}`)
+discards `pending` when `((minted - pending.retired) ∪ pending.minted) ==
+minted` (full map equality) and otherwise fails closed with an I/O refusal
+naming the path, journal file, and pending keys rather than guessing; on a
+caught partial failure, `sync_journal_after_failure` collapses only
+confirmed-committed (unrestored) entries and clears `pending`.
 Disambiguation-only rewrites commit ahead of rewrites that mint
 links to moved pages. Recovery never depends on OLD's POSIX inode, so atomic
 edits (`mrd put`, editor saves, or OLD self-rewrites) between interruption and
