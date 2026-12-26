@@ -155,6 +155,50 @@ thread_local! {
     static START_SEAM: StartSeam = StartSeam::default();
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam for [`WorkspaceFeed::barrier_attempt`] on this thread: invoked
+    /// immediately before `std::fs::write(&sentinel, ...)` so tests can simulate
+    /// a kernel/filesystem write stall longer than the barrier's sighting budget.
+    static BEFORE_SENTINEL_WRITE: std::cell::RefCell<Option<Box<dyn FnMut(u64)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_sentinel_write(serial: u64) {
+    let mut hook = BEFORE_SENTINEL_WRITE.with(|cell| cell.borrow_mut().take());
+    if let Some(ref mut f) = hook {
+        f(serial);
+    }
+    BEFORE_SENTINEL_WRITE.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = hook;
+        }
+    });
+}
+
+#[cfg(test)]
+struct BeforeSentinelWriteGuard;
+
+#[cfg(test)]
+impl BeforeSentinelWriteGuard {
+    fn install(hook: impl FnMut(u64) + 'static) -> Self {
+        BEFORE_SENTINEL_WRITE.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(hook));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for BeforeSentinelWriteGuard {
+    fn drop(&mut self) {
+        BEFORE_SENTINEL_WRITE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
 /// How long [`WorkspaceFeed::start`] waits for the watcher to answer whether
 /// the root it just armed is still the root on disk. No answer loses the root:
 /// the feed then never vouches, and the registry arms a fresh one.
@@ -1958,6 +2002,8 @@ impl WorkspaceFeed {
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let _ = created;
+            #[cfg(test)]
+            run_before_sentinel_write(serial);
             std::fs::write(&sentinel, serial.to_string()).map_err(|_| BarrierAttempt::Unproven)
         })();
         if let Err(stop) = written {
@@ -7277,6 +7323,158 @@ mod tests {
         );
         assert_eq!(feed.rescan_record(), vec![RescanCause::Overflow]);
         assert!(feed.sync.state.lock().unwrap().cookie_timeout_at.is_none());
+    }
+
+    /// §6.7 cookie sighting deadline: a sentinel write that stalls past the
+    /// full 2 s `DOOR_COOKIE_TIMEOUT` must not consume the sighting budget or
+    /// collapse `CookieTimeout` once the write lands and the watcher delivers.
+    #[test]
+    fn a_stalled_sentinel_write_past_timeout_does_not_time_out_cookie() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        let (sighted, resume) = feed.park_after_sightings();
+        assert_eq!(
+            feed.cookie_barrier(&root, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        assert_eq!(sighted.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let _guard = BeforeSentinelWriteGuard::install(|serial| {
+                    if serial == 2 {
+                        std::thread::sleep(Duration::from_millis(2100));
+                    }
+                });
+                feed.cookie_barrier(&root, crate::registry::DOOR_COOKIE_TIMEOUT)
+            });
+            let wait_limit = Instant::now() + Duration::from_secs(10);
+            while feed.cookie_written() < 2 && !waiting.is_finished() {
+                assert!(Instant::now() < wait_limit, "sentinel 2 was never written");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(feed.cookie_written(), 2, "sentinel 2 must be written");
+            // Give `await_sighting` a moment to enter (and let unfixed code
+            // hit its expired pre-write deadline) before releasing the watcher.
+            std::thread::sleep(Duration::from_millis(20));
+            drop(resume);
+            drop(sighted);
+            assert_eq!(
+                waiting.join().unwrap(),
+                CookieOutcome::Seen,
+                "sentinel write stalling > 2 s must not time the cookie out"
+            );
+        });
+        assert_eq!(
+            feed.cookie_written(),
+            2,
+            "stalled write on attempt 1 must recover on attempt 1 without retrying"
+        );
+        assert!(
+            feed.rescan_record().is_empty(),
+            "stalled sentinel write must not record CookieTimeout"
+        );
+        assert!(
+            feed.sync.state.lock().unwrap().cookie_timeout_at.is_none(),
+            "stalled sentinel write must not start holdoff"
+        );
+    }
+
+    /// §6.7 cookie 1-retry: when attempt 1 times out waiting for the watcher
+    /// and attempt 2's sentinel write stalls past the full barrier timeout,
+    /// attempt 2 must still receive its post-write sighting budget.
+    #[test]
+    fn a_stalled_retry_sentinel_write_still_gets_its_sighting_budget() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        let (sighted, resume) = feed.park_after_sightings();
+        assert_eq!(
+            feed.cookie_barrier(&root, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        assert_eq!(sighted.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let _guard = BeforeSentinelWriteGuard::install(|serial| {
+                    if serial == 3 {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                });
+                feed.cookie_barrier(&root, Duration::from_millis(400))
+            });
+            let wait_limit = Instant::now() + Duration::from_secs(10);
+            while feed.cookie_written() < 3 && !waiting.is_finished() {
+                assert!(
+                    Instant::now() < wait_limit,
+                    "retry sentinel 3 was never written"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(feed.cookie_written(), 3, "retry sentinel 3 must be written");
+            std::thread::sleep(Duration::from_millis(20));
+            drop(resume);
+            drop(sighted);
+            assert_eq!(
+                waiting.join().unwrap(),
+                CookieOutcome::Seen,
+                "stalled retry write must still get its post-write sighting budget"
+            );
+        });
+        assert!(
+            feed.rescan_record().is_empty(),
+            "recovered retry after stalled write must not record CookieTimeout"
+        );
+        assert!(
+            feed.sync.state.lock().unwrap().cookie_timeout_at.is_none(),
+            "recovered retry after stalled write must not start holdoff"
+        );
+    }
+
+    /// §6.7 pre-quiesce probe: a sentinel write stalling past `timeout` in
+    /// `probe_vouch_status` must not return `TransientHoldoff` when the
+    /// watcher delivers promptly after the write completes.
+    #[test]
+    fn a_stalled_sentinel_write_in_probe_vouch_status_still_vouches() {
+        let watched = tempfile::tempdir().unwrap();
+        let root = watched.path().canonicalize().unwrap();
+        let feed = WorkspaceFeed::start(&root, fs::stable::FeedGen::default()).expect("watcher");
+
+        let (sighted, resume) = feed.park_after_sightings();
+        assert_eq!(
+            feed.cookie_barrier(&root, Duration::from_secs(5)),
+            CookieOutcome::Seen
+        );
+        assert_eq!(sighted.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let _guard = BeforeSentinelWriteGuard::install(|serial| {
+                    if serial == 2 {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                });
+                feed.probe_vouch_status(&root, Duration::from_millis(200))
+            });
+            let wait_limit = Instant::now() + Duration::from_secs(5);
+            while feed.cookie_written() < 2 && !waiting.is_finished() {
+                assert!(Instant::now() < wait_limit, "sentinel 2 was never written");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(feed.cookie_written(), 2, "sentinel 2 must be written");
+            std::thread::sleep(Duration::from_millis(20));
+            drop(resume);
+            drop(sighted);
+            assert_eq!(
+                waiting.join().unwrap(),
+                VouchProbe::Vouched,
+                "stalled write in probe_vouch_status must not collapse to TransientHoldoff"
+            );
+        });
     }
 
     /// Apply, sweep rung: the memo is KEPT — the next observation re-verifies
