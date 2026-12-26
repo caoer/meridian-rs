@@ -2497,3 +2497,323 @@ fn remove_look_timeout_under_memo_contention_switches_off_vouching_after_one_sta
     );
     b.server.shutdown();
 }
+
+/// Regression for the PR #647 `unwatched-look-overlapped-sweep` cascade
+/// (Case 12): when an overflow opens an `Untrusted` memo alongside an unwatched
+/// directory whose look takes ~200–400 ms, concurrent readers, write doors, and
+/// the subscriber's detect probe must NOT chain back-to-back overlapping looks
+/// and floor sweeps (5–10 sweeps and multi-second sub-feed stalls).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn unwatched_look_sweep_cascade_does_not_chain_sweeps_or_stall_sub_feed() {
+    let b = bench();
+    for i in 0..4 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    // Warm the memo with the extra subdirs.
+    let _ = b
+        .server
+        .registry
+        .currency_refresh(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .unwrap();
+
+    // Attach a subscriber so WorkspaceRing::cycle is actively ticking every 250 ms.
+    let stream = UnixStream::connect(b.server.socket_path()).unwrap();
+    let mut sub = Conn {
+        writer: stream.try_clone().unwrap(),
+        reader: BufReader::new(stream),
+    };
+    let hello = sub.call(&json!({
+        "op": "hello", "proto": 1, "contract": "v3", "workspace": b.ws.to_str().unwrap(),
+    }));
+    assert_eq!(hello["ok"], true, "{hello}");
+    let ack = sub.call(&json!({"op": "sub"}));
+    assert_eq!(ack["ok"], true, "sub ack: {ack}");
+    sub.reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    // 5 dirs (`late` + `late/d0..d3`) * 45 ms ~= 225 ms per unwatched look.
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(45)));
+    std::thread::sleep(Duration::from_millis(300));
+
+    let cache = b.server.registry.domain_cache(&b.ws);
+    let (sweeps_before, losses_before) = {
+        let memo = cache.lock().unwrap();
+        (memo.sweeps(), memo.feed_gen().losses())
+    };
+
+    // Start one look while memo is still Trusted (simulating an in-flight
+    // reader/detect look when an overflow arrives), then trigger Overflow and
+    // write edits in the unwatched directory.
+    let (look_arrived_tx, look_arrived_rx) = std::sync::mpsc::channel();
+    let (look_release_tx, look_release_rx) = std::sync::mpsc::channel();
+    b.feed
+        .set_pause_before_read_dir(look_arrived_tx, look_release_rx);
+    let feed_bg = Arc::clone(&b.feed);
+    let reg_init = Arc::clone(&b.server.registry);
+    let ws_bg = b.ws.clone();
+    let initial_look = std::thread::spawn(move || {
+        let out = feed_bg.cookie_barrier(&ws_bg, crate::registry::DOOR_COOKIE_TIMEOUT);
+        // Apply the completed look into the resident memo (as currency_pass /
+        // door_observation do), noting its `[started_at, finished_at]` window
+        // while Sweep 1 is still in flight.
+        drop(reg_init.domain_cache(&ws_bg));
+        out
+    });
+    look_arrived_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("initial look parked before read_dir");
+
+    let edited_at = Instant::now();
+    write(&b.ws, "late/x.md", "# T\n\nversion two\n");
+    write(&b.ws, "late/new.md", "# T\n\nbrand new\n");
+    b.feed.rescan(crate::feed::RescanCause::Overflow);
+
+    // Simulate a realistic ~500 ms corpus floor walk across consecutive sweeps
+    // (as in Case 12's 350–980 ms floor sweeps) using `pause_in_floor_sweep`.
+    let (sw_arrived_tx, mut sw_arrived_rx) = std::sync::mpsc::channel();
+    let (mut sw_release_tx, sw_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), sw_arrived_tx, sw_release_rx));
+    let reg_sw = Arc::clone(&b.server.registry);
+    let ws_sw = b.ws.clone();
+    let stop_pacer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_pacer_bg = Arc::clone(&stop_pacer);
+    let sweep_pacer = std::thread::spawn(move || {
+        while !stop_pacer_bg.load(std::sync::atomic::Ordering::Acquire) {
+            match sw_arrived_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(()) => {
+                    let (ntx, nrx) = std::sync::mpsc::channel();
+                    let (rtx, rrx) = std::sync::mpsc::channel();
+                    *reg_sw.pause_in_floor_sweep.lock().unwrap() = Some((ws_sw.clone(), ntx, rrx));
+                    std::thread::sleep(Duration::from_millis(500));
+                    let _ = sw_release_tx.send(());
+                    sw_arrived_rx = nrx;
+                    sw_release_tx = rtx;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let _ = reg_sw.pause_in_floor_sweep.lock().unwrap().take();
+        let _ = sw_release_tx.send(());
+    });
+
+    let mut handles = Vec::new();
+    // Caller 1 (`t_sw`) starts the first floor sweep (taking Overflow).
+    let sw_handle = {
+        let reg = Arc::clone(&b.server.registry);
+        let ws = b.ws.clone();
+        std::thread::spawn(move || {
+            reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+                .unwrap()
+        })
+    };
+    // Let Caller 1 enter the floor sweep before releasing the initial look so
+    // `initial_look` overlaps Sweep 1.
+    std::thread::sleep(Duration::from_millis(60));
+    look_release_tx.send(()).unwrap();
+    let _ = initial_look.join().unwrap();
+
+    // Caller 2 (`t_r`, concurrent reader during the sweep, as in Case 12).
+    {
+        let reg = Arc::clone(&b.server.registry);
+        let ws = b.ws.clone();
+        handles.push(std::thread::spawn(move || {
+            let _ = reg
+                .currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+                .unwrap();
+        }));
+    }
+
+    // Wait for Caller 1 (`t_sw`) to finish, then run post-sweep callers
+    // (read + write door + read, matching Case 12's `read0`, `write_b`, `p0`).
+    let _ = sw_handle.join().unwrap();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let (_, vouched_after_1) = b
+        .server
+        .registry
+        .currency_refresh(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .unwrap();
+    let _ = b
+        .server
+        .registry
+        .door_observation(&b.ws, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .unwrap();
+    let (_, vouched_after_2) = b
+        .server
+        .registry
+        .currency_refresh(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .unwrap();
+    assert!(
+        vouched_after_1 && vouched_after_2,
+        "post-sweep readers must vouch instead of cascading into Untrusted floor sweeps \
+         (vouched_after_1={vouched_after_1}, vouched_after_2={vouched_after_2})"
+    );
+    stop_pacer.store(true, std::sync::atomic::Ordering::Release);
+    sweep_pacer.join().unwrap();
+
+    // Read subscriber frames until `late/new.md` is announced.
+    let mut saw_new = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        match sub.reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if line.contains("late/new.md") {
+                    saw_new = true;
+                    break;
+                }
+            }
+        }
+    }
+    let sub_delay = edited_at.elapsed();
+    b.feed.set_look_dir_delay(None);
+
+    let (sweeps_after, losses_after, pending_losses) = {
+        let memo = cache.lock().unwrap();
+        (
+            memo.sweeps(),
+            memo.feed_gen().losses(),
+            memo.pending_losses(),
+        )
+    };
+    let sweeps_delta = sweeps_after.saturating_sub(sweeps_before);
+    // Overflow itself records 2 losses (collapse + take); anything beyond 2
+    // is a cascaded `unwatched-look-overlapped-sweep` loss.
+    let total_losses_delta = losses_after.saturating_sub(losses_before);
+    let extra_losses = total_losses_delta.saturating_sub(2);
+    eprintln!(
+        "MEASURE unwatched_look_sweep_cascade: sweeps_delta={sweeps_delta} \
+         total_losses_delta={total_losses_delta} extra_losses={extra_losses} \
+         pending_losses={pending_losses} saw_new={saw_new} sub_ms={}",
+        sub_delay.as_millis()
+    );
+    assert!(
+        saw_new,
+        "subscriber must hear late/new.md promptly (waited {sub_delay:?}, sweeps={sweeps_delta}, extra_losses={extra_losses})"
+    );
+    assert_eq!(
+        extra_losses, 0,
+        "overlapping look that agrees with sweep + Untrusted callers must not trigger unwatched-look-overlapped-sweep cascade (sweeps={sweeps_delta}, total_losses={total_losses_delta})"
+    );
+    assert_eq!(
+        pending_losses, 0,
+        "memo must settle to Trusted after the sweep completes"
+    );
+    assert!(
+        sweeps_delta <= 2,
+        "cascade threw away too many floor sweeps: sweeps_delta={sweeps_delta}, extra_losses={extra_losses}"
+    );
+    assert!(
+        sub_delay < Duration::from_secs(4),
+        "sub feed stalled too long: {sub_delay:?} (sweeps={sweeps_delta}, extra_losses={extra_losses})"
+    );
+    b.server.shutdown();
+}
+
+/// When `memo` is already `Untrusted` (`pending_losses() > 0`, no open doubt),
+/// `door_observation_probe` must return `VouchedProbe::Unproven` immediately
+/// without running a slow `look_at_unwatched`, and if `memo` transitions back
+/// to `Trusted` while a caller skipped its initial barrier, that caller must
+/// run a real cookie barrier + unwatched look before vouching.
+#[test]
+fn untrusted_memo_skips_redundant_unwatched_look_and_rechecks_on_recovery() {
+    let b = bench();
+    for i in 0..3 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    let _ = b
+        .server
+        .registry
+        .currency_refresh(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .unwrap();
+
+    // 4 dirs * 60 ms = ~240 ms per unwatched look.
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(60)));
+    let cache = b.server.registry.domain_cache(&b.ws);
+
+    // Put memo into Untrusted (pending_losses == 1, s.doubt == None).
+    cache.lock().unwrap().feed_gen().note_loss("test-untrusted");
+
+    // 1. `door_observation_probe` must return Unproven immediately without
+    // paying the ~240 ms `look_at_unwatched`.
+    let t0 = Instant::now();
+    let probe = b.server.registry.door_observation_probe(
+        &b.ws,
+        &cache,
+        crate::registry::DOOR_COOKIE_TIMEOUT,
+    );
+    let probe_elapsed = t0.elapsed();
+    assert_eq!(probe, crate::registry::VouchedProbe::Unproven);
+    assert!(
+        probe_elapsed < Duration::from_millis(120),
+        "door_observation_probe on Untrusted memo must not run a 240 ms unwatched look (took {probe_elapsed:?})"
+    );
+
+    // 2. `currency_refresh` recovers to Trusted in a single sweep without
+    // paying the wasted pre-sweep unwatched look.
+    let sweeps_before = cache.lock().unwrap().sweeps();
+    let (root, vouched) = b
+        .server
+        .registry
+        .currency_refresh(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+        .unwrap();
+    assert!(!vouched);
+    assert_eq!(cache.lock().unwrap().sweeps(), sweeps_before + 1);
+    assert_eq!(cache.lock().unwrap().pending_losses(), 0);
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(root, disk);
+
+    // 3. Recovery race: memo is Untrusted when caller enters and skips the
+    // initial barrier, then turns Trusted before caller reaches apply, and an
+    // unwatched edit lands right after recovery. The caller must run a real
+    // barrier before vouching and observe the new unwatched file.
+    cache.lock().unwrap().feed_gen().note_loss("test-race");
+    let apply_hold = b.feed.lock_apply(None).unwrap();
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let racing = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    // Wait briefly so `racing` passes the Untrusted pre-check and blocks on
+    // `feed.lock_apply`.
+    std::thread::sleep(Duration::from_millis(60));
+    // Complete a floor sweep so memo becomes Trusted, then write a brand new
+    // file in unwatched `late/` before releasing `apply_gate`.
+    let scope = fs::domain::Scope::load(&fs::WorkspaceRoot(b.ws.clone())).unwrap();
+    let out = cache
+        .lock()
+        .unwrap()
+        .prepare_root_sweep(&fs::WorkspaceRoot(b.ws.clone()), scope)
+        .run(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap();
+    assert!(matches!(
+        cache.lock().unwrap().try_commit_root_sweep(out).unwrap(),
+        fs::SweepCommit::Committed(_)
+    ));
+    assert_eq!(cache.lock().unwrap().pending_losses(), 0);
+    write(&b.ws, "late/after_recovery.md", "# T\n\nafter recovery\n");
+    drop(apply_hold);
+
+    let (raced_root, _) = racing.join().unwrap();
+    b.feed.set_look_dir_delay(None);
+    let disk_after = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    assert_eq!(
+        raced_root, disk_after,
+        "caller that skipped initial barrier while Untrusted must run a real barrier before vouching once memo turns Trusted"
+    );
+    b.server.shutdown();
+}
