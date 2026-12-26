@@ -831,22 +831,9 @@ fn sync_and_open_read_checked_with_wait(
     let drain_wait = deadline.map_or(RETIRED_DRAIN_WAIT, |end| {
         RETIRED_DRAIN_WAIT.min(end.saturating_duration_since(Instant::now()))
     });
-    let read = (|| {
-        recover_retired_for_serve_within(&mut guard, drain_wait)?;
-        append_escalating(registry, &mut guard, append)?;
-        let read = guard
-            .begin_held_read_for(&store, peer_pid)
-            .map_err(|e| store_error("cannot open a read on the sql cache", e))?;
-        if read.pinned_gen() <= 0 {
-            return Err(io_error(
-                "sql cache read pinned generation 0 after sync — refusing to serve empty cache"
-                    .to_owned(),
-            ));
-        }
-        guard.record_synced_seq(engine_seq);
-        registry.record_sql_synced_seq(ws, engine_seq);
-        Ok(read)
-    })();
+    let read = sync_and_begin_held_read(
+        registry, ws, &store, &mut guard, append, peer_pid, drain_wait, engine_seq,
+    );
     match read {
         Ok(read) => {
             sync_span.stop();
@@ -862,6 +849,73 @@ fn sync_and_open_read_checked_with_wait(
             drop(guard);
             Err(err)
         }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal sync-and-open-read body split out of sync_and_open_read_checked_with_wait"
+)]
+fn sync_and_begin_held_read(
+    registry: &Registry,
+    ws: &Path,
+    store: &std::sync::Arc<Mutex<view::store::SqlStore>>,
+    guard: &mut view::store::SqlStore,
+    append: &mut Append<'_>,
+    peer_pid: Option<u32>,
+    drain_wait: Duration,
+    engine_seq: u64,
+) -> Result<view::store::SqlRead, Box<ErrorBody>> {
+    recover_retired_for_serve_within(guard, drain_wait)?;
+    let epoch_before = guard.commit_epoch();
+    let append_res = append_escalating(registry, guard, append);
+    record_synced_seq_after_append(registry, ws, guard, engine_seq, epoch_before, &append_res);
+    append_res?;
+    let read = guard
+        .begin_held_read_for(store, peer_pid)
+        .map_err(|e| store_error("cannot open a read on the sql cache", e))?;
+    if read.pinned_gen() <= 0 {
+        return Err(io_error(
+            "sql cache read pinned generation 0 after sync — refusing to serve empty cache"
+                .to_owned(),
+        ));
+    }
+    if engine_seq != 0 {
+        guard.record_synced_seq(engine_seq);
+        registry.record_sql_synced_seq(ws, engine_seq);
+    }
+    Ok(read)
+}
+
+/// Record `engine_seq` on both `guard` and `registry` from infallible in-memory
+/// commit state right after `append_escalating` — BEFORE `begin_held_read_for`
+/// or propagating a post-`COMMIT` error — so neither a `Raised::drop` policy
+/// retirement, a post-`COMMIT` failure (`tighten_threads_if_needed`, clustering,
+/// `policy.check`), nor an OOM on a follow-up `DuckDB` query can skip advancing
+/// `synced_seq` and let an older snapshot caller roll the shared store backward.
+pub(crate) fn record_synced_seq_after_append(
+    registry: &Registry,
+    ws: &Path,
+    guard: &mut view::store::SqlStore,
+    engine_seq: u64,
+    epoch_before: u64,
+    append_res: &Result<Option<view::store::AppendCounts>, Box<ErrorBody>>,
+) {
+    if engine_seq == 0 {
+        return;
+    }
+    let committed_this_call = guard.commit_epoch() > epoch_before;
+    let has_committed_gen = match append_res {
+        Ok(counts) => {
+            committed_this_call
+                || counts.is_some_and(|c| c.generation > 0)
+                || guard.committed_gen() > 0
+        }
+        Err(_) => committed_this_call && guard.committed_gen() > 0,
+    };
+    if has_committed_gen {
+        guard.record_synced_seq(engine_seq);
+        registry.record_sql_synced_seq(ws, engine_seq);
     }
 }
 
@@ -1886,6 +1940,370 @@ mod tests {
         assert!(
             reg.open_sql_store(&ws).is_none(),
             "expired deadline must not leave sql store open"
+        );
+    }
+
+    fn single_doc(body: &str) -> model::Docs {
+        [(
+            "a.md".to_owned(),
+            Arc::new(model::build(body.to_owned(), syntax::parse(body))),
+        )]
+        .into_iter()
+        .collect()
+    }
+
+    fn sync_docs(
+        store: &mut view::store::SqlStore,
+        docs: &model::Docs,
+        fp: &str,
+    ) -> Result<Option<view::store::AppendCounts>, view::ViewError> {
+        store.sync(
+            docs,
+            &model::RootedCorpus::ambient(docs),
+            None,
+            None,
+            fp,
+            None,
+        )
+    }
+
+    fn setup_synced_v1() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Registry,
+        std::path::PathBuf,
+        model::Docs,
+        model::Docs,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.register(&ws);
+        let docs_v1 = single_doc("# V1\n");
+        let docs_v2 = single_doc("# V2\n");
+        let mut append_v1 =
+            |store: &mut view::store::SqlStore| sync_docs(store, &docs_v1, "b3b:v1");
+        let first = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut append_v1,
+            &|| false,
+            None,
+            false,
+            true,
+            None,
+            1,
+            true,
+        )
+        .expect("v1 sync succeeds");
+        assert!(matches!(first, super::SyncReadOutcome::Ready(_)));
+        drop(first);
+        (home, ws_dir, reg, ws, docs_v1, docs_v2)
+    }
+
+    fn assert_older_snapshot_superseded(reg: &Registry, ws: &Path, docs_v1: &model::Docs) {
+        let mut rollback_ran = false;
+        let mut append_older = |store: &mut view::store::SqlStore| {
+            rollback_ran = true;
+            sync_docs(store, docs_v1, "b3b:v1")
+        };
+        let older_res = super::sync_and_open_read_checked_with_wait(
+            reg,
+            ws,
+            &mut append_older,
+            &|| false,
+            None,
+            true,
+            true,
+            None,
+            1,
+            false,
+        );
+        assert!(
+            matches!(older_res, Ok(super::SyncReadOutcome::Superseded)),
+            "older snapshot caller (seq=1) must be Superseded"
+        );
+        assert!(
+            !rollback_ran,
+            "older caller must not run append over committed seq=2"
+        );
+    }
+
+    /// PR #712 R1 P1: if `append_escalating` commits a `gen > 0` pin and the
+    /// instance is retired before `begin_held_read_for` (e.g. `Raised::drop`
+    /// retires `self.policy`), `synced_seq` must still advance on both the
+    /// `SqlStore` and `Registry` so a concurrent older snapshot caller sees
+    /// `Superseded` instead of rolling the shared store backward.
+    #[test]
+    fn synced_seq_records_committed_gen_when_append_retires_before_begin_held_read() {
+        let (_home, _ws_dir, reg, ws, docs_v1, docs_v2) = setup_synced_v1();
+        let mut append_v2_then_retire = |store: &mut view::store::SqlStore| {
+            let counts = sync_docs(store, &docs_v2, "b3b:v2")?;
+            let _ = store.query("SET lock_configuration=true");
+            assert!(store.is_retired(), "store must be retired before returning");
+            Ok(counts)
+        };
+        let err = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut append_v2_then_retire,
+            &|| false,
+            None,
+            false,
+            true,
+            None,
+            2,
+            true,
+        );
+        assert!(
+            err.is_err(),
+            "begin_held_read_for must fail on retired store"
+        );
+
+        let store = reg.open_sql_store(&ws).expect("store open");
+        assert_eq!(store.lock().unwrap().synced_seq(), 2);
+        assert_eq!(reg.sql_synced_seq(&ws), 2);
+        assert_older_snapshot_superseded(&reg, &ws, &docs_v1);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .pin()
+                .unwrap()
+                .map(|p| p.fingerprint)
+                .as_deref(),
+            Some("b3b:v2"),
+        );
+    }
+
+    /// Empty-cache guard: when `append_escalating` leaves the store at `gen = 0`
+    /// (no committed pin), `sync_and_open_read_checked_with_wait` must refuse
+    /// the empty cache and leave `synced_seq` at `0`.
+    #[test]
+    fn synced_seq_not_recorded_when_store_remains_at_gen_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.register(&ws);
+
+        let mut noop_append = |_store: &mut view::store::SqlStore| Ok(None);
+        let err = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut noop_append,
+            &|| false,
+            None,
+            true,
+            true,
+            None,
+            7,
+            false,
+        );
+        assert!(err.is_err(), "gen=0 empty cache must fail pinned_gen <= 0");
+        let store = reg.open_sql_store(&ws).expect("store open");
+        assert_eq!(store.lock().unwrap().synced_seq(), 0);
+        assert_eq!(reg.sql_synced_seq(&ws), 0);
+    }
+
+    /// PR #719 R1 P1: `synced_seq` must advance from infallible in-memory
+    /// commit state even when a follow-up `DuckDB` `guard.pin()` query would fail
+    /// (e.g. OOM after `Raised::drop` restores steady `memory_limit`).
+    #[test]
+    fn synced_seq_records_committed_gen_when_pin_query_fails_after_commit() {
+        let (_home, _ws_dir, reg, ws, docs_v1, docs_v2) = setup_synced_v1();
+        let mut append_v2_pin_fails = |store: &mut view::store::SqlStore| {
+            let counts = sync_docs(store, &docs_v2, "b3b:v2")?;
+            store
+                .connection()
+                .execute_batch("USE memory; DETACH sql;")
+                .expect("detach sql to force guard.pin() Err");
+            let _ = store.query("SET lock_configuration=true");
+            assert!(store.pin().is_err(), "guard.pin() must fail");
+            Ok(counts)
+        };
+        let res = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut append_v2_pin_fails,
+            &|| false,
+            None,
+            false,
+            true,
+            None,
+            2,
+            true,
+        );
+        assert!(
+            res.is_err(),
+            "begin_held_read_for must fail on retired store"
+        );
+
+        let store = reg.open_sql_store(&ws).expect("store open");
+        assert_eq!(store.lock().unwrap().synced_seq(), 2);
+        assert_eq!(reg.sql_synced_seq(&ws), 2);
+        assert_older_snapshot_superseded(&reg, &ws, &docs_v1);
+    }
+
+    /// PR #719 R1 adjacent older P1: when `append_batched` executes `COMMIT`
+    /// and a post-`COMMIT` step returns `Err` (e.g. `tighten_threads_if_needed`,
+    /// clustering, or `policy.check`), `synced_seq` must still advance before
+    /// `Err` propagates so no older snapshot caller rolls the store backward.
+    #[test]
+    fn synced_seq_records_committed_gen_when_append_errors_after_commit() {
+        let (_home, _ws_dir, reg, ws, docs_v1, docs_v2) = setup_synced_v1();
+        let mut append_v2_post_commit_err = |store: &mut view::store::SqlStore| {
+            sync_docs(store, &docs_v2, "b3b:v2")?;
+            Err(view::ViewError::Io(std::io::Error::other(
+                "simulated post-COMMIT failure",
+            )))
+        };
+        let err = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut append_v2_post_commit_err,
+            &|| false,
+            None,
+            false,
+            true,
+            None,
+            2,
+            true,
+        );
+        assert!(err.is_err(), "post-COMMIT error propagates");
+
+        let store = reg.open_sql_store(&ws).expect("store open");
+        assert_eq!(store.lock().unwrap().synced_seq(), 2);
+        assert_eq!(reg.sql_synced_seq(&ws), 2);
+        assert_older_snapshot_superseded(&reg, &ws, &docs_v1);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .pin()
+                .unwrap()
+                .map(|p| p.fingerprint)
+                .as_deref(),
+            Some("b3b:v2"),
+        );
+    }
+
+    /// PR #719 R2 P1: when `append_batched`'s `COMMIT` writes durably to the
+    /// WAL and fails autocheckpoint (OOM -> `retire_invalidated`) while an
+    /// active read prevents immediate recovery, `synced_seq` must still advance
+    /// so an older snapshot caller cannot roll back the recovered WAL once the
+    /// read finishes.
+    #[test]
+    fn synced_seq_records_committed_gen_when_commit_autocheckpoint_ooms() {
+        use std::fmt::Write as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("d000.md"), "# Doc 0\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let mut docs_v1 = model::Docs::new();
+        for i in 0_u64..200 {
+            let mut body = format!("# Doc {i}\n\n");
+            for line in 0_u64..400 {
+                let _ = writeln!(
+                    body,
+                    "row-{i}-{line}-payload-{:016x}-{:016x}",
+                    i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(line),
+                    line.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ i,
+                );
+            }
+            let parsed = syntax::parse(&body);
+            docs_v1.insert(format!("d{i:03}.md"), Arc::new(model::build(body, parsed)));
+        }
+        let mut docs_v2 = docs_v1.clone();
+        let edited = "# Doc 0\n\nedited\n".to_owned();
+        let parsed = syntax::parse(&edited);
+        docs_v2.insert("d000.md".to_owned(), Arc::new(model::build(edited, parsed)));
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.register(&ws);
+        // Seed v1 with a multi-MiB uncheckpointed WAL so v2's COMMIT triggers
+        // autocheckpoint OOM under a 4 MiB limit.
+        {
+            let store = reg.sql_store(&ws).expect("seed store open");
+            let mut guard = store.lock().unwrap();
+            guard
+                .connection()
+                .execute_batch("PRAGMA checkpoint_threshold = '1GB'")
+                .unwrap();
+            sync_docs(&mut guard, &docs_v1, "b3b:v1").unwrap();
+            guard.record_synced_seq(1);
+            reg.record_sql_synced_seq(&ws, 1);
+        }
+        // Hold an active snapshot read so `recover_retired` cannot reopen
+        // during the failed COMMIT call.
+        let held_read = super::committed_read(&reg, &ws, None).expect("held read");
+        let mut append_v2_oom = |store: &mut view::store::SqlStore| {
+            store
+                .connection()
+                .execute_batch("SET memory_limit = '4MiB'; PRAGMA checkpoint_threshold = '1KB';")
+                .unwrap();
+            sync_docs(store, &docs_v2, "b3b:v2")
+        };
+        let err = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut append_v2_oom,
+            &|| false,
+            None,
+            false,
+            true,
+            None,
+            2,
+            true,
+        );
+        assert!(err.is_err(), "COMMIT autocheckpoint OOM must propagate Err");
+        assert_eq!(reg.sql_synced_seq(&ws), 2);
+        {
+            let store = reg.open_sql_store(&ws).expect("store still open");
+            assert!(
+                store.lock().unwrap().is_retired(),
+                "failed COMMIT must retire the store attachment"
+            );
+        }
+        drop(held_read);
+
+        // Once the blocking read exits, an older snapshot caller (seq 1) must
+        // be Superseded rather than rolling back the recovered WAL, and
+        // `recover_retired` + entry-current sync must cleanly converge to v2.
+        assert_older_snapshot_superseded(&reg, &ws, &docs_v1);
+        let store = reg.open_sql_store(&ws).expect("store reopen");
+        let mut guard = store.lock().unwrap();
+        guard.recover_retired().expect("recover intact WAL");
+        assert!(
+            matches!(
+                guard.pin().unwrap().map(|p| p.fingerprint).as_deref(),
+                Some("b3b:v1" | "b3b:v2")
+            ),
+            "recovered store must keep a valid committed pin"
         );
     }
 }
