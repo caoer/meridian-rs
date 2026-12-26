@@ -6499,6 +6499,12 @@ fn pr751_r3_p1_skip_on_sweep_floor_initial_memo_lock_debited() {
     let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
     let cache = registry.domain_cache(&ws_root.0);
     let _ = observe(&registry, &ws_root, &cache);
+    assert!(
+        registry
+            .published_memo(&ws_root.0)
+            .is_some_and(|(_, feed)| feed.is_some()),
+        "precondition: watcher started so SkipOnSweepFloor path executes"
+    );
 
     let (res, obs_wait) = std::thread::scope(|scope| {
         let reg_ref = &registry;
@@ -6510,6 +6516,7 @@ fn pr751_r3_p1_skip_on_sweep_floor_initial_memo_lock_debited() {
                 &ws_ref.0,
                 cache_ref,
                 crate::registry::DOOR_COOKIE_TIMEOUT,
+                true,
             )
         });
         std::thread::sleep(Duration::from_millis(120));
@@ -6523,5 +6530,86 @@ fn pr751_r3_p1_skip_on_sweep_floor_initial_memo_lock_debited() {
         "PR #751 R3 P1 (registry.rs:2181): SkipOnSweepFloor initial Mutex<DomainCache> wait \
          (~120ms) must be recorded in door_observation_with_wait's queueing_wait \
          (obs_wait={obs_wait:?})"
+    );
+}
+
+/// PR #751 R4 P1 (Row 6, `ring.rs:2868-2871` / `registry.rs:10019-10025`):
+/// On `cycle_prime` `attempt > 0`, `obs_timeout` is truncated to
+/// `wait_remaining.min(DOOR_COOKIE_TIMEOUT)` (well below `DOOR_COOKIE_TIMEOUT`).
+/// A cookie timeout on that truncated retry budget MUST use `cookie_probe`
+/// (`doubt_on_timeout = false`) so it never collapses a healthy shared feed
+/// (`RescanCause::CookieTimeout`) or arms the 60s `COOKIE_HOLDOFF`.
+#[cfg(unix)]
+#[test]
+fn pr751_r4_p1_cycle_prime_retry_cookie_timeout_does_not_arm_holdoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws-prime-retry-cookie-no-holdoff");
+    std::fs::create_dir_all(&ws).unwrap();
+    let a = ws.join("a.md");
+    std::fs::write(&a, body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let cache = registry.domain_cache(&ws_root.0);
+    let _ = observe(&registry, &ws_root, &cache);
+    let (_, live_feed) = registry.published_memo(&ws_root.0).unwrap();
+    let live_feed = live_feed.expect("precondition: healthy live watcher started");
+    assert_eq!(
+        live_feed.vouch_state(),
+        crate::feed::VouchProbe::Vouched,
+        "precondition: healthy feed starts Vouched"
+    );
+
+    let mut ring = WorkspaceRing::new(&ws_root);
+    ring.prime_budget = Duration::from_millis(60);
+    let ring = Arc::new(ring);
+    let _sub = ring.subscribe();
+
+    let (snap_announced, snap_resume) = ring.pause_next_prime_snapshot();
+    let (memo_announce, memo_announced) = std::sync::mpsc::channel();
+    let (memo_resume, memo_resumed) = std::sync::mpsc::channel();
+    *ring.pause_after_memo_observation.lock().unwrap() = Some((memo_announce, memo_resumed));
+
+    let res = std::thread::scope(|scope| {
+        let ring_ref = &ring;
+        let ws_ref = &ws_root;
+        let reg_ref = &registry;
+        let handle = scope.spawn(move || ring_ref.prime(ws_ref, reg_ref));
+
+        snap_announced
+            .recv_timeout(Duration::from_secs(10))
+            .expect("attempt 0 parked after PrimeSnapshot");
+        std::fs::write(&a, body("a.md", 1)).unwrap();
+        let _ = observe(reg_ref, ws_ref, &cache);
+        snap_resume.send(()).unwrap();
+
+        memo_announced
+            .recv_timeout(Duration::from_secs(10))
+            .expect("attempt 0 parked after memo observation");
+        // Trigger PrimeRaced on attempt 0 and pause feed event delivery so
+        // attempt 1's truncated (~60ms) cookie wait times out.
+        std::fs::write(&a, body("a.md", 2)).unwrap();
+        let event_pause = live_feed.pause_event_delivery();
+        memo_resume.send(()).unwrap();
+
+        let res = handle.join().unwrap();
+        drop(event_pause);
+        res
+    });
+
+    // Exhausting `wait_remaining` on the paused retry cookie wait returns
+    // `WorkspaceBusy` (or succeeds if unpaused early); either way, the
+    // truncated attempt > 0 cookie timeout MUST NEVER collapse the shared
+    // healthy feed or arm the 60s COOKIE_HOLDOFF.
+    if let Err(err) = res {
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{err:?}");
+    }
+    assert_eq!(
+        live_feed.vouch_state(),
+        crate::feed::VouchProbe::Vouched,
+        "PR #751 R4 P1 (Row 6): truncated attempt > 0 cookie timeout must use cookie_probe \
+         (doubt_on_timeout = false) and NEVER collapse the shared feed or arm 60s COOKIE_HOLDOFF"
     );
 }

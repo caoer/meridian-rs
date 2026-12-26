@@ -2770,7 +2770,9 @@ impl WorkspaceRing {
                 crate::registry::RingMemo::IoError(err) => {
                     let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
                     let swapped = live_root_id_changed(&ws_root.0, pre_cache_root)
-                        || (pre_cache_exists && !ws_root.0.exists());
+                        || (pre_cache_exists && !ws_root.0.exists())
+                        || (err.kind() == std::io::ErrorKind::NotFound
+                            && (pre_cache_exists || ws_root.0.exists()));
                     // Preserve PR #634 R4 P1 #3: an already-deleted workspace on
                     // attempt 0 (absent before `domain_cache_for_ring` and still
                     // absent, with nothing invalidated) returns `IoError` so
@@ -2853,10 +2855,13 @@ impl WorkspaceRing {
                 return Err(io_error_body(&e));
             }
 
-            // Attempt 0 keeps DOOR_COOKIE_TIMEOUT so zero/tight prime_budget stays
-            // non-failing when uncontended; retries bound by remaining wait budget.
-            let obs_timeout = if attempt == 0 {
-                crate::registry::DOOR_COOKIE_TIMEOUT
+            // Attempt 0 keeps DOOR_COOKIE_TIMEOUT with doubt_on_timeout = true so
+            // zero/tight prime_budget stays non-failing when uncontended; retries
+            // bound by remaining wait budget and pass doubt_on_timeout = false
+            // (`cookie_probe`) so a truncated retry budget never collapses a
+            // healthy shared feed or arms 60s COOKIE_HOLDOFF.
+            let (obs_timeout, doubt_on_timeout) = if attempt == 0 {
+                (crate::registry::DOOR_COOKIE_TIMEOUT, true)
             } else {
                 if wait_remaining.is_zero() {
                     let _ = registry.retire_if_published_root_invalid(&ws_root.0);
@@ -2865,10 +2870,17 @@ impl WorkspaceRing {
                          no baseline was observed and nothing was acked; transient, retry",
                     ));
                 }
-                wait_remaining.min(crate::registry::DOOR_COOKIE_TIMEOUT)
+                (
+                    wait_remaining.min(crate::registry::DOOR_COOKIE_TIMEOUT),
+                    false,
+                )
             };
-            let (obs_res, obs_wait) =
-                registry.door_observation_with_wait(&ws_root.0, &cache, obs_timeout);
+            let (obs_res, obs_wait) = registry.door_observation_with_wait(
+                &ws_root.0,
+                &cache,
+                obs_timeout,
+                doubt_on_timeout,
+            );
             wait_remaining = wait_remaining.saturating_sub(obs_wait);
             if let Err(e) = obs_res {
                 match self.classify_prime_door_obs_err(

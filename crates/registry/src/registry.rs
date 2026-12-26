@@ -10081,19 +10081,23 @@ impl Registry {
         })
     }
 
-    /// [`Self::door_observation`] returning `(result, queueing_wait)` where
+    /// [`Self::door_observation_as`] returning `(result, queueing_wait)` where
     /// `queueing_wait` sums every sequential queueing wait spent inside the
-    /// observation (`cookie_barrier`, `feed.lock_apply`, and `fs::lock_within`
-    /// waits in `apply_pending_and_lock_timed` and `door_floor_sweep`), while
-    /// excluding off-lock O(corpus) filesystem walks (`run_rebaseline_off_lock`,
-    /// `read_paths_off_lock`, `prep.run_retaining`).
+    /// observation (`cookie_barrier` / `cookie_probe`, `feed.lock_apply`, and
+    /// `fs::lock_within` waits in `apply_pending_and_lock_timed` and
+    /// `door_floor_sweep`), while excluding off-lock O(corpus) filesystem walks
+    /// (`run_rebaseline_off_lock`, `read_paths_off_lock`, `prep.run_retaining`).
+    /// Callers with truncated retry budgets MUST pass `doubt_on_timeout = false`
+    /// so a short-budget timeout uses `cookie_probe` and never collapses a
+    /// healthy shared feed or arms `COOKIE_HOLDOFF`.
     pub(crate) fn door_observation_with_wait(
         &self,
         workspace: &Path,
         cache: &Arc<Mutex<fs::DomainCache>>,
         timeout: Duration,
+        doubt_on_timeout: bool,
     ) -> (io::Result<model::MerkleRoot>, Duration) {
-        self.door_observation_as_timed(workspace, cache, timeout, true)
+        self.door_observation_as_timed(workspace, cache, timeout, doubt_on_timeout)
     }
 
     pub(crate) fn door_observation_as(

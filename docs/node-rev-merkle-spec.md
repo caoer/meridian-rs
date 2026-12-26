@@ -656,8 +656,11 @@ engine-side.
   `prep.run_retaining`) and `PrimeSnapshot` captures are never charged against
   `wait_remaining` so large trees keep full queueing budget and attempt-1
   mover-race retries; `attempt > 0` bounds `door_observation` by
-  `wait_remaining.min(DOOR_COOKIE_TIMEOUT)` and `WriteLock::acquire_within` by
-  `wait_remaining`, while `attempt == 0` keeps `DOOR_COOKIE_TIMEOUT` and tries
+  `wait_remaining.min(DOOR_COOKIE_TIMEOUT)` with `doubt_on_timeout = false`
+  (`cookie_probe`, so a truncated retry budget never collapses a healthy shared
+  feed or arms `COOKIE_HOLDOFF`) and `WriteLock::acquire_within` by
+  `wait_remaining`, while `attempt == 0` keeps `DOOR_COOKIE_TIMEOUT`
+  (`doubt_on_timeout = true`) and tries
   non-blocking flock first so zero/tight `prime_budget` stays non-failing when
   uncontended); each attempt pins
   `attempt_checked = require_published_cache_root` (checking
