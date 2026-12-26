@@ -4737,46 +4737,49 @@ fn commit_set<'s>(
     let expected_receipt = before_receipt
         .as_ref()
         .map_or(&[][..], |d| d.raw.as_bytes());
-    let mut staged = fs::stage_set_expected(
-        root,
-        &members,
-        if receipt_promo {
-            None
-        } else {
-            req.receipt
-                .as_ref()
-                .map(|(rp, append)| (FsPath::new(rp.as_str()), append, expected_receipt))
-        },
-    )
-    .map_err(CommitSetError::Io)?;
-    if receipt_promo && let (Some(p), Some((rp, append))) = (&pending_promotion, &req.receipt) {
-        let composed = compose_receipt(Some(p.candidate.document()), append);
-        if let Err(e) = staged.attach_receipt_replace(
-            root,
-            FsPath::new(rp.as_str()),
-            p.before.raw.as_bytes(),
-            composed.as_bytes(),
-        ) {
-            staged.discard();
-            return Err(CommitSetError::Io(e));
-        }
-    }
     let promo_standalone = entry_promo_idx.is_none() && !receipt_promo;
-    if promo_standalone && let Some(p) = &pending_promotion {
-        let staged_promo = match fs::stage_replace(
-            &p.root,
-            FsPath::new(&p.target.0),
-            p.before.raw.as_bytes(),
-            &p.candidate,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
+    let staged = timed_op("write.stage.in_lock", || -> Result<_, CommitSetError> {
+        let mut staged = fs::stage_set_expected(
+            root,
+            &members,
+            if receipt_promo {
+                None
+            } else {
+                req.receipt
+                    .as_ref()
+                    .map(|(rp, append)| (FsPath::new(rp.as_str()), append, expected_receipt))
+            },
+        )
+        .map_err(CommitSetError::Io)?;
+        if receipt_promo && let (Some(p), Some((rp, append))) = (&pending_promotion, &req.receipt) {
+            let composed = compose_receipt(Some(p.candidate.document()), append);
+            if let Err(e) = staged.attach_receipt_replace(
+                root,
+                FsPath::new(rp.as_str()),
+                p.before.raw.as_bytes(),
+                composed.as_bytes(),
+            ) {
                 staged.discard();
                 return Err(CommitSetError::Io(e));
             }
-        };
-        staged.prepend_replace(staged_promo);
-    }
+        }
+        if promo_standalone && let Some(p) = &pending_promotion {
+            let staged_promo = match fs::stage_replace(
+                &p.root,
+                FsPath::new(&p.target.0),
+                p.before.raw.as_bytes(),
+                &p.candidate,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    staged.discard();
+                    return Err(CommitSetError::Io(e));
+                }
+            };
+            staged.prepend_replace(staged_promo);
+        }
+        Ok(staged)
+    })?;
     let door = admission.door;
     let mut rollback_owned: Vec<Path> = req
         .entries
@@ -11512,84 +11515,87 @@ fn commit_batch<'s>(
     let expected_receipt = before_receipt
         .as_ref()
         .map_or(&[][..], |d| d.raw.as_bytes());
-    let mut staged = if self_promo {
-        let mut commit = fs::stage_replace(
-            root,
-            FsPath::new(&req.content_path),
-            before_content.raw.as_bytes(),
-            &candidate,
-        )
-        .map_err(CommitError::Io)?
-        .into_commit()
-        .map_err(CommitError::Io)?;
-        if let Some((rp, append)) = &req.receipt
-            && let Err(e) = commit.attach_receipt_expected(
-                root,
-                FsPath::new(rp.as_str()),
-                append,
-                expected_receipt,
-            )
-        {
-            commit.discard();
-            return Err(CommitError::Io(e));
-        }
-        StagedCommitGuard::new(commit)
-    } else if receipt_promo {
-        let mut commit = fs::stage_batch(
-            root,
-            FsPath::new(&req.content_path),
-            None,
-            &sealed,
-            before_content.raw.as_bytes(),
-            &candidate,
-        )
-        .map_err(CommitError::Io)?;
-        let p = pending_promotion
-            .as_ref()
-            .expect("receipt_promo implies pending_promotion");
-        let (rp, append) = req
-            .receipt
-            .as_ref()
-            .expect("receipt_promo implies req.receipt");
-        let composed = compose_receipt(Some(p.candidate.document()), append);
-        if let Err(e) = commit.attach_receipt_replace(
-            root,
-            FsPath::new(rp.as_str()),
-            p.before.raw.as_bytes(),
-            composed.as_bytes(),
-        ) {
-            commit.discard();
-            return Err(CommitError::Io(e));
-        }
-        StagedCommitGuard::new(commit)
-    } else {
-        StagedCommitGuard::new(
-            fs::stage_batch_expected(
+    let promo_standalone = !self_promo && !receipt_promo;
+    let (mut staged, replaces) = timed_op("write.stage.in_lock", || -> Result<_, CommitError> {
+        let staged = if self_promo {
+            let mut commit = fs::stage_replace(
                 root,
                 FsPath::new(&req.content_path),
-                req.receipt.as_ref().map(|(rp, _)| FsPath::new(rp.as_str())),
-                &sealed,
                 before_content.raw.as_bytes(),
-                req.receipt.as_ref().map(|_| expected_receipt),
                 &candidate,
             )
-            .map_err(CommitError::Io)?,
-        )
-    };
-    let promo_standalone = !self_promo && !receipt_promo;
-    let replaces = if promo_standalone && let Some(p) = &pending_promotion {
-        vec![
-            fs::stage_replace(
-                &p.root,
-                FsPath::new(&p.target.0),
-                p.before.raw.as_bytes(),
-                &p.candidate,
+            .map_err(CommitError::Io)?
+            .into_commit()
+            .map_err(CommitError::Io)?;
+            if let Some((rp, append)) = &req.receipt
+                && let Err(e) = commit.attach_receipt_expected(
+                    root,
+                    FsPath::new(rp.as_str()),
+                    append,
+                    expected_receipt,
+                )
+            {
+                commit.discard();
+                return Err(CommitError::Io(e));
+            }
+            StagedCommitGuard::new(commit)
+        } else if receipt_promo {
+            let mut commit = fs::stage_batch(
+                root,
+                FsPath::new(&req.content_path),
+                None,
+                &sealed,
+                before_content.raw.as_bytes(),
+                &candidate,
             )
-            .map_err(CommitError::Io)?,
-        ]
-    } else {
-        Vec::new()
-    };
+            .map_err(CommitError::Io)?;
+            let p = pending_promotion
+                .as_ref()
+                .expect("receipt_promo implies pending_promotion");
+            let (rp, append) = req
+                .receipt
+                .as_ref()
+                .expect("receipt_promo implies req.receipt");
+            let composed = compose_receipt(Some(p.candidate.document()), append);
+            if let Err(e) = commit.attach_receipt_replace(
+                root,
+                FsPath::new(rp.as_str()),
+                p.before.raw.as_bytes(),
+                composed.as_bytes(),
+            ) {
+                commit.discard();
+                return Err(CommitError::Io(e));
+            }
+            StagedCommitGuard::new(commit)
+        } else {
+            StagedCommitGuard::new(
+                fs::stage_batch_expected(
+                    root,
+                    FsPath::new(&req.content_path),
+                    req.receipt.as_ref().map(|(rp, _)| FsPath::new(rp.as_str())),
+                    &sealed,
+                    before_content.raw.as_bytes(),
+                    req.receipt.as_ref().map(|_| expected_receipt),
+                    &candidate,
+                )
+                .map_err(CommitError::Io)?,
+            )
+        };
+        let replaces = if promo_standalone && let Some(p) = &pending_promotion {
+            vec![
+                fs::stage_replace(
+                    &p.root,
+                    FsPath::new(&p.target.0),
+                    p.before.raw.as_bytes(),
+                    &p.candidate,
+                )
+                .map_err(CommitError::Io)?,
+            ]
+        } else {
+            Vec::new()
+        };
+        Ok((staged, replaces))
+    })?;
 
     let door = admission.door;
     let mut rollback_owned: Vec<Path> = vec![Path(req.content_path.clone())];

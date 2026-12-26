@@ -9661,9 +9661,15 @@ impl PendingDirSyncs {
     }
 
     fn flush_inner(&mut self) {
-        for dir in std::mem::take(&mut self.dirs) {
+        let dirs = std::mem::take(&mut self.dirs);
+        if dirs.is_empty() {
+            return;
+        }
+        let phase = timing::op::phase("write.dir_sync");
+        for dir in dirs {
             fsync_dir(&dir);
         }
+        phase.stop();
     }
 }
 
