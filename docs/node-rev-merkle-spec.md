@@ -939,7 +939,13 @@ engine-side.
   and cross-thread `ObservationOrder`;
   commit skips any path concurrently overlaid by a write door (preserving the
   newer overlay and re-queuing the path for verification on the next pass, on
-  both `Pending::Paths` and `Rung::Rebaseline`),
+  both `Pending::Paths` and `Rung::Rebaseline`); on `Pending::Paths`, whenever
+  any path is skipped into `requeue_dirty`, commit skips
+  `note_concurrent_prefix_window` and returns `Applied::Requeued`
+  (`collapses_doubt() == true`, restoring any drained unwatched looks) so no
+  caller (`currency_refresh`, `door_observation*`, `vouched_quiet*`,
+  `lock_current`, or quiesced `NonCollapsing` borrow) can vouch the stale
+  overlay root as current or admit a guarded write on a stale `if_root`,
   retries on a concurrent floor sweep or membership change, and rolls any
   uncommitted taken pending set back into the feed before releasing the apply
   gate if a bounded commit lock expires.
@@ -1282,7 +1288,21 @@ watch state's baseline map (`WatchState::heap_bytes`). The memo's stamp
 clock closure is its own allocation (the registry builds one per binding);
 what the closure captures is its owner's. Owners share `Arc` allocations
 across generations, so these censuses take one `residency::census::Seen` and
-count each shared allocation once. `Seen` keys an allocation by address and
+count each shared allocation once (or, for `GenerationMap` trees inside the
+host floor census, cache each immutable page's isolated subtree byte total on
+the page, tag each cold-built map with a lineage id inherited only on clone so
+disjoint cold rebuilds short-circuit directly to the cached isolated total in
+O(1), skip `prior` key lookups whenever a map's value sizer returns `0`, and
+diff same-lineage live generations of the same workspace against earlier ones
+by skipping shared `Arc` subtrees via `contains_page` and shared value `Arc`s
+at the same key up to a per-census detached-leaf budget before falling back
+only on additional detached leaves (never shared branch subtrees) to cached
+`subtree_bytes` as a conservative upper bound that never under-charges,
+producing the exact same total in O(1) when unchanged and O(|touched| log N)
+after an incremental publish while keeping cold rebuilds and bulk edits bounded;
+`Watcher` likewise maintains its baseline entries' byte sum incrementally across
+`replace` and `advance` so `Watcher::heap_bytes` is O(1)). `Seen` keys an
+allocation by address and
 holds a clone of every `Arc` it counts until the census ends, so a census
 that walks owners one at a time — upgrade, count, drop — cannot meet a freed
 allocation's address reused by a new one and skip it. std does not expose a
@@ -2262,15 +2282,26 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   without reaching a hook keeps its oldest unfed `before` body as hook debt on
   `WatchState`, settled at the next step, commit, or lagging read of that path.
   A debt entry lives only while `behind` stands at the unfed outside change's
-  leaf: when a committing door moves, removes, rescopes out, or blindly follows
-  that path, `record` settles it against `pre_commit` (or a non-blocking
-  `O_NOFOLLOW` verified read via `fs::read_member_nofollow` for departing
-  rescoped members, under both `Follow::Journal` and `Follow::Whole`) or drops
-  and logs it honestly in one place (`WatchState::move_onto` enforces this
-  infallibly under the state lock) rather than stranding debt or firing on the
-  door's own edit. While a path still stands in `behind`, `drain` preserves debt
-  on retryable `pin_bytes` refusals (`model::catalog::is_transient` or transient
-  I/O) and clears it on lasting backing faults so handover flushes never wedge.
+  leaf and inside `scope.domain`: `watch::fill` inserts debt only when
+  `behind[P] == Some(step.moved[P].after)` and `scope.domain` contains `P`; when
+  a committing door moves, removes, rescopes out, or blindly follows that path
+  (including a rescope collapsed into `frame.rescope`, where every live debt
+  path is evaluated against its verified `O_NOFOLLOW` disk bytes at
+  `behind[P]` before clearing), `record` settles it
+  against `pre_commit` (or a non-blocking `O_NOFOLLOW` verified read via
+  `fs::read_member_nofollow` for departing/rescoped members, under
+  `Follow::Journal`, `Follow::Whole`, and rescoped `Follow::Blind`) or drops
+  and logs it honestly in one place (`WatchState::move_onto` and
+  `WatchState::take_scope` enforce this infallibly under the state lock) rather
+  than stranding debt or firing on the door's own edit. While a path still
+  stands in `behind`, `drain` preserves debt on retryable `pin_bytes` refusals
+  (`model::catalog::is_transient` or transient I/O) and clears it on lasting
+  backing faults so handover flushes never wedge; `flush_drain_only` (for
+  `skipped_io` workspaces) refuses `WorkspaceBusy` on open holes, deadline
+  expiry with debt, transient `Behind::read_with_fault` disk/retention faults,
+  or retryable `pin_bytes` faults, returning `IoError` only on final unreadable
+  or disk-moved debt so one broken workspace never blocks succession for
+  healthy ones.
   So while a place is open no lagging body is read ahead, and once one is told,
   the later steps and the watch that lagged on its old body lag on its new one.
   A file off the disk that nobody told a change of, one saved in place, keeps
@@ -2394,8 +2425,11 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   each `push_loop` dedicated to draining `frames_for`, checking peer liveness
   and idle deadlines, and flushing frames to the socket so committed `put`
   deltas deliver without waiting for a `DETECT_FLOOR_CADENCE` backstop pass.
-  The detect worker installs `fs::caller::watch` against daemon shutdown and
-  handover quiesce (so unlocked `backstop_movers` walks abort promptly), exits
+  The detect worker installs a per-pass `fs::caller::watch` around each
+  `detect_unless` invocation against daemon shutdown, handover quiesce, and
+  `!has_subscribers()` (so an abandoned handover never latches `Gone::Stopping`
+  across `resume_all`, unlocked `backstop_movers` walks abort promptly, and an
+  unsubscribed worker exits without acquiring `.meridian/write.lock`), exits
   when `has_subscribers()` drops to zero, and is drained boundedly by daemon
   teardown. A flock still held at the budget
   refuses the `sub` `workspace_busy` and leaves the watch unprimed; the

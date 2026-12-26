@@ -40,6 +40,10 @@ mod cold_entry_tests;
 #[path = "replaced_root_handover_tests.rs"]
 mod replaced_root_handover_tests;
 
+#[cfg(test)]
+#[path = "requeue_vouch_tests.rs"]
+mod requeue_vouch_tests;
+
 /// The outcome of a [`Registry::register`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisterOutcome {
@@ -2310,6 +2314,8 @@ fn apply_paths_unlocked_inner<'a>(
             } => {
                 if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
+                } else if matches!(applied, feed::Applied::Requeued(_)) {
+                    feed.restore_unwatched_looked(looked);
                 }
                 feed.requeue_dirty(requeue_dirty);
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
@@ -2379,6 +2385,16 @@ fn record_apply_outcome(
             feed.note_applied(*n);
             timing::say!(
                 "feed: applied {n} dirty member(s) into the resident memo for {}",
+                workspace.display()
+            );
+        }
+        feed::Applied::Requeued(n) => {
+            if *n > 0 {
+                feed.note_applied(*n);
+            }
+            timing::say!(
+                "feed: applied {n} dirty member(s) and re-queued concurrently overlaid \
+                 path(s) for {} — root not vouched current",
                 workspace.display()
             );
         }
@@ -3255,6 +3271,34 @@ impl Registry {
     }
 
     /// One census: the ticket it took and what it measured ([`Self::floor_census`]).
+    fn sum_live_generations(
+        engines: &[(PathBuf, Arc<WorkspaceEngine>)],
+        held: &[(PathBuf, Arc<WorkspaceEngine>)],
+        tracking: usize,
+    ) -> usize {
+        use model::allocation::arc_bytes;
+        let mut seen_ptrs: std::collections::HashSet<*const WorkspaceEngine> =
+            std::collections::HashSet::with_capacity(engines.len().saturating_add(held.len()));
+        let mut by_workspace: HashMap<&Path, Vec<&WorkspaceEngine>> = HashMap::new();
+        for (workspace, generation) in engines.iter().chain(held.iter()) {
+            if seen_ptrs.insert(Arc::as_ptr(generation)) {
+                by_workspace
+                    .entry(workspace.as_path())
+                    .or_default()
+                    .push(generation.as_ref());
+            }
+        }
+        let mut bytes = tracking;
+        for group in by_workspace.values() {
+            for (i, generation) in group.iter().enumerate() {
+                bytes = bytes
+                    .saturating_add(arc_bytes::<WorkspaceEngine>())
+                    .saturating_add(generation.heap_bytes_delta(&group[..i]));
+            }
+        }
+        bytes
+    }
+
     /// The generations are held under the host's generation-phase gate,
     /// shared, or exclusively when `alone` (the budget sweep's census: no
     /// other census holds a generation while it measures); the ticket is
@@ -3269,22 +3313,14 @@ impl Registry {
             let _alone = alone.then(|| host.census_alone());
             let ticket = host.ticket();
             let (held, tracking) = host.live_generations();
-            let engines: Vec<Arc<WorkspaceEngine>> = self
+            let engines: Vec<(PathBuf, Arc<WorkspaceEngine>)> = self
                 .engines
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .values()
-                .cloned()
+                .iter()
+                .map(|(workspace, engine)| (workspace.clone(), Arc::clone(engine)))
                 .collect();
-            let mut seen = crate::residency::census::Seen::default();
-            let mut bytes = tracking;
-            for generation in engines.iter().chain(&held) {
-                if seen.first(generation) {
-                    bytes = bytes
-                        .saturating_add(arc_bytes::<WorkspaceEngine>())
-                        .saturating_add(generation.heap_bytes(&mut seen));
-                }
-            }
+            let bytes = Self::sum_live_generations(&engines, &held, tracking);
             // Test-only: park here, the generations still held, when the
             // gate is armed (see the field docs).
             #[cfg(test)]
@@ -3838,6 +3874,61 @@ impl Registry {
             .into_iter()
             .filter_map(|store| store.try_lock().ok().map(|guard| guard.begin_read_drain()))
             .collect()
+    }
+
+    /// Bounded non-handover shutdown close of every open SQL cache before the
+    /// daemon releases its singleton flock (`stop-releases-singleton-first`).
+    ///
+    /// Cancels any in-flight opens, closes idle handles as they drain, and
+    /// returns `true` only once no open is in flight and every `SqlStore`
+    /// handle has been dropped (releasing every `DuckDB` OS file lock). Returns
+    /// `false` if any open or in-use handle remains past `deadline`, signaling
+    /// the caller to keep the singleton held until process exit.
+    pub(crate) fn close_sql_stores_for_stop(&self, deadline: Instant) -> bool {
+        loop {
+            let (done, dropped) = {
+                let mut stores = self
+                    .sql_stores
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let opening = self
+                    .sql_opening
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for flight in opening.values() {
+                    flight.cancelled.store(true, Ordering::Release);
+                }
+                let idle_keys: Vec<PathBuf> = stores
+                    .iter()
+                    .filter(|(_, handle)| Arc::strong_count(&handle.store) == 1)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                let removed: Vec<SqlHandle> = idle_keys
+                    .into_iter()
+                    .filter_map(|key| stores.remove(&key))
+                    .collect();
+                let done = opening.is_empty() && stores.is_empty();
+                (done, removed)
+            };
+            // Skip DuckDB's unbounded implicit shutdown checkpoint on dirty or
+            // checkpoint-failed stores while the socket is unlinked and the
+            // singleton flock is still held; the committed WAL stays intact on
+            // disk for the next daemon to replay.
+            for handle in &dropped {
+                let mut store = handle.store.lock().unwrap_or_else(PoisonError::into_inner);
+                if !store.is_clean_for_close() || store.checkpoint_failed() {
+                    store.prepare_close_without_checkpoint();
+                }
+            }
+            drop(dropped);
+            if done {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Close every open sql cache, so another process can open the files.
@@ -4898,7 +4989,7 @@ impl Registry {
                     if let Some(host) = &self.residency {
                         // The host floor reaches this generation for as long
                         // as anything holds it (merkle-spec §6.4).
-                        host.published(&engine);
+                        host.published(canonical.clone(), &engine);
                         self.charge_floor();
                     }
                     releasing.stop();
@@ -5319,8 +5410,11 @@ impl Registry {
         engine: &WorkspaceEngine,
         root_meta: &std::fs::Metadata,
     ) -> bool {
+        if !root_meta.is_dir() {
+            return false;
+        }
         #[cfg(unix)]
-        if !engine.root_id_matches(Some(feed::dir_identity_from_meta(root_meta))) {
+        if !engine.root_id_matches(feed::dir_identity_from_meta(root_meta)) {
             return false;
         }
         #[cfg(not(unix))]
@@ -5352,6 +5446,9 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         meta: &std::fs::Metadata,
     ) -> bool {
+        let Some(current) = feed::dir_identity_from_meta(meta) else {
+            return false;
+        };
         let root_ids = self
             .memo_root_ids
             .lock()
@@ -5359,8 +5456,7 @@ impl Registry {
         root_ids
             .get(workspace)
             .is_some_and(|(published, recorded)| {
-                Arc::ptr_eq(published, cache)
-                    && *recorded == Some(feed::dir_identity_from_meta(meta))
+                Arc::ptr_eq(published, cache) && *recorded == Some(current)
             })
     }
 
@@ -7230,6 +7326,7 @@ impl Registry {
             if let Some(checked) = checked
                 && self.is_published_prime_pair(workspace, ring, &cache)
                 && checked.still_matches(workspace)
+                && feed.as_ref().is_none_or(|feed| !feed.detect_root_lost())
             {
                 return RingMemo::Live(cache);
             }
@@ -7727,11 +7824,7 @@ impl Registry {
         // EACCES, watch limit, injected failure) so residency surfaces the
         // cause; otherwise skip publish if the workspace vanished (`NotFound`)
         // or became a non-directory (`NotADirectory`) during restore.
-        let unusable_publish = if matches!(slot, Some(FeedSlot::Failed(_))) {
-            None
-        } else {
-            Self::cold_entry_unusable_root(workspace)
-        };
+        let unusable_publish = Self::cold_entry_unusable_root(workspace);
         let mut feed = None;
         let mut replaced = None;
         let outcome;
@@ -9321,7 +9414,7 @@ impl Registry {
                     Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
-                    None,
+                    Some(&self.pause_in_feed_apply),
                 ) else {
                     return false;
                 };
@@ -9355,7 +9448,7 @@ impl Registry {
                     Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
-                    None,
+                    Some(&self.pause_in_feed_apply),
                 ) else {
                     return false;
                 };
@@ -17668,11 +17761,16 @@ mod engine_tests {
         let b2_digest = model::leaf_digest(&b2_bytes);
         let b2_root = out.committed.expect("real splice").delta.root_after.0;
 
-        // Release Caller A: commit must detect x.md in recent_overlays_since
-        // and drop stale B1 rather than regressing B2.
+        // Release Caller A: commit must detect x.md in recent_overlays_since,
+        // drop stale B1 rather than regressing B2, and refuse to vouch the
+        // partial/requeued pass as current (`!vouched_a`), falling through to
+        // observe B2 on disk.
         let _ = release_tx.send(());
         let (after_a_root, vouched_a) = caller_a.join().unwrap().unwrap();
-        assert!(vouched_a);
+        assert!(
+            !vouched_a,
+            "requeueing skipped x.md must not vouch the pass as current"
+        );
         assert_eq!(
             after_a_root.0, b2_root,
             "memo root must remain at splice B2 after stale off-lock apply resumes"
