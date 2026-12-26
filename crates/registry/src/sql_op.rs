@@ -443,6 +443,7 @@ fn answer(
 ) -> Result<ResponseBody, Box<ErrorBody>> {
     let as_of = read.fingerprint().to_owned();
     let read_sampled_utc_ms = read.sampled_utc_ms();
+    let as_of_secondary = read.secondary_prefixes().to_vec();
     let query_span = timing::op::phase("sql.query");
     let result = match read.run_until(query, caller_left) {
         Ok(result) => {
@@ -485,8 +486,12 @@ fn answer(
             // Post-result currency at the §6.7 vouched grade (cookie proof →
             // overlay fold, O(dirty); the leaf memo's stat sweep is the
             // floor on a named miss) — the fold post-dates the rows.
-            let live = registry
-                .currency_refresh(ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            let (live_root, _, live_secondary_memo) = registry
+                .currency_refresh_with(ws, crate::registry::DOOR_COOKIE_TIMEOUT, |memo| {
+                    memo.overlay_scope()
+                        .ok()
+                        .map(|s| s.domain.secondary_prefixes().to_vec())
+                })
                 .map_err(|e| {
                     if e.kind() == std::io::ErrorKind::WouldBlock {
                         let mut err = ErrorBody::new(ErrorCode::WorkspaceBusy);
@@ -495,10 +500,17 @@ fn answer(
                     } else {
                         io_error(format!("cannot fold the corpus for live: {e}"))
                     }
-                })?
-                .0
-                .0;
-            let (state, behind_ms) = if live == as_of {
+                })?;
+            let live = live_root.0;
+            let live_secondary_disk =
+                fs::domain::Domain::load(&fs::WorkspaceRoot(ws.to_path_buf()))
+                    .ok()
+                    .map(|d| d.secondary_prefixes().to_vec());
+            let secondary_matches = live_secondary_memo
+                .as_deref()
+                .is_none_or(|sec| sec == as_of_secondary.as_slice())
+                && live_secondary_disk.as_deref() == Some(as_of_secondary.as_slice());
+            let (state, behind_ms) = if live == as_of && secondary_matches {
                 ("FRESH_AT_SAMPLE", Some(0))
             } else {
                 (
@@ -2805,5 +2817,90 @@ mod tests {
         assert_warm_read_waiter_aborts_on_stop(&reg, &ws, "store_lock", || {
             drop(held_guard);
         });
+    }
+
+    /// PR #765 R2 P2 (`sql_op.rs:492-509`): when a snapshot read serves rows
+    /// from a pre-toggle store while a self-ignored `meridian/domain.md`
+    /// toggled `secondary:` at the SAME fingerprint, `answer` MUST report
+    /// `state: "STALE"` instead of `state: "FRESH_AT_SAMPLE"`.
+    #[test]
+    fn sql_snapshot_reports_stale_after_same_fp_secondary_toggle() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("live/a1b2c3d4")).unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("past/a1/a1b2c3d4")).unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("meridian")).unwrap();
+        std::fs::write(ws_dir.path().join("live/a1b2c3d4/a1b2c3d4.md"), "# Live\n").unwrap();
+        std::fs::write(
+            ws_dir.path().join("past/a1/a1b2c3d4/a1b2c3d4.md"),
+            "# Older\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.path().join("past/a1/a1b2c3d4/note.md"),
+            "See [[a1b2c3d4]].\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.path().join("meridian/domain.md"),
+            "---\nversion: 2\nignore:\n  - \"meridian/**\"\n---\n# Domain\n",
+        )
+        .unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        ));
+        reg.register(&ws);
+        reg.warm_or_build(&ws).unwrap();
+        super::serve_warm(&reg, &ws, "SELECT 1").unwrap();
+
+        // Hold the store mutex so `snapshot: true` serves the committed pre-toggle snapshot.
+        let store = reg.open_sql_store(&ws).expect("sql store open");
+        let held_guard = store.lock().unwrap();
+
+        // Toggle `secondary: ["past/"]` in self-ignored `meridian/domain.md` (same fp!).
+        std::fs::write(
+            ws.join("meridian/domain.md"),
+            "---\nversion: 2\nignore:\n  - \"meridian/**\"\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+        )
+        .unwrap();
+
+        let resp = serve(
+            &reg,
+            &ws,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'",
+            true,
+            &|| false,
+            None,
+        )
+        .expect("snapshot serve succeeds");
+        drop(held_guard);
+
+        match resp {
+            ResponseBody::Sql {
+                as_of_fingerprint,
+                live,
+                state,
+                rows,
+                error: None,
+                ..
+            } => {
+                assert_eq!(live.as_deref(), Some(as_of_fingerprint.as_str()));
+                assert_eq!(
+                    rows,
+                    vec![vec![serde_json::json!("past/a1/a1b2c3d4/a1b2c3d4.md")]]
+                );
+                assert_eq!(
+                    state, "STALE",
+                    "same-fp secondary: toggle must not report FRESH_AT_SAMPLE on pre-toggle snapshot"
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 }

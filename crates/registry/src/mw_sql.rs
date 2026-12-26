@@ -139,12 +139,6 @@ impl<'a> ResidentSql<'a> {
         if engine.at_fingerprint.0 != head.0 || !engine.link_roots().is_empty() {
             return Ok(None);
         }
-        let Ok(domain) = fs::domain::Domain::load(&fs::WorkspaceRoot(self.ws.to_path_buf())) else {
-            return Ok(None);
-        };
-        if engine.index.secondary_prefixes() != domain.secondary_prefixes() {
-            return Ok(None);
-        }
         let Some(feed) = self.registry.live_feed(self.ws) else {
             return Ok(None);
         };
@@ -155,6 +149,10 @@ impl<'a> ResidentSql<'a> {
         // A wait cut short by this write's own deadline says nothing about
         // the stream, so it must not put the whole workspace in doubt.
         let full = barrier_wait == crate::registry::DOOR_COOKIE_TIMEOUT;
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_FAST_SNAPSHOT_BARRIER.take() {
+            hook();
+        }
         let outcome = if full {
             feed.cookie_barrier(self.ws, barrier_wait)
         } else {
@@ -164,12 +162,22 @@ impl<'a> ResidentSql<'a> {
             let _ = self.remaining()?;
             return Ok(None);
         }
+        // Load the post-barrier scope from disk AFTER cookie_barrier/probe so
+        // any same-fp edit to a self-ignored `meridian/domain.md` or
+        // `mdfs_config.yaml` before the barrier is observed here, then verify
+        // `engine`, `memo.overlay_scope()`, and `SqlStore` against it.
+        let Ok(scope) = fs::domain::Scope::load(&fs::WorkspaceRoot(self.ws.to_path_buf())) else {
+            return Ok(None);
+        };
+        if engine.index.secondary_prefixes() != scope.domain.secondary_prefixes() {
+            return Ok(None);
+        }
         // The second look at the feed: a `Seen` from a feed replaced since
         // says nothing about the one that vouched here.
         let quiet_budget = self.remaining()?;
         let quiet = self
             .registry
-            .vouched_quiet_within(self.ws, &engine.at_fingerprint, quiet_budget)
+            .vouched_quiet_under_within(self.ws, &engine.at_fingerprint, &scope, quiet_budget)
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::WouldBlock {
                     deadline_expired()
@@ -185,7 +193,8 @@ impl<'a> ResidentSql<'a> {
         {
             return Ok(None);
         }
-        let crate::feed::PlanePlan::Reuse { value: base, .. } = feed.plan_base_walk(&domain) else {
+        let crate::feed::PlanePlan::Reuse { value: base, .. } = feed.plan_base_walk(&scope.domain)
+        else {
             return Ok(None);
         };
         let Some(store) = self.registry.open_sql_store(self.ws) else {
@@ -204,7 +213,7 @@ impl<'a> ResidentSql<'a> {
             || !base.complete
             || pin.base_fold.as_deref() != Some(base.fold.as_str())
             || guard.committed_secondary_prefixes().ok().as_deref()
-                != Some(domain.secondary_prefixes())
+                != Some(scope.domain.secondary_prefixes())
         {
             return Ok(None);
         }
@@ -983,11 +992,11 @@ def middleware(ctx):
         let home = tempfile::tempdir().expect("home");
         let cache_dir = home.path().join("cache");
         std::fs::create_dir_all(&cache_dir).unwrap();
-        let registry = crate::Registry::new(
+        let registry = Arc::new(crate::Registry::new(
             crate::state::StateStore::new(home.path().join("state.json")),
             cache_dir,
             Vec::new(),
-        );
+        ));
         let ws_dir = tempfile::tempdir().expect("workspace");
         let ws = workspace::canonicalize(ws_dir.path()).expect("canonicalize");
 
@@ -1079,4 +1088,96 @@ def middleware(ctx):
             ["past/a1/a1b2c3d4/a1b2c3d4.md"]
         );
     }
+
+    /// PR #765 R2 P1 #3 (`mw_sql.rs:142-208`): if a self-ignored
+    /// `meridian/domain.md` toggles `secondary:` at the SAME fingerprint right
+    /// as `try_fast_snapshot` enters its cookie barrier, `try_fast_snapshot`
+    /// MUST reject the stale pre-toggle snapshot (returning `None`) and
+    /// `open_snapshot` MUST fall back to a full sync seeing the new prefixes.
+    #[test]
+    fn try_fast_snapshot_rejects_same_fp_secondary_toggle_racing_barrier() {
+        use std::collections::BTreeMap;
+        use wire_serve::middleware::ResidentSqlWorld;
+
+        let home = tempfile::tempdir().expect("home");
+        let cache_dir = home.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let registry = Arc::new(crate::Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        ));
+        let ws_dir = tempfile::tempdir().expect("workspace");
+        let ws = workspace::canonicalize(ws_dir.path()).expect("canonicalize");
+
+        let write_page = |rel: &str, bytes: &str| {
+            let full = ws.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, bytes).unwrap();
+        };
+        write_page("live/a1b2c3d4/a1b2c3d4.md", "# Live\n");
+        write_page("past/a1/a1b2c3d4/a1b2c3d4.md", "# Older\n");
+        write_page("past/a1/a1b2c3d4/note.md", "See [[a1b2c3d4]].\n");
+        write_page(
+            "meridian/domain.md",
+            "---\nversion: 2\nignore:\n  - \"meridian/**\"\n---\n# Domain\n",
+        );
+
+        registry.register(&ws);
+        registry.warm_or_build(&ws).unwrap();
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+        assert!(
+            registry.live_feed(&ws).is_some(),
+            "test requires a live feed so try_fast_snapshot reaches cookie_barrier"
+        );
+
+        let domain_cache = registry.domain_cache(&ws);
+        let world = super::ResidentSql::new(&registry, &ws, &domain_cache);
+
+        // Baseline: without any toggle, fast snapshot succeeds.
+        assert!(
+            world.try_fast_snapshot().unwrap().is_some(),
+            "baseline steady state should take the fast snapshot"
+        );
+
+        // Toggle `secondary: ["past/"]` in the self-ignored `meridian/domain.md`
+        // right before `cookie_barrier`, and re-baseline the memo via
+        // `currency_refresh` (same corpus fingerprint, memo Trusted again with
+        // updated `overlay_scope`, while `engine` and `store` are still at `[]`).
+        let ws_hook = ws.clone();
+        let reg_hook = Arc::clone(&registry);
+        super::BEFORE_FAST_SNAPSHOT_BARRIER.set(Some(Box::new(move || {
+            std::fs::write(
+                ws_hook.join("meridian/domain.md"),
+                "---\nversion: 2\nignore:\n  - \"meridian/**\"\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+            )
+            .unwrap();
+            reg_hook
+                .currency_refresh(&ws_hook, crate::registry::DOOR_COOKIE_TIMEOUT)
+                .unwrap();
+        })));
+
+        let fast = world.try_fast_snapshot().expect("try_fast_snapshot ok");
+        assert!(
+            fast.is_none(),
+            "try_fast_snapshot must reject a same-fp secondary: toggle racing cookie_barrier"
+        );
+
+        // Full `open_snapshot` must reproject and serve the live copy.
+        let snap = world.open_snapshot().unwrap().unwrap();
+        let mut ov = snap.overlay(&BTreeMap::new()).unwrap();
+        assert_eq!(
+            column(
+                &mut *ov,
+                "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'"
+            ),
+            ["live/a1b2c3d4/a1b2c3d4.md"]
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_FAST_SNAPSHOT_BARRIER: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }

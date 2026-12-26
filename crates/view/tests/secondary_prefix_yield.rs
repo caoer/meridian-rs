@@ -1232,3 +1232,193 @@ fn sql_store_reprojects_cross_root_links_when_mounted_root_toggles_secondary_at_
         Some("active/nested/item1.md")
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sql_store_reprojects_legacy_one_column_secondary_prefixes_table_when_cleared_or_switched() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+
+    // Step 1: build a cache with `secondary: ["past/"]` so links resolve to `live/`.
+    {
+        let mut store = SqlStore::open(&db_path).unwrap();
+        let docs = duplicate_corpus(None);
+        let cat = IndexOverrideCatalog::new(docs, &["past/"]);
+        store
+            .sync_catalog(
+                &cat,
+                &model::catalog::RootedCatalog::ambient(&cat),
+                None,
+                None,
+                "b3:same_fp",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store_opt_str(
+                &store,
+                "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+            )
+            .as_deref(),
+            Some("live/a1b2c3d4/a1b2c3d4.md")
+        );
+    }
+
+    // Downgrade `hist.secondary_prefixes` to the legacy 1-column `(prefixes TEXT NOT NULL)`
+    // schema holding `["past/"]`.
+    {
+        let conn = duckdb::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE hist.secondary_prefixes; \
+             CREATE TABLE hist.secondary_prefixes (prefixes TEXT NOT NULL); \
+             INSERT INTO hist.secondary_prefixes VALUES ('[\"past/\"]');",
+        )
+        .unwrap();
+    }
+
+    // Step 2: reopen and clear `secondary:` to `[]` at the SAME fingerprint.
+    // `committed_secondary_prefixes()` must read `["past/"]` from the legacy
+    // 1-col table, detect `["past/"] != []`, reproject back to the older copy,
+    // and upgrade `hist.secondary_prefixes` to 2-column `(gen, prefixes)`.
+    {
+        let mut store = SqlStore::open(&db_path).unwrap();
+        assert_eq!(
+            store.committed_secondary_prefixes().unwrap(),
+            vec!["past/".to_owned()],
+            "legacy 1-col hist.secondary_prefixes must not be discarded as empty"
+        );
+        let docs = duplicate_corpus(None);
+        let cleared = IndexOverrideCatalog::new(docs, &[]);
+        let counts = store
+            .sync_catalog(
+                &cleared,
+                &model::catalog::RootedCatalog::ambient(&cleared),
+                None,
+                None,
+                "b3:same_fp",
+                None,
+            )
+            .unwrap();
+        assert!(
+            counts.is_some(),
+            "clearing secondary: on legacy 1-col table must reproject"
+        );
+        assert_eq!(
+            store_opt_str(
+                &store,
+                "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+            )
+            .as_deref(),
+            Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+        );
+        assert_eq!(
+            store_opt_str(
+                &store,
+                "SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1"
+            )
+            .as_deref(),
+            Some("[]")
+        );
+    }
+
+    // Step 3: switch `["past/"] -> ["other/"]` on a legacy 1-col table too.
+    {
+        let mut store = SqlStore::open(&db_path).unwrap();
+        let docs = duplicate_corpus(None);
+        let cat = IndexOverrideCatalog::new(docs, &["past/"]);
+        store
+            .sync_catalog(
+                &cat,
+                &model::catalog::RootedCatalog::ambient(&cat),
+                None,
+                None,
+                "b3:same_fp",
+                None,
+            )
+            .unwrap();
+    }
+    {
+        let conn = duckdb::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE hist.secondary_prefixes; \
+             CREATE TABLE hist.secondary_prefixes (prefixes TEXT NOT NULL); \
+             INSERT INTO hist.secondary_prefixes VALUES ('[\"past/\"]');",
+        )
+        .unwrap();
+    }
+    {
+        let mut store = SqlStore::open(&db_path).unwrap();
+        let docs = duplicate_corpus(None);
+        let switched = IndexOverrideCatalog::new(docs, &["other/"]);
+        let counts = store
+            .sync_catalog(
+                &switched,
+                &model::catalog::RootedCatalog::ambient(&switched),
+                None,
+                None,
+                "b3:same_fp",
+                None,
+            )
+            .unwrap();
+        assert!(
+            counts.is_some(),
+            "switching secondary: on legacy 1-col table must reproject"
+        );
+        assert_eq!(
+            store_opt_str(
+                &store,
+                "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+            )
+            .as_deref(),
+            Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+        );
+        assert_eq!(
+            store_opt_str(
+                &store,
+                "SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1"
+            )
+            .as_deref(),
+            Some("[\"other/\"]")
+        );
+    }
+}
+
+#[test]
+fn eager_catalog_and_sql_store_sync_honor_explicit_empty_secondary_override() {
+    use model::catalog::DocumentCatalog as _;
+
+    // `docs` carries a `meridian/domain.md` declaring `secondary: ["past/"]`,
+    // but an explicit empty override (`with_secondary_prefixes(&[])` or a
+    // `HashDomain` returning `&[]`) must take precedence instead of falling
+    // back to `domain.md`.
+    let docs = duplicate_corpus(Some(
+        "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+    ));
+    let catalog = model::catalog::EagerCatalog::new(&docs).with_secondary_prefixes(&[]);
+    assert!(
+        catalog.secondary_prefixes().is_empty(),
+        "explicit empty override must not fall back to domain.md"
+    );
+    assert!(
+        catalog.index().secondary_prefixes().is_empty(),
+        "explicit empty override must govern EagerCatalog::index()"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+    let mut store = SqlStore::open(&db_path).unwrap();
+    let empty_domain = FixedSecondaryDomain(Vec::new());
+    let corpus = RootedCorpus::ambient(&docs).with_hash_domain(&empty_domain);
+    store
+        .sync(&docs, &corpus, None, None, "b3:empty_override", None)
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("past/a1/a1b2c3d4/a1b2c3d4.md"),
+        "SqlStore::sync with empty HashDomain must override domain.md secondary:"
+    );
+}
