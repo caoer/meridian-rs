@@ -6911,7 +6911,7 @@ mod node_layout_tests {
         let before_drop = idx.clone();
         assert_eq!(idx.heap_bytes_delta(&[&before_drop]), 0);
         idx.remove(crate::DOMAIN_CONFIG_PATH, &domain_doc);
-        assert!(idx.secondary_prefixes().is_empty());
+        assert_eq!(idx.secondary_prefixes(), [] as [String; 0]);
         assert_eq!(idx.linkpath_candidates("id1").len(), 2);
     }
     /// Every node of every resident tree carries this layout, so a variant that

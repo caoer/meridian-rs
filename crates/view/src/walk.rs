@@ -113,7 +113,7 @@ pub fn walk(
 ///
 /// # Errors
 /// As [`walk`].
-fn corpus_index_for(corpus: &model::RootedCorpus<'_>) -> CorpusIndex {
+fn corpus_index_for(corpus: &model::RootedCorpus<'_>) -> model::CorpusIndex {
     let mut index = corpus_index(corpus.ambient_docs());
     if let Some(domain) = corpus.hash_domain()
         && !domain.secondary_prefixes().is_empty()
