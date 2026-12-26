@@ -2103,7 +2103,23 @@ fn check_apply_root(workspace: &Path, expected_root: Option<&CheckedRoot>) -> bo
     expected_root.is_none_or(|expected| expected.still_matches(workspace))
 }
 
-#[allow(clippy::too_many_lines)]
+fn record_queueing_wait(acc: &mut Option<&mut Duration>, elapsed: Duration) {
+    if let Some(total) = acc.as_deref_mut() {
+        *total = total.saturating_add(elapsed);
+    }
+}
+
+fn lock_within_timed<'a>(
+    cache: &'a Mutex<fs::DomainCache>,
+    budget: Option<Duration>,
+    mut queueing_wait: Option<&mut Duration>,
+) -> io::Result<fs::MemoGuard<'a, fs::DomainCache>> {
+    let started = Instant::now();
+    let res = fs::lock_within(cache, budget);
+    record_queueing_wait(&mut queueing_wait, started.elapsed());
+    res
+}
+
 fn apply_pending_and_lock_inner<'a>(
     workspace: &Path,
     cache: &'a Mutex<fs::DomainCache>,
@@ -2111,6 +2127,41 @@ fn apply_pending_and_lock_inner<'a>(
     budget: Option<Duration>,
     mode: ApplyMode,
     expected_root: Option<&CheckedRoot>,
+    #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
+) -> io::Result<(
+    fs::MemoGuard<'a, fs::DomainCache>,
+    Option<feed::Applied>,
+    feed::ApplyCleanup,
+)> {
+    apply_pending_and_lock_timed(
+        workspace,
+        cache,
+        feed,
+        budget,
+        mode,
+        expected_root,
+        None,
+        #[cfg(test)]
+        pause_gate,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+#[cfg_attr(
+    test,
+    expect(
+        clippy::too_many_arguments,
+        reason = "internal feed apply with optional queueing-wait accumulator"
+    )
+)]
+fn apply_pending_and_lock_timed<'a>(
+    workspace: &Path,
+    cache: &'a Mutex<fs::DomainCache>,
+    feed: &feed::WorkspaceFeed,
+    budget: Option<Duration>,
+    mode: ApplyMode,
+    expected_root: Option<&CheckedRoot>,
+    mut queueing_wait: Option<&mut Duration>,
     #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
 ) -> io::Result<(
     fs::MemoGuard<'a, fs::DomainCache>,
@@ -2127,7 +2178,7 @@ fn apply_pending_and_lock_inner<'a>(
     let started = Instant::now();
     let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
     if let ApplyMode::SkipOnSweepFloor { cookie_unproven } = mode {
-        let memo = fs::lock_within(cache, left())?;
+        let memo = lock_within_timed(cache, left(), queueing_wait.as_deref_mut())?;
         if !check_apply_root(workspace, expected_root) {
             drop(memo);
             Registry::collapse_feed_root(feed);
@@ -2144,11 +2195,14 @@ fn apply_pending_and_lock_inner<'a>(
     // `_apply_guard` stays live through take, off-lock disk I/O, and
     // commit so no concurrent voucher sees `Pending::Clean` and vouches an
     // older root before this apply commits.
-    let _apply_guard = feed.lock_apply(left())?;
+    let apply_lock_started = Instant::now();
+    let apply_guard = feed.lock_apply(left());
+    record_queueing_wait(&mut queueing_wait, apply_lock_started.elapsed());
+    let _apply_guard = apply_guard?;
     let (mut held_memo, looked, pending, watcher_paths, barrier_gen) = if feed
         .has_unwatched_looked()
     {
-        let mut memo = fs::lock_within(cache, left())?;
+        let mut memo = lock_within_timed(cache, left(), queueing_wait.as_deref_mut())?;
         if !check_apply_root(workspace, expected_root) {
             drop(memo);
             Registry::collapse_feed_root(feed);
@@ -2200,7 +2254,7 @@ fn apply_pending_and_lock_inner<'a>(
             bounded.then_some(MAX_VOUCH_DIRTY_PATHS),
         )?;
         if pending == feed::Pending::Clean {
-            let memo = fs::lock_within(cache, left())?;
+            let memo = lock_within_timed(cache, left(), queueing_wait.as_deref_mut())?;
             if !check_apply_root(workspace, expected_root) {
                 drop(memo);
                 Registry::collapse_feed_root(feed);
@@ -2280,7 +2334,7 @@ fn apply_pending_and_lock_inner<'a>(
                 };
                 let memo = match held_memo.take() {
                     Some(m) => m,
-                    None => fs::lock_within(cache, left())?,
+                    None => lock_within_timed(cache, left(), queueing_wait.as_deref_mut())?,
                 };
                 if !check_apply_root(workspace, expected_root) {
                     drop(memo);
@@ -2311,6 +2365,7 @@ fn apply_pending_and_lock_inner<'a>(
                 skip_on_pending_loss,
                 expected_root,
                 &left,
+                queueing_wait,
                 #[cfg(test)]
                 pause_gate,
             ),
@@ -2330,6 +2385,7 @@ fn apply_pending_and_lock_inner<'a>(
             mode,
             expected_root,
             &left,
+            queueing_wait,
             #[cfg(test)]
             pause_gate,
         ),
@@ -2351,6 +2407,7 @@ fn apply_pending_and_lock_inner<'a>(
             mode,
             expected_root,
             &left,
+            queueing_wait,
             #[cfg(test)]
             pause_gate,
         ),
@@ -2372,6 +2429,7 @@ fn apply_rebaseline_unlocked_inner<'a>(
     skip_on_pending_loss: bool,
     expected_root: Option<&CheckedRoot>,
     left: &dyn Fn() -> Option<Duration>,
+    mut queueing_wait: Option<&mut Duration>,
     #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
 ) -> io::Result<(
     fs::MemoGuard<'a, fs::DomainCache>,
@@ -2386,7 +2444,7 @@ fn apply_rebaseline_unlocked_inner<'a>(
     let prep = {
         let mut memo = match held_memo.take() {
             Some(m) => m,
-            None => fs::lock_within(cache, left())?,
+            None => lock_within_timed(cache, left(), queueing_wait.as_deref_mut())?,
         };
         if !check_apply_root(workspace, expected_root) {
             drop(memo);
@@ -2408,7 +2466,7 @@ fn apply_rebaseline_unlocked_inner<'a>(
         park_at(gate, workspace);
     }
     let commit_wait = left().map(|rem| rem.max(DOOR_SWEEP_COMMIT_MIN_BUDGET));
-    let mut memo = fs::lock_within(cache, commit_wait)?;
+    let mut memo = lock_within_timed(cache, commit_wait, queueing_wait)?;
     if !check_apply_root(workspace, expected_root) {
         feed::abort_rebaseline(&mut memo, prep.snap);
         drop(memo);
@@ -2599,6 +2657,7 @@ fn apply_paths_unlocked_inner<'a>(
     mode: ApplyMode,
     expected_root: Option<&CheckedRoot>,
     left: &dyn Fn() -> Option<Duration>,
+    mut queueing_wait: Option<&mut Duration>,
     #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
 ) -> io::Result<(
     fs::MemoGuard<'a, fs::DomainCache>,
@@ -2627,7 +2686,7 @@ fn apply_paths_unlocked_inner<'a>(
         let prep = {
             let mut memo = match held_memo.take() {
                 Some(m) => m,
-                None => fs::lock_within(cache, left())?,
+                None => lock_within_timed(cache, left(), queueing_wait.as_deref_mut())?,
             };
             if !check_apply_root(workspace, expected_root) {
                 drop(memo);
@@ -2655,7 +2714,7 @@ fn apply_paths_unlocked_inner<'a>(
         if let Some(gate) = pause_gate {
             park_at(gate, workspace);
         }
-        let mut memo = fs::lock_within(cache, left())?;
+        let mut memo = lock_within_timed(cache, left(), queueing_wait.as_deref_mut())?;
         if !check_apply_root(workspace, expected_root) {
             drop(memo);
             drop(rollback);
@@ -10022,7 +10081,25 @@ impl Registry {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// [`Self::door_observation_as`] returning `(result, queueing_wait)` where
+    /// `queueing_wait` sums every sequential queueing wait spent inside the
+    /// observation (`cookie_barrier` / `cookie_probe`, `feed.lock_apply`, and
+    /// `fs::lock_within` waits in `apply_pending_and_lock_timed` and
+    /// `door_floor_sweep`), while excluding off-lock O(corpus) filesystem walks
+    /// (`run_rebaseline_off_lock`, `read_paths_off_lock`, `prep.run_retaining`).
+    /// Callers with truncated retry budgets MUST pass `doubt_on_timeout = false`
+    /// so a short-budget timeout uses `cookie_probe` and never collapses a
+    /// healthy shared feed or arms `COOKIE_HOLDOFF`.
+    pub(crate) fn door_observation_with_wait(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        timeout: Duration,
+        doubt_on_timeout: bool,
+    ) -> (io::Result<model::MerkleRoot>, Duration) {
+        self.door_observation_as_timed(workspace, cache, timeout, doubt_on_timeout)
+    }
+
     pub(crate) fn door_observation_as(
         &self,
         workspace: &Path,
@@ -10030,6 +10107,19 @@ impl Registry {
         timeout: Duration,
         doubt_on_timeout: bool,
     ) -> io::Result<model::MerkleRoot> {
+        self.door_observation_as_timed(workspace, cache, timeout, doubt_on_timeout)
+            .0
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn door_observation_as_timed(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        timeout: Duration,
+        doubt_on_timeout: bool,
+    ) -> (io::Result<model::MerkleRoot>, Duration) {
+        let mut queueing_wait = Duration::ZERO;
         // Timed from entry, exactly one stopped, the floor's name refined at
         // the branch that decides — see `currency_refresh`.
         let vouched_span = timing::phase("door.vouched");
@@ -10060,19 +10150,22 @@ impl Registry {
                 floor_span.stop_as(refused);
                 if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref())
                 {
-                    return Err(err);
+                    return (Err(err), queueing_wait);
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "workspace memo detached before door observation",
-                ));
+                return (
+                    Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "workspace memo detached before door observation",
+                    )),
+                    queueing_wait,
+                );
             };
             Some(checked)
         } else {
             if let Some(err) = self.retire_replaced_door_cache(workspace, cache, None) {
                 let (_, refused) = FloorTrigger::NoFeed.door();
                 floor_span.stop_as(refused);
-                return Err(err);
+                return (Err(err), queueing_wait);
             }
             None
         };
@@ -10087,13 +10180,16 @@ impl Registry {
             let cookie = if skip_barrier {
                 None
             } else {
-                feed.as_ref().filter(|_| ordered).map(|feed| {
+                let cookie_started = Instant::now();
+                let res = feed.as_ref().filter(|_| ordered).map(|feed| {
                     if doubt_on_timeout {
                         feed.cookie_barrier(workspace, timeout)
                     } else {
                         feed.cookie_probe(workspace, timeout)
                     }
-                })
+                });
+                queueing_wait = queueing_wait.saturating_add(cookie_started.elapsed());
+                res
             };
             // The door's SECOND bounded wait (card
             // `engine-splice-timeout-hits-rotation-seals`). It gets its own full
@@ -10114,7 +10210,7 @@ impl Registry {
             let (mut memo, applied, cleanup) = if let Some(feed) = &feed {
                 let mut rem = timeout;
                 loop {
-                    match apply_pending_and_lock_inner(
+                    match apply_pending_and_lock_timed(
                         workspace,
                         cache,
                         feed,
@@ -10123,6 +10219,7 @@ impl Registry {
                             cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
                         },
                         checked_root.as_ref(),
+                        Some(&mut queueing_wait),
                         #[cfg(test)]
                         Some(&self.pause_in_feed_apply),
                     ) {
@@ -10130,17 +10227,23 @@ impl Registry {
                             let waiter = memo.defer_feed_absorb_waiter();
                             drop(memo);
                             drop(cleanup);
-                            if let Err(e) = waiter.wait_until_resumed(Some(wait_deadline)) {
+                            let defer_started = Instant::now();
+                            let resumed = waiter.wait_until_resumed(Some(wait_deadline));
+                            queueing_wait = queueing_wait.saturating_add(defer_started.elapsed());
+                            if let Err(e) = resumed {
                                 floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                                return Err(e);
+                                return (Err(e), queueing_wait);
                             }
                             rem = wait_deadline.saturating_duration_since(Instant::now());
                             if rem.is_zero() {
                                 floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                                return Err(io::Error::new(
-                                    io::ErrorKind::WouldBlock,
-                                    "feed absorb deferred for retrying floor sweep",
-                                ));
+                                return (
+                                    Err(io::Error::new(
+                                        io::ErrorKind::WouldBlock,
+                                        "feed absorb deferred for retrying floor sweep",
+                                    )),
+                                    queueing_wait,
+                                );
                             }
                         }
                         Ok(res) => break res,
@@ -10150,15 +10253,15 @@ impl Registry {
                             {
                                 let (_, refused) = FloorTrigger::Collapse.door();
                                 floor_span.stop_as(refused);
-                                return Err(err);
+                                return (Err(err), queueing_wait);
                             }
                             floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                            return Err(e);
+                            return (Err(e), queueing_wait);
                         }
                     }
                 }
             } else {
-                match fs::lock_within(cache, Some(timeout)) {
+                match lock_within_timed(cache, Some(timeout), Some(&mut queueing_wait)) {
                     Ok(memo) => (memo, None, feed::ApplyCleanup::default()),
                     // Refused BEFORE either arm was chosen: the memo lock stayed held
                     // for its whole budget, which is a CONTENTION outcome and nothing
@@ -10175,7 +10278,7 @@ impl Registry {
                     // REACHABLE ERROR SET — decided by one argument at the call site.
                     Err(e) => {
                         floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                        return Err(e);
+                        return (Err(e), queueing_wait);
                     }
                 }
             };
@@ -10221,39 +10324,43 @@ impl Registry {
         if let Some(root) = vouched_root {
             if self.require_published_cache_root(workspace, cache).is_ok() {
                 vouched_span.stop();
-                return Ok(root);
+                return (Ok(root), queueing_wait);
             }
             let (_, refused) = FloorTrigger::Collapse.door();
             floor_span.stop_as(refused);
             if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref()) {
-                return Err(err);
+                return (Err(err), queueing_wait);
             }
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "workspace memo detached during vouched door observation",
-            ));
+            return (
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace memo detached during vouched door observation",
+                )),
+                queueing_wait,
+            );
         }
         if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref()) {
             let (_, refused) = trigger.door();
             floor_span.stop_as(refused);
-            return Err(err);
+            return (Err(err), queueing_wait);
         }
         // The FALLBACK, on the write plane. Prepare under a brief memo lock,
         // release the mutex across the filesystem walk, stat pass, and mover
         // reads, then re-acquire within the remaining single lock budget to
         // commit.
-        Self::door_floor_sweep(
+        let res = Self::door_floor_sweep_timed(
             self,
             workspace,
             cache,
             timeout.saturating_sub(lock_wait_elapsed),
             trigger,
             floor_span,
-        )
+            &mut queueing_wait,
+        );
+        (res, queueing_wait)
     }
 
-    #[allow(clippy::too_many_lines)]
-    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    #[cfg(test)]
     fn door_floor_sweep(
         &self,
         workspace: &Path,
@@ -10261,6 +10368,28 @@ impl Registry {
         commit_budget: Duration,
         trigger: FloorTrigger,
         floor_span: timing::Phase,
+    ) -> io::Result<model::MerkleRoot> {
+        let mut queueing_wait = Duration::ZERO;
+        self.door_floor_sweep_timed(
+            workspace,
+            cache,
+            commit_budget,
+            trigger,
+            floor_span,
+            &mut queueing_wait,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn door_floor_sweep_timed(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        commit_budget: Duration,
+        trigger: FloorTrigger,
+        floor_span: timing::Phase,
+        queueing_wait: &mut Duration,
     ) -> io::Result<model::MerkleRoot> {
         let (completed, refused) = trigger.door();
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
@@ -10283,14 +10412,17 @@ impl Registry {
                 }
             };
             let wait_started = Instant::now();
-            let mut memo = match fs::lock_within(cache, Some(remaining)) {
+            let memo = fs::lock_within(cache, Some(remaining));
+            let waited = wait_started.elapsed();
+            *queueing_wait = queueing_wait.saturating_add(waited);
+            let mut memo = match memo {
                 Ok(memo) => memo,
                 Err(e) => {
                     floor_span.stop_as(refused);
                     return Err(e);
                 }
             };
-            remaining = remaining.saturating_sub(wait_started.elapsed());
+            remaining = remaining.saturating_sub(waited);
             if let Some(expected) = checked.as_ref()
                 && !expected.still_matches(&ws_root.0)
             {
@@ -10312,8 +10444,10 @@ impl Registry {
                 Err((e, partial)) => {
                     if let Some(partial) = partial {
                         let _hold = fs::caller::hold();
-                        if let Ok(mut memo) =
-                            fs::lock_within(cache, Some(Duration::from_millis(50)))
+                        let partial_started = Instant::now();
+                        let partial_lock = fs::lock_within(cache, Some(Duration::from_millis(50)));
+                        *queueing_wait = queueing_wait.saturating_add(partial_started.elapsed());
+                        if let Ok(mut memo) = partial_lock
                             && checked
                                 .as_ref()
                                 .is_none_or(|expected| expected.still_matches(&ws_root.0))
@@ -10334,7 +10468,9 @@ impl Registry {
             // a non-fire run's `DeltaSink::prepare`) leaves right after the walk.
             let committed = {
                 let _hold = fs::caller::hold();
-                let mut memo = match fs::lock_within(cache, Some(commit_wait)) {
+                let memo = fs::lock_within(cache, Some(commit_wait));
+                *queueing_wait = queueing_wait.saturating_add(wait_started.elapsed());
+                let mut memo = match memo {
                     Ok(memo) => memo,
                     Err(e) => {
                         floor_span.stop_as(refused);
@@ -10748,6 +10884,7 @@ impl Registry {
                     ApplyMode::SkipOnPendingLoss,
                     Some(&checked),
                     &|| Some(left()),
+                    None,
                     #[cfg(test)]
                     Some(&self.pause_in_feed_apply),
                 ) else {
@@ -10776,6 +10913,7 @@ impl Registry {
                     ApplyMode::SkipOnPendingLoss,
                     Some(&checked),
                     &|| Some(left()),
+                    None,
                     #[cfg(test)]
                     Some(&self.pause_in_feed_apply),
                 ) else {
