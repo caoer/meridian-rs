@@ -190,18 +190,18 @@ fn lock_store_bounded<'s, T>(
     ws: &StdPath,
     wait: Duration,
 ) -> Result<MutexGuard<'s, T>, Box<ErrorBody>> {
-    lock_store_bounded_for_caller(store, ws, wait, &|| false, false)
+    lock_store_bounded_for_caller(store, ws, Instant::now() + wait, wait, &|| false, false)
         .map(|guard| guard.expect("an unwatched sql store wait never drops early"))
 }
 
 fn lock_store_bounded_for_caller<'s, T>(
     store: &'s Mutex<T>,
     ws: &StdPath,
-    wait: Duration,
+    deadline: Instant,
+    bound: Duration,
     caller_left: &(dyn Fn() -> bool + Sync),
     door_deadline: bool,
 ) -> Result<Option<MutexGuard<'s, T>>, Box<ErrorBody>> {
-    let deadline = Instant::now() + wait;
     loop {
         match store.try_lock() {
             Ok(guard) => return Ok(Some(guard)),
@@ -230,7 +230,7 @@ fn lock_store_bounded_for_caller<'s, T>(
                          The other call is still running and was not disturbed; its own \
                          answer is unaffected. Transient — the same request may succeed. \
                          Workspace: {}",
-                        wait.as_secs_f32(),
+                        bound.as_secs_f32(),
                         ws.display()
                     ));
                     return Err(Box::new(e));
@@ -709,21 +709,10 @@ fn open_sql_store_for_caller(
     registry: &Registry,
     ws: &Path,
     caller_left: &(dyn Fn() -> bool + Sync),
-    deadline: Option<Instant>,
+    wait_deadline: Instant,
+    by_door_deadline: bool,
 ) -> Result<OpenStoreOutcome, Box<ErrorBody>> {
-    let (wait, by_door_deadline) = match deadline {
-        Some(end) => {
-            let rem = end.saturating_duration_since(Instant::now());
-            if rem < SQL_STORE_WAIT {
-                (rem, true)
-            } else {
-                (SQL_STORE_WAIT, false)
-            }
-        }
-        None => (SQL_STORE_WAIT, false),
-    };
-    let open_deadline = Instant::now() + wait;
-    match registry.sql_store_until(ws, caller_left, Some(open_deadline)) {
+    match registry.sql_store_until(ws, caller_left, Some(wait_deadline)) {
         Ok(store) => Ok(OpenStoreOutcome::Store(store)),
         Err(crate::registry::SqlStoreError::CallerLeft) => Ok(OpenStoreOutcome::CallerLeft),
         Err(crate::registry::SqlStoreError::TimedOut) => {
@@ -741,7 +730,7 @@ fn open_sql_store_for_caller(
                  longer than the {:.1}s service bound, so this call gave up its turn \
                  rather than hold the connection past the host's request deadline. \
                  Transient — the same request may succeed. Workspace: {}",
-                wait.as_secs_f32(),
+                SQL_STORE_WAIT.as_secs_f32(),
                 ws.display()
             ));
             Err(Box::new(e))
@@ -771,11 +760,25 @@ fn sync_and_open_read_checked_with_wait(
     if caller_left() {
         return Ok(SyncReadOutcome::CallerLeft);
     }
+    // Share ONE wait horizon across opening `sql.duckdb` and acquiring its
+    // mutex so an open-wait + lock-wait cannot stack past `SQL_STORE_WAIT`
+    // (or the caller's tighter door deadline).
+    let service_end = Instant::now() + SQL_STORE_WAIT;
+    let (wait_deadline, by_door_deadline) = match deadline {
+        Some(end) if end < service_end => (end, true),
+        _ => (service_end, false),
+    };
     // The registry's least-recently-used close counts a query as holding
     // the cache through this `Arc`. The read below takes its own clone of
     // it (`begin_held_read_for`), so the cache stays held until the read
     // ends (merkle-spec §6.4).
-    let store = match open_sql_store_for_caller(registry, ws, caller_left, deadline)? {
+    let store = match open_sql_store_for_caller(
+        registry,
+        ws,
+        caller_left,
+        wait_deadline,
+        by_door_deadline,
+    )? {
         OpenStoreOutcome::Store(store) => store,
         OpenStoreOutcome::CallerLeft => return Ok(SyncReadOutcome::CallerLeft),
     };
@@ -791,18 +794,14 @@ fn sync_and_open_read_checked_with_wait(
             }
         }
     } else {
-        let (lock_wait, lock_by_door) = match deadline {
-            Some(end) => {
-                let rem = end.saturating_duration_since(Instant::now());
-                if rem < SQL_STORE_WAIT {
-                    (rem, true)
-                } else {
-                    (SQL_STORE_WAIT, false)
-                }
-            }
-            None => (SQL_STORE_WAIT, false),
-        };
-        match lock_store_bounded_for_caller(&store, ws, lock_wait, caller_left, lock_by_door) {
+        match lock_store_bounded_for_caller(
+            &store,
+            ws,
+            wait_deadline,
+            SQL_STORE_WAIT,
+            caller_left,
+            by_door_deadline,
+        ) {
             Ok(Some(guard)) => guard,
             Ok(None) => {
                 wait_span.stop();
@@ -1840,5 +1839,46 @@ mod tests {
 
         release_tx.send(()).unwrap();
         assert!(leader.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn sql_store_until_rejects_expired_deadline_and_departed_caller_before_cold_open() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.register(&ws);
+
+        let left_err = reg
+            .sql_store_until(&ws, &|| true, None)
+            .expect_err("departed caller must not become a cold-open leader");
+        assert!(
+            matches!(left_err, crate::registry::SqlStoreError::CallerLeft),
+            "expected CallerLeft, got {left_err:?}"
+        );
+        assert!(
+            reg.open_sql_store(&ws).is_none(),
+            "departed caller must not leave sql store open"
+        );
+
+        let expired_err = reg
+            .sql_store_until(&ws, &|| false, Some(Instant::now()))
+            .expect_err("expired deadline must not become a cold-open leader");
+        assert!(
+            matches!(expired_err, crate::registry::SqlStoreError::TimedOut),
+            "expected TimedOut, got {expired_err:?}"
+        );
+        assert!(
+            reg.open_sql_store(&ws).is_none(),
+            "expired deadline must not leave sql store open"
+        );
     }
 }

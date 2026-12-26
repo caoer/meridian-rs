@@ -5138,14 +5138,8 @@ impl Registry {
                     let wait_outcome = wait_flight.wait_for_caller(caller_left, deadline)?;
                     wait_span.stop();
                     match wait_outcome {
-                        FlightOutcome::Succeeded => continue,
-                        FlightOutcome::Cancelled { unregistered: true } => {
-                            return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "sql store open cancelled: workspace unregistered",
-                            ))));
-                        }
-                        FlightOutcome::Cancelled {
+                        FlightOutcome::Succeeded
+                        | FlightOutcome::Cancelled {
                             unregistered: false,
                         } => {
                             if caller_left() || fs::caller::check().is_err() {
@@ -5156,6 +5150,12 @@ impl Registry {
                             }
                             continue;
                         }
+                        FlightOutcome::Cancelled { unregistered: true } => {
+                            return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "sql store open cancelled: workspace unregistered",
+                            ))));
+                        }
                         FlightOutcome::Failed(msg) => {
                             return Err(SqlStoreError::View(view::ViewError::Io(
                                 io::Error::other(msg),
@@ -5163,6 +5163,12 @@ impl Registry {
                         }
                         FlightOutcome::Pending => unreachable!("wait_for_caller returned pending"),
                     }
+                }
+                if caller_left() || fs::caller::check().is_err() {
+                    return Err(SqlStoreError::CallerLeft);
+                }
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    return Err(SqlStoreError::TimedOut);
                 }
                 let flight = Arc::new(SqlOpenFlight::default());
                 opening.insert(workspace.to_path_buf(), Arc::clone(&flight));
