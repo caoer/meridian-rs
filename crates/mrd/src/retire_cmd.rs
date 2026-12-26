@@ -1105,8 +1105,10 @@ fn run(args: &[String], writing: bool) -> Result<(), Fail> {
     let mut wrote = 0usize;
     let any_plans = per_decl.iter().any(|(_, _, plans)| !plans.is_empty());
     if writing && refusals.is_empty() && any_plans {
-        // One door for the whole sweep: hello once, then one splice per plan.
+        // One door and one shared busy-retry budget for the whole sweep: hello
+        // once, then one splice per plan.
         let mut door = write_ipc::connect(&resolved.workspace)?;
+        let mut busy_budget = write_ipc::BusyBudget::from_env();
         let mut expected = parsed.expect_root.clone();
         for (_decl, _counts, plans) in &per_decl {
             for plan in plans {
@@ -1143,9 +1145,11 @@ fn run(args: &[String], writing: bool) -> Result<(), Fail> {
                 if parsed.dry_run {
                     request["dry"] = json!(true);
                 }
-                let body = write_ipc::call(&mut door, &request).map_err(|e| {
-                    crate::engine::json_refusal(parsed.format, &resolved.workspace, &e)
-                })?;
+                let body =
+                    write_ipc::call_with_shared_budget(&mut door, &request, &mut busy_budget)
+                        .map_err(|e| {
+                            crate::engine::json_refusal(parsed.format, &resolved.workspace, &e)
+                        })?;
                 let body = write_ipc::project_body(&body);
                 if let Some(fp) = body.get("fingerprint_after").and_then(Value::as_str) {
                     expected = Some(fp.to_owned());
