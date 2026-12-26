@@ -834,6 +834,16 @@ fn sync_and_open_read_checked_with_wait(
     let read = (|| {
         recover_retired_for_serve_within(&mut guard, drain_wait)?;
         append_escalating(registry, &mut guard, append)?;
+        // Record `synced_seq` immediately after `append_escalating` whenever
+        // the store holds a committed generation (`gen > 0`), BEFORE
+        // `begin_held_read_for`: if `append_escalating` committed under
+        // `Raised` and `Raised::drop` retired the policy, `begin_held_read_for`
+        // fails with `ViewError::Busy` and skipping `record_synced_seq` would
+        // let a concurrent older snapshot caller roll the store backward.
+        if engine_seq != 0 && guard.pin().ok().flatten().is_some_and(|p| p.generation > 0) {
+            guard.record_synced_seq(engine_seq);
+            registry.record_sql_synced_seq(ws, engine_seq);
+        }
         let read = guard
             .begin_held_read_for(&store, peer_pid)
             .map_err(|e| store_error("cannot open a read on the sql cache", e))?;
@@ -843,8 +853,6 @@ fn sync_and_open_read_checked_with_wait(
                     .to_owned(),
             ));
         }
-        guard.record_synced_seq(engine_seq);
-        registry.record_sql_synced_seq(ws, engine_seq);
         Ok(read)
     })();
     match read {
@@ -1886,6 +1894,202 @@ mod tests {
         assert!(
             reg.open_sql_store(&ws).is_none(),
             "expired deadline must not leave sql store open"
+        );
+    }
+
+    /// PR #712 R1 P1: if `append_escalating` commits a `gen > 0` pin and the
+    /// instance is retired before `begin_held_read_for` (e.g. `Raised::drop`
+    /// retires `self.policy`), `synced_seq` must still advance on both the
+    /// `SqlStore` and `Registry` so a concurrent older snapshot caller sees
+    /// `Superseded` instead of rolling the shared store backward.
+    #[test]
+    fn synced_seq_records_committed_gen_when_append_retires_before_begin_held_read() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.register(&ws);
+
+        let docs_v1: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# V1\n".to_owned(), syntax::parse("# V1\n"))),
+        )]
+        .into_iter()
+        .collect();
+        let docs_v2: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# V2\n".to_owned(), syntax::parse("# V2\n"))),
+        )]
+        .into_iter()
+        .collect();
+
+        let mut append_v1 = |store: &mut view::store::SqlStore| {
+            store.sync(
+                &docs_v1,
+                &model::RootedCorpus::ambient(&docs_v1),
+                None,
+                None,
+                "b3b:v1",
+                None,
+            )
+        };
+        let first = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut append_v1,
+            &|| false,
+            None,
+            false,
+            true,
+            None,
+            1,
+            true,
+        )
+        .expect("v1 sync succeeds");
+        assert!(matches!(first, super::SyncReadOutcome::Ready(_)));
+        drop(first);
+
+        let mut append_v2_then_retire = |store: &mut view::store::SqlStore| {
+            let counts = store.sync(
+                &docs_v2,
+                &model::RootedCorpus::ambient(&docs_v2),
+                None,
+                None,
+                "b3b:v2",
+                None,
+            )?;
+            let _ = store.query("SET lock_configuration=true");
+            assert!(store.is_retired(), "store must be retired before returning");
+            Ok(counts)
+        };
+        let retired_err = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut append_v2_then_retire,
+            &|| false,
+            None,
+            false,
+            true,
+            None,
+            2,
+            true,
+        );
+        assert!(
+            retired_err.is_err(),
+            "begin_held_read_for must fail on retired store"
+        );
+
+        let store = reg.open_sql_store(&ws).expect("store open");
+        assert_eq!(
+            store.lock().unwrap().synced_seq(),
+            2,
+            "store.synced_seq must record committed engine_seq=2 even when begin_held_read_for fails"
+        );
+        assert_eq!(
+            reg.sql_synced_seq(&ws),
+            2,
+            "registry.sql_synced_seq must record committed engine_seq=2 even when begin_held_read_for fails"
+        );
+
+        let mut rollback_ran = false;
+        let mut append_older_v1 = |store: &mut view::store::SqlStore| {
+            rollback_ran = true;
+            store.sync(
+                &docs_v1,
+                &model::RootedCorpus::ambient(&docs_v1),
+                None,
+                None,
+                "b3b:v1",
+                None,
+            )
+        };
+        let older_res = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut append_older_v1,
+            &|| false,
+            None,
+            true,
+            true,
+            None,
+            1,
+            false,
+        );
+        assert!(
+            matches!(older_res, Ok(super::SyncReadOutcome::Superseded)),
+            "older snapshot caller (seq=1) must be Superseded, not roll back committed seq=2"
+        );
+        assert!(
+            !rollback_ran,
+            "older caller must not run append over committed seq=2"
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .pin()
+                .unwrap()
+                .map(|p| p.fingerprint)
+                .as_deref(),
+            Some("b3b:v2"),
+            "shared SqlStore must stay at b3b:v2, not roll back to b3b:v1"
+        );
+    }
+
+    /// Empty-cache guard: when `append_escalating` leaves the store at `gen = 0`
+    /// (no committed pin), `sync_and_open_read_checked_with_wait` must refuse
+    /// the empty cache and leave `synced_seq` at `0`.
+    #[test]
+    fn synced_seq_not_recorded_when_store_remains_at_gen_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.register(&ws);
+
+        let mut noop_append = |_store: &mut view::store::SqlStore| Ok(None);
+        let err = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut noop_append,
+            &|| false,
+            None,
+            true,
+            true,
+            None,
+            7,
+            false,
+        );
+        assert!(
+            err.is_err(),
+            "gen=0 empty cache must still fail pinned_gen <= 0 guard"
+        );
+        let store = reg.open_sql_store(&ws).expect("store open");
+        assert_eq!(
+            store.lock().unwrap().synced_seq(),
+            0,
+            "store.synced_seq must stay 0 when no gen > 0 pin was committed"
+        );
+        assert_eq!(
+            reg.sql_synced_seq(&ws),
+            0,
+            "registry.sql_synced_seq must stay 0 when no gen > 0 pin was committed"
         );
     }
 }
