@@ -1632,6 +1632,13 @@ pub(crate) fn apply_pending(
     Some(outcome)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplyMode {
+    Full,
+    SkipOnPendingLoss,
+    NonCollapsing,
+}
+
 /// Standalone unlocked take-and-apply + memo lock for callers without
 /// `&Registry` (e.g. `ring.rs` settle / `lock_current`). Takes
 /// `feed.apply_gate -> Mutex<DomainCache>` with all disk I/O off
@@ -1664,7 +1671,7 @@ pub(crate) fn apply_pending_and_lock_memo<'a>(
         cache,
         feed,
         budget,
-        false,
+        ApplyMode::Full,
         #[cfg(test)]
         None,
     )
@@ -1689,7 +1696,7 @@ pub(crate) fn apply_pending_if_no_losses_and_lock_memo<'a>(
         cache,
         feed,
         budget,
-        true,
+        ApplyMode::SkipOnPendingLoss,
         #[cfg(test)]
         None,
     )
@@ -1697,18 +1704,21 @@ pub(crate) fn apply_pending_if_no_losses_and_lock_memo<'a>(
 
 const MAX_UNLOCKED_APPLY_ATTEMPTS: usize = 4;
 
+#[allow(clippy::too_many_lines)]
 fn apply_pending_and_lock_inner<'a>(
     workspace: &Path,
     cache: &'a Mutex<fs::DomainCache>,
     feed: &feed::WorkspaceFeed,
     budget: Option<Duration>,
-    skip_on_pending_loss: bool,
+    mode: ApplyMode,
     #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
 ) -> io::Result<(
     fs::MemoGuard<'a, fs::DomainCache>,
     Option<feed::Applied>,
     feed::ApplyCleanup,
 )> {
+    let skip_on_pending_loss = mode == ApplyMode::SkipOnPendingLoss;
+    let refuse_collapse = mode == ApplyMode::NonCollapsing;
     let started = Instant::now();
     let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
     // `_apply_guard` stays live through take, off-lock disk I/O, and
@@ -1717,11 +1727,44 @@ fn apply_pending_and_lock_inner<'a>(
     let _apply_guard = feed.lock_apply(left())?;
     let (mut held_memo, looked, pending) = if feed.has_unwatched_looked() {
         let mut memo = fs::lock_within(cache, left())?;
-        if skip_on_pending_loss && memo.pending_losses() > 0 {
-            return Ok((memo, None, feed::ApplyCleanup::default()));
+        if memo.pending_losses() > 0 {
+            if refuse_collapse {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "refusing quiesced apply on memo with pending losses",
+                ));
+            }
+            if skip_on_pending_loss {
+                return Ok((memo, None, feed::ApplyCleanup::default()));
+            }
         }
+        // Refuse an already-queued collapsing event before `enter_unlisted` so
+        // `NonCollapsing` does not drain `unwatched.looked` on a fast refusal.
+        if refuse_collapse && let Some(cause) = feed.pending_doubt() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "refusing collapsing feed event ({}) under quiesce",
+                    cause.name()
+                ),
+            ));
+        }
+        // `enter_unlisted` diffs unwatched directories against `memo` and
+        // injects differing paths into `feed` (or overflows `doubt`), so it
+        // MUST run before `feed.take()`.
         let looked = feed.enter_unlisted(&mut memo);
         let pending = feed.take();
+        if refuse_collapse && let feed::Pending::All(cause) = pending {
+            feed.restore_unwatched_looked(looked);
+            feed.requeue_pending(feed::Pending::All(cause));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "refusing collapsing feed event ({}) under quiesce",
+                    cause.name()
+                ),
+            ));
+        }
         if pending == feed::Pending::Clean {
             looked.note_prefixes(&mut memo);
             return Ok((memo, None, feed::ApplyCleanup::default()));
@@ -1729,8 +1772,24 @@ fn apply_pending_and_lock_inner<'a>(
         (Some(memo), looked, pending)
     } else {
         let pending = feed.take();
+        if refuse_collapse && let feed::Pending::All(cause) = pending {
+            feed.requeue_pending(feed::Pending::All(cause));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "refusing collapsing feed event ({}) under quiesce",
+                    cause.name()
+                ),
+            ));
+        }
         if pending == feed::Pending::Clean {
             let memo = fs::lock_within(cache, left())?;
+            if refuse_collapse && memo.pending_losses() > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "refusing quiesced apply on memo with pending losses",
+                ));
+            }
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
         (None, feed::UnwatchedLooked::default(), pending)
@@ -3617,16 +3676,30 @@ impl Registry {
                 feed::VouchProbe::NeedsUnquiescedFloor => {
                     match ring.prepare_unvouchable_unquiesced(&fs::WorkspaceRoot(ws.clone()), self)
                     {
-                        Ok(_) => {
+                        Ok(crate::ring::UnquiescedPrep::Unprimed) => {}
+                        Ok(crate::ring::UnquiescedPrep::Prepared) => {
                             // If the pre-walk restored a healthy vouchable feed and a
                             // trusted memo (e.g. absorbed a standing doubt collapse on
-                            // an otherwise healthy watcher whose cookie dir is writable),
-                            // let quiesced settle take the fast vouched `flush_detect`
-                            // path instead of skipping the cookie barrier.
-                            if self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT)
-                                != feed::VouchProbe::Vouched
-                            {
-                                prepared.prewalked.insert(ws);
+                            // an otherwise healthy watcher whose cookie dir is writable,
+                            // or re-armed after `root_lost`), let quiesced settle take
+                            // the fast vouched `flush_detect` path instead of skipping
+                            // the cookie barrier. A post-walk transient holdoff or
+                            // probe timeout refuses before quiesce rather than folding
+                            // into `prewalked`; persistent `LookTimedOut` maps to
+                            // `NeedsUnquiescedFloor` and enters `prewalked`.
+                            match self.probe_subscribed_vouch(&ws, DOOR_COOKIE_TIMEOUT) {
+                                feed::VouchProbe::Vouched => {}
+                                feed::VouchProbe::TransientHoldoff => {
+                                    return Err(format!(
+                                        "subscribed workspace {} feed entered transient cookie \
+                                         holdoff or probe timeout after pre-quiesce walk; \
+                                         refusing before quiesce",
+                                        ws.display()
+                                    ));
+                                }
+                                feed::VouchProbe::NeedsUnquiescedFloor => {
+                                    prepared.prewalked.insert(ws);
+                                }
                             }
                         }
                         Err(e) if e.code == wire::ErrorCode::WorkspaceBusy => {
@@ -5423,6 +5496,125 @@ impl Registry {
         Ok(self.patched_cache_within(workspace, Some(budget))?.0)
     }
 
+    /// Borrow an already-published [`fs::DomainCache`] without ever triggering
+    /// `enter_cold` (for quiesced handover flush paths where running cold entry
+    /// would hold every caller).
+    pub(crate) fn existing_domain_cache(
+        &self,
+        workspace: &Path,
+    ) -> Option<Arc<Mutex<fs::DomainCache>>> {
+        let caches = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        caches.get(workspace).cloned()
+    }
+
+    /// Borrow an already-published [`fs::DomainCache`] for a quiesced
+    /// pre-walked flush without ever triggering `enter_cold`: refuses
+    /// `WouldBlock` when absent, detached from `ring`, or on `feed.root_lost()`,
+    /// and applies any pending non-collapsing feed events (`Paths` / `Updates`)
+    /// within `budget` (requeueing and refusing `WouldBlock` on a collapsing
+    /// `Pending::All` so no full-tree rebaseline walk runs under `quiesce`).
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] when no published memo exists, `(ring,
+    /// cache)` is detached, `feed.root_lost()`, a collapsing `Pending::All` is
+    /// queued, or lock acquisition exceeds `budget`; or the error of
+    /// `fs::caller::check`.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn existing_patched_cache_within(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+        budget: Duration,
+    ) -> io::Result<Arc<Mutex<fs::DomainCache>>> {
+        let started = Instant::now();
+        let left = || budget.saturating_sub(started.elapsed());
+        let Some((cache, feed)) = self.published_memo(workspace) else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace has no published memo under quiesce",
+            ));
+        };
+        if !self.is_published_prime_pair(workspace, ring, &cache) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace cache or ring detached",
+            ));
+        }
+        let live_ring = {
+            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            rings.get(workspace).cloned()
+        };
+        if let Some(feed) = &feed {
+            if feed.detect_root_lost() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace feed lost root under quiesce",
+                ));
+            }
+            let applying = timing::op::phase("memo.apply");
+            let (mut memo, applied, cleanup) = apply_pending_and_lock_inner(
+                workspace,
+                &cache,
+                feed,
+                Some(left()),
+                ApplyMode::NonCollapsing,
+                #[cfg(test)]
+                Some(&self.pause_in_feed_apply),
+            )?;
+            applying.stop();
+            let collapsed = applied.as_ref().is_some_and(feed::Applied::collapses_doubt)
+                || memo.pending_losses() > 0;
+            Self::bind_memo_stamps(&mut memo, live_ring);
+            drop(memo);
+            drop(cleanup);
+            if collapsed {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace memo collapsed or has pending losses under quiesce",
+                ));
+            }
+            if feed.detect_root_lost() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace feed lost root during quiesced apply",
+                ));
+            }
+        } else {
+            if self.published_memo_root_replaced(workspace, &cache) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced under quiesce",
+                ));
+            }
+            let mut memo = fs::lock_within(&cache, Some(left()))?;
+            let has_losses = memo.pending_losses() > 0;
+            Self::bind_memo_stamps(&mut memo, live_ring);
+            drop(memo);
+            if has_losses {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace memo has pending losses under quiesce",
+                ));
+            }
+            if self.published_memo_root_replaced(workspace, &cache) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced during quiesced settle",
+                ));
+            }
+        }
+        if !self.is_published_prime_pair(workspace, ring, &cache) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace cache or ring detached during quiesced apply",
+            ));
+        }
+        Ok(cache)
+    }
+
     /// The write door's bounded memo borrow (C1 Option 1, SA R2714): enters
     /// the workspace if cold, binds/unbinds stamps to the live ring under a
     /// bounded memo lock, and does **not** drain or apply pending feed events
@@ -5590,7 +5782,7 @@ impl Registry {
             cache,
             feed,
             budget,
-            false,
+            ApplyMode::Full,
             #[cfg(test)]
             Some(&self.pause_in_feed_apply),
         )
@@ -8908,15 +9100,19 @@ impl Registry {
                 .collect()
         };
         for (ws, ring) in live {
-            if prepared.skipped_io.contains(&ws) {
-                continue;
-            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err("flushing subscribed workspace changes".to_owned());
             }
             let ws_root = fs::WorkspaceRoot(ws.clone());
-            let res = if prepared.prewalked.contains(&ws) {
+            let res = if prepared.skipped_io.contains(&ws) {
+                // Pre-quiesce floor walk hit a persistent I/O error (e.g. an
+                // unreadable member), so do not re-walk disk or observe the
+                // memo under quiesce — still drain any untold door holes
+                // opened during the unquiesced gap so committed changes are
+                // never silently lost.
+                ring.flush_drain_only(&ws_root, rem)
+            } else if prepared.prewalked.contains(&ws) {
                 ring.flush_detect_prewalked(&ws_root, self, rem)
             } else {
                 ring.flush_detect(&ws_root, self, rem)
@@ -16232,7 +16428,7 @@ mod engine_tests {
                     &cache,
                     &feed,
                     Some(Duration::from_millis(20)),
-                    false,
+                    ApplyMode::Full,
                     Some(&reg.pause_in_feed_apply),
                 )?;
                 let fold = memo.fold_at(Path::new("a.md"));

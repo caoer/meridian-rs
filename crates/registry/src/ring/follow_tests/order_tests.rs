@@ -1598,10 +1598,13 @@ fn r2_p1_4_pre_handover_flushes_do_not_skip_pending_debt() {
                     .ring
                     .flush_detect_prewalked(&world.root, &world.registry, Duration::from_secs(10))
                     .unwrap(),
-                "prepare_unvouchable" => world
-                    .ring
-                    .prepare_unvouchable_unquiesced(&world.root, &world.registry)
-                    .unwrap(),
+                "prepare_unvouchable" => {
+                    world
+                        .ring
+                        .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                        .unwrap()
+                        == UnquiescedPrep::Prepared
+                }
                 _ => unreachable!(),
             };
             blocker.join().unwrap();
