@@ -4244,18 +4244,14 @@ pub(crate) fn commit_paths_apply(
     {
         let already: BTreeSet<PathBuf> = requeue_dirty.iter().cloned().collect();
         for p in skip_paths {
-            if !already.contains(p)
-                && out.original_prefixes.iter().any(|pfx| p.starts_with(pfx))
-            {
+            if !already.contains(p) && out.original_prefixes.iter().any(|pfx| p.starts_with(pfx)) {
                 requeue_dirty.push(p.clone());
             }
         }
     }
 
     if !complete {
-        if !requeue_dirty.is_empty()
-            && !out.original_prefixes.is_empty()
-            && cache.sweep_in_flight()
+        if !requeue_dirty.is_empty() && !out.original_prefixes.is_empty() && cache.sweep_in_flight()
         {
             cache.feed_gen().note_loss("requeue-removed-prefix");
         }
