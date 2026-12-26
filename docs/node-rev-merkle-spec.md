@@ -2287,21 +2287,34 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   a committing door moves, removes, rescopes out, or blindly follows that path
   (including a rescope collapsed into `frame.rescope`, where every live debt
   path is evaluated against its verified `O_NOFOLLOW` disk bytes at
-  `behind[P]` before clearing), `record` settles it
-  against `pre_commit` (or a non-blocking `O_NOFOLLOW` verified read via
-  `fs::read_member_nofollow` for departing/rescoped members, under
-  `Follow::Journal`, `Follow::Whole`, and rescoped `Follow::Blind`) or drops
-  and logs it honestly in one place (`WatchState::move_onto` and
-  `WatchState::take_scope` enforce this infallibly under the state lock) rather
-  than stranding debt or firing on the door's own edit. While a path still
-  stands in `behind`, `drain` preserves debt on retryable `pin_bytes` refusals
-  (`model::catalog::is_transient` or transient I/O) and clears it on lasting
-  backing faults so handover flushes never wedge; `flush_drain_only` (for
-  `skipped_io` workspaces) refuses `WorkspaceBusy` on open holes, deadline
-  expiry with debt, transient `Behind::read_with_fault` disk/retention faults,
-  or retryable `pin_bytes` faults, returning `IoError` only on final unreadable
-  or disk-moved debt so one broken workspace never blocks succession for
-  healthy ones.
+  `behind[P]` before clearing), `record` settles it against `pre_commit` (or a
+  non-blocking `O_NOFOLLOW` verified read via `fs::read_member_nofollow` for
+  departing/rescoped members, under `Follow::Journal`, `Follow::Whole`, and
+  rescoped `Follow::Blind`), retains the verified settled `after` bytes off-lock
+  (prepared per path) and absorbs only the paths whose debt `apply_record_debt`
+  actually cleared into `watch.watcher` under the state lock before
+  `follow_written`/`follow_blind` (so untouched in-scope paths under rescoped
+  blind and touched paths under non-rescoped blind advance `watch.watcher` from
+  `v0` to `v1` and never double-fire or drop a subsequent revert, while any
+  unabsorbed handles drop off `ring.state`), or drops and logs it honestly in
+  one place (`WatchState::move_onto` and `WatchState::take_scope` enforce this
+  infallibly under the state lock) rather than stranding debt or firing on the
+  door's own edit. While a path still stands in `behind`,
+  `Behind::read_with_fault` reads via `fs::read_member_nofollow` (never
+  following symlinks), prepares each path individually so one failing entry
+  never drops other batch bodies, classifies read and
+  `prepare_snapshot`/`retention.retain` errors with the shared
+  `is_retryable_pin_error` predicate (`model::catalog::is_transient` or
+  `Interrupted`/`WouldBlock`/`TimedOut`, excluding lasting
+  `ENOSPC`/`EROFS`/`EACCES`/`EIO`/`InvalidData`), and returns the per-path set
+  of retryable faults. `drain` preserves debt on retryable `pin_bytes` refusals
+  and clears it on lasting backing faults so handover flushes never wedge;
+  `flush_drain_only` (for `skipped_io` workspaces) refuses `WorkspaceBusy` only
+  on open holes, deadline expiry with live debt, or a retryable fault whose
+  path still carries live debt in `watch.debt` (never on non-debt
+  `watch.behind` faults or lasting retain faults), returning `Ok` when no holes
+  or debt remain and `IoError` only on final unreadable or disk-moved debt so
+  one broken workspace never blocks succession for healthy ones.
   So while a place is open no lagging body is read ahead, and once one is told,
   the later steps and the watch that lagged on its old body lag on its new one.
   A file off the disk that nobody told a change of, one saved in place, keeps

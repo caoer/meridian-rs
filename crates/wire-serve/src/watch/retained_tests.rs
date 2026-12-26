@@ -470,16 +470,16 @@ fn pr716_r2_2_behind_read_with_fault_prepares_per_path_and_classifies_lasting_er
                 len: self.0.len() as u64,
             }
         }
-        fn pin(&self) -> std::io::Result<Box<dyn ByteLease>> {
+        fn pin(&self) -> io::Result<Box<dyn ByteLease>> {
             Ok(Box::new(self.0.clone()))
         }
     }
 
     impl ByteRetention for TargetedBacking {
-        fn retain(&self, bytes: Vec<u8>) -> std::io::Result<Arc<dyn RetainedBytes>> {
+        fn retain(&self, bytes: Vec<u8>) -> io::Result<Arc<dyn RetainedBytes>> {
             if bytes == self.lasting_needle {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
                     "injected lasting retain error",
                 ));
             }
@@ -525,8 +525,22 @@ fn pr716_r2_2_behind_read_with_fault_prepares_per_path_and_classifies_lasting_er
         "healthy b.md must not be dropped when a.md hits a lasting retain error"
     );
     assert!(
-        !faults,
-        "lasting InvalidData retain error on a.md must not be classified retryable"
+        faults.is_empty(),
+        "lasting InvalidData retain error on a.md must not be classified retryable: {faults:?}"
+    );
+
+    // Case 2: transient error on c.md alongside lasting a.md and healthy b.md
+    // reports ONLY c.md in retryable faults while still preserving b.md.
+    std::fs::write(root.0.join("c.md"), &v_c).unwrap();
+    let (prepared, faults) = behind.read_with_fault(&root);
+    assert!(
+        prepared.identity("b.md").is_some(),
+        "healthy b.md must still be prepared alongside a.md lasting + c.md transient faults"
+    );
+    assert_eq!(
+        faults,
+        BTreeSet::from(["c.md".to_owned()]),
+        "only transient c.md should appear in retryable faults"
     );
 }
 

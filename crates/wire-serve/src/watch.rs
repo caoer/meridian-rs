@@ -306,7 +306,23 @@ fn preparer(
     )
 }
 
-/// Prepare raw `(path, bytes)` entries for `retention` off any ring-state lock.
+/// Whether a `pin_bytes` or `retention.retain` / `prepare_snapshot` failure is
+/// retryable (residency admission refusal or transient OS I/O error) versus
+/// lasting (e.g. `ENOSPC`, `EROFS`, `EACCES`, `EIO`, `InvalidData`, corrupt or
+/// missing backing, or self-blocked lease, which no retry clears).
+#[must_use]
+pub fn is_retryable_pin_error(err: &std::io::Error) -> bool {
+    model::catalog::is_transient(err)
+        || matches!(
+            err.kind(),
+            std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+        )
+}
+
+/// Prepare raw `(path, bytes)` entries for `retention` off any ring-state lock,
+/// preparing per path so one failing entry never drops the others.
 pub fn prepare_bodies(
     ws_root: &fs::WorkspaceRoot,
     retention: Option<&std::sync::Arc<dyn model::bytes::ByteRetention>>,
@@ -315,12 +331,17 @@ pub fn prepare_bodies(
     if bodies.is_empty() {
         return fs::PreparedBaseline::default();
     }
-    preparer(ws_root, retention)
-        .prepare_snapshot(bodies)
-        .unwrap_or_else(|error| {
-            timing::say!("watch: prepared bodies stay unread: {error}");
-            fs::PreparedBaseline::default()
-        })
+    let prep = preparer(ws_root, retention);
+    let mut prepared = fs::PreparedBaseline::default();
+    for (path, bytes) in bodies {
+        match prep.prepare_snapshot(vec![(path.clone(), bytes)]) {
+            Ok(one) => prepared.extend(one),
+            Err(error) => {
+                timing::say!("watch: prepared body stays unread for {path}: {error}");
+            }
+        }
+    }
+    prepared
 }
 
 impl WatchState {
@@ -1152,40 +1173,43 @@ impl Behind {
         self.read_with_fault(ws_root).0
     }
 
-    /// Like [`Self::read`], also reporting whether any lagging path hit a
-    /// retryable transient disk read error (`Interrupted`/`WouldBlock`/`TimedOut`)
-    /// or `prepare_snapshot` / `retention.retain` failure (PR #716 R1 #2) so
-    /// `flush_drain_only` distinguishes retryable faults (`WorkspaceBusy`) from
-    /// final unreadable / disk-moved state (`IoError`).
-    pub fn read_with_fault(&self, ws_root: &fs::WorkspaceRoot) -> (fs::PreparedBaseline, bool) {
-        let mut bodies = Vec::new();
-        let mut retryable_fault = false;
+    /// Like [`Self::read`], also returning the per-path set of lagging paths
+    /// that hit a retryable transient disk read error
+    /// (`Interrupted`/`WouldBlock`/`TimedOut`) or retryable
+    /// `prepare_snapshot` / `retention.retain` failure
+    /// ([`is_retryable_pin_error`]), reading via [`fs::read_member_nofollow`]
+    /// (never following symlinks) and preparing each path individually so one
+    /// failing path never drops the remaining batch bodies and lasting errors
+    /// (`ENOSPC`, `EROFS`, `EACCES`, `EIO`, `InvalidData`) are not misclassified
+    /// as retryable (PR #716 R2 P1 #2, P2 `watch.rs:1164`).
+    pub fn read_with_fault(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+    ) -> (fs::PreparedBaseline, BTreeSet<String>) {
+        let prep = preparer(ws_root, self.retention.as_ref());
+        let mut prepared = fs::PreparedBaseline::default();
+        let mut retryable_faults = BTreeSet::new();
         for (path, leaf) in &self.leaves {
-            match fs::read_regular_nonblock(&ws_root.0.join(path)) {
-                Ok(bytes) if model::leaf_digest(&bytes) == *leaf => {
-                    bodies.push((path.clone(), bytes));
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::Interrupted
-                            | std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
+            let bytes = match fs::read_member_nofollow(&ws_root.0, std::path::Path::new(path)) {
+                Ok(Some(bytes)) if model::leaf_digest(&bytes) == *leaf => bytes,
+                Err(e) if is_retryable_pin_error(&e) => {
                     timing::say!("watch: transient read error for lagging {path}: {e}");
-                    retryable_fault = true;
+                    retryable_faults.insert(path.clone());
+                    continue;
                 }
-                Ok(_) | Err(_) => {}
+                Ok(_) | Err(_) => continue,
+            };
+            match prep.prepare_snapshot(vec![(path.clone(), bytes)]) {
+                Ok(one) => prepared.extend(one),
+                Err(error) => {
+                    timing::say!("watch: a baseline body stays unread for {path}: {error}");
+                    if is_retryable_pin_error(&error) {
+                        retryable_faults.insert(path.clone());
+                    }
+                }
             }
         }
-        match preparer(ws_root, self.retention.as_ref()).prepare_snapshot(bodies) {
-            Ok(prepared) => (prepared, retryable_fault),
-            Err(error) => {
-                timing::say!("watch: a baseline body stays unread: {error}");
-                (fs::PreparedBaseline::default(), true)
-            }
-        }
+        (prepared, retryable_faults)
     }
 }
 
