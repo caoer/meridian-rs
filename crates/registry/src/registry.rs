@@ -5198,14 +5198,14 @@ impl Registry {
     }
 
     /// Best-effort post-takeover pre-open of an already-existing `sql.duckdb`
-    /// cache for a registered workspace (`tasks/first-sql-after-takeover-slow`).
+    /// cache for a registered, warm workspace (`tasks/first-sql-after-takeover-slow`).
     ///
-    /// Linearizes registration + file-existence checks with `unregister` by
-    /// holding `self.inner.read()` until the `sql_opening` slot is installed
-    /// (strict `inner -> sql_stores -> sql_opening` lock order), so an
-    /// interleaved `unregister` either prevents the open before it starts or
-    /// sees the flight in `sql_opening`, marks `unregistered = true`, and
-    /// waits for teardown before discarding the drawer.
+    /// Linearizes registration, residency, and file-existence checks with
+    /// `unregister` and `evict_with_resident` by holding `self.inner.read()`
+    /// and `self.engines.read()` until the `sql_opening` slot is installed
+    /// (strict `inner -> engines -> sql_stores -> sql_opening` lock order), and
+    /// skips opening whenever the SQL open-cache budget is already full so
+    /// speculative pre-open never evicts or overshoots foreground caches.
     pub(crate) fn preopen_sql_store_if_existing(&self, workspace: &Path) -> bool {
         if fs::caller::check().is_err() {
             return false;
@@ -5225,12 +5225,16 @@ impl Registry {
             let flight = {
                 let reg_guard = require_registered_and_existing
                     .then(|| self.inner.read().unwrap_or_else(PoisonError::into_inner));
-                if let Some(ref map) = reg_guard
-                    && (!map.contains_key(workspace) || !self.has_sql_cache_file(workspace))
+                let eng_guard = require_registered_and_existing
+                    .then(|| self.engines.read().unwrap_or_else(PoisonError::into_inner));
+                if let (Some(map), Some(engines)) = (&reg_guard, &eng_guard)
+                    && (!map.contains_key(workspace)
+                        || !engines.contains_key(workspace)
+                        || !self.has_sql_cache_file(workspace))
                 {
                     return Err(view::ViewError::Io(io::Error::new(
                         io::ErrorKind::NotFound,
-                        "sql preopen skipped: workspace unregistered or sql.duckdb absent",
+                        "sql preopen skipped: workspace unregistered, cold, or sql.duckdb absent",
                     )));
                 }
                 let map_lock_span = timing::op::phase("sql.store.map_lock");
@@ -5252,6 +5256,7 @@ impl Registry {
                 if let Some(store) = hit {
                     let opening_len = opening.len();
                     drop(opening);
+                    drop(eng_guard);
                     drop(reg_guard);
                     if let Some(budget) = budget {
                         Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
@@ -5262,6 +5267,7 @@ impl Registry {
                     let wait_flight = Arc::clone(existing);
                     drop(opening);
                     drop(stores);
+                    drop(eng_guard);
                     drop(reg_guard);
                     let wait_span = timing::op::phase("sql.store.open_wait");
                     let wait_outcome =
@@ -5278,6 +5284,12 @@ impl Registry {
                         FlightOutcome::Cancelled {
                             unregistered: false,
                         } => {
+                            if require_registered_and_existing {
+                                return Err(view::ViewError::Io(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "sql preopen cancelled by eviction or reap",
+                                )));
+                            }
                             fs::caller::check().map_err(view::ViewError::Io)?;
                             continue;
                         }
@@ -5287,10 +5299,20 @@ impl Registry {
                         FlightOutcome::Pending => unreachable!("wait_for_caller returned pending"),
                     }
                 }
+                if require_registered_and_existing
+                    && let Some(budget) = budget
+                    && stores.len() + opening.len() >= budget.open_caches
+                {
+                    return Err(view::ViewError::Io(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "sql preopen skipped: sql cache open budget full",
+                    )));
+                }
                 let flight = Arc::new(SqlOpenFlight::default());
                 opening.insert(workspace.to_path_buf(), Arc::clone(&flight));
                 let opening_len = opening.len();
                 drop(opening);
+                drop(eng_guard);
                 drop(reg_guard);
                 if let Some(budget) = budget {
                     // Close LRU idle caches under `sql_stores` before spawning
@@ -5383,6 +5405,12 @@ impl Registry {
                 return Err(view::ViewError::Io(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "sql store open cancelled: workspace unregistered",
+                )));
+            }
+            if require_registered_and_existing {
+                return Err(view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "sql preopen cancelled by eviction or reap",
                 )));
             }
             fs::caller::check().map_err(view::ViewError::Io)?;
@@ -17566,5 +17594,68 @@ mod engine_tests {
             ),
             "Pending::All(InstanceChange) must remain requeued for an unlocked pass"
         );
+    }
+
+    #[test]
+    fn preopen_sql_store_skips_cold_workspace_and_respects_open_cache_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_a = dir.path().join("ws-a");
+        let ws_b = dir.path().join("ws-b");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws_a.join("a.md"), "# A\n").unwrap();
+        fs::write(ws_b.join("b.md"), "# B\n").unwrap();
+        let canon_a = workspace::canonicalize(&ws_a).unwrap();
+        let canon_b = workspace::canonicalize(&ws_b).unwrap();
+
+        // Seed on-disk sql.duckdb for both workspaces and close them.
+        {
+            let seed = Registry::new(
+                crate::state::StateStore::new(dir.path().join("seed-state.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            seed.register(&canon_a);
+            seed.register(&canon_b);
+            let _ = seed.sql_store(&canon_a).unwrap();
+            let _ = seed.sql_store(&canon_b).unwrap();
+            assert!(seed.close_sql_stores());
+        }
+
+        let mut reg = Registry::new(
+            crate::state::StateStore::new(dir.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        );
+        reg.sql_budget = Some(crate::residency::SqlBudget {
+            open_caches: 1,
+            cache_limit: 64 << 20,
+            append_cap: 128 << 20,
+        });
+        reg.register(&canon_a);
+        reg.register(&canon_b);
+
+        // 1. Registered + on-disk sql.duckdb, but cold (not in `engines`) -> skip.
+        assert!(
+            !reg.preopen_sql_store_if_existing(&canon_a),
+            "preopen must skip workspaces not resident in self.engines"
+        );
+        assert_eq!(reg.open_sql_workspaces(), Vec::<PathBuf>::new());
+
+        // 2. Warm both workspaces, open A, then preopen B with budget=1 -> skip
+        //    without evicting A.
+        reg.warm_or_build(&canon_a).unwrap();
+        reg.warm_or_build(&canon_b).unwrap();
+        assert!(
+            reg.preopen_sql_store_if_existing(&canon_a),
+            "warm registered workspace under budget must preopen"
+        );
+        assert!(
+            !reg.preopen_sql_store_if_existing(&canon_b),
+            "preopen must not evict an open cache or overshoot open_caches budget"
+        );
+        assert_eq!(reg.open_sql_workspaces(), vec![canon_a]);
     }
 }

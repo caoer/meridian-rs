@@ -1534,7 +1534,7 @@ pub struct RunningServer {
     accept: Option<JoinHandle<()>>,
     reaper: Option<JoinHandle<()>>,
     prewarm: Option<JoinHandle<()>>,
-    sql_preopen: Option<JoinHandle<()>>,
+    sql_preopen: Option<SqlPreopenTask>,
     saver: Option<JoinHandle<()>>,
     registry: Arc<Registry>,
     socket_path: PathBuf,
@@ -2116,8 +2116,10 @@ impl RunningServer {
         if let Some(handle) = self.prewarm.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.sql_preopen.take() {
-            let _ = handle.join();
+        if let Some(task) = self.sql_preopen.take()
+            && !task.join_bounded(self.drain_cold_builds)
+        {
+            timing::say!("registry: shutdown while sql pre-open is still in flight");
         }
         if let Some(handle) = self.saver.take() {
             let _ = handle.join();
@@ -2671,18 +2673,68 @@ fn select_sql_preopen_targets(
     targets
 }
 
+/// Bounded-join handle for the post-takeover SQL pre-open thread so graceful
+/// shutdown (`SIGTERM`) cannot hang indefinitely behind a slow WAL replay while
+/// test fixtures (`drain_cold_builds = 30s`) still wait for clean completion.
+#[derive(Debug)]
+struct SqlPreopenTask {
+    handle: JoinHandle<()>,
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl SqlPreopenTask {
+    fn join_bounded(self, budget: Duration) -> bool {
+        let (lock, cv) = &*self.done;
+        let mut finished = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = Instant::now() + budget;
+        while !*finished {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, _) = cv
+                .wait_timeout(finished, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            finished = guard;
+        }
+        drop(finished);
+        let _ = self.handle.join();
+        true
+    }
+}
+
 /// Post-takeover background pre-open of existing `sql.duckdb` caches
 /// (`tasks/first-sql-after-takeover-slow`): runs after `Offer::Granted` once
 /// the outgoing daemon has released every `DuckDB` handle, gated on
 /// `succession.background_pass()` per workspace so a subsequent handover never
 /// races `close_clean_sql_stores`.
+///
+/// Strictly pre-opens existing handles without running inline `prewarm_sql`
+/// projections, so schema bumps or stale caches never block foreground `sql`,
+/// handover drain, `unregister`, or `SIGTERM` behind an uninterruptible rebuild.
 fn spawn_sql_preopen(
     registry: Arc<Registry>,
     shutdown: Arc<AtomicBool>,
     succession: Arc<Succession>,
     targets: Vec<PathBuf>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
+) -> SqlPreopenTask {
+    struct SignalDone(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for SignalDone {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut finished = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *finished = true;
+            cv.notify_all();
+        }
+    }
+
+    let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let signal = Arc::clone(&done);
+    let handle = thread::spawn(move || {
+        let _done = SignalDone(signal);
         let stopping = Arc::clone(&shutdown);
         let _watch = fs::caller::watch(move || {
             stopping
@@ -2690,23 +2742,21 @@ fn spawn_sql_preopen(
                 .then_some(fs::caller::Gone::Stopping)
         });
         for ws in targets {
-            if shutdown.load(Ordering::SeqCst) {
-                break;
-            }
-            let Some(_pass) = succession.background_pass() else {
-                break;
+            let _pass = loop {
+                if shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(pass) = succession.background_pass() {
+                    break pass;
+                }
+                thread::sleep(PREWARM_TICK);
             };
             let span = timing::op::phase("warm.sql_preopen");
-            let opened = registry.preopen_sql_store_if_existing(&ws);
+            let _ = registry.preopen_sql_store_if_existing(&ws);
             span.stop();
-            if opened
-                && !shutdown.load(Ordering::SeqCst)
-                && let Some(engine) = registry.engine_snapshot(&ws)
-            {
-                registry.prewarm_sql(&ws, &engine);
-            }
         }
-    })
+    });
+    SqlPreopenTask { handle, done }
 }
 
 /// Pre-warm thread (P2): every `interval`, sweep warm workspaces so file
