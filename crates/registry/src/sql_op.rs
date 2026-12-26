@@ -831,34 +831,9 @@ fn sync_and_open_read_checked_with_wait(
     let drain_wait = deadline.map_or(RETIRED_DRAIN_WAIT, |end| {
         RETIRED_DRAIN_WAIT.min(end.saturating_duration_since(Instant::now()))
     });
-    let read = (|| {
-        recover_retired_for_serve_within(&mut guard, drain_wait)?;
-        let epoch_before = guard.commit_epoch();
-        let append_res = append_escalating(registry, &mut guard, append);
-        record_synced_seq_after_append(
-            registry,
-            ws,
-            &mut guard,
-            engine_seq,
-            epoch_before,
-            &append_res,
-        );
-        append_res?;
-        let read = guard
-            .begin_held_read_for(&store, peer_pid)
-            .map_err(|e| store_error("cannot open a read on the sql cache", e))?;
-        if read.pinned_gen() <= 0 {
-            return Err(io_error(
-                "sql cache read pinned generation 0 after sync — refusing to serve empty cache"
-                    .to_owned(),
-            ));
-        }
-        if engine_seq != 0 {
-            guard.record_synced_seq(engine_seq);
-            registry.record_sql_synced_seq(ws, engine_seq);
-        }
-        Ok(read)
-    })();
+    let read = sync_and_begin_held_read(
+        registry, ws, &store, &mut guard, append, peer_pid, drain_wait, engine_seq,
+    );
     match read {
         Ok(read) => {
             sync_span.stop();
@@ -875,6 +850,41 @@ fn sync_and_open_read_checked_with_wait(
             Err(err)
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal sync-and-open-read body split out of sync_and_open_read_checked_with_wait"
+)]
+fn sync_and_begin_held_read(
+    registry: &Registry,
+    ws: &Path,
+    store: &Arc<Mutex<view::store::SqlStore>>,
+    guard: &mut view::store::SqlStore,
+    append: &mut Append<'_>,
+    peer_pid: Option<u32>,
+    drain_wait: Duration,
+    engine_seq: u64,
+) -> Result<view::store::SqlRead, Box<ErrorBody>> {
+    recover_retired_for_serve_within(guard, drain_wait)?;
+    let epoch_before = guard.commit_epoch();
+    let append_res = append_escalating(registry, guard, append);
+    record_synced_seq_after_append(registry, ws, guard, engine_seq, epoch_before, &append_res);
+    append_res?;
+    let read = guard
+        .begin_held_read_for(store, peer_pid)
+        .map_err(|e| store_error("cannot open a read on the sql cache", e))?;
+    if read.pinned_gen() <= 0 {
+        return Err(io_error(
+            "sql cache read pinned generation 0 after sync — refusing to serve empty cache"
+                .to_owned(),
+        ));
+    }
+    if engine_seq != 0 {
+        guard.record_synced_seq(engine_seq);
+        registry.record_sql_synced_seq(ws, engine_seq);
+    }
+    Ok(read)
 }
 
 /// Record `engine_seq` on both `guard` and `registry` from infallible in-memory
@@ -2191,6 +2201,99 @@ mod tests {
                 .map(|p| p.fingerprint)
                 .as_deref(),
             Some("b3b:v2"),
+        );
+    }
+
+    /// PR #719 R2 P1: when `append_batched`'s `COMMIT` writes durably to the
+    /// WAL and fails autocheckpoint (OOM -> `retire_invalidated`) while an
+    /// active read prevents immediate recovery, `synced_seq` must still advance
+    /// so an older snapshot caller cannot roll back the recovered WAL once the
+    /// read finishes.
+    #[test]
+    fn synced_seq_records_committed_gen_when_commit_autocheckpoint_ooms() {
+        use std::fmt::Write as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("d000.md"), "# Doc 0\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let mut docs_v1 = model::Docs::new();
+        for i in 0_u64..200 {
+            let mut body = format!("# Doc {i}\n\n");
+            for line in 0_u64..400 {
+                let _ = writeln!(
+                    body,
+                    "row-{i}-{line}-payload-{:016x}-{:016x}",
+                    i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(line),
+                    line.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ i,
+                );
+            }
+            let parsed = syntax::parse(&body);
+            docs_v1.insert(format!("d{i:03}.md"), Arc::new(model::build(body, parsed)));
+        }
+        let mut docs_v2 = docs_v1.clone();
+        let edited = "# Doc 0\n\nedited\n".to_owned();
+        let parsed = syntax::parse(&edited);
+        docs_v2.insert("d000.md".to_owned(), Arc::new(model::build(edited, parsed)));
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.register(&ws);
+        // Seed v1 with a multi-MiB uncheckpointed WAL so v2's COMMIT triggers
+        // autocheckpoint OOM under a 4 MiB limit.
+        {
+            let store = reg.open_sql_store(&ws).expect("seed store open");
+            let mut guard = store.lock().unwrap();
+            guard
+                .connection()
+                .execute_batch("PRAGMA checkpoint_threshold = '1GB'")
+                .unwrap();
+            sync_docs(&mut guard, &docs_v1, "b3b:v1").unwrap();
+            guard.record_synced_seq(1);
+            reg.record_sql_synced_seq(&ws, 1);
+        }
+        // Hold an active snapshot read so `recover_retired` cannot reopen
+        // during the failed COMMIT call.
+        let held_read = super::committed_read(&reg, &ws, None).expect("held read");
+        let mut append_v2_oom = |store: &mut view::store::SqlStore| {
+            store
+                .connection()
+                .execute_batch("SET memory_limit = '4MiB'; PRAGMA checkpoint_threshold = '1KB';")
+                .unwrap();
+            sync_docs(store, &docs_v2, "b3b:v2")
+        };
+        let err = super::sync_and_open_read_checked_with_wait(
+            &reg,
+            &ws,
+            &mut append_v2_oom,
+            &|| false,
+            None,
+            false,
+            true,
+            None,
+            2,
+            true,
+        );
+        assert!(err.is_err(), "COMMIT autocheckpoint OOM must propagate Err");
+        assert_eq!(reg.sql_synced_seq(&ws), 2);
+        drop(held_read);
+
+        // Once the blocking read exits, an older snapshot caller (seq 1) must
+        // be Superseded rather than recovering the WAL and rolling v2 back to v1.
+        assert_older_snapshot_superseded(&reg, &ws, &docs_v1);
+        let store = reg.open_sql_store(&ws).expect("store reopen");
+        let mut guard = store.lock().unwrap();
+        guard.recover_retired().expect("recover intact WAL");
+        assert_eq!(
+            guard.pin().unwrap().map(|p| p.fingerprint).as_deref(),
+            Some("b3b:v2"),
+            "recovered WAL must keep b3b:v2 intact"
         );
     }
 }
