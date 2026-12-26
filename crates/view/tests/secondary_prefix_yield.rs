@@ -617,3 +617,452 @@ fn sql_store_incremental_sync_reprojects_secondary_with_inline_comments() {
         Some("past/a1/a1b2c3d4/a1b2c3d4.md")
     );
 }
+
+#[derive(Debug)]
+struct FixedSecondaryDomain(Vec<String>);
+
+impl model::HashDomain for FixedSecondaryDomain {
+    fn contains(&self, _rel: &str) -> bool {
+        true
+    }
+
+    fn secondary_prefixes(&self) -> &[String] {
+        &self.0
+    }
+}
+
+#[test]
+fn sql_store_sync_honors_hash_domain_secondary_prefixes_without_domain_md() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+    let mut store = SqlStore::open(&db_path).unwrap();
+
+    // `meridian/domain.md` is absent from `docs` (self-ignored or mdfs_config.yaml),
+    // while `corpus.hash_domain()` carries `secondary: ["past/"]`.
+    let docs = duplicate_corpus(None);
+    let domain = FixedSecondaryDomain(vec!["past/".to_owned()]);
+    let corpus = RootedCorpus::ambient(&docs).with_hash_domain(&domain);
+    store
+        .sync(&docs, &corpus, None, None, "b3:dom_sec", None)
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+}
+
+/// Wrapper over `Docs` with an explicit `CorpusIndex` — lets tests model both
+/// a pre-U27 engine (index lacking `secondary_prefixes` even when
+/// `meridian/domain.md` declares them) and a self-ignored `meridian/domain.md`
+/// or `mdfs_config.yaml` (domain config outside `Docs`, prefixes on the index).
+#[derive(Debug)]
+struct IndexOverrideCatalog {
+    docs: Docs,
+    index: model::CorpusIndex,
+}
+
+impl IndexOverrideCatalog {
+    fn new(docs: Docs, secondary: &[&str]) -> Self {
+        let mut index = model::CorpusIndex::new();
+        for (path, doc) in &docs {
+            index.insert(path, doc);
+        }
+        let owned: Vec<String> = secondary.iter().map(|s| (*s).to_owned()).collect();
+        index.set_secondary_prefixes(&owned);
+        Self { docs, index }
+    }
+}
+
+impl model::catalog::DocumentCatalog for IndexOverrideCatalog {
+    fn revisions(&self) -> Box<dyn Iterator<Item = (&str, &model::NodeRev)> + '_> {
+        Box::new(
+            self.docs
+                .iter()
+                .map(|(path, doc)| (path.as_str(), &doc.root.node_rev)),
+        )
+    }
+
+    fn revision(&self, path: &str) -> Option<&model::NodeRev> {
+        self.docs.get(path).map(|doc| &doc.root.node_rev)
+    }
+
+    fn index(&self) -> &model::CorpusIndex {
+        &self.index
+    }
+
+    fn link_roots(&self) -> std::collections::BTreeSet<addr::MountName> {
+        std::collections::BTreeSet::new()
+    }
+
+    fn pin(
+        &self,
+        path: &str,
+    ) -> std::io::Result<Option<Box<dyn model::catalog::DocumentLease + '_>>> {
+        Ok(self
+            .docs
+            .get(path)
+            .map(|doc| model::catalog::resident_lease(doc)))
+    }
+}
+
+#[test]
+fn sql_store_reprojects_legacy_v18_cache_missing_secondary_prefixes_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+
+    // Simulate a pre-U27 v18 cache on a root whose `meridian/domain.md`
+    // ALREADY declared `secondary: ["past/"]`: links were projected without
+    // secondary yielding and `hist.secondary_prefixes` did not exist.
+    let domain_with_sec = "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n";
+    {
+        let mut store = SqlStore::open(&db_path).unwrap();
+        let pre_u27 = IndexOverrideCatalog::new(duplicate_corpus(Some(domain_with_sec)), &[]);
+        store
+            .sync_catalog(
+                &pre_u27,
+                &model::catalog::RootedCatalog::ambient(&pre_u27),
+                None,
+                None,
+                "b3:same_fp",
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store_opt_str(
+                &store,
+                "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+            )
+            .as_deref(),
+            Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+        );
+    }
+    {
+        let conn = duckdb::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE hist.secondary_prefixes")
+            .unwrap();
+    }
+
+    // Reopen under U27 with the SAME fingerprint (`meridian/domain.md` did not
+    // move). The store must detect committed `[]` != live `["past/"]`,
+    // incrementally reproject affected links/pins, and record the new
+    // prefixes in append-only `hist.secondary_prefixes`.
+    let mut store = SqlStore::open(&db_path).unwrap();
+    let u27_docs = duplicate_corpus(Some(domain_with_sec));
+    let counts = store
+        .sync(
+            &u27_docs,
+            &RootedCorpus::ambient(&u27_docs),
+            None,
+            None,
+            "b3:same_fp",
+            None,
+        )
+        .unwrap();
+    assert!(
+        counts.is_some(),
+        "pre-U27 v18 cache missing hist.secondary_prefixes must reproject when live secondary: is non-empty"
+    );
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM lock WHERE src_path='past/a1/a1b2c3d4/note.md'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1"
+        )
+        .as_deref(),
+        Some("[\"past/\"]")
+    );
+    // Subsequent sync at the same fingerprint is a no-op.
+    assert!(
+        store
+            .sync(
+                &u27_docs,
+                &RootedCorpus::ambient(&u27_docs),
+                None,
+                None,
+                "b3:same_fp",
+                None,
+            )
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn sql_store_legacy_v18_cache_without_secondary_is_noop_and_skips_secondary_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+
+    let docs_v1 = duplicate_corpus(Some("---\nversion: 2\n---\n# Domain\n"));
+    {
+        let mut store = SqlStore::open(&db_path).unwrap();
+        store
+            .sync(
+                &docs_v1,
+                &RootedCorpus::ambient(&docs_v1),
+                None,
+                None,
+                "b3:v1",
+                None,
+            )
+            .unwrap();
+    }
+    {
+        let conn = duckdb::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE hist.secondary_prefixes")
+            .unwrap();
+    }
+
+    let mut store = SqlStore::open(&db_path).unwrap();
+    // Same fingerprint, no `secondary:` declared => pure no-op.
+    assert!(
+        store
+            .sync(
+                &docs_v1,
+                &RootedCorpus::ambient(&docs_v1),
+                None,
+                None,
+                "b3:v1",
+                None,
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // Steady incremental edit to an unrelated doc (still no `secondary:`) must
+    // neither create nor write `hist.secondary_prefixes`.
+    let mut docs_v2 = duplicate_corpus(Some("---\nversion: 2\n---\n# Domain\n"));
+    docs_v2.insert(
+        "tasks/t1.md".to_owned(),
+        doc("tasks/t1.md", "# Task\n\nUpdated body.\n"),
+    );
+    assert!(
+        store
+            .sync(
+                &docs_v2,
+                &RootedCorpus::ambient(&docs_v2),
+                None,
+                None,
+                "b3:v2",
+                None,
+            )
+            .unwrap()
+            .is_some()
+    );
+    let (_, rows) = store
+        .query(
+            "SELECT count(*) FROM duckdb_tables() \
+             WHERE schema_name = 'hist' AND table_name = 'secondary_prefixes'",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows[0][0], serde_json::json!(0));
+}
+
+#[test]
+fn sql_store_secondary_prefixes_table_is_append_only_across_toggles() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+    let mut store = SqlStore::open(&db_path).unwrap();
+
+    let docs_v1 = duplicate_corpus(Some("---\nversion: 2\n---\n# Domain\n"));
+    store
+        .sync(
+            &docs_v1,
+            &RootedCorpus::ambient(&docs_v1),
+            None,
+            None,
+            "b3:v1",
+            None,
+        )
+        .unwrap();
+    let docs_v2 = duplicate_corpus(Some(
+        "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+    ));
+    store
+        .sync(
+            &docs_v2,
+            &RootedCorpus::ambient(&docs_v2),
+            None,
+            None,
+            "b3:v2",
+            None,
+        )
+        .unwrap();
+    let docs_v3 = duplicate_corpus(Some("---\nversion: 2\n---\n# Domain\n"));
+    store
+        .sync(
+            &docs_v3,
+            &RootedCorpus::ambient(&docs_v3),
+            None,
+            None,
+            "b3:v3",
+            None,
+        )
+        .unwrap();
+
+    let (_, rows) = store
+        .query("SELECT gen, prefixes FROM hist.secondary_prefixes ORDER BY gen")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![serde_json::json!(1), serde_json::json!("[]")],
+            vec![serde_json::json!(2), serde_json::json!("[\"past/\"]")],
+            vec![serde_json::json!(3), serde_json::json!("[]")],
+        ]
+    );
+}
+
+#[test]
+fn sql_store_reprojects_secondary_when_domain_md_is_absent_from_corpus() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+    let mut store = SqlStore::open(&db_path).unwrap();
+
+    // No `meridian/domain.md` in `Docs` (self-ignored or `mdfs_config.yaml`).
+    let cat_v1 = IndexOverrideCatalog::new(duplicate_corpus(None), &[]);
+    store
+        .sync_catalog(
+            &cat_v1,
+            &model::catalog::RootedCatalog::ambient(&cat_v1),
+            None,
+            None,
+            "b3:same_fp",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+    );
+
+    // Toggle `secondary:` on at the SAME fingerprint.
+    let cat_v2 = IndexOverrideCatalog::new(duplicate_corpus(None), &["past/"]);
+    store
+        .sync_catalog(
+            &cat_v2,
+            &model::catalog::RootedCatalog::ambient(&cat_v2),
+            None,
+            None,
+            "b3:same_fp",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM lock WHERE src_path='past/a1/a1b2c3d4/note.md'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+
+    // Toggle `secondary:` off again at the SAME fingerprint.
+    let cat_v3 = IndexOverrideCatalog::new(duplicate_corpus(None), &[]);
+    store
+        .sync_catalog(
+            &cat_v3,
+            &model::catalog::RootedCatalog::ambient(&cat_v3),
+            None,
+            None,
+            "b3:same_fp",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+    );
+}
+
+#[test]
+fn sql_store_secondary_toggle_skips_unique_non_colliding_secondary_referrers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+    let mut store = SqlStore::open(&db_path).unwrap();
+
+    // Build a corpus with 1 colliding name (`a1b2c3d4` in both `live/` and `past/`)
+    // plus 40 unique files only under `past/`, each referenced by its own page.
+    let make_docs = |domain_md: &str| {
+        let mut docs = duplicate_corpus(Some(domain_md));
+        for i in 0..40 {
+            let target = format!("past/u/{i:02}/uniq_{i:02}.md");
+            let referrer = format!("refs/ref_{i:02}.md");
+            docs.insert(target.clone(), doc(&target, "# Unique Past\n"));
+            docs.insert(
+                referrer.clone(),
+                doc(&referrer, &format!("# Ref {i}\n\nSee [[uniq_{i:02}]].\n")),
+            );
+        }
+        docs
+    };
+
+    let docs_v1 = make_docs("---\nversion: 2\n---\n# Domain\n");
+    store
+        .sync(
+            &docs_v1,
+            &RootedCorpus::ambient(&docs_v1),
+            None,
+            None,
+            "b3:perf_v1",
+            None,
+        )
+        .unwrap();
+
+    // Toggle `secondary: ["past/"]` on: only `meridian/domain.md` plus the 2
+    // docs referencing the colliding `a1b2c3d4` should reproject (3 total),
+    // NEVER the 40 docs referencing unique `past/u/...` files.
+    let docs_v2 = make_docs("---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n");
+    let counts = store
+        .sync(
+            &docs_v2,
+            &RootedCorpus::ambient(&docs_v2),
+            None,
+            None,
+            "b3:perf_v2",
+            None,
+        )
+        .unwrap()
+        .expect("secondary toggle must append");
+    assert!(
+        counts.changed <= 4,
+        "toggling secondary: must reproject only domain.md + colliding referrers, not all 40 unique secondary referrers (got changed={})",
+        counts.changed
+    );
+}

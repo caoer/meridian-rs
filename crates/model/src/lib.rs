@@ -2899,6 +2899,56 @@ impl CorpusIndex {
         )
     }
 
+    /// Lowercased name and alias keys whose stage-1 candidate set changes when
+    /// `secondary:` moves from `old_secondary` to `new_secondary`.
+    ///
+    /// Only buckets with at least two candidates (`Candidates::Many`) whose
+    /// surviving subset under `apply_secondary_yield` differs between
+    /// `old_secondary` and `new_secondary` are emitted; single-candidate and
+    /// homogeneous buckets are skipped so toggling `secondary:` on a large
+    /// archive reprojects only colliding targets.
+    #[must_use]
+    pub fn secondary_toggle_affected_keys(
+        &self,
+        old_secondary: &[String],
+        new_secondary: &[String],
+    ) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        if old_secondary == new_secondary {
+            return out;
+        }
+        let is_sec =
+            |path: &str, prefixes: &[String]| prefixes.iter().any(|p| path.starts_with(p.as_str()));
+        let mut check_table = |table: &NameTable| {
+            for (key, candidates) in table {
+                let Candidates::Many(paths) = candidates else {
+                    continue;
+                };
+                if paths.len() <= 1 {
+                    continue;
+                }
+                let old_any_sec = paths.iter().any(|p| is_sec(p, old_secondary));
+                let old_mixed = old_any_sec && paths.iter().any(|p| !is_sec(p, old_secondary));
+                let new_any_sec = paths.iter().any(|p| is_sec(p, new_secondary));
+                let new_mixed = new_any_sec && paths.iter().any(|p| !is_sec(p, new_secondary));
+                if !old_mixed && !new_mixed {
+                    continue;
+                }
+                let changed = paths.iter().any(|p| {
+                    let old_drop = old_mixed && is_sec(p, old_secondary);
+                    let new_drop = new_mixed && is_sec(p, new_secondary);
+                    old_drop != new_drop
+                });
+                if changed {
+                    out.insert(key.clone());
+                }
+            }
+        };
+        check_table(&self.by_basename);
+        check_table(&self.by_alias);
+        out
+    }
+
     fn secondary_isolated_heap_bytes(&self) -> usize {
         self.secondary_prefixes.as_ref().map_or(0, |prefixes| {
             allocation::arc_bytes::<Vec<String>>()
@@ -4555,10 +4605,12 @@ fn strip_unquoted_comment(line: &str) -> &str {
 ///
 /// `1`: the exact-directory sibling pick (#283) — a candidate merely beneath
 /// the source's directory, or under a directory sharing its prefix bytes, is no
-/// longer a sibling (card `mrd-sql-cache-key`).
-/// `2`: declared `secondary:` prefixes in `meridian/domain.md` yield to primary
-/// copies in stage-1 candidate resolution (U27, PR #756).
-pub const RESOLVE_REV: u32 = 2;
+/// longer a sibling (card `mrd-sql-cache-key`). Declared `secondary:` prefix
+/// yielding (U27) stays at `1` so existing `-r1` drawers for workspaces without
+/// `secondary:` stay warm; `SqlStore` tracks committed `secondary:` prefixes in
+/// append-only `hist.secondary_prefixes` and incrementally reprojects colliding
+/// targets when `secondary:` is present or changes.
+pub const RESOLVE_REV: u32 = 1;
 
 /// Source-relative shortest-unambiguous pick over stage-1 candidates: prefer a
 /// candidate in exactly the source's directory (a sibling — never a candidate

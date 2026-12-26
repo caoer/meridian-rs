@@ -303,30 +303,16 @@ impl model::catalog::NameCorpus for OverlayNameCorpus<'_> {
 impl ResidentSnapshot {
     fn toggled_secondary_names(
         &self,
-        pending: &BTreeMap<String, Arc<model::Document>>,
+        index: &model::CorpusIndex,
         base_secondary: &[String],
         next_secondary: &[String],
     ) -> std::collections::BTreeSet<String> {
-        let old_set: std::collections::BTreeSet<&str> =
-            base_secondary.iter().map(String::as_str).collect();
-        let new_set: std::collections::BTreeSet<&str> =
-            next_secondary.iter().map(String::as_str).collect();
-        let toggled: Vec<&str> = old_set.symmetric_difference(&new_set).copied().collect();
-        let mut names = std::collections::BTreeSet::new();
-        for (path, _) in self.engine.revisions() {
-            if toggled.iter().any(|p| path.starts_with(p)) {
-                names.extend(view::store::name_keys(path));
-                if let Some(aliases) = self.engine.aliases_of(path) {
-                    names.extend(aliases.iter().cloned());
-                }
-            }
-        }
-        for (path, doc) in pending {
-            if toggled.iter().any(|p| path.starts_with(p)) {
-                names.extend(view::store::name_keys(path));
-                names.extend(model::doc_aliases(doc));
-            }
-        }
+        let mut names = index.secondary_toggle_affected_keys(base_secondary, next_secondary);
+        names.extend(
+            self.engine
+                .index
+                .secondary_toggle_affected_keys(base_secondary, next_secondary),
+        );
         names
     }
 }
@@ -380,13 +366,13 @@ impl ResidentSqlSnapshot for ResidentSnapshot {
         } else {
             None
         };
+        let index_ref = owned_index.as_ref().unwrap_or(&self.engine.index);
         let toggled_names = pending_secondary
             .as_deref()
             .filter(|_| secondary_changed)
             .map_or_else(std::collections::BTreeSet::new, |next| {
-                self.toggled_secondary_names(pending, base_secondary, next)
+                self.toggled_secondary_names(index_ref, base_secondary, next)
             });
-        let index_ref = owned_index.as_ref().unwrap_or(&self.engine.index);
         let corpus = OverlayNameCorpus {
             engine: &self.engine,
             pending,

@@ -329,6 +329,7 @@ pub fn ambient_link_bloom(doc: &Document) -> LinkBloom {
 pub struct EagerCatalog<'a> {
     docs: Cow<'a, Docs>,
     index: OnceLock<CorpusIndex>,
+    secondary_prefixes: Option<Vec<String>>,
 }
 impl<'a> EagerCatalog<'a> {
     #[must_use]
@@ -336,7 +337,17 @@ impl<'a> EagerCatalog<'a> {
         Self {
             docs: Cow::Borrowed(docs),
             index: OnceLock::new(),
+            secondary_prefixes: None,
         }
+    }
+    /// Attach explicit normalized `secondary:` prefixes from the workspace
+    /// domain (required when `meridian/domain.md` is self-ignored or legacy
+    /// `mdfs_config.yaml` is in use).
+    #[must_use]
+    pub fn with_secondary_prefixes(mut self, prefixes: &[String]) -> Self {
+        let normalized = crate::normalize_secondary_prefixes(prefixes);
+        self.secondary_prefixes = (!normalized.is_empty()).then_some(normalized);
+        self
     }
     /// The documents this catalog serves.
     #[must_use]
@@ -351,6 +362,7 @@ impl EagerCatalog<'static> {
         Self {
             docs: Cow::Owned(docs),
             index: OnceLock::new(),
+            secondary_prefixes: None,
         }
     }
 }
@@ -383,6 +395,9 @@ impl DocumentCatalog for EagerCatalog<'_> {
             let mut index = CorpusIndex::new();
             for (path, doc) in self.docs() {
                 index.insert(path, doc);
+            }
+            if let Some(prefixes) = &self.secondary_prefixes {
+                index.set_secondary_prefixes(prefixes);
             }
             index
         })

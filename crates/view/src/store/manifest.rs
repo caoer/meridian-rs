@@ -722,6 +722,7 @@ impl DocManifest {
 /// The store's in-memory manifest at pin generation `generation`.
 pub(crate) struct Manifest {
     pub(crate) generation: i64,
+    pub(crate) secondary_prefixes: Vec<String>,
     pub(crate) rooted: RootedIndex,
     pub(crate) doc_state: Option<DocManifest>,
     pub(crate) body_keys: Option<BodyKeySet>,
@@ -736,6 +737,7 @@ impl Manifest {
     pub(crate) fn empty_cold() -> Self {
         Self {
             generation: 0,
+            secondary_prefixes: Vec::new(),
             rooted: RootedIndex::default(),
             doc_state: Some(DocManifest::default()),
             body_keys: Some(BodyKeySet::default()),
@@ -745,11 +747,15 @@ impl Manifest {
     }
 
     /// Minimal manifest loaded for an existing on-disk pin: loads only rooted
-    /// rows for the no-op check; other indexes load lazily on demand.
+    /// rows and the latest committed `secondary_prefixes` (empty when the table
+    /// is absent or empty, as on pre-U27 v18 or v17-migrated caches) for the
+    /// no-op check; other indexes load lazily on demand.
     pub(crate) fn load_for_pin(conn: &Connection, generation: i64) -> Result<Self, ViewError> {
         let rooted = RootedIndex::load(conn)?;
+        let secondary_prefixes = super::read_secondary_prefixes(conn)?.unwrap_or_default();
         Ok(Self {
             generation,
+            secondary_prefixes,
             rooted,
             doc_state: None,
             body_keys: None,
