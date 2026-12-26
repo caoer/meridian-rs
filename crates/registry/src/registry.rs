@@ -2827,6 +2827,30 @@ fn lock_sql_store_until(
     }
 }
 
+/// Outcome of [`Registry::domain_cache_for_ring`]: distinguishes a live
+/// published memo from an unregistered/replaced ring, repeated root
+/// replacement across both retry attempts, and a missing or non-directory
+/// workspace root.
+#[derive(Debug)]
+pub(crate) enum RingMemo {
+    Live(Arc<Mutex<fs::DomainCache>>),
+    RingReplaced,
+    RootReplacedBusy,
+    IoError(io::Error),
+}
+
+enum RingResident {
+    Live(Resident),
+    RingReplaced,
+    NotFound,
+}
+
+enum ColdPublish {
+    Published,
+    NotFound,
+    Skipped,
+}
+
 impl Registry {
     /// Build a registry seeded with `entries` (loaded from the state file),
     /// persisting to `state` and writing drawer sentinels under `cache_root`.
@@ -6677,75 +6701,145 @@ impl Registry {
         }
     }
 
+    fn retire_if_root_replaced(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        feed: Option<&Arc<feed::WorkspaceFeed>>,
+    ) -> bool {
+        if let Some(feed) = feed {
+            let root_lost = feed.detect_root_lost();
+            let id_mismatch = !root_lost && self.published_memo_root_replaced(workspace, cache);
+            if root_lost || id_mismatch {
+                #[cfg(unix)]
+                if id_mismatch {
+                    feed.force_lose_root();
+                }
+                self.retire_lost_feed(workspace, feed, cache);
+                return true;
+            }
+            false
+        } else if self.published_memo_root_replaced(workspace, cache) {
+            self.retire_replaced_memo(workspace, cache);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retired_root_outcome(workspace: &Path, attempt: usize) -> Option<RingMemo> {
+        match std::fs::metadata(workspace) {
+            Ok(meta) if meta.is_dir() => {
+                if attempt == 0 {
+                    None
+                } else {
+                    Some(RingMemo::RootReplacedBusy)
+                }
+            }
+            Ok(_) => Some(RingMemo::IoError(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("workspace root {} is not a directory", workspace.display()),
+            ))),
+            Err(e) => Some(RingMemo::IoError(e)),
+        }
+    }
+
     /// Borrow or cold-enter `workspace`'s resident memo only while `ring`
     /// remains the workspace's live ring in `self.rings` (or is a standalone
     /// unregistered unit-test ring). Atomically checks ring liveness under
     /// `rings` → `cold_entries` before starting a cold entry and again before
     /// publishing into `feeds`/`domain_caches` so `Registry::unregister`
     /// racing `WorkspaceRing::prime` or `detect` never leaks a watcher or memo.
+    ///
+    /// Mirrors [`Self::cache_within`]'s two-attempt retire-and-retry loop when
+    /// the workspace root is replaced on disk (both under a live feed and
+    /// under `FeedSlot::Failed`), and distinguishes a missing or non-directory
+    /// workspace root (`RingMemo::IoError`) from an unregistered/replaced ring
+    /// (`RingMemo::RingReplaced`).
     pub(crate) fn domain_cache_for_ring(
         &self,
         workspace: &Path,
         ring: &crate::ring::WorkspaceRing,
-    ) -> Option<Arc<Mutex<fs::DomainCache>>> {
+    ) -> RingMemo {
         let _finish = fs::caller::hold();
-        let (cache, feed) = self.resident_memo_for_ring(workspace, ring)?;
-        let live_ring = {
-            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
-            if !Self::ring_matches_prime(&rings, workspace, ring) {
-                return None;
+        for attempt in 0..2 {
+            let (cache, feed) = match self.resident_memo_for_ring(workspace, ring) {
+                RingResident::Live(resident) => resident,
+                RingResident::RingReplaced => return RingMemo::RingReplaced,
+                RingResident::NotFound => {
+                    return RingMemo::IoError(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("workspace root {} not found", workspace.display()),
+                    ));
+                }
+            };
+            if self.retire_if_root_replaced(workspace, &cache, feed.as_ref()) {
+                if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
+                    return outcome;
+                }
+                continue;
             }
-            rings.get(workspace).cloned()
-        };
-        let cleanup = if let Some(feed) = &feed {
-            let applying = timing::op::phase("memo.apply");
-            let (mut memo, _, cleanup) = self
-                .apply_pending_and_lock(workspace, &cache, feed, None)
-                .unwrap_or_else(|e| {
-                    unreachable!("an unbounded memo acquisition cannot expire: {e}")
-                });
-            applying.stop();
-            Self::bind_memo_stamps(&mut memo, live_ring);
-            drop(memo);
-            cleanup
-        } else {
-            let mut memo = fs::lock_memo(&cache);
-            Self::bind_memo_stamps(&mut memo, live_ring);
-            feed::ApplyCleanup::default()
-        };
-        drop(cleanup);
-        if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
-            self.retire_lost_feed(workspace, &feed, &cache);
+            let live_ring = {
+                let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                if !Self::ring_matches_prime(&rings, workspace, ring) {
+                    return RingMemo::RingReplaced;
+                }
+                rings.get(workspace).cloned()
+            };
+            let cleanup = if let Some(feed) = &feed {
+                let applying = timing::op::phase("memo.apply");
+                let (mut memo, _, cleanup) = self
+                    .apply_pending_and_lock(workspace, &cache, feed, None)
+                    .unwrap_or_else(|e| {
+                        unreachable!("an unbounded memo acquisition cannot expire: {e}")
+                    });
+                applying.stop();
+                Self::bind_memo_stamps(&mut memo, live_ring);
+                drop(memo);
+                cleanup
+            } else {
+                let mut memo = fs::lock_memo(&cache);
+                Self::bind_memo_stamps(&mut memo, live_ring);
+                feed::ApplyCleanup::default()
+            };
+            drop(cleanup);
+            if self.retire_if_root_replaced(workspace, &cache, feed.as_ref()) {
+                if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
+                    return outcome;
+                }
+                continue;
+            }
+            return RingMemo::Live(cache);
         }
-        Some(cache)
+        unreachable!("loop returns on attempt 1")
     }
 
     fn resident_memo_for_ring(
         &self,
         workspace: &Path,
         ring: &crate::ring::WorkspaceRing,
-    ) -> Option<Resident> {
+    ) -> RingResident {
         loop {
             {
                 let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
                 if !Self::ring_matches_prime(&rings, workspace, ring) {
-                    return None;
+                    return RingResident::RingReplaced;
                 }
                 if let Some(published) = self.published_memo(workspace) {
-                    return Some(published);
+                    return RingResident::Live(published);
                 }
             }
             let running = {
                 let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
                 if !Self::ring_matches_prime(&rings, workspace, ring) {
-                    return None;
+                    return RingResident::RingReplaced;
                 }
                 let mut entries = self
                     .cold_entries
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(published) = self.published_memo(workspace) {
-                    return Some(published);
+                    return RingResident::Live(published);
                 }
                 if let Some(entry) = entries.get(workspace) {
                     Arc::clone(entry)
@@ -6754,7 +6848,7 @@ impl Registry {
                     entries.insert(workspace.to_path_buf(), Arc::clone(&entry));
                     drop(entries);
                     drop(rings);
-                    let (resident, published) = self.enter_cold_inner(
+                    let (resident, outcome) = self.enter_cold_inner(
                         Leading {
                             registry: self,
                             workspace,
@@ -6762,11 +6856,15 @@ impl Registry {
                         },
                         Some(ring),
                     );
-                    return published.then_some(resident);
+                    return match outcome {
+                        ColdPublish::Published => RingResident::Live(resident),
+                        ColdPublish::NotFound => RingResident::NotFound,
+                        ColdPublish::Skipped => RingResident::RingReplaced,
+                    };
                 }
             };
             if running.wait(None).is_err() || running.unregistered() {
-                return None;
+                return RingResident::RingReplaced;
             }
         }
     }
@@ -7123,15 +7221,29 @@ impl Registry {
         self.enter_cold_inner(leading, None).0
     }
 
+    fn enter_cold_not_found(
+        leading: Leading<'_>,
+        cell: fs::stable::FeedGen,
+    ) -> (Resident, ColdPublish) {
+        let outcome = if leading.entry.unregistered() {
+            ColdPublish::Skipped
+        } else {
+            ColdPublish::NotFound
+        };
+        let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
+        drop(leading);
+        ((cache, None), outcome)
+    }
+
     /// [`Self::enter_cold`], publishing only while `ring_gate` (when given)
     /// is still the workspace's prime ring under `rings` → `cold_entries`.
-    /// The `bool` is whether this entry published its memo: `false` on a
-    /// cancelled entry, a stale ring, or a workspace found `NotFound`.
+    /// Returns whether this entry published its memo, found the workspace
+    /// absent (`NotFound`), or was skipped (cancelled or stale ring).
     fn enter_cold_inner(
         &self,
         leading: Leading<'_>,
         ring_gate: Option<&crate::ring::WorkspaceRing>,
-    ) -> (Resident, bool) {
+    ) -> (Resident, ColdPublish) {
         let workspace = leading.workspace;
         let cell = fs::stable::FeedGen::default();
         // Pre-check before `FeedSlot::start`: if the workspace directory is
@@ -7141,18 +7253,12 @@ impl Registry {
         // proceed to `FeedSlot::start` so sticky `FeedSlot::Failed` surfaces
         // on the residency door.
         if Self::path_not_found(workspace) {
-            let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
-            drop(leading);
-            return ((cache, None), false);
+            return Self::enter_cold_not_found(leading, cell);
         }
         let mut slot = match self.start_cold_feed(workspace, &cell) {
             ColdFeedStart::Slot(slot) => Some(slot),
             ColdFeedStart::AlreadyFailed => None,
-            ColdFeedStart::NotFound => {
-                let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
-                drop(leading);
-                return ((cache, None), false);
-            }
+            ColdFeedStart::NotFound => return Self::enter_cold_not_found(leading, cell),
         };
         // A restore that discards, or finds no file, yields the empty memo
         // the cold path always started from.
@@ -7177,7 +7283,7 @@ impl Registry {
             !matches!(slot, Some(FeedSlot::Failed(_))) && Self::path_not_found(workspace);
         let mut feed = None;
         let mut replaced = None;
-        let mut published = false;
+        let outcome;
         {
             let rings =
                 ring_gate.map(|_| self.rings.lock().unwrap_or_else(PoisonError::into_inner));
@@ -7216,7 +7322,7 @@ impl Registry {
                 root_ids.insert(workspace.to_path_buf(), (Arc::clone(&cache), root_id));
                 #[cfg(unix)]
                 drop(root_ids);
-                published = true;
+                outcome = ColdPublish::Published;
                 drop(mirrors);
                 drop(caches);
                 drop(feeds);
@@ -7226,6 +7332,12 @@ impl Registry {
                         .unwrap_or_else(PoisonError::into_inner)
                         .insert(workspace.to_path_buf(), receipt);
                 }
+            } else if !ring_ok || leading.entry.unregistered() {
+                outcome = ColdPublish::Skipped;
+            } else if skip_publish_missing {
+                outcome = ColdPublish::NotFound;
+            } else {
+                outcome = ColdPublish::Skipped;
             }
             drop(entries);
             drop(rings);
@@ -7236,7 +7348,7 @@ impl Registry {
         drop(slot);
         drop(replaced);
         drop(leading);
-        ((cache, feed), published)
+        ((cache, feed), outcome)
     }
 
     /// The workspace's current root at the cheapest lawful grain (merged

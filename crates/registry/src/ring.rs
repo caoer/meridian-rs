@@ -492,6 +492,28 @@ impl WorkspaceRing {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Test seam: clear `last_detect` and `last_floor` so the next `detect`
+    /// runs an immediate backstop (`force_floor = true`) cycle without sleeping.
+    #[cfg(test)]
+    pub(crate) fn expire_detect_clocks_for_test(&self) {
+        let mut state = self.state();
+        state.last_detect = None;
+        state.last_floor = None;
+    }
+
+    /// Test seam: clear `last_detect` only so the next `detect` runs without
+    /// sleeping `DETECT_CADENCE` while keeping `last_floor` intact.
+    #[cfg(test)]
+    pub(crate) fn expire_detect_cadence_for_test(&self) {
+        self.state().last_detect = None;
+    }
+
+    /// Test seam: whether `last_detect` is currently stamped.
+    #[cfg(test)]
+    pub(crate) fn has_last_detect_for_test(&self) -> bool {
+        self.state().last_detect.is_some()
+    }
+
     /// Requested heap this ring's state owns: its frames
     /// ([`RootRing::heap_bytes`]) and its watch state
     /// ([`WatchState::heap_bytes`]); the host floor's census of a ring
@@ -1838,17 +1860,40 @@ impl WorkspaceRing {
         // First what the write doors numbered: it needs no observation.
         let mut waited = None;
         let mut told = !was_unprimed && self.drain_counted(ws_root, None, false, Some(&mut waited));
-        let Some(cache) = registry.domain_cache_for_ring(&ws_root.0, self) else {
-            if was_unprimed {
-                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                busy.message = Some(
-                    "workspace was unregistered or its ring replaced before priming — \
-                     no baseline was observed and nothing was acked; transient, retry"
-                        .to_owned(),
-                );
-                return Err(Box::new(busy));
+        let cache = match registry.domain_cache_for_ring(&ws_root.0, self) {
+            crate::registry::RingMemo::Live(cache) => cache,
+            crate::registry::RingMemo::IoError(err) => {
+                if !was_unprimed {
+                    self.state().last_detect = Some(Instant::now());
+                }
+                return Err(io_error_body(&err));
             }
-            return Ok(told);
+            crate::registry::RingMemo::RingReplaced => {
+                if was_unprimed {
+                    let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                    busy.message = Some(
+                        "workspace was unregistered or its ring replaced before priming — \
+                         no baseline was observed and nothing was acked; transient, retry"
+                            .to_owned(),
+                    );
+                    return Err(Box::new(busy));
+                }
+                self.state().last_detect = Some(Instant::now());
+                return Ok(told);
+            }
+            crate::registry::RingMemo::RootReplacedBusy => {
+                if was_unprimed {
+                    let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                    busy.message = Some(
+                        "workspace root was replaced repeatedly before priming — \
+                         no baseline was observed and nothing was acked; transient, retry"
+                            .to_owned(),
+                    );
+                    return Err(Box::new(busy));
+                }
+                self.state().last_detect = Some(Instant::now());
+                return Ok(told);
+            }
         };
         // Unlocked pre-observation — quiet cycles stay OFF the flock so
         // writers are never spuriously `workspace_busy` (the module's
@@ -1918,14 +1963,21 @@ impl WorkspaceRing {
                 let cache = if attempt == 0 {
                     Arc::clone(&cache)
                 } else {
-                    let Some(fresh) = registry.domain_cache_for_ring(&ws_root.0, self) else {
-                        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                        busy.message = Some(
-                            "workspace was unregistered or its ring replaced while priming — \
-                             no baseline was observed and nothing was acked; transient, retry"
-                                .to_owned(),
-                        );
-                        return Err(Box::new(busy));
+                    let fresh = match registry.domain_cache_for_ring(&ws_root.0, self) {
+                        crate::registry::RingMemo::Live(fresh) => fresh,
+                        crate::registry::RingMemo::IoError(err) => {
+                            return Err(io_error_body(&err));
+                        }
+                        crate::registry::RingMemo::RingReplaced
+                        | crate::registry::RingMemo::RootReplacedBusy => {
+                            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                            busy.message = Some(
+                                "workspace was unregistered or its ring replaced while priming — \
+                                 no baseline was observed and nothing was acked; transient, retry"
+                                    .to_owned(),
+                            );
+                            return Err(Box::new(busy));
+                        }
                     };
                     registry
                         .door_observation(&ws_root.0, &fresh, crate::registry::DOOR_COOKIE_TIMEOUT)
