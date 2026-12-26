@@ -2151,6 +2151,10 @@ impl RunningServer {
         }
         // Drawer-rebuild threads are fire-and-forget (`cold_gate` spawns them
         // and never joins). They hold `Arc<Registry>` and the workspace path.
+        // Cancel any optional post-warm SQL plane walks first so they exit
+        // promptly via `fs::caller::check()` instead of stalling shutdown or
+        // touching disk after the singleton lock releases.
+        self.registry.cancel_post_warm();
         // Drain them before the caller drops a TempDir out from under the
         // builder — the class-2 flake (pipelines 1098/1101). Empty in_flight
         // returns immediately; a still-parked builder times out at
@@ -4397,6 +4401,47 @@ fn dispatch_read(
                     return Err(Box::new(e));
                 }
             };
+            let check_anchor = |ring: &crate::ring::WorkspaceRing| -> Result<(), Box<ErrorBody>> {
+                if let Some(cursor) = &cursor {
+                    // Instance before sequence (B-01): the two refusals are
+                    // distinct facts, and a dead instance never consults seq.
+                    match ring.can_anchor(cursor) {
+                        wire_serve::ring::Anchor::Anchored => {}
+                        wire_serve::ring::Anchor::DeadInstance => {
+                            let mut e = ErrorBody::new(ErrorCode::RootUnknown);
+                            e.message = Some(wire::sub_dead_instance_teaching(
+                                &cursor.tree_instance,
+                                &ring.instance(),
+                            ));
+                            return Err(Box::new(e));
+                        }
+                        wire_serve::ring::Anchor::OutsideHistory => {
+                            let mut e = ErrorBody::new(ErrorCode::RootUnknown);
+                            e.message = Some(
+                                "from_seq outside this tree instance's retained history — re-subscribe without a cursor (`sub`) and re-read what you hold"
+                                    .into(),
+                            );
+                            return Err(Box::new(e));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            // Evaluate cursor anchor before the §3.2 cold gate and before
+            // taking any subscriber claim so dead-instance cursors refuse
+            // immediately without waiting on or stamping ring state.
+            if cursor.is_some() {
+                check_anchor(&registry.ring(ws))?;
+            }
+            // On an unprimed cold workspace, enter the §3.2 cold gate BEFORE
+            // taking `SubGuard` (`registry.subscribe(ws)`): while the drawer
+            // warms, refused `corpus_warming` callers never advertise
+            // `needs_handover()` on an unprimed ring or stamp
+            // `last_unsubscribed` (60 s frame retention) on drop, and never
+            // block on `cycle_gate` or run a duplicate full-corpus snapshot.
+            if !registry.has_primed_ring(ws) {
+                cold_gate_wire(registry, ws)?;
+            }
             // The claim is taken HERE, at fetch, under the rings map lock
             // (`Registry::subscribe`) — linearized against the reaper's
             // decide-and-remove, so from this line the workspace is
@@ -4409,37 +4454,7 @@ fn dispatch_read(
             // `sub` drops the guard on return — the transient claim releases.
             let guard = registry.subscribe(ws);
             let ring = Arc::clone(guard.ring());
-            if let Some(cursor) = &cursor {
-                // Instance before sequence (B-01): the two refusals are
-                // distinct facts, and a dead instance never consults seq.
-                match ring.can_anchor(cursor) {
-                    wire_serve::ring::Anchor::Anchored => {}
-                    wire_serve::ring::Anchor::DeadInstance => {
-                        let mut e = ErrorBody::new(ErrorCode::RootUnknown);
-                        e.message = Some(wire::sub_dead_instance_teaching(
-                            &cursor.tree_instance,
-                            &ring.instance(),
-                        ));
-                        return Err(Box::new(e));
-                    }
-                    wire_serve::ring::Anchor::OutsideHistory => {
-                        let mut e = ErrorBody::new(ErrorCode::RootUnknown);
-                        e.message = Some(
-                            "from_seq outside this tree instance's retained history — re-subscribe without a cursor (`sub`) and re-read what you hold"
-                                .into(),
-                        );
-                        return Err(Box::new(e));
-                    }
-                }
-            }
-            // On an unprimed cold workspace, enter the §3.2 cold gate before
-            // priming so one background drawer rebuild warms from checkpoint +
-            // parse-cache while callers receive retryable `corpus_warming`,
-            // instead of blocking subscribers on `cycle_gate` and running a
-            // duplicate single-threaded full-corpus disk snapshot.
-            if ring.watch_root().is_none() {
-                cold_gate_wire(registry, ws)?;
-            }
+            check_anchor(&ring)?;
             // Prime before ack: first reconcile adopts baseline silently;
             // ack-then-prime would swallow interim edits. The (root, seq)
             // pair is one instant's — a live sub anchors at exactly the tip
@@ -6033,7 +6048,15 @@ mod hello_config_grade_tests {
             .expect("cold sub must kick the background drawer rebuild");
         assert!(
             !server.registry().has_subscribers(),
-            "a refused cold sub must drop its transient subscriber claim"
+            "a refused cold sub must not leave a subscriber claim"
+        );
+        assert!(
+            !server.registry().ring(&canonical).needs_handover(),
+            "a refused cold sub must not advertise needs_handover or stamp last_unsubscribed"
+        );
+        assert!(
+            !server.registry().ring(&canonical).awaited(),
+            "a refused cold sub must not arm 60s last_unsubscribed frame retention"
         );
 
         // Non-kicking concurrent sub refuses immediately without blocking on cycle_gate.

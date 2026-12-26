@@ -641,7 +641,7 @@ impl WorkspaceRing {
     }
 
     /// Does anyone read this ring's frames, or is about to come back for them?
-    fn awaited(&self) -> bool {
+    pub(crate) fn awaited(&self) -> bool {
         if self.has_subscribers() {
             return true;
         }

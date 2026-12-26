@@ -597,6 +597,11 @@ pub struct Registry {
     /// detached write door that enters `DoorPlane::observe` after this flag
     /// flips refuses with `WouldBlock` (`workspace_busy`) before touching disk.
     stopping: AtomicBool,
+    /// Set by `RunningServer::stop_serving` before `drain_cold_builds`: cancels
+    /// optional post-warm SQL plane pre-warming on detached `drawer-rebuild`
+    /// threads via `fs::caller::watch` so shutdown never stalls or touches disk
+    /// after releasing the singleton lock.
+    post_warm_cancel: AtomicBool,
     cache_root: PathBuf,
     /// The residency host every engine generation of this registry is built
     /// through (merkle-spec §6.8); `None` builds generations that own their
@@ -2824,6 +2829,7 @@ impl Registry {
             persist_gate: Mutex::new(()),
             retired: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            post_warm_cancel: AtomicBool::new(false),
             cache_root,
             residency: None,
             floor_over: AtomicBool::new(false),
@@ -3332,10 +3338,12 @@ impl Registry {
             builds.in_flight.remove(canonical);
             match &outcome {
                 Ok(Ok(_)) => {
-                    builds.post_warm += 1;
-                    post_warm_guard = Some(PostWarmGuard {
-                        registry: Arc::clone(self),
-                    });
+                    if !self.should_cancel_post_warm() {
+                        builds.post_warm += 1;
+                        post_warm_guard = Some(PostWarmGuard {
+                            registry: Arc::clone(self),
+                        });
+                    }
                 }
                 Ok(Err(e)) => {
                     builds.failed.insert(canonical.to_path_buf(), e.to_string());
@@ -3357,12 +3365,28 @@ impl Registry {
                     "registry: drawer warm for {} ({outcome:?})",
                     canonical.display()
                 );
-                // Pre-warm `.base` and out-of-domain exclusion planes after
-                // unblocking reads/`sub`, so the first cold-boot `sql` avoids
-                // full-tree walks inline. No-op when `sql.duckdb` is absent.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.prewarm_sql_planes(canonical);
-                }));
+                if post_warm_guard.is_some() {
+                    // Pre-warm `.base` and out-of-domain exclusion planes after
+                    // unblocking reads/`sub`, so the first cold-boot `sql` avoids
+                    // full-tree walks inline. No-op when `sql.duckdb` is absent;
+                    // cancelled promptly via `fs::caller::watch` on shutdown/retire.
+                    let reg_watch = Arc::clone(self);
+                    let _watch = fs::caller::watch(move || {
+                        reg_watch
+                            .should_cancel_post_warm()
+                            .then_some(fs::caller::Gone::Stopping)
+                    });
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.prewarm_sql_planes(canonical);
+                    }))
+                    .is_err()
+                    {
+                        timing::say!(
+                            "registry: post-warm sql plane pre-warm panicked for {}",
+                            canonical.display()
+                        );
+                    }
+                }
             }
             Ok(Err(e)) => timing::say!(
                 "registry: background drawer rebuild failed for {} ({e})",
@@ -3439,22 +3463,44 @@ impl Registry {
         }
     }
 
-    /// Is no background drawer rebuild, post-warm SQL plane pre-warm, or batch
-    /// refresh in flight?
+    /// Is no background drawer rebuild or batch refresh in flight?
+    ///
+    /// Optional post-warm SQL plane pre-warming (`builds.post_warm`) is
+    /// deliberately excluded so succession handover is never starved by a
+    /// secondary-plane walk after the workspace drawer itself is already warm.
     pub(crate) fn cold_builds_idle(&self) -> bool {
-        let cold_idle = {
-            let builds = self
-                .cold_builds
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            builds.in_flight.is_empty() && builds.post_warm == 0
-        };
+        let cold_idle = self
+            .cold_builds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight
+            .is_empty();
         let batch_idle = self
             .batch_warms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty();
         cold_idle && batch_idle
+    }
+
+    /// Whether `workspace` already holds a primed watch ring (read without
+    /// creating a ring or taking a subscriber claim).
+    pub(crate) fn has_primed_ring(&self, workspace: &Path) -> bool {
+        let ring = {
+            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            rings.get(workspace).cloned()
+        };
+        ring.is_some_and(|ring| ring.watch_root().is_some())
+    }
+
+    /// Cancel optional post-warm SQL plane pre-warming on detached
+    /// `drawer-rebuild` threads before `drain_cold_builds` runs on shutdown.
+    pub(crate) fn cancel_post_warm(&self) {
+        self.post_warm_cancel.store(true, Ordering::Release);
+    }
+
+    fn should_cancel_post_warm(&self) -> bool {
+        self.post_warm_cancel.load(Ordering::Acquire) || self.retired() || self.is_stopping()
     }
 
     /// Begin a drain scope on every currently open sql cache's bloated-cache
@@ -18053,8 +18099,58 @@ mod engine_tests {
             }
         }
         assert!(
+            cold.cold_builds_idle(),
+            "cold_builds_idle must not block on optional post_warm once in_flight is empty"
+        );
+        assert!(
             cold.drain_cold_builds(Duration::from_secs(10)),
             "post-warm sql planes must finish inside drain_cold_builds"
+        );
+
+        // Once `cancel_post_warm` is set, a subsequent cold rebuild skips
+        // post-warm SQL plane walks promptly on shutdown.
+        let ws_cancelled = dir.path().join("ws_cancelled");
+        fs::create_dir_all(&ws_cancelled).unwrap();
+        fs::write(ws_cancelled.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            ws_cancelled.join("notes.base"),
+            "views:\n  - type: table\n    name: all\n",
+        )
+        .unwrap();
+        let can_cancel = workspace::canonicalize(&ws_cancelled).unwrap();
+        let dom_cancel =
+            ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can_cancel.clone())).unwrap();
+        {
+            let prior = Registry::new(
+                crate::state::StateStore::new(dir.path().join("state3.json")),
+                cold.cache_root.clone(),
+                Vec::new(),
+            );
+            prior.register(&can_cancel);
+            prior.warm_or_build(&can_cancel).unwrap();
+            let _ = prior.sql_store(&can_cancel).unwrap();
+            assert!(prior.close_sql_stores());
+        }
+        cold.register(&can_cancel);
+        cold.cancel_post_warm();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can_cancel).unwrap() != ColdGate::Serve {
+            assert!(
+                Instant::now() < deadline,
+                "cancelled cold_gate never served"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cold.drain_cold_builds(Duration::from_secs(10)));
+        let feed_cancel = cold
+            .live_feed(&can_cancel)
+            .expect("live feed after cancelled post-warm");
+        assert!(
+            matches!(
+                feed_cancel.plan_base_walk(&dom_cancel),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cancel_post_warm must skip post-warm base_walk"
         );
 
         let feed_sql = cold
