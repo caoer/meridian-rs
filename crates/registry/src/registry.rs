@@ -1914,6 +1914,7 @@ pub(crate) fn apply_pending_and_lock_memo<'a>(
     )
 }
 
+#[allow(dead_code)]
 const MAX_UNLOCKED_APPLY_ATTEMPTS: usize = 4;
 
 fn check_apply_root(workspace: &Path, expected_root: Option<&CheckedRoot>) -> bool {
@@ -1928,7 +1929,7 @@ fn apply_pending_and_lock_inner<'a>(
     budget: Option<Duration>,
     mode: ApplyMode,
     expected_root: Option<&CheckedRoot>,
-    #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
+    #[cfg(test)] _pause_gate: Option<&WorkspaceGate>,
 ) -> io::Result<(
     fs::MemoGuard<'a, fs::DomainCache>,
     Option<feed::Applied>,
@@ -2038,90 +2039,84 @@ fn apply_pending_and_lock_inner<'a>(
     };
     let was_pending_all = matches!(pending, feed::Pending::All(_));
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
-    match pending {
-        feed::Pending::Clean => unreachable!("handled above"),
-        feed::Pending::All(cause) => match cause.rung() {
-            feed::Rung::Sweep => {
-                let mut rollback = PendingRollback {
-                    feed,
-                    pending: Some(feed::Pending::All(cause)),
-                    looked: feed::UnwatchedLooked::default(),
-                };
-                let memo = match held_memo.take() {
-                    Some(m) => m,
-                    None => fs::lock_within(cache, left())?,
-                };
-                if !check_apply_root(workspace, expected_root) {
-                    drop(memo);
-                    drop(rollback);
-                    Registry::collapse_feed_root(feed);
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "workspace root replaced before sweep-rung apply",
-                    ));
-                }
-                if skip_on_pending_loss && memo.pending_losses() > 0 {
-                    return Ok((memo, None, feed::ApplyCleanup::default()));
-                }
-                rollback.pending = None;
-                memo.feed_gen().note_loss(cause.name());
-                let outcome = feed::Applied::Sweep(cause);
-                record_apply_outcome(workspace, feed, &outcome, was_pending_all);
-                Ok((memo, Some(outcome), feed::ApplyCleanup::default()))
-            }
-            feed::Rung::Rebaseline => apply_rebaseline_unlocked_inner(
-                workspace,
-                &root,
-                cache,
-                held_memo,
-                feed,
-                cause,
-                was_pending_all,
-                skip_on_pending_loss,
-                expected_root,
-                &left,
-                #[cfg(test)]
-                pause_gate,
-            ),
-        },
-        feed::Pending::Paths(paths) => apply_paths_unlocked_inner(
-            workspace,
-            &root,
-            cache,
-            held_memo,
-            feed,
-            paths,
-            Vec::new(),
-            looked,
-            was_pending_all,
-            skip_on_pending_loss,
-            expected_root,
-            &left,
-            #[cfg(test)]
-            pause_gate,
-        ),
-        feed::Pending::Updates {
-            paths,
-            removed_prefixes,
-        } => apply_paths_unlocked_inner(
-            workspace,
-            &root,
-            cache,
-            held_memo,
-            feed,
-            paths,
-            feed::dedup_sorted_prefixes(removed_prefixes),
-            looked,
-            was_pending_all,
-            skip_on_pending_loss,
-            expected_root,
-            &left,
-            #[cfg(test)]
-            pause_gate,
-        ),
+    if matches!(pending, feed::Pending::Clean) {
+        unreachable!("handled above");
     }
+    apply_pending_locked_inner(
+        workspace,
+        &root,
+        cache,
+        held_memo,
+        feed,
+        pending,
+        looked,
+        was_pending_all,
+        skip_on_pending_loss,
+        expected_root,
+        &left,
+    )
 }
 
+/// Apply `pending` into `cache` while holding `Mutex<DomainCache>` (the locked
+/// `feed::apply` path from before PR #537), preserving `CheckedRoot`,
+/// `ApplyMode::SkipOnPendingLoss`, `PendingRollback`, and `UnwatchedLooked`
+/// prefix noting.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal locked apply leg for cut branch"
+)]
+fn apply_pending_locked_inner<'a>(
+    workspace: &Path,
+    root: &fs::WorkspaceRoot,
+    cache: &'a Mutex<fs::DomainCache>,
+    mut held_memo: Option<fs::MemoGuard<'a, fs::DomainCache>>,
+    feed: &feed::WorkspaceFeed,
+    pending: feed::Pending,
+    looked: feed::UnwatchedLooked,
+    was_pending_all: bool,
+    skip_on_pending_loss: bool,
+    expected_root: Option<&CheckedRoot>,
+    left: &dyn Fn() -> Option<Duration>,
+) -> io::Result<(
+    fs::MemoGuard<'a, fs::DomainCache>,
+    Option<feed::Applied>,
+    feed::ApplyCleanup,
+)> {
+    let mut rollback = PendingRollback {
+        feed,
+        pending: Some(pending),
+        looked,
+    };
+    let mut memo = match held_memo.take() {
+        Some(m) => m,
+        None => fs::lock_within(cache, left())?,
+    };
+    if !check_apply_root(workspace, expected_root) {
+        drop(memo);
+        drop(rollback);
+        Registry::collapse_feed_root(feed);
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "workspace root replaced before locked feed apply",
+        ));
+    }
+    if skip_on_pending_loss && memo.pending_losses() > 0 {
+        return Ok((memo, None, feed::ApplyCleanup::default()));
+    }
+    let pending = rollback
+        .pending
+        .take()
+        .expect("pending present before locked feed::apply");
+    let looked = std::mem::take(&mut rollback.looked);
+    let outcome = feed::apply(root, &mut memo, pending);
+    if matches!(outcome, feed::Applied::Members(_)) {
+        looked.note_prefixes(&mut memo);
+    }
+    record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+    Ok((memo, Some(outcome), feed::ApplyCleanup::default()))
+}
+
+#[allow(dead_code)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal unlocked rebaseline leg"
@@ -2207,7 +2202,7 @@ fn apply_rebaseline_unlocked_inner<'a>(
     Ok((memo, Some(outcome), cleanup))
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(dead_code, clippy::too_many_lines)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal unlocked paths apply leg"
@@ -9367,21 +9362,18 @@ impl Registry {
                     return false;
                 }
                 let root = fs::WorkspaceRoot(workspace.to_path_buf());
-                let Ok(res) = apply_paths_unlocked_inner(
+                let Ok(res) = apply_pending_locked_inner(
                     workspace,
                     &root,
                     cache,
                     None,
                     &feed,
-                    paths,
-                    Vec::new(),
+                    feed::Pending::Paths(paths),
                     feed::UnwatchedLooked::default(),
                     false,
                     true,
                     Some(&checked),
                     &|| Some(left()),
-                    #[cfg(test)]
-                    Some(&self.pause_in_feed_apply),
                 ) else {
                     return false;
                 };
@@ -9401,21 +9393,21 @@ impl Registry {
                     return false;
                 }
                 let root = fs::WorkspaceRoot(workspace.to_path_buf());
-                let Ok(res) = apply_paths_unlocked_inner(
+                let Ok(res) = apply_pending_locked_inner(
                     workspace,
                     &root,
                     cache,
                     None,
                     &feed,
-                    paths,
-                    removed_prefixes,
+                    feed::Pending::Updates {
+                        paths,
+                        removed_prefixes,
+                    },
                     feed::UnwatchedLooked::default(),
                     false,
                     true,
                     Some(&checked),
                     &|| Some(left()),
-                    #[cfg(test)]
-                    Some(&self.pause_in_feed_apply),
                 ) else {
                     return false;
                 };
