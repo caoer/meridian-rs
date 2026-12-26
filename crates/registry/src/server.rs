@@ -2157,6 +2157,10 @@ impl RunningServer {
         }
         // Drawer-rebuild threads are fire-and-forget (`cold_gate` spawns them
         // and never joins). They hold `Arc<Registry>` and the workspace path.
+        // Cancel any optional post-warm SQL plane walks first so they exit
+        // promptly via `fs::caller::check()` instead of stalling shutdown or
+        // touching disk after the singleton lock releases.
+        self.registry.cancel_post_warm();
         // Drain them before the caller drops a TempDir out from under the
         // builder — the class-2 flake (pipelines 1098/1101). Empty in_flight
         // returns immediately; a still-parked builder times out at
@@ -4568,6 +4572,47 @@ fn dispatch_read(
                     return Err(Box::new(e));
                 }
             };
+            let check_anchor = |ring: &crate::ring::WorkspaceRing| -> Result<(), Box<ErrorBody>> {
+                if let Some(cursor) = &cursor {
+                    // Instance before sequence (B-01): the two refusals are
+                    // distinct facts, and a dead instance never consults seq.
+                    match ring.can_anchor(cursor) {
+                        wire_serve::ring::Anchor::Anchored => {}
+                        wire_serve::ring::Anchor::DeadInstance => {
+                            let mut e = ErrorBody::new(ErrorCode::RootUnknown);
+                            e.message = Some(wire::sub_dead_instance_teaching(
+                                &cursor.tree_instance,
+                                &ring.instance(),
+                            ));
+                            return Err(Box::new(e));
+                        }
+                        wire_serve::ring::Anchor::OutsideHistory => {
+                            let mut e = ErrorBody::new(ErrorCode::RootUnknown);
+                            e.message = Some(
+                                "from_seq outside this tree instance's retained history — re-subscribe without a cursor (`sub`) and re-read what you hold"
+                                    .into(),
+                            );
+                            return Err(Box::new(e));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            // Evaluate cursor anchor before the §3.2 cold gate and before
+            // taking any subscriber claim so dead-instance cursors refuse
+            // immediately without waiting on or stamping ring state.
+            if cursor.is_some() {
+                check_anchor(&registry.ring(ws))?;
+            }
+            // On an unprimed cold workspace, enter the §3.2 cold gate BEFORE
+            // taking `SubGuard` (`registry.subscribe(ws)`): while the drawer
+            // warms, refused `corpus_warming` callers never advertise
+            // `needs_handover()` on an unprimed ring or stamp
+            // `last_unsubscribed` (60 s frame retention) on drop, and never
+            // block on `cycle_gate` or run a duplicate full-corpus snapshot.
+            if !registry.has_primed_ring(ws) {
+                cold_gate_wire(registry, ws)?;
+            }
             // The claim is taken HERE, at fetch, under the rings map lock
             // (`Registry::subscribe`) — linearized against the reaper's
             // decide-and-remove, so from this line the workspace is
@@ -4580,29 +4625,7 @@ fn dispatch_read(
             // `sub` drops the guard on return — the transient claim releases.
             let guard = registry.subscribe(ws);
             let ring = Arc::clone(guard.ring());
-            if let Some(cursor) = &cursor {
-                // Instance before sequence (B-01): the two refusals are
-                // distinct facts, and a dead instance never consults seq.
-                match ring.can_anchor(cursor) {
-                    wire_serve::ring::Anchor::Anchored => {}
-                    wire_serve::ring::Anchor::DeadInstance => {
-                        let mut e = ErrorBody::new(ErrorCode::RootUnknown);
-                        e.message = Some(wire::sub_dead_instance_teaching(
-                            &cursor.tree_instance,
-                            &ring.instance(),
-                        ));
-                        return Err(Box::new(e));
-                    }
-                    wire_serve::ring::Anchor::OutsideHistory => {
-                        let mut e = ErrorBody::new(ErrorCode::RootUnknown);
-                        e.message = Some(
-                            "from_seq outside this tree instance's retained history — re-subscribe without a cursor (`sub`) and re-read what you hold"
-                                .into(),
-                        );
-                        return Err(Box::new(e));
-                    }
-                }
-            }
+            check_anchor(&ring)?;
             // Prime before ack: first reconcile adopts baseline silently;
             // ack-then-prime would swallow interim edits. The (root, seq)
             // pair is one instant's — a live sub anchors at exactly the tip
@@ -6147,6 +6170,123 @@ mod hello_config_grade_tests {
             "the injected delay must outlive the kicker wait, else this is not the flake"
         );
         assert_eq!(toc["ok"], json!(true), "retry lands after release: {toc}");
+        server.shutdown();
+    }
+
+    /// Cold `sub` enters the §3.2 cold gate: while the workspace has no
+    /// resident drawer, `sub` kicks one background rebuild and refuses
+    /// retryable `corpus_warming` (dropping its transient subscriber claim
+    /// and leaving the connection as a request channel) instead of blocking
+    /// `cycle_gate` and taking a duplicate full-corpus disk snapshot.
+    /// Non-kicking `sub` calls refuse `corpus_warming` immediately, a
+    /// dead-instance cursor still refuses `root_unknown` before the gate, and
+    /// once the drawer lands `sub` succeeds and primes from the resident
+    /// generation (`prime.drawer`, no `snapshot`).
+    #[test]
+    fn cold_sub_refuses_corpus_warming_then_primes_from_drawer() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *server.registry().pause_before_insert.lock().unwrap() = Some((arrived_tx, release_rx));
+
+        let mut a = Conn::open(server.socket_path());
+        a.set_read_timeout(Duration::from_secs(10));
+        assert_eq!(a.hello(&ws)["ok"], json!(true));
+        let cold = a.call(&json!({"op": "sub"}));
+        assert_eq!(
+            cold["ok"],
+            json!(false),
+            "cold unprimed sub must refuse instead of blocking on a disk snapshot: {cold}"
+        );
+        assert_eq!(
+            cold["error"]["code"],
+            json!("corpus_warming"),
+            "cold unprimed sub must answer corpus_warming: {cold}"
+        );
+        assert_eq!(
+            cold["error"]["recovery"],
+            json!("retry"),
+            "corpus_warming must carry retry recovery: {cold}"
+        );
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cold sub must kick the background drawer rebuild");
+        assert!(
+            !server.registry().has_subscribers(),
+            "a refused cold sub must not leave a subscriber claim"
+        );
+        assert!(
+            !server.registry().ring(&canonical).needs_handover(),
+            "a refused cold sub must not advertise needs_handover or stamp last_unsubscribed"
+        );
+        assert!(
+            !server.registry().ring(&canonical).awaited(),
+            "a refused cold sub must not arm 60s last_unsubscribed frame retention"
+        );
+
+        // Non-kicking concurrent sub refuses immediately without blocking on cycle_gate.
+        let mut b = Conn::open(server.socket_path());
+        b.set_read_timeout(Duration::from_secs(10));
+        assert_eq!(b.hello(&ws)["ok"], json!(true));
+        let started = Instant::now();
+        let second = b.call(&json!({"op": "sub"}));
+        assert_eq!(
+            second["error"]["code"],
+            json!("corpus_warming"),
+            "concurrent cold sub must refuse corpus_warming: {second}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "non-kicking cold sub must refuse in milliseconds, took {:?}",
+            started.elapsed()
+        );
+
+        // Dead-instance cursor still refuses fingerprint_unknown (v3 spelling
+        // of root_unknown) before the cold gate.
+        let dead = b.call(&json!({
+            "op": "sub",
+            "tree_instance": "dead.0.0",
+            "from_seq": 0,
+        }));
+        assert_eq!(
+            dead["error"]["code"],
+            json!("fingerprint_unknown"),
+            "dead-instance cursor must still refuse fingerprint_unknown before cold_gate: {dead}"
+        );
+
+        // Release the parked drawer rebuild and verify retry on the SAME connection
+        // succeeds and primes from the warm drawer (`prime.drawer`, no `snapshot`).
+        release_tx.send(()).expect("release parked drawer rebuild");
+        assert!(
+            server.registry().drain_cold_builds(Duration::from_secs(10)),
+            "drawer rebuild must finish after release"
+        );
+        let ledger = timing::op::begin();
+        let ring = server.registry().ring(&canonical);
+        let (primed_root, primed_seq) = ring
+            .prime(&fs::WorkspaceRoot(canonical.clone()), server.registry())
+            .expect("prime after drawer warm");
+        let phases = ledger.render();
+        assert!(
+            phases.contains("prime.drawer=") && !phases.contains("snapshot"),
+            "priming after cold_gate must reuse the warm drawer, not snapshot disk: [{phases}]"
+        );
+
+        let ack = a.call(&json!({"op": "sub"}));
+        assert_eq!(
+            ack["ok"],
+            json!(true),
+            "retried sub on the same connection must succeed once warm: {ack}"
+        );
+        assert_eq!(ack["body"]["fingerprint"], json!(primed_root.0));
+        assert_eq!(ack["body"]["seq"], json!(primed_seq));
+        assert!(ack["body"]["tree_instance"].as_str().is_some());
         server.shutdown();
     }
 

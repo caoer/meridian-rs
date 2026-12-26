@@ -21,7 +21,6 @@
 //! next cycle reconciles the change as external (actor-absent), degraded but
 //! never wrong — matching the push loop's own log-and-retry posture.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -236,46 +235,15 @@ impl DeltaSink for RingSink<'_> {
         let res = (|| {
             let plane = DoorPlane::published(self.registry, root, &ring, &cache);
             plane.require_published_pair()?;
-            let expected_root_id = self
-                .registry
-                .require_published_cache_root(&root.0, &cache)
-                .map_err(|()| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "workspace root replaced or memo retired before commit",
-                    )
-                })?;
-            let mut live = BTreeMap::new();
-            for file in files {
-                let bytes = match std::fs::read(root.0.join(file)) {
-                    Ok(bytes) => Some(bytes),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e),
-                };
-                live.insert((*file).to_owned(), bytes);
-            }
-            {
-                let mut memo = fs::lock_within(&cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
-                #[cfg(unix)]
-                if let Some(expected) = expected_root_id
-                    && feed::dir_identity(&root.0).ok() != Some(expected)
-                {
-                    drop(memo);
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "workspace root replaced before commit",
-                    ));
-                }
-                #[cfg(not(unix))]
-                let _ = expected_root_id;
-                wire_serve::write::take_in_live(root, &mut memo, &live)?;
-            }
-            let there = live.into_iter();
-            plane.overwriting(
-                there
-                    .filter_map(|(rel, bytes)| Some((rel, bytes?)))
-                    .collect(),
-            );
+            let overwriting = {
+                let mut memo = self.registry.lock_published_memo(
+                    &root.0,
+                    &cache,
+                    Some(crate::registry::DOOR_COOKIE_TIMEOUT),
+                )?;
+                wire_serve::write::take_in_live(root, &mut memo, files.iter().copied())?
+            };
+            plane.overwriting(overwriting);
             plane.observe()
         })();
         if res.is_err() {
