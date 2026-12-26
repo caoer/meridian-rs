@@ -838,11 +838,42 @@ fn a_wide_guard_vouch_requeues_pending_all_without_rebaselining_under_flock() {
     let feed = registry.live_feed(&root.0).expect("live feed");
     let instance_id = cache.lock().unwrap().instance_id();
 
-    feed.rescan(crate::feed::RescanCause::InstanceChange);
-    let plane = crate::ring::DoorPlane::new(&registry, &root, &ring, &cache);
-    let outcome = plane
-        .vouch_wide()
-        .expect("vouch_wide must not error on Pending::All");
+    // Queue `Pending::All(InstanceChange)` in the window AFTER `cookie_probe_outcome`
+    // returns `Seen` and BEFORE `feed.take()` runs, by holding `feed.lock_apply`
+    // across the probe until the cookie file has been written and cleaned up.
+    let cookies_before = feed.cookie_written();
+    let apply_guard = feed.lock_apply(None).expect("acquire apply_gate");
+    let outcome = std::thread::scope(|s| {
+        let reg_ref = &registry;
+        let root_ref = &root;
+        let ring_ref = &ring;
+        let cache_ref = &cache;
+        let handle = s.spawn(move || {
+            let plane = crate::ring::DoorPlane::new(reg_ref, root_ref, ring_ref, cache_ref);
+            plane.vouch_wide()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while feed.cookie_written() == cookies_before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            feed.cookie_written() > cookies_before,
+            "vouch_wide must run its cookie probe"
+        );
+        let cookies_dir = root.0.join(".meridian/cookies");
+        while std::fs::read_dir(&cookies_dir).is_ok_and(|mut d| d.next().is_some())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        feed.rescan(crate::feed::RescanCause::InstanceChange);
+        drop(apply_guard);
+        handle
+            .join()
+            .unwrap()
+            .expect("vouch_wide must not error on Pending::All")
+    });
     assert_eq!(
         outcome,
         VouchWide::Missed,

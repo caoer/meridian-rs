@@ -18581,8 +18581,36 @@ mod engine_tests {
         }
         let instance_id = cache.lock().unwrap().instance_id();
 
-        feed.rescan(feed::RescanCause::InstanceChange);
-        let probe = reg.door_observation_probe(&canonical, &cache, Duration::from_millis(250));
+        // Queue `Pending::All(InstanceChange)` in the window AFTER
+        // `cookie_probe_outcome` returns `Seen` and BEFORE `feed.take()` runs.
+        let cookies_before = feed.cookie_written();
+        let apply_guard = feed.lock_apply(None).expect("acquire apply_gate");
+        let probe = std::thread::scope(|s| {
+            let reg_ref = &reg;
+            let ws_ref = &canonical;
+            let cache_ref = &cache;
+            let handle = s.spawn(move || {
+                reg_ref.door_observation_probe(ws_ref, cache_ref, Duration::from_secs(2))
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while feed.cookie_written() == cookies_before && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                feed.cookie_written() > cookies_before,
+                "door_observation_probe must run its cookie probe"
+            );
+            let cookies_dir = canonical.join(".meridian/cookies");
+            while fs::read_dir(&cookies_dir).is_ok_and(|mut d| d.next().is_some())
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            feed.rescan(feed::RescanCause::InstanceChange);
+            drop(apply_guard);
+            handle.join().unwrap()
+        });
         assert!(
             matches!(probe, VouchedProbe::Unproven),
             "Pending::All(InstanceChange) must never vouch under write.lock (got {probe:?})"

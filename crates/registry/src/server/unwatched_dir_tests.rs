@@ -2263,13 +2263,30 @@ fn door_observation_probe_look_timed_out_refuses_pending_all_rebaseline_and_requ
     let cache = b.server.registry.domain_cache(&b.ws);
     let instance_id = cache.lock().unwrap().instance_id();
 
-    b.feed.set_look_dir_delay(Some(Duration::from_millis(40)));
-    b.feed.rescan(crate::feed::RescanCause::InstanceChange);
-    let probe =
-        b.server
-            .registry
-            .door_observation_probe(&b.ws, &cache, Duration::from_millis(80));
-    b.feed.set_look_dir_delay(None);
+    // Park the unwatched look right after the cookie is sighted and BEFORE
+    // `look_at_unwatched` returns; queue `Pending::All(InstanceChange)` while
+    // parked and let the 80 ms probe budget expire so `cookie_probe_outcome`
+    // returns `ProbeOutcome::LookTimedOut` with `Pending::All(InstanceChange)`
+    // queued for `door_observation_probe`'s `LookTimedOut` arm.
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    b.feed.set_pause_before_read_dir(arrived_tx, release_rx);
+
+    let probe = std::thread::scope(|s| {
+        let reg_ref = &b.server.registry;
+        let ws_ref = &b.ws;
+        let cache_ref = &cache;
+        let handle = s.spawn(move || {
+            reg_ref.door_observation_probe(ws_ref, cache_ref, Duration::from_millis(80))
+        });
+        arrived_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("unwatched look must park after cookie sighting");
+        b.feed.rescan(crate::feed::RescanCause::InstanceChange);
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = release_tx.send(());
+        handle.join().unwrap()
+    });
 
     assert!(
         matches!(probe, crate::registry::VouchedProbe::LookTimedOut),
