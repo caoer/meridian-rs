@@ -3697,3 +3697,253 @@ fn barrier_rebaseline_with_same_mutation_seqs_must_note_loss_via_instance_id() {
         "concurrent Rung::Rebaseline during Barrier with identical (observe_seq, membership_seq) MUST note_loss via instance_id mismatch"
     );
 }
+
+fn parse_ledger_us(ledger: &str, name: &str) -> Option<u64> {
+    let prefix = format!("{name}=");
+    let rest = ledger
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix(&prefix))?;
+    rest.split('x').next().unwrap_or(rest).parse::<u64>().ok()
+}
+
+/// Every write door that flushes deferred parent-directory `fsync(2)` calls
+/// under `.meridian/write.lock` (`create`, `replicate`, `splice`) must charge
+/// that time to `write.dir_sync` in the slow-op ledger so seconds spent inside
+/// `flock.hold.door` are never unnamed.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn slow_op_ledger_times_dir_sync_inside_flock_across_write_doors() {
+    let (_dir, root, cache) = ws();
+    let observe = || -> std::io::Result<model::MerkleRoot> {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_root()
+    };
+    let mk_resident = || ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+
+    // 1. create
+    let cargs = CreateArgs {
+        id: None,
+        path: Path("area/born_sync.md".into()),
+        body: "# Born\n\nbody\n".into(),
+        actor: Some("dir-sync-test".into()),
+        now: Some("2026-12-26T12:00:00Z".into()),
+        if_root: None,
+        dry: false,
+        fields: BTreeMap::new(),
+        props: BTreeMap::new(),
+    };
+    let ledger = timing::op::begin();
+    fs::with_on_fsync_dir(
+        |_| std::thread::sleep(std::time::Duration::from_millis(80)),
+        || {
+            create_with_cache(&root, None, &cargs, &[], Some(mk_resident()))
+                .expect("create succeeds");
+        },
+    );
+    let create_rendered = ledger.render();
+    drop(ledger);
+    let dir_sync = parse_ledger_us(&create_rendered, "write.dir_sync")
+        .unwrap_or_else(|| panic!("create missing write.dir_sync: {create_rendered}"));
+    let flock = parse_ledger_us(&create_rendered, "flock.hold.door")
+        .unwrap_or_else(|| panic!("create missing flock.hold.door: {create_rendered}"));
+    assert!(
+        dir_sync >= 70_000,
+        "create write.dir_sync ({dir_sync}us) must capture the 80ms fsync_dir stall: {create_rendered}"
+    );
+    assert!(
+        dir_sync <= flock,
+        "create write.dir_sync ({dir_sync}us) must sit inside flock.hold.door ({flock}us): {create_rendered}"
+    );
+
+    // 2. replicate
+    let next_body = "# Target\n\nreplicated body.\n";
+    let rev_of = |body: &str| {
+        wire::NodeRev(
+            model::candidate_of_body("area/target.md", body.to_owned())
+                .document()
+                .root
+                .node_rev
+                .0
+                .clone(),
+        )
+    };
+    let rargs = super::ReplicateArgs {
+        path: Path("area/target.md".into()),
+        body: next_body.to_owned(),
+        rev: rev_of(next_body),
+        if_file_rev: Some(rev_of(READ)),
+        if_absent: false,
+        actor: Some("dir-sync-test".into()),
+        now: Some("2026-12-26T12:00:00Z".into()),
+    };
+    let ledger = timing::op::begin();
+    fs::with_on_fsync_dir(
+        |_| std::thread::sleep(std::time::Duration::from_millis(80)),
+        || {
+            super::replicate(&root, None, &rargs, Some(mk_resident()), None)
+                .expect("replicate succeeds");
+        },
+    );
+    let repl_rendered = ledger.render();
+    drop(ledger);
+    let dir_sync = parse_ledger_us(&repl_rendered, "write.dir_sync")
+        .unwrap_or_else(|| panic!("replicate missing write.dir_sync: {repl_rendered}"));
+    let flock = parse_ledger_us(&repl_rendered, "flock.hold.door")
+        .unwrap_or_else(|| panic!("replicate missing flock.hold.door: {repl_rendered}"));
+    assert!(
+        dir_sync >= 70_000,
+        "replicate write.dir_sync ({dir_sync}us) must capture the 80ms fsync_dir stall: {repl_rendered}"
+    );
+    assert!(
+        dir_sync <= flock,
+        "replicate write.dir_sync ({dir_sync}us) must sit inside flock.hold.door ({flock}us): {repl_rendered}"
+    );
+
+    // 3. splice (non-pin)
+    let sargs = SpliceArgs {
+        id: None,
+        path: Path("area/second.md".into()),
+        origin: Origin::InProcess,
+        actor: Some("dir-sync-test".into()),
+        now: Some("2026-12-26T12:00:00Z".into()),
+        receipt: None,
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: false,
+        edits: edits(),
+        plan_edits: Vec::new(),
+        pin: None,
+        fields: BTreeMap::new(),
+    };
+    let ledger = timing::op::begin();
+    fs::with_on_fsync_dir(
+        |_| std::thread::sleep(std::time::Duration::from_millis(80)),
+        || {
+            splice(&root, None, &sargs, &[], Some(mk_resident())).expect("splice succeeds");
+        },
+    );
+    let splice_rendered = ledger.render();
+    drop(ledger);
+    let dir_sync = parse_ledger_us(&splice_rendered, "write.dir_sync")
+        .unwrap_or_else(|| panic!("splice missing write.dir_sync: {splice_rendered}"));
+    let flock = parse_ledger_us(&splice_rendered, "flock.hold.door")
+        .unwrap_or_else(|| panic!("splice missing flock.hold.door: {splice_rendered}"));
+    assert!(
+        dir_sync >= 70_000,
+        "splice write.dir_sync ({dir_sync}us) must capture the 80ms fsync_dir stall: {splice_rendered}"
+    );
+    assert!(
+        dir_sync <= flock,
+        "splice write.dir_sync ({dir_sync}us) must sit inside flock.hold.door ({flock}us): {splice_rendered}"
+    );
+}
+
+/// A pinned `splice` without armed middleware runs temp-file staging (`fsync`)
+/// AND parent-directory `fsync_dir` inside `.meridian/write.lock`; both must
+/// appear in the slow-op ledger (`write.stage.in_lock` and `write.dir_sync`)
+/// inside `flock.hold.door`.
+#[test]
+fn slow_op_ledger_times_in_lock_stage_and_dir_sync_on_pin_splice() {
+    let (dir, root, cache) = ws();
+    std::fs::write(
+        dir.path().join("area/pinned_src.md"),
+        "# Pinned\n\n## Sec\n^p1\n\nanchored text.\n",
+    )
+    .expect("seed pinned_src");
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "seed"]);
+    {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("refresh root");
+    }
+
+    let observe = || -> std::io::Result<model::MerkleRoot> {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_root()
+    };
+    let resident = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+
+    let sargs = SpliceArgs {
+        id: None,
+        path: Path("area/target.md".into()),
+        origin: Origin::InProcess,
+        actor: None,
+        now: Some("2026-12-26T12:00:00Z".into()),
+        receipt: None,
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: false,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: Path("area/pinned_src.md".into()),
+            selector: wire::ReadSel::Anchor {
+                anchor: "p1".into(),
+            },
+            vibe: None,
+            fingerprint: None,
+            sec_rev: None,
+            retire: None,
+        }),
+        fields: BTreeMap::new(),
+    };
+
+    let ledger = timing::op::begin();
+    fs::with_on_stage_file(
+        |_| std::thread::sleep(std::time::Duration::from_millis(80)),
+        || {
+            fs::with_on_fsync_dir(
+                |_| std::thread::sleep(std::time::Duration::from_millis(80)),
+                || {
+                    splice(&root, None, &sargs, &[], Some(resident)).expect("pin splice succeeds");
+                },
+            );
+        },
+    );
+    let rendered = ledger.render();
+    drop(ledger);
+
+    let stage_in_lock = parse_ledger_us(&rendered, "write.stage.in_lock")
+        .unwrap_or_else(|| panic!("pin splice missing write.stage.in_lock: {rendered}"));
+    let dir_sync = parse_ledger_us(&rendered, "write.dir_sync")
+        .unwrap_or_else(|| panic!("pin splice missing write.dir_sync: {rendered}"));
+    let flock = parse_ledger_us(&rendered, "flock.hold.door")
+        .unwrap_or_else(|| panic!("pin splice missing flock.hold.door: {rendered}"));
+    assert!(
+        stage_in_lock >= 70_000,
+        "pin splice write.stage.in_lock ({stage_in_lock}us) must capture the 80ms stage stall: {rendered}"
+    );
+    assert!(
+        dir_sync >= 70_000,
+        "pin splice write.dir_sync ({dir_sync}us) must capture the 80ms dir_sync stall: {rendered}"
+    );
+    assert!(
+        stage_in_lock + dir_sync <= flock,
+        "write.stage.in_lock ({stage_in_lock}us) + write.dir_sync ({dir_sync}us) must sit inside flock.hold.door ({flock}us): {rendered}"
+    );
+}
