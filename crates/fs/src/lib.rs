@@ -17674,7 +17674,7 @@ mod stable_trust_tests {
         // R5 P1: adopt_from_rebaseline must carry active_floor_sweeps so
         // floor_sweep_in_flight stays true across a rebaseline swap.
         let mut rebuilt = DomainCache::new();
-        rebuilt.adopt_from_rebaseline(&mut cache, ObservationOrder::now(), false);
+        rebuilt.adopt_from_rebaseline(&mut cache, crate::ObservationOrder::now(), false);
         assert!(
             rebuilt.floor_sweep_in_flight(),
             "adopt_from_rebaseline must preserve active_floor_sweeps"
