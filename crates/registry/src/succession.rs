@@ -520,9 +520,6 @@ enum Undrained {
     Background,
     /// A query holds a sql cache open.
     SqlCache,
-    /// A sql cache became dirty (uncheckpointed writes / non-empty WAL) before
-    /// quiesced close and must be checkpointed outside `quiesce`.
-    SqlCacheDirty,
     /// A sql cache rebuild is running: its swap would replace a file the
     /// successor owns.
     SqlRebuild,
@@ -539,7 +536,6 @@ impl Undrained {
             | Undrained::Requests(_)
             | Undrained::Background
             | Undrained::SqlCache
-            | Undrained::SqlCacheDirty
             | Undrained::SqlRebuild
             | Undrained::SubscribeFlush => "busy",
         }
@@ -551,7 +547,7 @@ impl Undrained {
             Undrained::Warm | Undrained::Taken => None,
             Undrained::Requests(n) => Some(format!("{n} request(s) in flight")),
             Undrained::Background => Some("background work in a pass".to_owned()),
-            Undrained::SqlCache | Undrained::SqlCacheDirty => Some("a sql cache in use".to_owned()),
+            Undrained::SqlCache => Some("a sql cache in use".to_owned()),
             Undrained::SqlRebuild => Some("a sql cache rebuild running".to_owned()),
             Undrained::SubscribeFlush => Some("flushing subscribed workspace changes".to_owned()),
         }
@@ -794,11 +790,8 @@ fn drain_quiesced<'a>(
         .saturating_duration_since(Instant::now())
         .min(Duration::from_millis(500));
     succession.wait_push_flushed(push_budget);
-    if let Err(why) = registry.close_clean_sql_stores() {
-        return Err(match why {
-            crate::registry::SqlCloseRefused::InUse => Undrained::SqlCache,
-            crate::registry::SqlCloseRefused::Dirty => Undrained::SqlCacheDirty,
-        });
+    if let Err(crate::registry::SqlCloseRefused::InUse) = registry.close_clean_sql_stores() {
+        return Err(Undrained::SqlCache);
     }
     registry.flush();
     Ok(background)
@@ -894,15 +887,7 @@ pub(crate) fn grant(
     ) {
         Ok(background) => background,
         Err(why) => {
-            let needs_checkpoint = matches!(why, Undrained::SqlCacheDirty);
             resume_all(succession, resume, &why.to_string());
-            if needs_checkpoint {
-                timing::say!(
-                    "registry: sql cache became dirty before quiesced close; checkpointing outside quiesce for retry"
-                );
-                let _ = registry.checkpoint_dirty_sql_stores_unquiesced(DRAIN_BOUND);
-                let _ = registry.close_idle_clean_sql_stores_locked();
-            }
             return refuse(stream, registry, why);
         }
     };
@@ -1482,7 +1467,7 @@ mod tests {
     }
 
     #[test]
-    fn close_clean_sql_stores_refuses_dirty_store_and_closes_clean_store() {
+    fn close_clean_sql_stores_closes_dirty_store_without_checkpoint_leaving_wal() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -1493,28 +1478,33 @@ mod tests {
         // Populate the SQL cache so it has uncheckpointed writes.
         let resp = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
             .expect("initial sql serve");
-        assert!(matches!(resp, wire::ResponseBody::Sql { error: None, .. }));
+        assert_sql_doc_count(&resp, 1, "initial");
         assert_eq!(registry.open_sql_workspaces().len(), 1);
 
-        // Under quiesce, a dirty store must be refused without closing it.
-        assert_eq!(
-            registry.close_clean_sql_stores(),
-            Err(crate::registry::SqlCloseRefused::Dirty)
-        );
-        assert_eq!(
-            registry.open_sql_workspaces().len(),
-            1,
-            "dirty store must stay open on refusal"
-        );
-
-        // After unquiesced checkpoint, quiesced close succeeds cleanly.
-        assert!(registry.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(2)));
+        // Under quiesce, an idle dirty store closes without checkpointing,
+        // leaving the intact WAL on disk for the successor to replay.
         assert_eq!(registry.close_clean_sql_stores(), Ok(()));
         assert_eq!(registry.open_sql_workspaces(), Vec::<PathBuf>::new());
+
+        let mut wal_os = cache::drawer_dir(tmp.path(), &canonical)
+            .join(view::store::SQL_CACHE_FILENAME)
+            .into_os_string();
+        wal_os.push(".wal");
+        let wal = PathBuf::from(wal_os);
+        assert!(
+            std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0),
+            "dirty close must leave non-empty WAL intact at {}",
+            wal.display()
+        );
+
+        // Reopening replays the WAL cleanly and serves the committed row.
+        let reopened = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+            .expect("reopen after dirty close");
+        assert_sql_doc_count(&reopened, 1, "reopened");
     }
 
     #[test]
-    fn drain_quiesced_refuses_dirty_sql_store_without_closing_it() {
+    fn drain_quiesced_closes_dirty_sql_store_without_checkpoint() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -1524,21 +1514,93 @@ mod tests {
 
         let resp = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
             .expect("initial sql serve");
-        assert!(matches!(resp, wire::ResponseBody::Sql { error: None, .. }));
+        assert_sql_doc_count(&resp, 1, "initial");
 
         // Calling `drain` directly (skipping `prepare_unquiesced`, matching a
-        // write that raced between prep and quiesce) refuses `SqlCacheDirty`
-        // rather than running DuckDB's implicit checkpoint under quiesce.
-        assert!(matches!(
-            drain(
-                &succession,
-                &registry,
-                std::slice::from_ref(&canonical),
-                None
-            ),
-            Err(Undrained::SqlCacheDirty)
-        ));
-        assert_eq!(registry.open_sql_workspaces().len(), 1);
+        // write that raced between prep and quiesce) closes the idle dirty
+        // store with `PRAGMA disable_checkpoint_on_shutdown` instead of
+        // refusing `SqlCacheDirty` or checkpointing under quiesce.
+        let bg = drain(
+            &succession,
+            &registry,
+            std::slice::from_ref(&canonical),
+            None,
+        )
+        .expect("drain_quiesced must close idle dirty sql store without checkpoint");
+        drop(bg);
+        assert_eq!(registry.open_sql_workspaces(), Vec::<PathBuf>::new());
+    }
+
+    /// Deterministic regression test for the `SqlCacheDirty` handover livelock:
+    /// an in-flight request finishing during `quiesce` opens and dirties a
+    /// fresh SQL cache after `prepare_unquiesced` saw zero open stores; `grant`
+    /// must still commit `Granted::Handed`, leave a non-empty WAL on disk, and
+    /// preserve the committed row count on reopening.
+    #[test]
+    fn handover_commits_when_in_flight_sql_dirties_cache_under_quiesce() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        std::fs::write(ws.join("b.md"), "# B\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+        let registry = Arc::new(registry);
+
+        // Warm the workspace memo/engine with no SQL cache opened yet.
+        let _ = registry.warm_or_build(&canonical).unwrap();
+        assert_eq!(registry.open_sql_workspaces(), Vec::<PathBuf>::new());
+
+        // Hold an in-flight `Reading` until `quiesce` rises, then open & dirty
+        // a fresh SQL store (which always starts uncheckpointed) and release.
+        let reading = succession.enter_held();
+        let succ_for_helper = Arc::clone(&succession);
+        let reg_for_helper = Arc::clone(&registry);
+        let ws_for_helper = canonical.clone();
+        let helper = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !succ_for_helper.quiescing() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(succ_for_helper.quiescing(), "grant must raise quiesce");
+            let resp = crate::sql_op::serve_warm(
+                &reg_for_helper,
+                &ws_for_helper,
+                "SELECT count(*) FROM doc",
+            )
+            .expect("in-flight sql serve during quiesce");
+            assert_sql_doc_count(&resp, 2, "in-flight sql");
+            drop(reading);
+        });
+
+        let granted = run_grant_roundtrip(&succession, &registry, &canonical);
+        helper.join().unwrap();
+        assert!(
+            matches!(granted, Granted::Handed),
+            "handover must commit despite SQL store dirtied during quiesce, got {granted:?}"
+        );
+
+        let mut wal_os = cache::drawer_dir(tmp.path(), &canonical)
+            .join(view::store::SQL_CACHE_FILENAME)
+            .into_os_string();
+        wal_os.push(".wal");
+        let wal = PathBuf::from(wal_os);
+        assert!(
+            std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0),
+            "handover dirty close must leave intact WAL on disk at {}",
+            wal.display()
+        );
+
+        // A fresh successor registry opening the same cache replays the WAL.
+        let successor_reg = Registry::new(
+            crate::state::StateStore::new(tmp.path().join("state-succ.json")),
+            tmp.path().to_path_buf(),
+            Vec::new(),
+        );
+        let after =
+            crate::sql_op::serve_warm(&successor_reg, &canonical, "SELECT count(*) FROM doc")
+                .expect("successor sql serve after WAL replay");
+        assert_sql_doc_count(&after, 2, "successor reopened");
     }
 
     #[test]
