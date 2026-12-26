@@ -30,9 +30,7 @@
 //! cycles off the flock so writers are not spuriously `workspace_busy`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -2829,7 +2827,7 @@ pub(crate) struct DoorPlane<'a> {
     /// ([`SeqSink::overwriting`](wire_serve::seq::SeqSink::overwriting)).
     replaced: Mutex<Bodies>,
     verify_published: bool,
-    pinned: std::sync::atomic::AtomicBool,
+    pinned: AtomicBool,
 }
 
 impl Drop for DoorPlane<'_> {
@@ -2858,7 +2856,7 @@ impl<'a> DoorPlane<'a> {
             deadline: None,
             replaced: Mutex::default(),
             verify_published: false,
-            pinned: std::sync::atomic::AtomicBool::new(false),
+            pinned: AtomicBool::new(false),
         }
     }
 
@@ -2884,7 +2882,7 @@ impl<'a> DoorPlane<'a> {
             deadline: None,
             replaced: Mutex::default(),
             verify_published: true,
-            pinned: std::sync::atomic::AtomicBool::new(false),
+            pinned: AtomicBool::new(false),
         }
     }
 
