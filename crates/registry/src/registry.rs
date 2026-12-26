@@ -2913,11 +2913,13 @@ enum RingResident {
     Live(Resident),
     RingReplaced,
     NotFound,
+    NotADirectory,
 }
 
 enum ColdPublish {
     Published,
     NotFound,
+    NotADirectory,
     Skipped,
 }
 
@@ -5235,51 +5237,6 @@ impl Registry {
         }
     }
 
-    /// True iff `cache` is STILL the workspace's published memo (`Arc::ptr_eq`
-    /// in `domain_caches`) AND its recorded Unix `(dev, ino)` in
-    /// `memo_root_ids` is missing, `None`, or no longer matches `workspace` on
-    /// disk.
-    ///
-    /// Returns `false` when `cache` is an evicted/private memo (another `Arc`
-    /// is now published, or none is published): callers holding an evicted
-    /// handle never retire the newly published memo.
-    fn published_memo_root_replaced(
-        &self,
-        workspace: &Path,
-        cache: &Arc<Mutex<fs::DomainCache>>,
-    ) -> bool {
-        #[cfg(unix)]
-        {
-            let recorded = {
-                let caches = self
-                    .domain_caches
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if !caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache)) {
-                    return false;
-                }
-                let root_ids = self
-                    .memo_root_ids
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                match root_ids.get(workspace) {
-                    Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
-                    _ => None,
-                }
-            };
-            let current = feed::dir_identity(workspace).ok();
-            match (recorded, current) {
-                (Some(expected), Some(now)) => expected != now,
-                _ => true,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (workspace, cache);
-            false
-        }
-    }
-
     fn collapse_feed_root(feed: &feed::WorkspaceFeed) {
         #[cfg(unix)]
         feed.force_lose_root();
@@ -6573,42 +6530,6 @@ impl Registry {
         stamps.stop();
     }
 
-    /// Take-and-apply the feed's pending set into `cache` serialized by
-    /// `feed.apply_gate` with all disk I/O off `Mutex<DomainCache>`, returning
-    /// the post-commit locked [`fs::MemoGuard`] plus any deferred
-    /// cleanup to drop after releasing the mutex.
-    ///
-    /// Strict lock order: `(optional write flock) -> feed.apply_gate -> Mutex<DomainCache> -> feed.state`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_self,
-            reason = "test build reads self.pause_in_feed_apply"
-        )
-    )]
-    fn apply_pending_and_lock<'a>(
-        &self,
-        workspace: &Path,
-        cache: &'a Arc<Mutex<fs::DomainCache>>,
-        feed: &feed::WorkspaceFeed,
-        budget: Option<Duration>,
-    ) -> io::Result<(
-        fs::MemoGuard<'a, fs::DomainCache>,
-        Option<feed::Applied>,
-        feed::ApplyCleanup,
-    )> {
-        apply_pending_and_lock_inner(
-            workspace,
-            cache,
-            feed,
-            budget,
-            ApplyMode::Full,
-            None,
-            #[cfg(test)]
-            Some(&self.pause_in_feed_apply),
-        )
-    }
-
     fn mark_retired_cache_untrusted(
         cache: &Arc<Mutex<fs::DomainCache>>,
         left: &dyn Fn() -> Option<Duration>,
@@ -7082,32 +7003,6 @@ impl Registry {
         }
     }
 
-    fn retire_if_root_replaced(
-        &self,
-        workspace: &Path,
-        cache: &Arc<Mutex<fs::DomainCache>>,
-        feed: Option<&Arc<feed::WorkspaceFeed>>,
-    ) -> bool {
-        if let Some(feed) = feed {
-            let root_lost = feed.detect_root_lost();
-            let id_mismatch = !root_lost && self.published_memo_root_replaced(workspace, cache);
-            if root_lost || id_mismatch {
-                #[cfg(unix)]
-                if id_mismatch {
-                    feed.force_lose_root();
-                }
-                self.retire_lost_feed(workspace, feed, cache);
-                return true;
-            }
-            false
-        } else if self.published_memo_root_replaced(workspace, cache) {
-            self.retire_replaced_memo(workspace, cache);
-            true
-        } else {
-            false
-        }
-    }
-
     fn retired_root_outcome(workspace: &Path, attempt: usize) -> Option<RingMemo> {
         match std::fs::metadata(workspace) {
             Ok(meta) if meta.is_dir() => {
@@ -7132,11 +7027,12 @@ impl Registry {
     /// publishing into `feeds`/`domain_caches` so `Registry::unregister`
     /// racing `WorkspaceRing::prime` or `detect` never leaks a watcher or memo.
     ///
-    /// Mirrors [`Self::cache_within`]'s two-attempt retire-and-retry loop when
-    /// the workspace root is replaced on disk (both under a live feed and
-    /// under `FeedSlot::Failed`), and distinguishes a missing or non-directory
-    /// workspace root (`RingMemo::IoError`) from an unregistered/replaced ring
-    /// (`RingMemo::RingReplaced`).
+    /// Routes every published borrow through the unified `CheckedRoot` choke
+    /// points ([`Self::apply_pending_and_lock_checked`] for live feeds and
+    /// [`Self::lock_published_memo`] for `FeedSlot::Failed`), retiring and
+    /// retrying once on a replaced or concurrently detached cache and
+    /// distinguishing missing/non-directory roots (`RingMemo::IoError`) from
+    /// an unregistered/replaced ring (`RingMemo::RingReplaced`).
     pub(crate) fn domain_cache_for_ring(
         &self,
         workspace: &Path,
@@ -7153,13 +7049,13 @@ impl Registry {
                         format!("workspace root {} not found", workspace.display()),
                     ));
                 }
-            };
-            if self.retire_if_root_replaced(workspace, &cache, feed.as_ref()) {
-                if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
-                    return outcome;
+                RingResident::NotADirectory => {
+                    return RingMemo::IoError(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        format!("workspace root {} is not a directory", workspace.display()),
+                    ));
                 }
-                continue;
-            }
+            };
             let live_ring = {
                 let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
                 if !Self::ring_matches_prime(&rings, workspace, ring) {
@@ -7167,30 +7063,41 @@ impl Registry {
                 }
                 rings.get(workspace).cloned()
             };
-            let cleanup = if let Some(feed) = &feed {
-                let applying = timing::op::phase("memo.apply");
-                let (mut memo, _, cleanup) = self
-                    .apply_pending_and_lock(workspace, &cache, feed, None)
-                    .unwrap_or_else(|e| {
-                        unreachable!("an unbounded memo acquisition cannot expire: {e}")
-                    });
-                applying.stop();
-                Self::bind_memo_stamps(&mut memo, live_ring);
-                drop(memo);
-                cleanup
-            } else {
-                let mut memo = fs::lock_memo(&cache);
-                Self::bind_memo_stamps(&mut memo, live_ring);
-                feed::ApplyCleanup::default()
+            let checked = {
+                let locked = if let Some(feed) = &feed {
+                    let applying = timing::op::phase("memo.apply");
+                    let res = self.apply_pending_and_lock_checked(workspace, &cache, feed, None);
+                    applying.stop();
+                    res.map(|(memo, _, cleanup)| (memo, cleanup))
+                } else {
+                    self.lock_published_memo(workspace, &cache, None)
+                        .map(|memo| (memo, feed::ApplyCleanup::default()))
+                };
+                locked.ok().map(|(mut memo, cleanup)| {
+                    Self::bind_memo_stamps(&mut memo, live_ring);
+                    let checked = memo.into_checked();
+                    drop(cleanup);
+                    checked
+                })
             };
-            drop(cleanup);
-            if self.retire_if_root_replaced(workspace, &cache, feed.as_ref()) {
-                if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
-                    return outcome;
-                }
-                continue;
+            if let Some(checked) = checked
+                && self.is_published_prime_pair(workspace, ring, &cache)
+                && checked.still_matches(workspace)
+            {
+                return RingMemo::Live(cache);
             }
-            return RingMemo::Live(cache);
+            if !self.is_live_prime_ring(workspace, ring) {
+                return RingMemo::RingReplaced;
+            }
+            if let Some(feed) = &feed {
+                Self::collapse_feed_root(feed);
+                self.retire_lost_feed(workspace, feed, &cache);
+            } else {
+                self.retire_replaced_memo(workspace, &cache);
+            }
+            if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
+                return outcome;
+            }
         }
         unreachable!("loop returns on attempt 1")
     }
@@ -7240,6 +7147,7 @@ impl Registry {
                     return match outcome {
                         ColdPublish::Published => RingResident::Live(resident),
                         ColdPublish::NotFound => RingResident::NotFound,
+                        ColdPublish::NotADirectory => RingResident::NotADirectory,
                         ColdPublish::Skipped => RingResident::RingReplaced,
                     };
                 }
@@ -7545,11 +7453,17 @@ impl Registry {
         unreachable!("loop returns on attempt 1")
     }
 
-    fn path_not_found(path: &Path) -> bool {
-        matches!(
-            std::fs::metadata(path),
-            Err(e) if e.kind() == io::ErrorKind::NotFound
-        )
+    /// Classify a workspace root that must skip cold-entry watcher arm and
+    /// publish: `NotFound` (`rm -rf` gap) or `NotADirectory` (`Ok(meta)` where
+    /// `!meta.is_dir()`, e.g. workspace replaced by a regular file). Genuine
+    /// non-`NotFound` OS errors (`ENOTDIR` on a non-dir parent, `EACCES`)
+    /// return `None` so `FeedSlot::start` surfaces sticky `FeedSlot::Failed`.
+    fn cold_entry_unusable_root(workspace: &Path) -> Option<ColdPublish> {
+        match std::fs::metadata(workspace) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(ColdPublish::NotFound),
+            Ok(meta) if !meta.is_dir() => Some(ColdPublish::NotADirectory),
+            Ok(_) | Err(_) => None,
+        }
     }
 
     /// Arm the workspace's watcher during [`Self::enter_cold`] unless it
@@ -7602,14 +7516,15 @@ impl Registry {
         self.enter_cold_inner(leading, None).0
     }
 
-    fn enter_cold_not_found(
+    fn enter_cold_unusable(
         leading: Leading<'_>,
         cell: fs::stable::FeedGen,
+        reason: ColdPublish,
     ) -> (Resident, ColdPublish) {
         let outcome = if leading.entry.unregistered() {
             ColdPublish::Skipped
         } else {
-            ColdPublish::NotFound
+            reason
         };
         let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
         drop(leading);
@@ -7619,7 +7534,8 @@ impl Registry {
     /// [`Self::enter_cold`], publishing only while `ring_gate` (when given)
     /// is still the workspace's prime ring under `rings` → `cold_entries`.
     /// Returns whether this entry published its memo, found the workspace
-    /// absent (`NotFound`), or was skipped (cancelled or stale ring).
+    /// absent/non-directory (`NotFound` / `NotADirectory`), or was skipped
+    /// (cancelled or stale ring).
     fn enter_cold_inner(
         &self,
         leading: Leading<'_>,
@@ -7628,18 +7544,22 @@ impl Registry {
         let workspace = leading.workspace;
         let cell = fs::stable::FeedGen::default();
         // Pre-check before `FeedSlot::start`: if the workspace directory is
-        // absent (`NotFound`, e.g. mid `rm -rf`/`mkdir` gap), skip arming the
-        // watcher (so `cookie_dir_ready` never resurrects it) and publish
-        // nothing. Genuine non-`NotFound` OS errors (`ENOTDIR`, `EACCES`)
-        // proceed to `FeedSlot::start` so sticky `FeedSlot::Failed` surfaces
-        // on the residency door.
-        if Self::path_not_found(workspace) {
-            return Self::enter_cold_not_found(leading, cell);
+        // absent (`NotFound`, e.g. mid `rm -rf`/`mkdir` gap) or replaced by a
+        // regular file (`NotADirectory`), skip arming the watcher (so
+        // `cookie_dir_ready` never resurrects it and inotify never watches a
+        // file) and publish nothing. Genuine non-`NotFound` OS errors
+        // (`ENOTDIR` on a non-dir parent, `EACCES`) proceed to
+        // `FeedSlot::start` so sticky `FeedSlot::Failed` surfaces on the
+        // residency door.
+        if let Some(reason) = Self::cold_entry_unusable_root(workspace) {
+            return Self::enter_cold_unusable(leading, cell, reason);
         }
         let mut slot = match self.start_cold_feed(workspace, &cell) {
             ColdFeedStart::Slot(slot) => Some(slot),
             ColdFeedStart::AlreadyFailed => None,
-            ColdFeedStart::NotFound => return Self::enter_cold_not_found(leading, cell),
+            ColdFeedStart::NotFound => {
+                return Self::enter_cold_unusable(leading, cell, ColdPublish::NotFound);
+            }
         };
         // A restore that discards, or finds no file, yields the empty memo
         // the cold path always started from.
@@ -7656,12 +7576,15 @@ impl Registry {
         };
         let mirror = memo.served_mirror();
         let cache = Arc::new(Mutex::new(memo));
-        // Publish genuine `FeedSlot::Failed` errors (e.g. ENOTDIR, EACCES,
-        // watch limit, injected failure) so residency surfaces the cause;
-        // otherwise skip publish if the workspace vanished (`NotFound`) during
-        // restore so we never publish a dead watcher or `root_id = None` memo.
-        let skip_publish_missing =
-            !matches!(slot, Some(FeedSlot::Failed(_))) && Self::path_not_found(workspace);
+        // Publish genuine `FeedSlot::Failed` errors (e.g. ENOTDIR on parent,
+        // EACCES, watch limit, injected failure) so residency surfaces the
+        // cause; otherwise skip publish if the workspace vanished (`NotFound`)
+        // or became a non-directory (`NotADirectory`) during restore.
+        let unusable_publish = if matches!(slot, Some(FeedSlot::Failed(_))) {
+            None
+        } else {
+            Self::cold_entry_unusable_root(workspace)
+        };
         let mut feed = None;
         let mut replaced = None;
         let outcome;
@@ -7676,7 +7599,7 @@ impl Registry {
                 (Some(ring), Some(rings)) => Self::ring_matches_prime(rings, workspace, ring),
                 _ => true,
             };
-            if !leading.entry.cancelled() && !skip_publish_missing && ring_ok {
+            if !leading.entry.cancelled() && unusable_publish.is_none() && ring_ok {
                 let mut feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut caches = self
                     .domain_caches
@@ -7715,8 +7638,8 @@ impl Registry {
                 }
             } else if !ring_ok || leading.entry.unregistered() {
                 outcome = ColdPublish::Skipped;
-            } else if skip_publish_missing {
-                outcome = ColdPublish::NotFound;
+            } else if let Some(reason) = unusable_publish {
+                outcome = reason;
             } else {
                 outcome = ColdPublish::Skipped;
             }
@@ -9090,16 +9013,20 @@ impl Registry {
                 if self.require_published_cache_root(workspace, cache).is_err() {
                     return VouchedProbe::Unproven;
                 }
-                if let Ok((memo, _, cleanup)) = self.apply_pending_and_lock_checked(
-                    workspace,
-                    cache,
-                    &feed,
-                    Some(Duration::ZERO),
-                ) {
+                let seeded = if let Ok((mut memo, _, cleanup)) = self
+                    .apply_pending_and_lock_checked(workspace, cache, &feed, Some(Duration::ZERO))
+                {
+                    let ok = memo.overlay_root().is_ok() && memo.overlay_scope().is_ok();
                     drop(memo);
                     drop(cleanup);
-                }
-                if self.require_published_cache_root(workspace, cache).is_err() {
+                    ok
+                } else {
+                    self.lock_published_memo(workspace, cache, Some(Duration::ZERO))
+                        .is_ok_and(|mut memo| {
+                            memo.overlay_root().is_ok() && memo.overlay_scope().is_ok()
+                        })
+                };
+                if !seeded || self.require_published_cache_root(workspace, cache).is_err() {
                     VouchedProbe::Unproven
                 } else {
                     VouchedProbe::LookTimedOut
