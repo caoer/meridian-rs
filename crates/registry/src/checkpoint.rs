@@ -292,7 +292,7 @@ fn adjudicate(
         // differ from the checkpoint's leaf: the rows are the old config's,
         // the scope is the new one's. They stay hypotheses, and the pre-serve
         // sweep brings both to the disk.
-        feed::Applied::Requeued(_) => Some(CheckpointReceipt {
+        feed::Applied::Requeued(_) | feed::Applied::DeferredForSweep => Some(CheckpointReceipt {
             leaves,
             replayed: 0,
             anchored: false,

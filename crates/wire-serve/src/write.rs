@@ -267,6 +267,7 @@ impl Drop for SqlHeadCheckGuard<'_, '_> {
 
 /// One covered target's bytes and leaf digest read under the memo lock so
 /// `world_guard`, `premise_guard`, and set-member validation share one read.
+#[derive(Debug)]
 struct LiveLeaf {
     bytes: Vec<u8>,
     digest: [u8; 32],
@@ -8372,21 +8373,26 @@ pub fn take_in_live<'a>(
         {
             continue;
         }
+        let read_started = fs::ObservationOrder::now();
         let live = match fs::read_member_nofollow(&root.0, rel) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::IsADirectory => None,
             Err(e) => return Err(e),
         };
-        match live.as_deref() {
-            Some(bytes) => {
-                let digest = model::leaf_digest(bytes);
-                if known != Some(digest) {
-                    memo.absorb_leaf(rel, digest)?;
-                }
+        let live_digest = live.as_deref().map(model::leaf_digest);
+        if live_digest != known {
+            if memo.defer_feed_absorb() {
+                return Err(std::io::Error::new(
+                    ErrorKind::WouldBlock,
+                    "feed absorb deferred for retrying floor sweep",
+                ));
             }
-            None => {
-                if known.is_some() {
-                    memo.absorb_remove(rel)?;
+            match live_digest {
+                Some(digest) => {
+                    memo.absorb_leaf_at(rel, digest, read_started)?;
+                }
+                None => {
+                    memo.absorb_remove_at(rel, read_started)?;
                 }
             }
         }
@@ -8416,6 +8422,7 @@ fn absorb_live_leaf(
         memo.invalidate_for_reobserve(&[rel]);
         return Err(door_memo_refusal(&domain_config_moved_err()));
     }
+    let read_started = fs::ObservationOrder::now();
     let live = match fs::read_member_nofollow(&root.0, rel) {
         Ok(Some(bytes)) => {
             let digest = model::leaf_digest(&bytes);
@@ -8427,10 +8434,18 @@ fn absorb_live_leaf(
     };
     let live_digest = live.as_ref().map(|leaf| leaf.digest);
     let recorded = memo.leaf_digest(rel);
-    if live_digest != recorded && memo.overlay_scope().is_ok() {
+    let in_domain =
+        recorded.is_some() || memo.overlay_scope().is_ok_and(|s| s.domain.contains(rel));
+    if in_domain && live_digest != recorded && memo.overlay_scope().is_ok() {
+        if memo.defer_feed_absorb() {
+            return Err(door_memo_refusal(&std::io::Error::new(
+                ErrorKind::WouldBlock,
+                "feed absorb deferred for retrying floor sweep",
+            )));
+        }
         match live_digest {
-            Some(digest) => memo.absorb_leaf(rel, digest),
-            None => memo.absorb_remove(rel),
+            Some(digest) => memo.absorb_leaf_at(rel, digest, read_started),
+            None => memo.absorb_remove_at(rel, read_started),
         }
         .map_err(|e| io_to_wire(&e))?;
     }
@@ -16517,5 +16532,56 @@ mod preverified_premise_tests {
             .expect_err("ENOTDIR at the domain config must not read as no config");
         assert_eq!(got.code, want.code, "{got:?} vs {want:?}");
         assert_eq!(got.code, ErrorCode::IoError, "{got:?}");
+    }
+
+    /// PR #711 R4 P0 + P1: while `DeferFeedAbsorbGuard` is active, neither
+    /// `absorb_live_leaf` nor `take_in_live` may silently skip absorption on a
+    /// live disk divergence and return `Ok`; both must refuse retryably
+    /// (`WorkspaceBusy` / `WouldBlock`), while unchanged bytes still pass.
+    #[test]
+    fn r4_p0_p1_defer_feed_absorb_refuses_divergent_live_reads_retryably() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_path = dir.path().join("a.md");
+        std::fs::write(&a_path, "# A v1\n").unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let mut cache = fs::DomainCache::new();
+        cache.root(&root).unwrap();
+
+        let _defer = cache.begin_defer_feed_absorb();
+
+        // Unchanged bytes and out-of-scope files still pass cleanly.
+        let same = super::absorb_live_leaf(&root, &mut cache, &Path("a.md".into()))
+            .expect("unchanged live leaf must pass while defer_feed_absorb is active");
+        assert!(same.is_some());
+        std::fs::write(dir.path().join("notes.canvas"), "{}\n").unwrap();
+        let out_of_scope = super::absorb_live_leaf(&root, &mut cache, &Path("notes.canvas".into()))
+            .expect("out-of-scope file must pass while defer_feed_absorb is active");
+        assert!(out_of_scope.is_some());
+        let same_map = super::take_in_live(&root, &mut cache, ["a.md"])
+            .expect("unchanged take_in_live must pass while defer_feed_absorb is active");
+        assert_eq!(
+            same_map.get("a.md").map(Vec::as_slice),
+            Some(b"# A v1\n".as_slice())
+        );
+
+        // External edit diverges from memo: both must refuse retryably.
+        std::fs::write(&a_path, "# A v2\n").unwrap();
+        let err = super::absorb_live_leaf(&root, &mut cache, &Path("a.md".into()))
+            .expect_err("divergent absorb_live_leaf must refuse while defer_feed_absorb is active");
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{err:?}");
+
+        let err = super::take_in_live(&root, &mut cache, ["a.md"])
+            .expect_err("divergent take_in_live must refuse while defer_feed_absorb is active");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err:?}");
+
+        // External removal also refuses retryably.
+        std::fs::remove_file(&a_path).unwrap();
+        let err = super::absorb_live_leaf(&root, &mut cache, &Path("a.md".into()))
+            .expect_err("removed absorb_live_leaf must refuse while defer_feed_absorb is active");
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{err:?}");
+
+        let err = super::take_in_live(&root, &mut cache, ["a.md"])
+            .expect_err("removed take_in_live must refuse while defer_feed_absorb is active");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err:?}");
     }
 }
