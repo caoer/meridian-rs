@@ -81,13 +81,23 @@ const MOVE_JOURNAL_DIR: &str = ".meridian/move-journal";
 
 static JOURNAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Uncommitted pre-commit transition attached to an existing journal entry
+/// before `commit_unsynced` runs (`move.md` §9). Committed `(post, minted)`
+/// stay untouched until either `sync_journal_after_failure` collapses a
+/// confirmed commit or `read_move_journal` observes `live_hex == pending.post`
+/// after a crash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingTransition {
+    post: String,
+    minted: BTreeMap<String, String>,
+    retired: BTreeSet<String>,
+}
+
 /// Pre-image and post-image BLAKE3 hex digests plus minted ambient
 /// `(link_key -> post-move dest path)` pairs recorded for one journaled file.
-/// `prior_posts` holds confirmed `post` digests from earlier interrupted runs
-/// across a pre-commit `planned_entries` write so a crash before
-/// `commit_unsynced` keeps untouched files classified as `confirmed` instead of
-/// demoting them to `edited`; it is cleared once the upgraded entry is
-/// confirmed committed.
+/// `pending` carries an uncommitted pre-commit upgrade without mutating
+/// committed `(post, minted)`; `read_move_journal` collapses it iff
+/// `live_hex == pending.post` and otherwise discards it cleanly.
 /// `legacy_full_path` stays orthogonally true when merging on top of a
 /// pre-upgrade journal entry that predated per-entry `minted` maps, so Run 1's
 /// full-path links remain protected even when Run 2 records newly minted keys.
@@ -97,32 +107,30 @@ static JOURNAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 struct JournalEntry {
     pre: String,
     post: String,
-    prior_posts: BTreeSet<String>,
     minted: BTreeMap<String, String>,
     legacy_full_path: bool,
     retired: BTreeSet<String>,
+    pending: Option<PendingTransition>,
 }
 
-fn merge_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry, prune_retired: bool) {
-    if prune_retired {
-        existing.prior_posts.clear();
-        for old_key in &incoming.retired {
-            existing.minted.remove(old_key);
-        }
-    } else {
-        if existing.post != incoming.post {
-            existing.prior_posts.insert(existing.post.clone());
-        }
-        existing
-            .prior_posts
-            .extend(incoming.prior_posts.iter().cloned());
-        existing.prior_posts.remove(&incoming.post);
-    }
+fn stage_pending_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry) {
+    existing.pending = Some(PendingTransition {
+        post: incoming.post.clone(),
+        minted: incoming.minted.clone(),
+        retired: incoming.retired.clone(),
+    });
+}
+
+fn merge_committed_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry) {
     existing.post.clone_from(&incoming.post);
     existing.legacy_full_path |= incoming.legacy_full_path;
+    for old_key in &incoming.retired {
+        existing.minted.remove(old_key);
+    }
     for (k, v) in &incoming.minted {
         existing.minted.insert(k.clone(), v.clone());
     }
+    existing.pending = None;
 }
 
 /// Recorded recovery state for `(old, new)`: each path that may have minted
@@ -182,17 +190,32 @@ fn is_directory_io_error(e: &std::io::Error) -> bool {
     }
 }
 
-fn parse_prior_posts(
+fn parse_pending_transition(
     obj: &serde_json::Map<String, serde_json::Value>,
-) -> Option<BTreeSet<String>> {
-    match obj.get("prior_posts") {
-        None => Some(BTreeSet::new()),
+) -> Option<Option<PendingTransition>> {
+    let Some(val) = obj.get("pending") else {
+        return Some(None);
+    };
+    let p_obj = val.as_object()?;
+    let post = p_obj.get("post")?.as_str()?.to_owned();
+    let minted_map = p_obj.get("minted")?.as_object()?;
+    let mut minted = BTreeMap::new();
+    for (k, v) in minted_map {
+        minted.insert(k.clone(), v.as_str()?.to_owned());
+    }
+    let retired = match p_obj.get("retired") {
+        None => BTreeSet::new(),
         Some(serde_json::Value::Array(arr)) => arr
             .iter()
             .map(|item| item.as_str().map(str::to_owned))
-            .collect(),
-        Some(_) => None,
-    }
+            .collect::<Option<BTreeSet<String>>>()?,
+        Some(_) => return None,
+    };
+    Some(Some(PendingTransition {
+        post,
+        minted,
+        retired,
+    }))
 }
 
 /// Read the recorded resuming state for `(old, new)` without blocking on FIFOs
@@ -248,7 +271,7 @@ fn read_move_journal(
         ) else {
             continue;
         };
-        let (minted, legacy_full_path) = match obj.get("minted") {
+        let (mut minted, legacy_full_path) = match obj.get("minted") {
             None => (BTreeMap::new(), true),
             Some(serde_json::Value::Object(map)) => {
                 let mut parsed = BTreeMap::new();
@@ -265,7 +288,7 @@ fn read_move_journal(
             }
             Some(_) => continue,
         };
-        let Some(prior_posts) = parse_prior_posts(obj) else {
+        let Some(pending) = parse_pending_transition(obj) else {
             continue;
         };
         let live = match fs::read_member_nofollow(&root.0, FsPath::new(path)) {
@@ -278,14 +301,28 @@ fn read_move_journal(
         if live_hex == pre_hex {
             continue;
         }
-        let is_confirmed = live_hex == post_hex || prior_posts.contains(&live_hex);
+        let mut post = post_hex.to_owned();
+        let is_confirmed = if let Some(pending) = pending
+            && live_hex == pending.post
+        {
+            post = pending.post;
+            for old_key in &pending.retired {
+                minted.remove(old_key);
+            }
+            for (k, v) in pending.minted {
+                minted.insert(k, v);
+            }
+            true
+        } else {
+            live_hex == post
+        };
         let rec = JournalEntry {
             pre: pre_hex.to_owned(),
-            post: post_hex.to_owned(),
-            prior_posts,
+            post,
             minted,
             legacy_full_path,
             retired: BTreeSet::new(),
+            pending: None,
         };
         if is_confirmed {
             journal.confirmed.insert(path.clone());
@@ -365,6 +402,51 @@ fn ensure_real_dir(path: &FsPath, kind: &str) -> Result<(), Box<ErrorBody>> {
     }
 }
 
+fn journal_entry_to_json(v: &JournalEntry) -> serde_json::Value {
+    let mut rec = serde_json::Map::new();
+    rec.insert("pre".to_owned(), serde_json::Value::String(v.pre.clone()));
+    rec.insert("post".to_owned(), serde_json::Value::String(v.post.clone()));
+    if !v.legacy_full_path || !v.minted.is_empty() {
+        let m: serde_json::Map<String, serde_json::Value> = v
+            .minted
+            .iter()
+            .map(|(mk, mv)| (mk.clone(), serde_json::Value::String(mv.clone())))
+            .collect();
+        rec.insert("minted".to_owned(), serde_json::Value::Object(m));
+    }
+    if v.legacy_full_path {
+        rec.insert("legacy_full_path".to_owned(), serde_json::Value::Bool(true));
+    }
+    if let Some(pending) = &v.pending {
+        let mut p_obj = serde_json::Map::new();
+        p_obj.insert(
+            "post".to_owned(),
+            serde_json::Value::String(pending.post.clone()),
+        );
+        let pm: serde_json::Map<String, serde_json::Value> = pending
+            .minted
+            .iter()
+            .map(|(mk, mv)| (mk.clone(), serde_json::Value::String(mv.clone())))
+            .collect();
+        p_obj.insert("minted".to_owned(), serde_json::Value::Object(pm));
+        if !pending.retired.is_empty() {
+            p_obj.insert(
+                "retired".to_owned(),
+                serde_json::Value::Array(
+                    pending
+                        .retired
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        rec.insert("pending".to_owned(), serde_json::Value::Object(p_obj));
+    }
+    serde_json::Value::Object(rec)
+}
+
 /// Durably persist the per-move journal entry via a unique temp file +
 /// `fs::honest_sync` + atomic `rename(2)` + directory sync, never opening or
 /// following a symlink/FIFO at the destination path.
@@ -382,35 +464,7 @@ fn write_move_journal(
 
     let entries_json: serde_json::Map<String, serde_json::Value> = entries
         .iter()
-        .map(|(k, v)| {
-            let mut rec = serde_json::Map::new();
-            rec.insert("pre".to_owned(), serde_json::Value::String(v.pre.clone()));
-            rec.insert("post".to_owned(), serde_json::Value::String(v.post.clone()));
-            if !v.prior_posts.is_empty() {
-                rec.insert(
-                    "prior_posts".to_owned(),
-                    serde_json::Value::Array(
-                        v.prior_posts
-                            .iter()
-                            .cloned()
-                            .map(serde_json::Value::String)
-                            .collect(),
-                    ),
-                );
-            }
-            if !v.legacy_full_path || !v.minted.is_empty() {
-                let m: serde_json::Map<String, serde_json::Value> = v
-                    .minted
-                    .iter()
-                    .map(|(mk, mv)| (mk.clone(), serde_json::Value::String(mv.clone())))
-                    .collect();
-                rec.insert("minted".to_owned(), serde_json::Value::Object(m));
-            }
-            if v.legacy_full_path {
-                rec.insert("legacy_full_path".to_owned(), serde_json::Value::Bool(true));
-            }
-            (k.clone(), serde_json::Value::Object(rec))
-        })
+        .map(|(k, v)| (k.clone(), journal_entry_to_json(v)))
         .collect();
     let mut obj = serde_json::Map::new();
     obj.insert("old".to_owned(), serde_json::Value::String(old.to_owned()));
@@ -565,7 +619,7 @@ fn sync_journal_after_failure(
     for (path, rec) in surviving_new {
         remaining
             .entry(path.clone())
-            .and_modify(|existing| merge_journal_entry(existing, rec, true))
+            .and_modify(|existing| merge_committed_journal_entry(existing, rec))
             .or_insert_with(|| rec.clone());
     }
     if remaining.is_empty() {
@@ -1755,24 +1809,32 @@ fn land(
         .filter(|(path, _)| spec.resuming_minted.contains_key(path.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    if !new_items.is_empty() {
+    let has_journal_updates = !new_items.is_empty()
+        || disambig_items
+            .iter()
+            .any(|item| prior_entries.contains_key(&item.path));
+    if has_journal_updates {
         let mut planned_entries = prior_entries.clone();
-        for item in &new_items {
+        for item in disambig_items
+            .iter()
+            .filter(|item| prior_entries.contains_key(&item.path))
+            .chain(new_items.iter())
+        {
             let incoming = JournalEntry {
                 pre: leaf_digest_hex(&item.pre_image),
                 post: leaf_digest_hex(&item.post_image),
-                prior_posts: BTreeSet::new(),
                 minted: item.minted.clone(),
                 legacy_full_path: false,
                 retired: item.retired.clone(),
+                pending: None,
             };
-            // Retain `incoming.retired` keys in the pre-commit journal so a
-            // crash before `commit_unsynced` still recognizes the prior minted
-            // key on retry; retired keys are pruned only in
-            // `sync_journal_after_failure` for confirmed-committed items.
+            // Attach uncommitted upgrades to `existing.pending` without
+            // mutating committed `(post, minted)` so a crash before
+            // `commit_unsynced` discards `pending` cleanly and a crash after
+            // commit collapses it on `read_move_journal` (`move.md` §9).
             planned_entries
                 .entry(item.path.clone())
-                .and_modify(|existing| merge_journal_entry(existing, &incoming, false))
+                .and_modify(|existing| stage_pending_journal_entry(existing, &incoming))
                 .or_insert(incoming);
         }
         if let Err(err) = write_move_journal(root, &ops.old, &ops.new, &planned_entries, None) {
@@ -1784,6 +1846,7 @@ fn land(
     let mut committed: Vec<CommittedItem> = Vec::with_capacity(total);
     let mut dirs_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
     for item in disambig_items.into_iter().chain(new_items) {
+        let track_in_journal = !item.minted.is_empty() || prior_entries.contains_key(&item.path);
         match item.staged.commit_unsynced() {
             Ok(parent) => {
                 if !parent.as_os_str().is_empty() {
@@ -1795,6 +1858,7 @@ fn land(
                     post_image: item.post_image,
                     minted: item.minted,
                     retired: item.retired,
+                    track_in_journal,
                 });
             }
             Err(e) => {
@@ -1820,17 +1884,17 @@ fn land(
                 }
                 let committed_new: BTreeMap<String, JournalEntry> = committed
                     .iter()
-                    .filter(|c| !c.minted.is_empty())
+                    .filter(|c| c.track_in_journal)
                     .map(|c| {
                         (
                             c.path.clone(),
                             JournalEntry {
                                 pre: leaf_digest_hex(&c.pre_image),
                                 post: leaf_digest_hex(&c.post_image),
-                                prior_posts: BTreeSet::new(),
                                 minted: c.minted.clone(),
                                 legacy_full_path: false,
                                 retired: c.retired.clone(),
+                                pending: None,
                             },
                         )
                     })
@@ -2389,12 +2453,13 @@ struct CommittedItem {
     post_image: Vec<u8>,
     minted: BTreeMap<String, String>,
     retired: BTreeSet<String>,
+    track_in_journal: bool,
 }
 
 /// Restore every committed file whose live bytes still match what this move
 /// wrote (compare-and-replace under the write lock), never overwriting a newer
 /// save by an outside writer. Returns `(remaining, surviving_new)`: how many
-/// files do not hold their pre-image afterwards and the subset of minted
+/// files do not hold their pre-image afterwards and the subset of tracked
 /// paths that could not be restored.
 fn rollback_committed_tracked(
     root: &fs::WorkspaceRoot,
@@ -2414,16 +2479,16 @@ fn rollback_committed_tracked(
             .is_ok_and(|live| live == item.pre_image);
         if !restored {
             remaining += 1;
-            if !item.minted.is_empty() {
+            if item.track_in_journal {
                 surviving_new.insert(
                     item.path.clone(),
                     JournalEntry {
                         pre: leaf_digest_hex(&item.pre_image),
                         post: leaf_digest_hex(&item.post_image),
-                        prior_posts: BTreeSet::new(),
                         minted: item.minted.clone(),
                         legacy_full_path: false,
                         retired: item.retired.clone(),
+                        pending: None,
                     },
                 );
             }
@@ -2442,6 +2507,7 @@ fn rollback_committed(root: &fs::WorkspaceRoot, committed: &[(String, Vec<u8>, V
             post_image: post.clone(),
             minted: BTreeMap::new(),
             retired: BTreeSet::new(),
+            track_in_journal: false,
         })
         .collect();
     rollback_committed_tracked(root, &tracked).0
@@ -4929,10 +4995,10 @@ mod tests {
             JournalEntry {
                 pre: leaf_digest_hex(b"[[a/Old]]\n"),
                 post: leaf_digest_hex(b"[[a/old]]\n"),
-                prior_posts: BTreeSet::new(),
                 minted: BTreeMap::from([("a/old".to_owned(), "a/old.md".to_owned())]),
                 legacy_full_path: false,
                 retired: BTreeSet::new(),
+                pending: None,
             },
         );
         write_move_journal(&root, "a/Old.md", "a/old.md", &entries, Some(stranded_rel)).unwrap();
@@ -5251,10 +5317,10 @@ mod tests {
             JournalEntry {
                 pre: leaf_digest_hex(b"[[a/old]] and [[c/old]]\n"),
                 post: leaf_digest_hex(b"[[c/old]] and [[x/c/old]]\n"),
-                prior_posts: BTreeSet::new(),
                 minted: BTreeMap::from([("c/old".to_owned(), "c/old.md".to_owned())]),
                 legacy_full_path: false,
                 retired: BTreeSet::new(),
+                pending: None,
             },
         );
         write_move_journal(&root, "a/old.md", "c/old.md", &entries, None).unwrap();
@@ -5772,38 +5838,39 @@ mod tests {
         let mut existing = JournalEntry {
             pre: "pre".to_owned(),
             post: "post1".to_owned(),
-            prior_posts: BTreeSet::new(),
             minted: BTreeMap::from([("x/old".to_owned(), "d/x/old.md".to_owned())]),
             legacy_full_path: true,
             retired: BTreeSet::new(),
+            pending: None,
         };
         let incoming = JournalEntry {
             pre: "pre".to_owned(),
             post: "post2".to_owned(),
-            prior_posts: BTreeSet::new(),
             minted: BTreeMap::from([("d/x/old".to_owned(), "d/x/old.md".to_owned())]),
             legacy_full_path: false,
             retired: BTreeSet::from(["x/old".to_owned()]),
+            pending: None,
         };
         let mut planned = existing.clone();
-        merge_journal_entry(&mut planned, &incoming, false);
+        stage_pending_journal_entry(&mut planned, &incoming);
+        assert_eq!(planned.post, "post1");
         assert!(
-            planned.minted.contains_key("x/old") && planned.minted.contains_key("d/x/old"),
-            "pre-commit merge must keep retired key alongside newly planned key"
+            planned.minted.contains_key("x/old") && !planned.minted.contains_key("d/x/old"),
+            "pre-commit stage must leave committed (post, minted) untouched"
         );
-        assert!(
-            planned.prior_posts.contains("post1") && planned.post == "post2",
-            "pre-commit merge must retain prior confirmed post digest alongside incoming post"
-        );
+        let pending = planned.pending.as_ref().expect("pending staged");
+        assert_eq!(pending.post, "post2");
+        assert!(pending.minted.contains_key("d/x/old"));
+        assert!(pending.retired.contains("x/old"));
         assert!(
             planned.legacy_full_path,
-            "merging new minted keys must never drop legacy_full_path fallback"
+            "staging pending transition must never drop legacy_full_path fallback"
         );
-        merge_journal_entry(&mut existing, &incoming, true);
+        merge_committed_journal_entry(&mut existing, &incoming);
         assert_eq!(existing.post, "post2");
         assert!(
-            existing.prior_posts.is_empty(),
-            "committed merge must clear prior confirmed post digests"
+            existing.pending.is_none(),
+            "committed merge must clear pending transition"
         );
         assert!(
             existing.legacy_full_path,
@@ -6335,11 +6402,16 @@ mod tests {
         assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n[[p/extra]]\n");
 
         // Verify `read_move_journal` still classifies untouched b/one.md as
-        // `confirmed` (not demoted to `edited`).
+        // `confirmed` (discarding uncommitted `pending`) with zero stranded
+        // uncommitted minted keys.
         let journal = read_move_journal(&root, "a/p", "d/x", &root.0.join("a/p")).unwrap();
         assert!(
             journal.confirmed.contains("b/one.md"),
             "untouched file must stay confirmed after pre-commit crash: {journal:?}"
+        );
+        assert!(
+            !journal.entries["b/one.md"].minted.contains_key("d/x/old"),
+            "pre-commit crash must not strand uncommitted minted keys: {journal:?}"
         );
 
         // Run 3: must upgrade `[[x/old]]` -> `[[d/x/old]]` AND rewrite
@@ -6351,6 +6423,115 @@ mod tests {
             read(&root, "b/one.md"),
             "[[d/x/old]]\n[[x/extra]]\n",
             "pre-commit crash must not demote confirmed file and hijack [[x/old]] onto intruder"
+        );
+    }
+
+    /// PR #707 R2 P1 (`relocate.rs:106-126,:281-295`): on a post-commit crash
+    /// (after `H1 -> H2` commits, before `sync_journal_after_failure` / rename),
+    /// `read_move_journal` must collapse `pending` into committed `(post,
+    /// minted - pending.retired + pending.minted)`, clear `pending`, and prune
+    /// retired keys so a subsequent legitimate link to the retired key is not
+    /// hijacked.
+    #[test]
+    fn post_commit_crash_collapses_pending_and_prunes_retired_key() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        let err1 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n");
+
+        write(&root, "x/old.md", "# Intruder\n");
+
+        // Run 2 commits `b/one.md` (`[[d/x/old]]`) and `b/two.md` (`[[d/x/old]]`),
+        // then crashes at `Step::Renaming` BEFORE rename or journal rewrite.
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+                if step == Step::Renaming {
+                    panic!("simulated post-commit crash before rename");
+                }
+            });
+        }));
+        assert!(crash.is_err());
+        assert_eq!(read(&root, "b/one.md"), "[[d/x/old]]\n");
+
+        // `read_move_journal` sees `live_hex == pending.post` -> collapses
+        // `pending`, prunes retired `x/old`, keeps `d/x/old`, and confirms.
+        let old_abs = root.0.join("a/p/old.md");
+        let journal = read_move_journal(&root, "a/p/old.md", "d/x/old.md", &old_abs).unwrap();
+        assert!(journal.confirmed.contains("b/one.md"));
+        let entry = &journal.entries["b/one.md"];
+        assert!(
+            !entry.minted.contains_key("x/old"),
+            "post-commit crash must collapse pending and prune retired x/old: {entry:?}"
+        );
+        assert_eq!(
+            entry.minted.get("d/x/old").map(String::as_str),
+            Some("d/x/old.md")
+        );
+        assert!(entry.pending.is_none());
+    }
+
+    /// PR #707 R2 older P1 (`relocate.rs:1743-1758,:1821,:2417`): an
+    /// already-journaled file taking a non-minting (`disambig_items`) rewrite
+    /// on retry must update its journal `post` digest so a later partial
+    /// failure keeps it classified as `confirmed` rather than demoting it to
+    /// `edited`.
+    #[test]
+    fn already_journaled_disambig_item_updates_post_on_partial_failure() {
+        let (_tmp, root) = corpus(&[
+            ("very-long-old/p/old.md", "# Old\n"),
+            ("medium/c/other.md", "# Unmoved Other\n"),
+            ("b/one.md", "[[p/old]]\n[[c/other]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        // Run 1: commits b/one.md (`[[x/old]]\n[[c/other]]\n`), aborts on b/two.md.
+        let err1 = relocate_inner(&root, &args("very-long-old/p", "d/x"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict1\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n[[c/other]]\n");
+
+        // Before Run 2: `very-long-old/p/c/other.md` (26 chars > 17 chars for
+        // `medium/c/other.md`) is added; before the move `[[c/other]]` still
+        // resolves to unmoved `medium/c/other.md`, while after the move
+        // `d/x/c/other.md` (14 chars) would shadow it — forcing a pure
+        // disambiguation rewrite `[[c/other]]` -> `[[medium/c/other]]` with
+        // empty `minted` (`disambig_items`), while `b/two.md` conflicts.
+        write(&root, "very-long-old/p/c/other.md", "# Moved Shadow\n");
+        let err2 = relocate_inner(&root, &args("very-long-old/p", "d/x"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict2\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n[[medium/c/other]]\n");
+
+        let old_abs = root.0.join("very-long-old/p");
+        let journal = read_move_journal(&root, "very-long-old/p", "d/x", &old_abs).unwrap();
+        assert!(
+            journal.confirmed.contains("b/one.md"),
+            "journaled disambig item must stay confirmed after partial failure: {journal:?}"
+        );
+        assert_eq!(
+            journal.entries["b/one.md"]
+                .minted
+                .get("x/old")
+                .map(String::as_str),
+            Some("d/x/old.md")
         );
     }
 }

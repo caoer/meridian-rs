@@ -353,13 +353,16 @@ under `.meridian/move-journal/` (written via temp file + `fsync` + atomic
 `rename` + directory sync, syncing newly created parent directories, read
 non-blocking without following symlinks and propagating non-absence I/O errors
 on the journal file, aborting before any write if the journal cannot be
-persisted); during this pre-commit write, superseded (`retired`) minted keys
-and prior confirmed `post` digests (`prior_posts`) from an earlier interrupted
-run stay in the journal alongside the newly planned keys and `post` digest so a
-crash before a file commits still classifies its untouched bytes as confirmed
-and recognizes its on-disk link on retry, and both retired keys and prior
-confirmed `post` digests are pruned only for entries confirmed committed (and
-not rolled back) when updating the journal after a partial failure.
+persisted); during this pre-commit write, uncommitted upgrades (including
+non-minting rewrites of already-journaled files) are staged in a separate
+per-entry `pending` transition (`{ post, minted, retired }`) without mutating
+committed `(post, minted)`: on retry `read_move_journal` collapses `pending`
+into committed `(post, (minted - pending.retired) ∪ pending.minted)` and
+classifies the file as confirmed iff `live == pending.post`, and otherwise
+discards `pending` (classifying `live == post` as confirmed and anything else
+as outside-edited against committed state); on a caught partial failure,
+`sync_journal_after_failure` collapses only confirmed-committed (unrestored)
+entries and clears `pending`.
 Disambiguation-only rewrites commit ahead of rewrites that mint
 links to moved pages. Recovery never depends on OLD's POSIX inode, so atomic
 edits (`mrd put`, editor saves, or OLD self-rewrites) between interruption and
