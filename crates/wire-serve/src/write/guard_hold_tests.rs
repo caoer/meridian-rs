@@ -3842,12 +3842,12 @@ fn slow_op_ledger_times_dir_sync_inside_flock_across_write_doors() {
     );
 }
 
-/// A pinned `splice` without armed middleware runs temp-file staging (`fsync`)
-/// AND parent-directory `fsync_dir` inside `.meridian/write.lock`; both must
-/// appear in the slow-op ledger (`write.stage.in_lock` and `write.dir_sync`)
-/// inside `flock.hold.door`.
+/// A pinned `splice` without a receipt stages its temp files BEFORE
+/// `.meridian/write.lock` (`write.stage`, no `write.stage.in_lock`) while
+/// keeping parent-directory `fsync_dir` (`write.dir_sync`) inside
+/// `flock.hold.door`.
 #[test]
-fn slow_op_ledger_times_in_lock_stage_and_dir_sync_on_pin_splice() {
+fn slow_op_ledger_times_prelock_stage_and_in_lock_dir_sync_on_pin_splice() {
     let (dir, root, cache) = ws();
     std::fs::write(
         dir.path().join("area/pinned_src.md"),
@@ -3926,22 +3926,601 @@ fn slow_op_ledger_times_in_lock_stage_and_dir_sync_on_pin_splice() {
     let rendered = ledger.render();
     drop(ledger);
 
-    let stage_in_lock = parse_ledger_us(&rendered, "write.stage.in_lock")
-        .unwrap_or_else(|| panic!("pin splice missing write.stage.in_lock: {rendered}"));
+    let stage_prelock = parse_ledger_us(&rendered, "write.stage")
+        .unwrap_or_else(|| panic!("pin splice missing pre-lock write.stage: {rendered}"));
     let dir_sync = parse_ledger_us(&rendered, "write.dir_sync")
         .unwrap_or_else(|| panic!("pin splice missing write.dir_sync: {rendered}"));
     let flock = parse_ledger_us(&rendered, "flock.hold.door")
         .unwrap_or_else(|| panic!("pin splice missing flock.hold.door: {rendered}"));
     assert!(
-        stage_in_lock >= 70_000,
-        "pin splice write.stage.in_lock ({stage_in_lock}us) must capture the 80ms stage stall: {rendered}"
+        parse_ledger_us(&rendered, "write.stage.in_lock").is_none(),
+        "receiptless pin splice must not emit write.stage.in_lock: {rendered}"
+    );
+    assert!(
+        stage_prelock >= 70_000,
+        "pin splice write.stage ({stage_prelock}us) must capture the 80ms pre-lock stage stall: {rendered}"
     );
     assert!(
         dir_sync >= 70_000,
         "pin splice write.dir_sync ({dir_sync}us) must capture the 80ms dir_sync stall: {rendered}"
     );
     assert!(
-        stage_in_lock + dir_sync <= flock,
-        "write.stage.in_lock ({stage_in_lock}us) + write.dir_sync ({dir_sync}us) must sit inside flock.hold.door ({flock}us): {rendered}"
+        dir_sync <= flock,
+        "write.dir_sync ({dir_sync}us) must sit inside flock.hold.door ({flock}us): {rendered}"
+    );
+}
+
+/// Non-pin `splice` stages two rare cases inside `.meridian/write.lock`:
+/// receipt appends (`attach_receipt_expected`) and middleware births into a
+/// missing parent directory (`fs::stage_create`). Both must charge
+/// `write.stage.in_lock` inside `flock.hold.door`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn slow_op_ledger_times_in_lock_stage_for_receipt_and_missing_parent_birth() {
+    let (dir, root, cache) = ws();
+    let observe = || -> std::io::Result<model::MerkleRoot> {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_root()
+    };
+    let mk_resident = || ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+
+    // 1. Receipt append on non-pin splice (`attach_receipt_expected`).
+    let sargs_rcpt = SpliceArgs {
+        id: None,
+        path: Path("area/target.md".into()),
+        origin: Origin::InProcess,
+        actor: Some("stage-in-lock-test".into()),
+        now: Some("2026-12-26T12:00:00Z".into()),
+        receipt: Some(ReceiptAddr {
+            path: Path("area/receipts.md".into()),
+            anchor: "r1".into(),
+        }),
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: false,
+        edits: edits(),
+        plan_edits: Vec::new(),
+        pin: None,
+        fields: BTreeMap::new(),
+    };
+    let ledger = timing::op::begin();
+    fs::with_on_stage_file(
+        |path| {
+            if path.ends_with("receipts.md") {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        },
+        || {
+            splice(&root, None, &sargs_rcpt, &[], Some(mk_resident()))
+                .expect("receipt splice succeeds");
+        },
+    );
+    let rendered = ledger.render();
+    drop(ledger);
+    let stage_in_lock = parse_ledger_us(&rendered, "write.stage.in_lock")
+        .unwrap_or_else(|| panic!("receipt splice missing write.stage.in_lock: {rendered}"));
+    let flock = parse_ledger_us(&rendered, "flock.hold.door")
+        .unwrap_or_else(|| panic!("receipt splice missing flock.hold.door: {rendered}"));
+    assert!(
+        stage_in_lock >= 70_000,
+        "receipt write.stage.in_lock ({stage_in_lock}us) must capture the 80ms stall: {rendered}"
+    );
+    assert!(
+        stage_in_lock <= flock,
+        "receipt write.stage.in_lock ({stage_in_lock}us) must sit inside flock.hold.door ({flock}us): {rendered}"
+    );
+
+    // 2. Middleware birth into a missing parent directory (`fs::stage_create`).
+    let mw_path = "rules/000-birth-missing-parent.md";
+    let mw_page = "---\ntags: [type/rule, rules/middleware]\nid: 000-birth-missing-parent\n\
+        paths:\n  - area/second.md\n---\n\n# 000-birth-missing-parent\n\n\
+        ```starlark\ndef middleware(ctx):\n    \
+        create(path = \"fresh_sub/born.md\", body = \"# Born\\n\\nhi.\\n\")\n```\n";
+    std::fs::create_dir_all(dir.path().join("rules")).expect("mkdir rules");
+    std::fs::write(dir.path().join(mw_path), mw_page).expect("write mw rule");
+    let mut source = BTreeMap::new();
+    source.insert(mw_path.to_string(), mw_page.to_string());
+    let index = policy::RuleIndex::discover([policy::PageRef {
+        layer: policy::ScopeLayer::Workspace,
+        page: mw_path,
+        bytes: mw_page,
+    }]);
+    let artifact = policy::armed::arm(
+        &index,
+        &policy::armed::ArmRoot::workspace(),
+        [policy::armed::ArmRequest {
+            id: policy::RuleId::parse("000-birth-missing-parent").expect("rule id"),
+            mode: policy::armed::Mode::Block,
+            attested_rev: policy::page_rev(mw_page),
+        }],
+        &source,
+        policy::CheckLimits::default(),
+    )
+    .expect("arm mw");
+    let session = crate::armed_disk::ArmSession::open(&root).expect("open ArmSession");
+    session
+        .commit(&artifact.render())
+        .expect("commit ArmSession");
+    {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("refresh root after arm");
+    }
+
+    let sargs_birth = SpliceArgs {
+        path: Path("area/second.md".into()),
+        receipt: None,
+        ..sargs_rcpt
+    };
+    let memo_free_nonpin = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let memo_free_c = Arc::clone(&memo_free_nonpin);
+    let cache_probe = Arc::clone(&cache);
+    let ledger = timing::op::begin();
+    fs::with_on_stage_file(
+        move |path| {
+            if path.ends_with("born.md") {
+                memo_free_c.store(
+                    cache_probe.try_lock().is_ok(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        },
+        || {
+            splice(&root, None, &sargs_birth, &[], Some(mk_resident()))
+                .expect("missing-parent birth splice succeeds");
+        },
+    );
+    let rendered = ledger.render();
+    drop(ledger);
+    assert!(
+        memo_free_nonpin.load(std::sync::atomic::Ordering::SeqCst),
+        "non-pin missing-parent fs::stage_create must run OFF Mutex<DomainCache>"
+    );
+    let stage_in_lock = parse_ledger_us(&rendered, "write.stage.in_lock").unwrap_or_else(|| {
+        panic!("missing-parent birth splice missing write.stage.in_lock: {rendered}")
+    });
+    let flock = parse_ledger_us(&rendered, "flock.hold.door").unwrap_or_else(|| {
+        panic!("missing-parent birth splice missing flock.hold.door: {rendered}")
+    });
+    assert!(
+        stage_in_lock >= 70_000,
+        "missing-parent birth write.stage.in_lock ({stage_in_lock}us) must capture the 80ms stall: {rendered}"
+    );
+    assert!(
+        stage_in_lock <= flock,
+        "missing-parent birth write.stage.in_lock ({stage_in_lock}us) must sit inside flock.hold.door ({flock}us): {rendered}"
+    );
+
+    // 3. Pinned splice with middleware birth into a missing parent directory
+    // (`fs::stage_create` in `splice_until` must ALSO run OFF `Mutex<DomainCache>`).
+    std::fs::write(
+        dir.path().join("area/pin_birth_src.md"),
+        "# PinBirth\n\n## Sec\n^pb1\n\ntext.\n",
+    )
+    .expect("seed pin_birth_src");
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "seed"]);
+    let mw_pin_path = "rules/001-pin-birth-missing-parent.md";
+    let mw_pin_page = "---\ntags: [type/rule, rules/middleware]\nid: 001-pin-birth-missing-parent\n\
+        paths:\n  - area/target.md\n---\n\n# 001-pin-birth-missing-parent\n\n\
+        ```starlark\ndef middleware(ctx):\n    \
+        create(path = \"fresh_pin_sub/born_pin.md\", body = \"# BornPin\\n\\nhi.\\n\")\n```\n";
+    std::fs::write(dir.path().join(mw_pin_path), mw_pin_page).expect("write pin mw rule");
+    source.insert(mw_pin_path.to_string(), mw_pin_page.to_string());
+    let index = policy::RuleIndex::discover([
+        policy::PageRef {
+            layer: policy::ScopeLayer::Workspace,
+            page: mw_path,
+            bytes: mw_page,
+        },
+        policy::PageRef {
+            layer: policy::ScopeLayer::Workspace,
+            page: mw_pin_path,
+            bytes: mw_pin_page,
+        },
+    ]);
+    let artifact = policy::armed::arm(
+        &index,
+        &policy::armed::ArmRoot::workspace(),
+        [
+            policy::armed::ArmRequest {
+                id: policy::RuleId::parse("000-birth-missing-parent").expect("rule id"),
+                mode: policy::armed::Mode::Block,
+                attested_rev: policy::page_rev(mw_page),
+            },
+            policy::armed::ArmRequest {
+                id: policy::RuleId::parse("001-pin-birth-missing-parent").expect("rule id"),
+                mode: policy::armed::Mode::Block,
+                attested_rev: policy::page_rev(mw_pin_page),
+            },
+        ],
+        &source,
+        policy::CheckLimits::default(),
+    )
+    .expect("arm pin mw");
+    let session = crate::armed_disk::ArmSession::open(&root).expect("open ArmSession");
+    session
+        .commit(&artifact.render())
+        .expect("commit ArmSession");
+    {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("refresh root after pin arm");
+    }
+
+    let sargs_pin_birth = SpliceArgs {
+        id: None,
+        path: Path("area/target.md".into()),
+        origin: Origin::InProcess,
+        actor: None,
+        now: Some("2026-12-26T12:00:00Z".into()),
+        receipt: None,
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: false,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: Path("area/pin_birth_src.md".into()),
+            selector: wire::ReadSel::Anchor {
+                anchor: "pb1".into(),
+            },
+            vibe: None,
+            fingerprint: None,
+            sec_rev: None,
+            retire: None,
+        }),
+        fields: BTreeMap::new(),
+    };
+    let memo_free_pin = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let memo_free_c = Arc::clone(&memo_free_pin);
+    let cache_probe = Arc::clone(&cache);
+    let ledger = timing::op::begin();
+    fs::with_on_stage_file(
+        move |path| {
+            if path.ends_with("born_pin.md") {
+                memo_free_c.store(
+                    cache_probe.try_lock().is_ok(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        },
+        || {
+            splice(&root, None, &sargs_pin_birth, &[], Some(mk_resident()))
+                .expect("pinned missing-parent birth splice succeeds");
+        },
+    );
+    let rendered = ledger.render();
+    drop(ledger);
+    assert!(
+        memo_free_pin.load(std::sync::atomic::Ordering::SeqCst),
+        "pinned missing-parent fs::stage_create must run OFF Mutex<DomainCache>"
+    );
+    let stage_in_lock = parse_ledger_us(&rendered, "write.stage.in_lock").unwrap_or_else(|| {
+        panic!("pinned missing-parent birth missing write.stage.in_lock: {rendered}")
+    });
+    let flock = parse_ledger_us(&rendered, "flock.hold.door").unwrap_or_else(|| {
+        panic!("pinned missing-parent birth missing flock.hold.door: {rendered}")
+    });
+    assert!(
+        stage_in_lock >= 70_000,
+        "pinned missing-parent birth write.stage.in_lock ({stage_in_lock}us) must capture 80ms stall: {rendered}"
+    );
+    assert!(
+        stage_in_lock <= flock,
+        "pinned missing-parent birth write.stage.in_lock ({stage_in_lock}us) must sit inside flock.hold.door ({flock}us): {rendered}"
+    );
+}
+
+/// Pinned `splice` (both without and with armed middleware, including
+/// standalone anchor promotion, middleware secondary member, and middleware
+/// birth into an existing parent) must stage and fsync every temp file BEFORE
+/// acquiring `.meridian/write.lock` — 0 file `fsync(2)`s under `write.lock`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pin_splice_stages_all_files_outside_write_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (dir, root, cache) = ws();
+    std::fs::write(
+        dir.path().join("area/pinned_src.md"),
+        "# Pinned\n\n## PromoteA\n\nbody A.\n\n## PromoteB\n\nbody B.\n",
+    )
+    .expect("seed pinned_src");
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "seed"]);
+    {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("refresh root");
+    }
+
+    let observe = || -> std::io::Result<model::MerkleRoot> {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_root()
+    };
+    let mk_resident = || ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+
+    // Case 1: pinned splice WITHOUT armed middleware, promoting `## PromoteA`
+    // (stages primary + standalone promotion file).
+    let sargs_plain = SpliceArgs {
+        id: None,
+        path: Path("area/target.md".into()),
+        origin: Origin::InProcess,
+        actor: None,
+        now: Some("2026-12-26T12:00:00Z".into()),
+        receipt: None,
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: false,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: Path("area/pinned_src.md".into()),
+            selector: wire::ReadSel::Hpath {
+                hpath: vec![
+                    HpathSeg {
+                        h: "Pinned".into(),
+                        n: None,
+                    },
+                    HpathSeg {
+                        h: "PromoteA".into(),
+                        n: None,
+                    },
+                ],
+            },
+            vibe: None,
+            fingerprint: None,
+            sec_rev: None,
+            retire: None,
+        }),
+        fields: BTreeMap::new(),
+    };
+    let total_plain = Arc::new(AtomicUsize::new(0));
+    let under_lock_plain = Arc::new(AtomicUsize::new(0));
+    let probe_root = root.clone();
+    let total_c = Arc::clone(&total_plain);
+    let under_c = Arc::clone(&under_lock_plain);
+    fs::with_on_stage_file(
+        move |_| {
+            total_c.fetch_add(1, Ordering::Relaxed);
+            if matches!(
+                fs::WriteLock::acquire(&probe_root),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ) {
+                under_c.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+        || {
+            splice(&root, None, &sargs_plain, &[], Some(mk_resident()))
+                .expect("plain pin splice succeeds");
+        },
+    );
+    assert!(
+        total_plain.load(Ordering::Relaxed) >= 2,
+        "plain pin splice with promotion must stage >=2 files, saw {}",
+        total_plain.load(Ordering::Relaxed)
+    );
+    assert_eq!(
+        under_lock_plain.load(Ordering::Relaxed),
+        0,
+        "plain pin splice must stage 0 files under .meridian/write.lock"
+    );
+
+    // Case 2: pinned splice WITH armed middleware (self-edit + secondary member
+    // + birth into existing dir + standalone promotion `## PromoteB`).
+    let mw_path = "rules/000-pin-mw.md";
+    let mw_page = "---\ntags: [type/rule, rules/middleware]\nid: 000-pin-mw\n\
+        paths:\n  - area/target.md\n---\n\n# 000-pin-mw\n\n\
+        ```starlark\ndef middleware(ctx):\n    \
+        set_field(path = \"area/second.md\", key = \"touched\", value = \"yes\")\n    \
+        create(path = \"area/born_from_pin_mw.md\", body = \"# Born\\n\\nhi.\\n\")\n```\n";
+    std::fs::create_dir_all(dir.path().join("rules")).expect("mkdir rules");
+    std::fs::write(dir.path().join(mw_path), mw_page).expect("write mw rule");
+    let mut source = BTreeMap::new();
+    source.insert(mw_path.to_string(), mw_page.to_string());
+    let index = policy::RuleIndex::discover([policy::PageRef {
+        layer: policy::ScopeLayer::Workspace,
+        page: mw_path,
+        bytes: mw_page,
+    }]);
+    let artifact = policy::armed::arm(
+        &index,
+        &policy::armed::ArmRoot::workspace(),
+        [policy::armed::ArmRequest {
+            id: policy::RuleId::parse("000-pin-mw").expect("rule id"),
+            mode: policy::armed::Mode::Block,
+            attested_rev: policy::page_rev(mw_page),
+        }],
+        &source,
+        policy::CheckLimits::default(),
+    )
+    .expect("arm mw");
+    let session = crate::armed_disk::ArmSession::open(&root).expect("open ArmSession");
+    session
+        .commit(&artifact.render())
+        .expect("commit ArmSession");
+    {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("refresh root after arm");
+    }
+
+    let sargs_mw = SpliceArgs {
+        pin: Some(wire::PinSpec {
+            target: Path("area/pinned_src.md".into()),
+            selector: wire::ReadSel::Hpath {
+                hpath: vec![
+                    HpathSeg {
+                        h: "Pinned".into(),
+                        n: None,
+                    },
+                    HpathSeg {
+                        h: "PromoteB".into(),
+                        n: None,
+                    },
+                ],
+            },
+            vibe: None,
+            fingerprint: None,
+            sec_rev: None,
+            retire: None,
+        }),
+        ..sargs_plain
+    };
+    let total_mw = Arc::new(AtomicUsize::new(0));
+    let under_lock_mw = Arc::new(AtomicUsize::new(0));
+    let probe_root = root.clone();
+    let total_c = Arc::clone(&total_mw);
+    let under_c = Arc::clone(&under_lock_mw);
+    fs::with_on_stage_file(
+        move |_| {
+            total_c.fetch_add(1, Ordering::Relaxed);
+            if matches!(
+                fs::WriteLock::acquire(&probe_root),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ) {
+                under_c.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+        || {
+            splice(&root, None, &sargs_mw, &[], Some(mk_resident()))
+                .expect("mw pin splice succeeds");
+        },
+    );
+    assert!(
+        total_mw.load(Ordering::Relaxed) >= 4,
+        "mw pin splice must stage >=4 files (primary + promotion + member + birth), saw {}",
+        total_mw.load(Ordering::Relaxed)
+    );
+    assert_eq!(
+        under_lock_mw.load(Ordering::Relaxed),
+        0,
+        "mw pin splice must stage 0 files under .meridian/write.lock"
+    );
+}
+
+/// PR #759 R1 P1 #2: when another writer edits an unrelated section of the pin
+/// target between pre-lock prep/staging and `.meridian/write.lock`, the
+/// `target_drift` retry must refresh `git_blob` off-lock on `attempt > 0` so
+/// the splice succeeds instead of refusing `WorkspaceBusy`.
+#[test]
+fn pin_splice_retries_cleanly_on_unrelated_target_edit_before_commit_lock() {
+    let (dir, root, cache) = ws();
+    let src_path = dir.path().join("area/pinned_src.md");
+    std::fs::write(
+        &src_path,
+        "# Pinned\n\n## Alpha\n^a1\n\nalpha text.\n\n## Beta\n\ninitial beta.\n",
+    )
+    .expect("seed pinned_src");
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "seed"]);
+    {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("refresh root");
+    }
+
+    let hook_src = src_path.clone();
+    before_commit_lock(move || {
+        std::fs::write(
+            &hook_src,
+            "# Pinned\n\n## Alpha\n^a1\n\nalpha text.\n\n## Beta\n\nconcurrent beta edit.\n",
+        )
+        .expect("concurrent target edit");
+    });
+
+    let observe = || -> std::io::Result<model::MerkleRoot> {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_root()
+    };
+    let resident = ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    };
+    let sargs = SpliceArgs {
+        id: None,
+        path: Path("area/target.md".into()),
+        origin: Origin::InProcess,
+        actor: None,
+        now: Some("2026-12-26T12:00:00Z".into()),
+        receipt: None,
+        if_root: None,
+        premises: Vec::new(),
+        dry: false,
+        force: false,
+        edits: Vec::new(),
+        plan_edits: Vec::new(),
+        pin: Some(wire::PinSpec {
+            target: Path("area/pinned_src.md".into()),
+            selector: wire::ReadSel::Anchor {
+                anchor: "a1".into(),
+            },
+            vibe: None,
+            fingerprint: None,
+            sec_rev: None,
+            retire: None,
+        }),
+        fields: BTreeMap::new(),
+    };
+
+    let out = splice(&root, None, &sargs, &[], Some(resident))
+        .expect("pinned splice must retry cleanly after unrelated target edit");
+    assert!(out.committed.is_some(), "retried pin splice must commit");
+    let target_text = std::fs::read_to_string(dir.path().join("area/target.md")).unwrap();
+    assert!(
+        target_text.contains("```meridian-lock"),
+        "committed page must carry meridian-lock block: {target_text}"
     );
 }
