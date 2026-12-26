@@ -3506,7 +3506,8 @@ pub(crate) fn apply(
                 let mut fresh = fs::DomainCache::with_feed(cache.feed_gen());
                 return match fresh.root(root) {
                     Ok(_) => {
-                        fresh.adopt_overlay_journal(cache);
+                        let started = fresh.committed_sweep_order();
+                        fresh.adopt_from_rebaseline(cache, started, false);
                         *cache = fresh;
                         Applied::Rebaselined(cause)
                     }
@@ -3665,35 +3666,42 @@ pub(crate) fn run_rebaseline_off_lock(
 }
 
 /// Commit an unlocked `Rung::Rebaseline` under `Mutex<DomainCache>`, preserving
-/// any concurrent write-door overlays and returning the old memo to drop
-/// off-lock.
+/// any concurrent write-door overlays (and returning them to re-queue in the
+/// feed for verification), adopting the shared `served_mirror` and overlay
+/// journal, bounding `committed_sweep_order` by `snap.started_order()`, and
+/// returning the old memo to drop off-lock.
 pub(crate) fn commit_rebaseline(
     cache: &mut fs::DomainCache,
     snap: fs::UnlockedApplySnap,
     mut fresh: fs::DomainCache,
     cause: RescanCause,
-) -> (Applied, ApplyCleanup) {
+) -> (Applied, Vec<PathBuf>, ApplyCleanup) {
+    let snap_order = snap.started_order();
+    let mut requeue_dirty = Vec::new();
     match cache.finish_unlocked_apply(snap) {
         fs::UnlockedApplyDiff::Clean => {}
         fs::UnlockedApplyDiff::ConcurrentPaths(paths) => {
             for rel in paths {
                 fresh.preserve_concurrent_leaf(&rel, cache.leaf_digest(&rel));
+                requeue_dirty.push(rel);
             }
         }
         fs::UnlockedApplyDiff::Invalidated { .. } => {
             cache.feed_gen().note_loss(cause.name());
             return (
                 Applied::Sweep(cause),
+                Vec::new(),
                 ApplyCleanup {
                     dropped_memo: Some(fresh),
                 },
             );
         }
     }
-    fresh.adopt_overlay_journal(cache);
+    fresh.adopt_from_rebaseline(cache, snap_order, !requeue_dirty.is_empty());
     let old = std::mem::replace(cache, fresh);
     (
         Applied::Rebaselined(cause),
+        requeue_dirty,
         ApplyCleanup {
             dropped_memo: Some(old),
         },
@@ -4020,7 +4028,7 @@ pub(crate) fn commit_paths_apply(
 ) -> CommitPathsOutcome {
     let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
     let snap_order = out.snap.started_order();
-    let diff = cache.finish_unlocked_apply(out.snap);
+    let diff = cache.finish_unlocked_paths_apply(out.snap);
 
     if let Some(early) = verify_commit_config(
         cache,
@@ -8600,9 +8608,10 @@ mod tests {
         assert_eq!(cache.pending_losses(), 0);
         assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
 
-        let (applied, _cleanup) =
+        let (applied, requeue_dirty, _cleanup) =
             commit_rebaseline(&mut cache, prep.snap, fresh, RescanCause::InstanceChange);
         assert_eq!(applied, Applied::Sweep(RescanCause::InstanceChange));
+        assert_eq!(requeue_dirty, Vec::<PathBuf>::new());
         assert!(
             cache.pending_losses() > 0,
             "Invalidated commit_rebaseline must note_loss so pending_losses() > 0"
