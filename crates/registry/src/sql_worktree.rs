@@ -286,6 +286,9 @@ impl Reading {
             .warm_generation(ws)
             .map_err(|e| crate::server::warm_err_to_wire(&e))?;
         let barrier_before = registry.cookie_barrier(ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+        if let Err(err) = fs::caller::check() {
+            return Err(crate::server::warm_err_to_wire(&err));
+        }
         let before_seen = barrier_before == Some(crate::feed::CookieOutcome::Seen);
         let ws_base_before = if before_seen {
             match registry.base_walk_with_barrier(ws, &domain, barrier_before, false) {
@@ -486,7 +489,11 @@ impl Reading {
         } else {
             let need_after = ws_base_before.is_some() || ws_fallback_before.is_some();
             let barrier_after = if need_after {
-                registry.cookie_barrier(ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+                let outcome = registry.cookie_barrier(ws, crate::registry::DOOR_COOKIE_TIMEOUT);
+                if let Err(err) = fs::caller::check() {
+                    return Err(crate::server::warm_err_to_wire(&err));
+                }
+                outcome
             } else {
                 None
             };

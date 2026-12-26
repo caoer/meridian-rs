@@ -3798,13 +3798,15 @@ impl Registry {
     }
 
     /// Take a live subscription claim on `workspace`'s ring ONLY if it already
-    /// holds a primed watch ring, atomically under the `rings` map lock so the
-    /// reaper cannot evict the ring between the primed check and the claim.
+    /// holds a primed watch ring, atomically under the `rings` map lock without
+    /// acquiring per-ring `ring.state` (uses lock-free `WorkspaceRing::is_primed`)
+    /// so the reaper cannot evict the ring between the check and the claim and
+    /// no other workspace stalls behind `self.rings`.
     #[must_use]
     pub fn subscribe_if_primed(&self, workspace: &Path) -> Option<crate::ring::SubGuard> {
         let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
         let ring = rings.get(workspace)?;
-        ring.watch_root().is_some().then(|| ring.subscribe())
+        ring.is_primed().then(|| ring.subscribe())
     }
 
     /// Cancel optional post-warm SQL plane pre-warming on detached
@@ -18491,7 +18493,7 @@ mod engine_tests {
 
         // Abort the first sweep mid-way so a settled subset of leaves is
         // retained without publishing a baseline.
-        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let looks = AtomicUsize::new(0);
         let partial = {
             let _watch = ::fs::caller::watch_every(Duration::ZERO, move || {
                 (looks.fetch_add(1, Ordering::Relaxed) >= 110).then_some(::fs::caller::Gone::Left)
@@ -19999,6 +20001,125 @@ mod engine_tests {
         assert!(guard.ring().watch_root().is_some());
         assert!(guard.ring().has_subscribers());
         drop(guard);
+    }
+
+    #[test]
+    fn subscribe_if_primed_does_not_hold_rings_lock_across_ring_state_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws1_dir = dir.path().join("ws1");
+        let ws2_dir = dir.path().join("ws2");
+        fs::create_dir_all(&ws1_dir).unwrap();
+        fs::create_dir_all(&ws2_dir).unwrap();
+        fs::write(ws1_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(ws2_dir.join("b.md"), "# B\n").unwrap();
+        let ws1 = workspace::canonicalize(&ws1_dir).unwrap();
+        let ws2 = workspace::canonicalize(&ws2_dir).unwrap();
+
+        let reg = Arc::new(registry_in(dir.path()));
+        reg.register(&ws1);
+        reg.register(&ws2);
+        reg.warm_or_build(&ws1).unwrap();
+        let ring1 = reg.ring(&ws1);
+        ring1
+            .prime(&::fs::WorkspaceRoot(ws1.clone()), &reg)
+            .unwrap();
+
+        // Hold ws1's per-ring `state` mutex (simulating prime / reconcile_seen).
+        let held_state = ring1.hold_state_for_test();
+
+        let (sub_tx, sub_rx) = std::sync::mpsc::channel();
+        let r1 = Arc::clone(&reg);
+        let c1 = ws1.clone();
+        let t1 = std::thread::spawn(move || {
+            let started = Instant::now();
+            let guard = r1.subscribe_if_primed(&c1);
+            let _ = sub_tx.send((guard.is_some(), started.elapsed()));
+        });
+
+        // Give t1 a moment to enter `subscribe_if_primed` before probing ws2.
+        std::thread::sleep(Duration::from_millis(30));
+
+        let (other_tx, other_rx) = std::sync::mpsc::channel();
+        let r2 = Arc::clone(&reg);
+        let c2 = ws2.clone();
+        let t2 = std::thread::spawn(move || {
+            let started = Instant::now();
+            let _ = r2.ring(&c2);
+            let _ = other_tx.send(started.elapsed());
+        });
+
+        let other_res = other_rx.recv_timeout(Duration::from_millis(250));
+        let sub_res = sub_rx.recv_timeout(Duration::from_millis(250));
+        drop(held_state);
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let other_elapsed = other_res.expect(
+            "unrelated workspace ring() must not stall behind self.rings while ws1 holds ring.state",
+        );
+        let (primed, sub_elapsed) = sub_res.expect(
+            "subscribe_if_primed must check primed lock-free without waiting on ring.state",
+        );
+        assert!(primed, "primed ring must still return Some(SubGuard)");
+        assert!(
+            other_elapsed < Duration::from_millis(250) && sub_elapsed < Duration::from_millis(250),
+            "convoy delay: other={other_elapsed:?} sub={sub_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sql_op_serve_cancels_in_flight_base_walk_on_caller_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_sql_op_cancel");
+        let reg = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        reg.register(&can);
+        reg.warm_or_build(&can).unwrap();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_base_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_watch = Arc::clone(&cancel);
+        let r_sql = Arc::clone(&reg);
+        let c_sql = can.clone();
+        let sql_thread = std::thread::spawn(move || {
+            let _watch = ::fs::caller::watch_flag(move || {
+                cancel_watch
+                    .load(Ordering::Acquire)
+                    .then_some(::fs::caller::Gone::Stopping)
+            });
+            let res = crate::sql_op::serve(&r_sql, &c_sql, "SELECT 1", false, &|| false, None);
+            (res.is_err(), ::fs::caller::dropped())
+        });
+
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("sql_op::serve reached pause_in_base_walk");
+
+        cancel.store(true, Ordering::Release);
+        let _ = release_tx.send(());
+        let (errored, dropped) = sql_thread.join().unwrap();
+        assert!(
+            errored,
+            "cancelled sql_op::serve must abort during base_walk instead of serving"
+        );
+        assert_eq!(
+            dropped,
+            Some(::fs::caller::Gone::Stopping),
+            "sql_op::serve must observe Gone::Stopping during base_walk (not suppressed by hold)"
+        );
+        let feed = reg.live_feed(&can).expect("live feed");
+        assert!(
+            matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
+            "cancelled sql_op::serve must not commit a base_walk snapshot"
+        );
     }
 
     /// PR #693 R1/R2 (`adopt-entries P1`): `adopt_entries` must prune workspaces

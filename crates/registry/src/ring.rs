@@ -78,6 +78,8 @@ pub(crate) enum UnquiescedPrep {
 const FLAG_UNTOLD: u8 = 1 << 0;
 /// Lock-free flag bit: `state.watch.has_debt()`.
 const FLAG_DEBT: u8 = 1 << 1;
+/// Lock-free flag bit: `state.watch.root().is_some()`.
+const FLAG_PRIMED: u8 = 1 << 2;
 
 /// One workspace's delta plane: retained ring, watcher baseline, multi-thread bookkeeping.
 #[derive(Debug)]
@@ -90,10 +92,13 @@ pub struct WorkspaceRing {
     /// Tip `seq` of `state.ring`, synced on every `state` guard release so
     /// stamp-clock reads (`DomainCache::stamp_advance`) never lock `state`.
     seq: AtomicU64,
-    /// Atomic bitmask mirroring `FLAG_UNTOLD` (`!state.holes.is_empty()`) and
-    /// `FLAG_DEBT` (`state.watch.has_debt()`), updated in one `Release` store on
+    /// Atomic bitmask mirroring `FLAG_UNTOLD` (`!state.holes.is_empty()`),
+    /// `FLAG_DEBT` (`state.watch.has_debt()`), and `FLAG_PRIMED`
+    /// (`state.watch.root().is_some()`), updated in one `Release` store on
     /// every `state` guard release so lock-free door checks never observe a
-    /// torn `(false, false)` across a hole-to-debt handoff (PR #657 R2 P1 #3).
+    /// torn `(false, false)` across a hole-to-debt handoff (PR #657 R2 P1 #3)
+    /// and `Registry::subscribe_if_primed` never locks `ring.state` under
+    /// `Registry::rings`.
     flags: AtomicU8,
     /// Handover / unsubscribe grace timestamps, kept off `state` so
     /// `Registry::subscribe` (under the global `rings` map lock) and
@@ -305,6 +310,9 @@ impl Drop for StateGuard<'_> {
         }
         if self.guard.watch.has_debt() {
             bits |= FLAG_DEBT;
+        }
+        if self.guard.watch.root().is_some() {
+            bits |= FLAG_PRIMED;
         }
         self.flags.store(bits, Ordering::Release);
     }
@@ -1773,6 +1781,14 @@ impl WorkspaceRing {
     #[must_use]
     pub(crate) fn has_debt(&self) -> bool {
         self.flags.load(Ordering::Acquire) & FLAG_DEBT != 0
+    }
+
+    /// Lock-free check for whether `state.watch.root().is_some()`, mirrored on
+    /// every `StateGuard` release so `Registry::subscribe_if_primed` never
+    /// acquires `ring.state` while holding the global `Registry::rings` mutex.
+    #[must_use]
+    pub(crate) fn is_primed(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_PRIMED != 0
     }
 
     /// True if either an open hole or unsettled hook debt is present, read
