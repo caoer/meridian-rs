@@ -1943,7 +1943,7 @@ fn apply_pending_and_lock_inner<'a>(
     // commit so no concurrent voucher sees `Pending::Clean` and vouches an
     // older root before this apply commits.
     let _apply_guard = feed.lock_apply(left())?;
-    let (mut held_memo, looked, pending) = if feed.has_unwatched_looked() {
+    let (held_memo, looked, pending) = if feed.has_unwatched_looked() {
         let mut memo = fs::lock_within(cache, left())?;
         if !check_apply_root(workspace, expected_root) {
             drop(memo);
