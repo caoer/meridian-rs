@@ -1326,6 +1326,13 @@ impl WorkspaceFeed {
         }
     }
 
+    /// Test seam: drop the root's own `DELETE_SELF` / `MOVE_SELF` events on
+    /// this feed, simulating a lost kernel event or macOS `FSEvents` path match.
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn set_drop_root_self(&self, drop: bool) {
+        self.sync.drop_root_self.store(drop, Ordering::Release);
+    }
+
     /// Whether this feed lost its root ([`FeedSync::root_lost`]): the
     /// registry retires such a feed so the next borrow arms a fresh watch on
     /// whatever root stands at the path now. Always `false` off Unix.
@@ -1378,6 +1385,22 @@ impl WorkspaceFeed {
             return true;
         }
         false
+    }
+
+    /// Unconditionally mark this feed's watched root as lost on Unix so the
+    /// next borrow retires and re-arms it even when `self.root_id` was `None`
+    /// or still matched disk while `memo_root_ids` disagreed.
+    #[cfg(unix)]
+    pub(crate) fn force_lose_root(&self) {
+        if self.root_lost() {
+            return;
+        }
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.sync.lose_root(&mut s);
     }
 
     /// Kernel watch descriptors currently held by this feed (`Some(n)` on

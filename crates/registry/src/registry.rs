@@ -4779,6 +4779,64 @@ impl Registry {
         }
     }
 
+    /// Verify that `cache` is still the workspace's published memo and that
+    /// `workspace` on disk still matches its recorded root `(dev, ino)` (and
+    /// any live feed's watched root).
+    ///
+    /// Fails closed (`Err(())`) whenever `cache` is no longer the published
+    /// memo (e.g. concurrently retired by [`Self::retire_lost_feed`] or
+    /// [`Self::retire_replaced_memo`], or evicted), its recorded `(dev, ino)`
+    /// is missing, or `dir_identity(workspace)` no longer matches — collapsing
+    /// any live feed via [`feed::WorkspaceFeed::detect_root_lost`].
+    ///
+    /// Returns `Ok(Some(id))` on Unix so callers can re-verify
+    /// [`feed::dir_identity`] after acquiring `Mutex<DomainCache>` without
+    /// taking any registry map lock inside the memo lock, and `Ok(None)` on
+    /// non-Unix once published membership and live-feed status pass.
+    pub(crate) fn require_published_cache_root(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> Result<Option<(u64, u64)>, ()> {
+        let Some((published, feed)) = self.published_memo(workspace) else {
+            return Err(());
+        };
+        if !Arc::ptr_eq(&published, cache) {
+            return Err(());
+        }
+        if feed.as_ref().is_some_and(|feed| feed.detect_root_lost()) {
+            return Err(());
+        }
+        #[cfg(unix)]
+        {
+            let recorded = {
+                let root_ids = self
+                    .memo_root_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match root_ids.get(workspace) {
+                    Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
+                    _ => return Err(()),
+                }
+            };
+            let current = feed::dir_identity(workspace).ok();
+            match (recorded, current) {
+                (Some(expected), Some(now)) if expected == now => Ok(Some(expected)),
+                _ => {
+                    if let Some(feed) = feed {
+                        feed.force_lose_root();
+                    }
+                    Err(())
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = feed;
+            Ok(None)
+        }
+    }
+
     /// Return the resident engine and the chain's current head root for a
     /// named-document read (`toc`, `cat`, `extract`, `read`) whenever the
     /// named document, `meridian/domain.md`, and (for `read`) any ambient pin
@@ -7644,7 +7702,7 @@ impl Registry {
         let Some(feed) = self.feed_of(workspace, cache) else {
             return VouchedProbe::Unproven;
         };
-        if !self.stream_ordered(Some(&feed)) {
+        if !self.stream_ordered(Some(&feed)) || feed.detect_root_lost() {
             return VouchedProbe::Unproven;
         }
         match feed.cookie_probe_outcome(workspace, budget) {
@@ -7655,23 +7713,33 @@ impl Registry {
                 else {
                     return VouchedProbe::Unproven;
                 };
+                let root_lost = feed.detect_root_lost();
                 let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-                let probe = match vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo) {
-                    Ok(root) => VouchedProbe::Vouched(root),
-                    Err(_) => VouchedProbe::Unproven,
+                let probe = if root_lost {
+                    VouchedProbe::Unproven
+                } else {
+                    match vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo) {
+                        Ok(root) => VouchedProbe::Vouched(root),
+                        Err(_) => VouchedProbe::Unproven,
+                    }
                 };
                 drop(memo);
                 drop(cleanup);
                 probe
             }
             feed::ProbeOutcome::LookTimedOut => {
-                if let Ok((memo, _, cleanup)) =
-                    self.apply_pending_and_lock(workspace, cache, &feed, Some(Duration::ZERO))
+                if !feed.detect_root_lost()
+                    && let Ok((memo, _, cleanup)) =
+                        self.apply_pending_and_lock(workspace, cache, &feed, Some(Duration::ZERO))
                 {
                     drop(memo);
                     drop(cleanup);
                 }
-                VouchedProbe::LookTimedOut
+                if feed.detect_root_lost() {
+                    VouchedProbe::Unproven
+                } else {
+                    VouchedProbe::LookTimedOut
+                }
             }
             feed::ProbeOutcome::Unproven => VouchedProbe::Unproven,
         }
@@ -7698,7 +7766,10 @@ impl Registry {
         let Some(feed) = self.feed_of(workspace, cache) else {
             return false;
         };
-        if !self.stream_ordered(Some(&feed)) || feed.degraded_cause().is_some() {
+        if !self.stream_ordered(Some(&feed))
+            || feed.degraded_cause().is_some()
+            || feed.detect_root_lost()
+        {
             return false;
         }
         // Quick pre-check before cookie I/O or feed.take(): bail if already
@@ -7807,6 +7878,7 @@ impl Registry {
         let mut memo = memo;
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         let ok = feed.degraded_cause().is_none()
+            && !feed.detect_root_lost()
             && vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo).is_ok()
             && !memo.has_collisions()
             && memo.instance_id() == expected.instance_id
