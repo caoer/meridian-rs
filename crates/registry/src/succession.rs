@@ -585,14 +585,27 @@ impl std::fmt::Display for Undrained {
     }
 }
 
-fn subscribed_wire(registry: &Registry) -> Vec<SubscribedState> {
+fn subscribed_wire(
+    registry: &Registry,
+    degraded: &std::collections::HashSet<PathBuf>,
+) -> Vec<SubscribedState> {
     registry
         .subscribed_baselines()
         .into_iter()
-        .map(|(workspace, root, pending_frames)| SubscribedState {
-            workspace,
-            root: root.map(|r| r.0),
-            pending_frames,
+        .map(|(workspace, root, pending_frames)| {
+            if degraded.contains(&workspace) {
+                SubscribedState {
+                    workspace,
+                    root: None,
+                    pending_frames: Vec::new(),
+                }
+            } else {
+                SubscribedState {
+                    workspace,
+                    root: root.map(|r| r.0),
+                    pending_frames,
+                }
+            }
         })
         .collect()
 }
@@ -606,7 +619,7 @@ fn refuse(stream: &UnixStream, registry: &Registry, why: Undrained) -> io::Resul
         busy: why.busy(),
         warm: registry.warm_workspaces(),
         conns: Vec::new(),
-        subscribed: subscribed_wire(registry),
+        subscribed: subscribed_wire(registry, &std::collections::HashSet::new()),
         adopt_timeout_ms: None,
     };
     let mut out = serde_json::to_string(&answer).map_err(io::Error::other)?;
@@ -763,11 +776,13 @@ fn drain<'a>(
     let deadline = Instant::now() + DRAIN_BOUND;
     let background = acquire_background(succession, deadline)?;
     let empty = crate::registry::PreparedRings::default();
-    drain_quiesced(succession, registry, claimed, primed, background, &empty)
+    drain_quiesced(succession, registry, claimed, primed, background, &empty).map(|(bg, _)| bg)
 }
 
 /// The bounded quiesced drain, entered with `background` already held and
-/// `quiesce` raised.
+/// `quiesce` raised. Returns the held background lock and the set of degraded
+/// workspaces (`prepared.skipped_io` union any workspace whose quiesced flush
+/// failed with a non-`WorkspaceBusy` error).
 fn drain_quiesced<'a>(
     succession: &'a Succession,
     registry: &Registry,
@@ -775,7 +790,13 @@ fn drain_quiesced<'a>(
     primed: Option<&[PathBuf]>,
     background: std::sync::RwLockWriteGuard<'a, ()>,
     prepared: &crate::registry::PreparedRings,
-) -> Result<std::sync::RwLockWriteGuard<'a, ()>, Undrained> {
+) -> Result<
+    (
+        std::sync::RwLockWriteGuard<'a, ()>,
+        std::collections::HashSet<PathBuf>,
+    ),
+    Undrained,
+> {
     let deadline = Instant::now() + DRAIN_BOUND;
     // Wake any reads queued behind a bloated cache's execution gate so drain
     // waits only for already-executing reads rather than the sum of a
@@ -802,10 +823,13 @@ fn drain_quiesced<'a>(
     // Flush dirty external changes on every subscribed / un-redialed workspace
     // BEFORE closing push streams so their frames and hook intents land in this
     // ring and the successor receives each ring's final settled watch root.
-    if let Err(why) = registry.flush_subscribed_rings(deadline, prepared) {
-        timing::say!("registry: pre-handover subscribe flush did not settle ({why})");
-        return Err(Undrained::SubscribeFlush);
-    }
+    let degraded = match registry.flush_subscribed_rings(deadline, prepared) {
+        Ok(degraded) => degraded,
+        Err(why) => {
+            timing::say!("registry: pre-handover subscribe flush did not settle ({why})");
+            return Err(Undrained::SubscribeFlush);
+        }
+    };
     // Wait briefly for active `push_loop` threads to flush the frames just
     // recorded onto their sockets BEFORE `pass()` commits, so even a SIGKILL
     // right after commit does not drop frames flushed during drain.
@@ -822,7 +846,7 @@ fn drain_quiesced<'a>(
         });
     }
     registry.flush();
-    Ok(background)
+    Ok((background, degraded))
 }
 
 /// Send the grant line with every descriptor and wait for `adopted` within
@@ -922,7 +946,7 @@ fn grant_with_quiesce_bound(
     }
     let quiesce_deadline = Instant::now() + quiesce_bound;
     let _resume_on_panic = ResumeOnPanic { succession, resume };
-    let background = match drain_quiesced(
+    let (background, degraded) = match drain_quiesced(
         succession,
         registry,
         &claimed.warm,
@@ -930,7 +954,7 @@ fn grant_with_quiesce_bound(
         background,
         &prewalked,
     ) {
-        Ok(background) => background,
+        Ok(res) => res,
         Err(why) => {
             resume_all(succession, resume, &why.to_string());
             return refuse(stream, registry, why);
@@ -968,7 +992,7 @@ fn grant_with_quiesce_bound(
         (conns, fds)
     };
     let passed = conns.len();
-    let subscribed = subscribed_wire(registry);
+    let subscribed = subscribed_wire(registry, &degraded);
     let adopt_timeout = quiesce_deadline
         .saturating_duration_since(Instant::now())
         .min(ADOPT_BOUND);

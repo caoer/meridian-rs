@@ -12015,11 +12015,18 @@ impl Registry {
     /// their unvouchable floor walk and reconcile outside `quiesce` and settle
     /// from their memo + ring without walking disk again; all other workspaces
     /// run strictly bounded `flush_detect` with `doubt_on_timeout: false`.
+    ///
+    /// Returns the set of degraded workspaces (`prepared.skipped_io` union any
+    /// workspace whose quiesced flush logged a non-`WorkspaceBusy` `may LOSS`
+    /// error) so `grant` emits `root: None` and empty `pending_frames` for them
+    /// instead of sending a stale predecessor root or old-root frames to the
+    /// successor.
     pub(crate) fn flush_subscribed_rings(
         &self,
         deadline: Instant,
         prepared: &PreparedRings,
-    ) -> Result<(), String> {
+    ) -> Result<std::collections::HashSet<PathBuf>, String> {
+        let mut degraded = prepared.skipped_io.clone();
         let live: Vec<(PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             rings
@@ -12057,6 +12064,7 @@ impl Registry {
                     "registry: pre-handover flush failed for {} ({e:?}); continuing without flush (may LOSS)",
                     ws.display()
                 );
+                degraded.insert(ws.clone());
             }
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -12065,7 +12073,7 @@ impl Registry {
                 ));
             }
         }
-        Ok(())
+        Ok(degraded)
     }
 
     /// How many client requests this daemon has served since it started.
@@ -14831,16 +14839,16 @@ mod engine_tests {
     }
 
     /// With a host of budget B the registry keeps at most
-    /// max(1, (B/4) / 256 MiB) SQL caches open, closing the least recently
-    /// used one's handle, and each runs under 256 MiB (merkle-spec §6.4, the
-    /// SQL memory policy). B = 2 GiB: two caches.
+    /// max(1, (B/4) / L) SQL caches open, closing the least recently
+    /// used one's handle, and each runs under L = clamp(B/16, 512 MiB, 2 GiB)
+    /// (merkle-spec §6.4, the SQL memory policy). B = 4 GiB: two caches of 512 MiB.
     #[test]
     fn a_host_bounds_the_open_sql_caches_and_closes_the_least_recently_used() {
         let home = tempfile::tempdir().unwrap();
         let cache_root = home.path().join("cache");
         fs::create_dir_all(&cache_root).unwrap();
         let host = Arc::new(crate::residency::Host::new(
-            crate::residency::controller::Controller::new(2 << 30),
+            crate::residency::controller::Controller::new(4 << 30),
             crate::raw_store::RawStore::new(&home.path().join("backing")).unwrap(),
         ));
         let reg = Registry::new(
@@ -14865,11 +14873,11 @@ mod engine_tests {
                 "the least recently used one is closed"
             );
         }
-        assert_eq!(sql_memory_limit(&reg, &ws[2]), "256.0 MiB");
+        assert_eq!(sql_memory_limit(&reg, &ws[2]), "512.0 MiB");
     }
 
     /// A separate body-cache cap on the residency controller does not shrink
-    /// the `DuckDB` SQL pool: each cache still sizes L = clamp(B/32, 256 MiB,
+    /// the `DuckDB` SQL pool: each cache still sizes L = clamp(B/16, 512 MiB,
     /// 2 GiB) from the host budget B (`MRD_RESIDENCY_HOST_BYTES`) (merkle-spec
     /// §6.4).
     #[test]
@@ -14877,7 +14885,7 @@ mod engine_tests {
         let home = tempfile::tempdir().unwrap();
         let cache_root = home.path().join("cache");
         fs::create_dir_all(&cache_root).unwrap();
-        let host_budget: usize = 32 << 30;
+        let host_budget: usize = 16 << 30;
         let body_cap: usize = 256 << 20;
         let host = Arc::new(crate::residency::Host::new(
             crate::residency::controller::Controller::with_body_cap(host_budget, body_cap),
@@ -14916,7 +14924,7 @@ mod engine_tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(setting, expected_setting, "DuckDB pool stays B/32 (1 GiB)");
+        assert_eq!(setting, expected_setting, "DuckDB pool stays B/16 (1 GiB)");
     }
 
     /// Without a host B is the machine's physical memory: each SQL cache
@@ -14975,7 +14983,7 @@ mod engine_tests {
         let cache_root = home.path().join("cache");
         fs::create_dir_all(&cache_root).unwrap();
         let host = Arc::new(crate::residency::Host::new(
-            crate::residency::controller::Controller::new(2 << 30),
+            crate::residency::controller::Controller::new(4 << 30),
             crate::raw_store::RawStore::new(&home.path().join("backing")).unwrap(),
         ));
         let reg = Registry::new(
@@ -15012,7 +15020,7 @@ mod engine_tests {
         let cache_root = home.join("cache");
         fs::create_dir_all(&cache_root).unwrap();
         let host = Arc::new(crate::residency::Host::new(
-            crate::residency::controller::Controller::new(2 << 30),
+            crate::residency::controller::Controller::new(4 << 30),
             crate::raw_store::RawStore::new(&home.join("backing")).unwrap(),
         ));
         Registry::new(
@@ -15203,7 +15211,7 @@ mod engine_tests {
         let cache_root = home.path().join("cache");
         fs::create_dir_all(&cache_root).unwrap();
         let host = Arc::new(crate::residency::Host::new(
-            crate::residency::controller::Controller::new(2 << 30),
+            crate::residency::controller::Controller::new(4 << 30),
             crate::raw_store::RawStore::new(&home.path().join("backing")).unwrap(),
         ));
         let reg = Registry::new(
@@ -23024,6 +23032,9 @@ mod engine_tests {
         reg.register(&ws);
 
         let dropped_under_lock = Arc::new(AtomicBool::new(false));
+        // This thread holds no registry lock when it drops `s1`; a failed
+        // `try_lock` in the hook then only says that the caller is mid-scan.
+        let test_thread = std::thread::current().id();
         for _ in 0..4 {
             let s1 = reg.sql_store(&ws).expect("open s1");
             let reg_hook = Arc::clone(&reg);
@@ -23031,8 +23042,9 @@ mod engine_tests {
             s1.lock()
                 .unwrap()
                 .set_before_close_hook(view::store::SqlCloseHook::new(move || {
-                    if reg_hook.sql_stores.try_lock().is_err()
-                        || reg_hook.sql_closing.try_lock().is_err()
+                    if std::thread::current().id() != test_thread
+                        && (reg_hook.sql_stores.try_lock().is_err()
+                            || reg_hook.sql_closing.try_lock().is_err())
                     {
                         flag_hook.store(true, Ordering::SeqCst);
                     }

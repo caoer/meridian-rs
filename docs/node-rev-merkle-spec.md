@@ -1181,7 +1181,7 @@ host's floor read 0.96 GiB. The 16 GiB ceiling is there because the body cap
 and the SQL pool below are fractions of B and both fill: a host whose B was
 its 185 GiB of physical memory (a 4 GiB body cap and a 2 GiB pool) held
 7.9 GiB of anonymous memory with 2.8 GiB of bodies, 78 minutes after its
-start. At 16 GiB they are 1 GiB and 512 MiB. The floor sweep then runs
+start. At 16 GiB they are 1 GiB and 1 GiB. The floor sweep then runs
 against 16 GiB, and `MRD_MAX_RESIDENT_BYTES` bounds nothing; an operator who
 wants another bound sets B. `0`, or an
 unset value where physical memory cannot be read, installs no host: the
@@ -1224,9 +1224,9 @@ sessions root it held 1.80 GiB of a 1.93 GiB store on a 55 GiB host and
 host the machine's physical memory (`sysconf(_SC_PHYS_PAGES)` pages; where
 that cannot be read, each cache keeps `DuckDB`'s default `memory_limit`,
 runs the thread count T below without an L, and nothing else below
-applies). Each cache runs under a steady `memory_limit` L of B/32, held
-between 256 MiB and 2 GiB: 256 MiB on an 8 GiB host, 1 GiB on a 32 GiB
-host, 1.7 GiB on a 55 GiB one. L is set when the cache opens and before its restore baseline is taken, so a
+applies). Each cache runs under a steady `memory_limit` L of B/16, held
+between 512 MiB and 2 GiB: 512 MiB on a 6 or 8 GiB host, 768 MiB on a 12 GiB
+host, 1 GiB on a 16 GiB host, and 2 GiB on a 32 GiB or larger host. L is set when the cache opens and before its restore baseline is taken, so a
 caller's own `SET` lasts only that call; and the registry keeps at most
 max(1, ⌊(B/4) / L⌋) caches open: every `sql` call, whether its cache
 is open already or not, first closes the least recently used caches that no
@@ -1324,8 +1324,13 @@ matched the 4 glibc arenas, cut 4-concurrent wall time to 2.1–4.4 s,
 trimmed contended 1,200-doc sync stretch from 1.41× to 1.37× (0.239 s to
 0.226 s median) and 4-/8-concurrent frontmatter self-anti-join bursts by
 15–19%, and cut daemon `VmHWM` from 861.3 to 647.8 MiB (-24.8%) and
-post-contended `VmRSS` from 419.2 to 205.7 MiB (-50.9%) without raising
-L or changing `ROW_GROUP_SIZE`.
+post-contended `VmRSS` from 419.2 to 205.7 MiB (-50.9%) without changing
+`ROW_GROUP_SIZE`. Sizing L at B/16 (clamped to 512 MiB–2 GiB) pairs with
+128 MiB/thread so that every host up to 32 GiB retains at least the same
+thread count it had at 64 MiB/thread under B/32 (T = 4 at 6–8 GiB under
+512 MiB, T = 6 at 12 GiB under 768 MiB, T = 8 at 16 GiB under 1 GiB,
+T = 16 at 32+ GiB under the 2 GiB ceiling) while keeping 128 MiB per thread
+and preserving the steady open-cache pool sum of at most max(L, B/4).
 
 L is a steady limit, not a bound on what an append needs. The append that
 brings a cache to the generation a call answers from runs before the
@@ -1401,12 +1406,12 @@ grow with the host: the largest store, a 6,562-page transcripts root with
 1.5 GB of body text bound only on a 55 GiB host, has live statements
 (a term's hits with their context, ordered by path; a `GROUP BY path HAVING
 bool_or(regexp_matches(text, …))` count) that are refused under 256 MiB and
-answer at 512 MiB in 1.6 to 3.4 s; under a 58.8 GiB host's 1.8 GiB L each
-answers, through `mrd sql` and through a one-statement face, and the two
-caches' pools reach 1.7 GiB each. The 256 MiB floor still bounds an
-8 GiB host's sessions root, whose pool otherwise reaches 358 MiB. The 256 MiB
-also holds the cache's own uncheckpointed pages after an append, so a
-statement near L can be refused on one call and answered on the next.
+answer at 512 MiB in 1.6 to 3.4 s; under a 58.8 GiB host's 2 GiB ceiling L
+each answers, through `mrd sql` and through a one-statement face, and the
+two caches' pools fit within the B/4 steady pool. The 512 MiB floor bounds
+small hosts (6–8 GiB) while keeping T = 4 at 128 MiB/thread. L also holds
+the cache's own uncheckpointed pages after an append, so a statement near L
+can be refused on one call and answered on the next.
 A statement already running when another call's append escalates shares
 the raised limit until that step ends.
 `DuckDB` refuses memory in three wordings ("failed to pin block of size",
@@ -2529,6 +2534,14 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   `watch.behind` faults or lasting retain faults), returning `Ok` when no holes
   or debt remain and `IoError` only on final unreadable or disk-moved debt so
   one broken workspace never blocks succession for healthy ones.
+  `flush_subscribed_rings` returns the degraded workspace set
+  (`prepared.skipped_io` union any workspace whose quiesced flush logged a
+  non-`WorkspaceBusy` `may LOSS` error), and `grant_with_quiesce_bound` passes
+  that set into `subscribed_wire` so degraded workspaces emit `root: None` and
+  empty `pending_frames` in `pass()` — preventing `adopt_subscribed_baselines`
+  from wedging in `SyncOutcome::DiskMoved` against a stale predecessor root and
+  preventing `finish_adopted_rings` from seeding stale old-root `pending_frames`
+  onto a replacement root.
   So while a place is open no lagging body is read ahead, and once one is told,
   the later steps and the watch that lagged on its old body lag on its new one.
   A file off the disk that nobody told a change of, one saved in place, keeps
