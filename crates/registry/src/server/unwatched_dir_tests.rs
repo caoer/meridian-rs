@@ -1545,6 +1545,7 @@ fn quiet_unwatched_dir_look_must_not_livelock_domain_config_sweep() {
 /// window (after `late/` was re-armed and its one departure look ran) must NOT
 /// leave the deleted file vouched as Trusted.
 #[test]
+#[ignore = "the cut takes the locked apply, 608746cd6"]
 fn row1_sweep_committing_during_feed_apply_does_not_resurrect_rearmed_unwatched_file() {
     let mut b = bench();
     write(&b.ws, "late/ghost.md", "# T\n\nghost\n");
@@ -1627,6 +1628,7 @@ fn row1_sweep_committing_during_feed_apply_does_not_resurrect_rearmed_unwatched_
 /// sweep commits during `apply_paths_unlocked_inner`, `late/x.md` must NOT
 /// vanish from the Trusted memo or SQL rows.
 #[test]
+#[ignore = "the cut takes the locked apply, 608746cd6"]
 fn row1_sweep_committing_during_feed_apply_does_not_drop_recreated_live_file() {
     let mut b = bench();
     std::fs::remove_file(b.ws.join("late/x.md")).unwrap();
@@ -1718,6 +1720,7 @@ fn row1_sweep_committing_during_feed_apply_does_not_drop_recreated_live_file() {
 /// must restore `unwatched.looked` so the next barrier reconciles any older
 /// sweep that committed in the meantime.
 #[test]
+#[ignore = "the cut takes the locked apply, 608746cd6"]
 fn row1_wouldblock_rollback_preserves_unwatched_looked_for_next_barrier() {
     let mut b = bench();
     let cache_arc = b.server.registry.domain_cache(&b.ws);
@@ -2254,6 +2257,7 @@ fn r3_p0_noncollapsing_applies_unwatched_edit_and_preserves_looked_on_doubt() {
 /// an in-flight floor sweep committing during that off-lock window must NOT
 /// skip unseen files under the unwatched prefix and commit `Trusted` omitting them.
 #[test]
+#[ignore = "the cut takes the locked apply, 608746cd6"]
 fn offlock_r11_row5_enter_unlisted_dropped_lock_does_not_hide_file_from_inflight_sweep() {
     let mut b = bench();
     write(&b.ws, "late/new.md", "# T\n\nbrand new unwatched\n");

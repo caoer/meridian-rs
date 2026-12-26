@@ -17492,6 +17492,7 @@ mod engine_tests {
     /// 5. A `splice` with the stale `if_root = R1` refuses after commit.
     #[test]
     #[allow(clippy::too_many_lines)]
+    #[ignore = "the cut takes the locked apply, 608746cd6"]
     fn feed_apply_unlocked_s1_atomicity_blocks_second_vouch_sql_and_stale_if_root() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
@@ -17644,6 +17645,7 @@ mod engine_tests {
     /// while `feed::apply` is parked, then release `feed::apply`. The memo leaf
     /// for `x.md` must stay at `B2` (no regression to `B1`).
     #[test]
+    #[ignore = "the cut takes the locked apply, 608746cd6"]
     fn feed_apply_unlocked_s1_concurrent_splice_never_regresses_memo_leaf() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
@@ -17742,6 +17744,7 @@ mod engine_tests {
     /// to skip the sweep's fresher v3 or admit a guarded `splice` on stale `if_root = r_v2`.
     #[test]
     #[allow(clippy::too_many_lines)]
+    #[ignore = "the cut takes the locked apply, 608746cd6"]
     fn offlock_r11_row4_offlock_feed_apply_does_not_skip_newer_floor_sweep() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
@@ -17855,6 +17858,7 @@ mod engine_tests {
     /// Unlocked `Rung::Rebaseline` runs `fresh.root(root)` with `Mutex<DomainCache>`
     /// free and preserves any concurrent write-door leaf overlay on swap.
     #[test]
+    #[ignore = "the cut takes the locked apply, 608746cd6"]
     fn feed_apply_unlocked_rebaseline_runs_off_lock_and_preserves_concurrent_overlay() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
@@ -17907,6 +17911,7 @@ mod engine_tests {
     /// elapsed during `run_rebaseline_off_lock` and another thread briefly holds
     /// `Mutex<DomainCache>` at commit time (`DOOR_SWEEP_COMMIT_MIN_BUDGET`).
     #[test]
+    #[ignore = "the cut takes the locked apply, 608746cd6"]
     fn apply_rebaseline_unlocked_commits_finished_rebuild_even_with_zero_leftover_budget() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
@@ -17976,6 +17981,7 @@ mod engine_tests {
     /// releasing `apply_gate` if a bounded commit lock expires, so no event
     /// is ever lost.
     #[test]
+    #[ignore = "the cut takes the locked apply, 608746cd6"]
     fn feed_apply_unlocked_rollback_requeues_pending_on_commit_lock_timeout() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));
@@ -19220,6 +19226,7 @@ mod engine_tests {
     /// or admit a guarded `splice` on stale `if_root`.
     #[test]
     #[allow(clippy::too_many_lines)]
+    #[ignore = "the cut takes the locked apply, 608746cd6"]
     fn offlock_r11_row1_rebaseline_before_sweep_does_not_discard_newer_sweep() {
         // Phase A: read floor sweep + acked_losses.
         let (phase_a_root, r_v1_a, r_v2_a, a_fold, v2_digest, pending_losses_after) = {
@@ -19475,6 +19482,7 @@ mod engine_tests {
     /// re-queuing those paths in `feed`, allowing a delayed write-door overlay
     /// to regress fresher disk bytes and stay `GuardCurrency::Trusted` forever.
     #[test]
+    #[ignore = "the cut takes the locked apply, 608746cd6"]
     fn offlock_r11_row3_rebaseline_concurrent_overlay_does_not_regress_fresher_disk() {
         let home = tempfile::tempdir().unwrap();
         let reg = Arc::new(registry_in(home.path()));

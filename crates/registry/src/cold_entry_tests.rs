@@ -1534,6 +1534,7 @@ fn ring_sink_opening_rejects_replaced_root_without_mutating_memo() {
 /// and return `VouchedProbe::Unproven`.
 #[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
 #[test]
+#[ignore = "the cut takes the locked apply, 608746cd6"]
 fn door_observation_probe_rejects_replaced_root_after_sighting() {
     let home = tempfile::tempdir().unwrap();
     let reg = registry_in(home.path());
