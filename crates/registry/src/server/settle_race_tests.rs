@@ -1635,6 +1635,11 @@ fn pr743_r2_p1_2_applied_requeued_retry_must_narrow_watcher_paths() {
         for (i, rel) in watched.iter().enumerate() {
             std::fs::write(root.0.join(rel), format!("# W{i} v1\n\nbody\n")).unwrap();
         }
+        assert_eq!(
+            feed.cookie_barrier(&root.0, DOOR_COOKIE_TIMEOUT),
+            crate::feed::CookieOutcome::Seen
+        );
+        let _ = feed.take();
         feed.note_dirty(watched.iter().map(PathBuf::as_path));
 
         let (arrived0_tx, arrived0_rx) = std::sync::mpsc::channel();
@@ -1731,6 +1736,11 @@ fn pr743_r2_p1_2_applied_requeued_retry_must_narrow_watcher_paths() {
         for (i, rel) in watched.iter().enumerate() {
             std::fs::write(root.0.join(rel), format!("# R{i} v1\n\nbody\n")).unwrap();
         }
+        assert_eq!(
+            feed.cookie_barrier(&root.0, DOOR_COOKIE_TIMEOUT),
+            crate::feed::CookieOutcome::Seen
+        );
+        let _ = feed.take();
         feed.note_dirty(watched.iter().map(PathBuf::as_path));
 
         let (arrived0_tx, arrived0_rx) = std::sync::mpsc::channel();
@@ -1804,4 +1814,124 @@ fn pr743_r2_p1_2_applied_requeued_retry_must_narrow_watcher_paths() {
             "unapplied watcher path r_019.md MUST remain queued after terminal Retry"
         );
     }
+}
+
+/// Regression guard for PR #749 R1 P1 (red on `ba5cd1417`):
+/// Even when `unwatched.looked` is empty (every macOS workspace and every
+/// fully-watched Linux workspace), terminal `Done(Applied::Requeued(_))` must
+/// unconditionally filter `requeue_dirty` to `watcher_paths`. Otherwise
+/// prefix-expanded paths under a `removed_prefix` are requeued into `s.dirty`
+/// alongside `requeue_prefixes`, overflowing `DIRTY_CAP` into `RescanCause::Overflow`
+/// even under `ApplyMode::NonCollapsing`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr749_r1_p1_unconditional_filter_excludes_prefix_expanded_paths_when_looked_empty() {
+    let (_dir, root, registry) = setup();
+    let dir = root.0.join("dir");
+    std::fs::create_dir(&dir).unwrap();
+    for i in 0..20 {
+        std::fs::write(
+            dir.join(format!("p_{i:02}.md")),
+            format!("# P{i} v0\n\nbody\n"),
+        )
+        .unwrap();
+    }
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+    assert_eq!(
+        feed.cookie_barrier(&root.0, DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    let _ = feed.take();
+    assert!(!feed.has_unwatched_looked());
+
+    // Queue ONLY a removed prefix `dir` (zero watcher_paths in `s.dirty`).
+    feed.requeue_pending(crate::feed::Pending::Updates {
+        paths: Vec::new(),
+        removed_prefixes: vec![PathBuf::from("dir")],
+    });
+
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *registry.pause_in_feed_apply.lock().unwrap() = Some((root.0.clone(), arrived_tx, release_rx));
+
+    let applied = thread::scope(|scope| {
+        let h = scope.spawn(|| {
+            registry
+                .apply_pending_and_lock_with_mode_checked_ref(
+                    &root.0,
+                    &cache,
+                    &cache,
+                    &feed,
+                    Some(Duration::from_secs(5)),
+                    crate::registry::ApplyMode::NonCollapsing,
+                )
+                .map(|(_memo, applied, _cleanup)| applied)
+        });
+
+        // Overlay all 20 prefix-expanded paths on attempts 0..3 so attempt 3
+        // hits terminal `Done(Applied::Requeued(0))` with 20 prefix-expanded
+        // paths in `requeue_dirty` and `["dir"]` in `requeue_prefixes`.
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("attempt 0 must park");
+        {
+            let mut memo = cache.lock().unwrap();
+            for i in 0..20 {
+                let rel = PathBuf::from(format!("dir/p_{i:02}.md"));
+                memo.overlay_leaf(&rel, model::leaf_digest(b"# Overlaid-0\n"))
+                    .unwrap();
+            }
+        }
+        let mut next_release = release_tx;
+        for attempt in 1..4 {
+            let (arrived_tx, next_arrived) = std::sync::mpsc::channel();
+            let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+            *registry.pause_in_feed_apply.lock().unwrap() =
+                Some((root.0.clone(), arrived_tx, rel_rx));
+            let _ = next_release.send(());
+            next_arrived
+                .recv_timeout(Duration::from_secs(5))
+                .expect("retry attempt must park");
+            {
+                let mut memo = cache.lock().unwrap();
+                for i in 0..20 {
+                    let rel = PathBuf::from(format!("dir/p_{i:02}.md"));
+                    memo.overlay_leaf(
+                        &rel,
+                        model::leaf_digest(format!("# Overlaid-{attempt}\n").as_bytes()),
+                    )
+                    .unwrap();
+                }
+            }
+            next_release = rel_tx;
+        }
+        // Fill `s.dirty` to `DIRTY_CAP - 5`: room for 1 `requeue_prefixes`
+        // entry (`dir`), NO room for 20 expanded paths.
+        let live: Vec<PathBuf> = (0..(crate::feed::DIRTY_CAP - 5))
+            .map(|i| PathBuf::from(format!("pfx_live_{i:04}.md")))
+            .collect();
+        feed.note_dirty(live.iter().map(PathBuf::as_path));
+        let _ = next_release.send(());
+        h.join().unwrap()
+    })
+    .expect("terminal Done(Applied::Requeued) must return Ok");
+
+    assert!(
+        matches!(applied, Some(crate::feed::Applied::Requeued(_))),
+        "expected Applied::Requeued(_), got {applied:?}"
+    );
+    assert!(
+        !feed.in_doubt(),
+        "terminal Done(Applied::Requeued) with empty looked must NOT requeue prefix-expanded paths and overflow DIRTY_CAP"
+    );
+    assert!(
+        !feed.dirty_contains_for_test(Path::new("dir/p_00.md")),
+        "prefix-expanded path dir/p_00.md must NOT be requeued into s.dirty alongside requeue_prefixes"
+    );
 }

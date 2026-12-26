@@ -2500,17 +2500,14 @@ fn merge_looked_for_retry(
         }
     }
     if bounded && (!prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS) {
-        let had_looked = !looked.is_empty();
         feed.restore_unwatched_looked(std::mem::take(looked));
-        let requeue_paths = if had_looked {
-            filter_watcher_paths(paths, watcher_paths)
-        } else {
-            paths
-        };
-        feed.requeue_pending(feed::Pending::Updates {
-            paths: requeue_paths,
-            removed_prefixes: prefixes,
-        });
+        let requeue_paths = filter_watcher_paths(paths, watcher_paths);
+        if !requeue_paths.is_empty() || !prefixes.is_empty() {
+            feed.requeue_pending(feed::Pending::Updates {
+                paths: requeue_paths,
+                removed_prefixes: prefixes,
+            });
+        }
         return RetryLookedOutcome::RefuseWouldBlock(
             "refusing bounded apply retry with unbounded paths or removed prefixes",
         );
@@ -2654,21 +2651,16 @@ fn apply_paths_unlocked_inner<'a>(
                 let requeue_dirty = if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
                     requeue_dirty
-                } else if matches!(applied, feed::Applied::Requeued(_)) {
-                    let had_looked = !looked.is_empty();
-                    feed.restore_unwatched_looked(looked);
-                    if had_looked {
-                        // Synthetic unwatched diffs stay re-derivable from the
-                        // restored `looked`; requeue only watcher-originated
-                        // paths so `s.dirty` cannot overflow `DIRTY_CAP`.
-                        filter_watcher_paths(requeue_dirty, &watcher_paths)
-                    } else {
-                        requeue_dirty
-                    }
-                } else if !looked.is_empty() {
-                    filter_watcher_paths(requeue_dirty, &watcher_paths)
                 } else {
-                    requeue_dirty
+                    if matches!(applied, feed::Applied::Requeued(_)) {
+                        feed.restore_unwatched_looked(looked);
+                    }
+                    // Unconditionally filter to `watcher_paths`: synthetic
+                    // unwatched diffs remain derivable from restored `looked`,
+                    // and prefix-expanded leaves remain covered by
+                    // `requeue_prefixes`, so neither may bloat `s.dirty` or
+                    // overflow `DIRTY_CAP` even when `looked` is empty.
+                    filter_watcher_paths(requeue_dirty, &watcher_paths)
                 };
                 if !requeue_dirty.is_empty() || !requeue_prefixes.is_empty() {
                     feed.requeue_pending(feed::Pending::Updates {
