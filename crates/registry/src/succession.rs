@@ -2618,14 +2618,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (succession, registry) = resident_in(tmp.path());
         let socket = tmp.path().join("daemon.sock");
-        let (resident_stream, mut accept_holder) = (
-            {
-                let l = succession.listener.lock().unwrap();
-                l.as_ref().unwrap().try_clone().unwrap()
-            },
-            (),
-        );
-        let _ = &mut accept_holder;
+        let resident_stream = {
+            let l = succession.listener.lock().unwrap();
+            l.as_ref().unwrap().try_clone().unwrap()
+        };
         let stop = AtomicBool::new(false);
 
         let (grant_res, offer_res) = std::thread::scope(|scope| {
