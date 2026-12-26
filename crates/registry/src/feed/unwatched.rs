@@ -176,6 +176,8 @@ pub(super) struct Looks {
     pause_before_read_dir: PauseGate,
     #[cfg(test)]
     pause_after_listing: PauseGate,
+    #[cfg(test)]
+    pause_before_enter_take: PauseGate,
 }
 
 impl LookGate {
@@ -849,6 +851,46 @@ impl WorkspaceFeed {
             let _ = arrived.send(());
             let _ = release.recv();
         }
+    }
+
+    /// Test seam: park once right before the atomic enter-unlisted + take
+    /// `sync.state` acquisition so a test can interleave concurrent watcher
+    /// events.
+    #[cfg(test)]
+    pub(crate) fn set_pause_before_enter_take(
+        &self,
+        arrived: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .unwatched
+            .pause_before_enter_take
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((arrived, release));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn park_before_enter_take(&self) {
+        if let Some((arrived, release)) = self
+            .unwatched
+            .pause_before_enter_take
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = arrived.send(());
+            let _ = release.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unwatched_epoch_for_test(&self) -> u64 {
+        self.lock_state().unwatched.epochs()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dirty_contains_for_test(&self, rel: &Path) -> bool {
+        self.lock_state().dirty.contains(rel)
     }
 }
 

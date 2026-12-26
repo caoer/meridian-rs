@@ -2057,6 +2057,8 @@ fn apply_pending_and_lock_inner<'a>(
             refuse_collapse,
             bounded.then_some(MAX_VOUCH_DIRTY_PATHS),
         )?;
+        #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+        feed.park_before_enter_take();
         let pending = feed.take();
         if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
             feed.restore_unwatched_looked(looked);
