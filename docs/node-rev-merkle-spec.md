@@ -599,7 +599,14 @@ engine-side.
   door pin on refusal; `RingSink::prepare_pair` falls through to a fresh pair
   outside the flock on the same condition); `WorkspaceRing::prime` checks the
   published pair under the flock so a subscribe overlapping an eviction never
-  primes from a dropped memo.
+  primes from a dropped memo. The handover pre-quiesce and quiesced-flush paths
+  (`probe_subscribed_vouch`, `prepare_unvouchable_unquiesced`,
+  `existing_patched_cache_within`, `flush_detect_prewalked`, `flush_detect`,
+  `baseline_at_memo_within`, `memo_observation_within`) enforce the same
+  fail-closed rule through `require_published_cache_root` (collapsing any live
+  feed via `force_lose_root` on `memo_root_ids` mismatch or absence) and
+  re-verify Unix `dir_identity` under `Mutex<DomainCache>` before vouching,
+  binding stamps, comparing baselines, or reconciling frames.
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
@@ -652,10 +659,16 @@ engine-side.
   feed then collapses as a missed-event once, and every later barrier on it,
   a waiting one included, answers unproven at once and re-arms nothing. Every
   vouched observation (`door_observation_as`, `door_observation_probe` /
-  `door_observation_vouched`, and `door_observation_vouched_strict`) checks
-  `detect_root_lost()` after applying pending events and before vouching, so a
-  root replacement whose `DELETE_SELF` was dropped or that landed after a
-  cookie sighting never vouches the dead root. A
+  `door_observation_vouched`, `door_observation_vouched_strict`, and
+  `probe_subscribed_vouch`) gates on `require_published_cache_root` (collapsing
+  any live feed via `force_lose_root` when `memo_root_ids` is missing or
+  disagrees with disk) and re-verifies `detect_root_lost()` and Unix
+  `dir_identity` under `Mutex<DomainCache>` after applying pending events and
+  before vouching, so a root replacement whose `DELETE_SELF` was dropped or
+  that landed after a cookie sighting never vouches the dead root;
+  `retire_replaced_door_cache` retires any still-published memo that fails
+  `require_published_cache_root` (live or failed feed) rather than falling
+  through to a floor sweep on the replaced root. A
   cookie armed inside the replaced root would return through the stream and
   vouch a root whose member events nothing captures. The registry retires
   that feed at the next borrow, with the workspace's memo and checkpoint (the

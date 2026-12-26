@@ -4845,8 +4845,9 @@ impl Registry {
     }
 
     /// True iff `cache` is STILL the workspace's published memo (`Arc::ptr_eq`
-    /// in `memo_root_ids`) AND its recorded Unix `(dev, ino)` no longer matches
-    /// `workspace` on disk (failing closed when either side is `None`).
+    /// in `domain_caches`) AND its recorded Unix `(dev, ino)` in
+    /// `memo_root_ids` is missing, `None`, or no longer matches `workspace` on
+    /// disk.
     ///
     /// Returns `false` when `cache` is an evicted/private memo (another `Arc`
     /// is now published, or none is published): callers holding an evicted
@@ -4860,13 +4861,20 @@ impl Registry {
         #[cfg(unix)]
         {
             let recorded = {
+                let caches = self
+                    .domain_caches
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache)) {
+                    return false;
+                }
                 let root_ids = self
                     .memo_root_ids
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 match root_ids.get(workspace) {
                     Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
-                    _ => return false,
+                    _ => None,
                 }
             };
             let current = feed::dir_identity(workspace).ok();
@@ -4880,6 +4888,23 @@ impl Registry {
             let _ = (workspace, cache);
             false
         }
+    }
+
+    #[cfg(unix)]
+    fn dir_identity_mismatch(workspace: &Path, expected: Option<(u64, u64)>) -> bool {
+        expected.is_some_and(|id| feed::dir_identity(workspace).ok() != Some(id))
+    }
+
+    #[cfg(not(unix))]
+    fn dir_identity_mismatch(_workspace: &Path, _expected: Option<(u64, u64)>) -> bool {
+        false
+    }
+
+    fn collapse_feed_root(feed: &feed::WorkspaceFeed) {
+        #[cfg(unix)]
+        feed.force_lose_root();
+        #[cfg(not(unix))]
+        let _ = feed;
     }
 
     /// Verify that `cache` is still the workspace's published memo and that
@@ -5750,17 +5775,19 @@ impl Registry {
                 "workspace cache or ring detached",
             ));
         }
+        let expected_root_id = self
+            .require_published_cache_root(workspace, &cache)
+            .map_err(|()| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced or memo retired under quiesce",
+                )
+            })?;
         let live_ring = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             rings.get(workspace).cloned()
         };
         if let Some(feed) = &feed {
-            if feed.detect_root_lost() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "workspace feed lost root under quiesce",
-                ));
-            }
             let applying = timing::op::phase("memo.apply");
             let (mut memo, applied, cleanup) = apply_pending_and_lock_inner(
                 workspace,
@@ -5772,51 +5799,59 @@ impl Registry {
                 Some(&self.pause_in_feed_apply),
             )?;
             applying.stop();
+            let dir_replaced = Self::dir_identity_mismatch(workspace, expected_root_id);
+            let root_lost = dir_replaced || feed.detect_root_lost();
             let collapsed = applied.as_ref().is_some_and(feed::Applied::collapses_doubt)
                 || memo.pending_losses() > 0;
-            Self::bind_memo_stamps(&mut memo, live_ring);
+            if !root_lost {
+                Self::bind_memo_stamps(&mut memo, live_ring);
+            }
             drop(memo);
             drop(cleanup);
+            if dir_replaced {
+                Self::collapse_feed_root(feed);
+            }
+            if root_lost {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace feed lost root during quiesced apply",
+                ));
+            }
             if collapsed {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "workspace memo collapsed or has pending losses under quiesce",
                 ));
             }
-            if feed.detect_root_lost() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "workspace feed lost root during quiesced apply",
-                ));
-            }
         } else {
-            if self.published_memo_root_replaced(workspace, &cache) {
+            let mut memo = fs::lock_within(&cache, Some(left()))?;
+            let dir_replaced = Self::dir_identity_mismatch(workspace, expected_root_id);
+            let has_losses = memo.pending_losses() > 0;
+            if !dir_replaced {
+                Self::bind_memo_stamps(&mut memo, live_ring);
+            }
+            drop(memo);
+            if dir_replaced {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "workspace root replaced under quiesce",
+                    "workspace root replaced during quiesced settle",
                 ));
             }
-            let mut memo = fs::lock_within(&cache, Some(left()))?;
-            let has_losses = memo.pending_losses() > 0;
-            Self::bind_memo_stamps(&mut memo, live_ring);
-            drop(memo);
             if has_losses {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "workspace memo has pending losses under quiesce",
                 ));
             }
-            if self.published_memo_root_replaced(workspace, &cache) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "workspace root replaced during quiesced settle",
-                ));
-            }
         }
-        if !self.is_published_prime_pair(workspace, ring, &cache) {
+        if self
+            .require_published_cache_root(workspace, &cache)
+            .is_err()
+            || !self.is_published_prime_pair(workspace, ring, &cache)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "workspace cache or ring detached during quiesced apply",
+                "workspace cache, ring, or root invalidated during quiesced apply",
             ));
         }
         Ok(cache)
@@ -7729,6 +7764,9 @@ impl Registry {
         if !self.stream_ordered(Some(&feed)) {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         }
+        let Ok(expected_root_id) = self.require_published_cache_root(workspace, &cache) else {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        };
         // Coordinate with unlocked `feed::apply` in strict lock order
         // (`apply_gate -> Mutex<DomainCache> -> sync.state`) so a mid-rebaseline
         // or mid-collapse apply that already called `feed.take()` cannot make
@@ -7739,6 +7777,12 @@ impl Registry {
         let Ok(memo) = fs::lock_within(&cache, Some(rem())) else {
             return feed::VouchProbe::TransientHoldoff;
         };
+        if Self::dir_identity_mismatch(workspace, expected_root_id) {
+            drop(memo);
+            drop(apply_guard);
+            Self::collapse_feed_root(&feed);
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
         let state = feed.vouch_state();
         if state != feed::VouchProbe::Vouched {
             return state;
@@ -7749,7 +7793,15 @@ impl Registry {
         if !memo_trusted {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         }
-        feed.probe_vouch_status(workspace, rem().max(Duration::from_millis(1)))
+        let probed = feed.probe_vouch_status(workspace, rem().max(Duration::from_millis(1)));
+        if probed != feed::VouchProbe::NeedsUnquiescedFloor
+            && self
+                .require_published_cache_root(workspace, &cache)
+                .is_err()
+        {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
+        probed
     }
 
     /// The write door's §6.1 door-entry observation. Its floor walks the
@@ -7817,11 +7869,25 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         feed: Option<&Arc<feed::WorkspaceFeed>>,
     ) -> Option<io::Error> {
-        let retired = if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
+        let retired = if let Some((published, live_feed)) = self
+            .published_memo(workspace)
+            .filter(|(published, _)| Arc::ptr_eq(published, cache))
+        {
+            if self
+                .require_published_cache_root(workspace, &published)
+                .is_err()
+            {
+                if let Some(live) = live_feed.as_ref().or(feed) {
+                    self.retire_lost_feed(workspace, live, cache);
+                } else {
+                    self.retire_replaced_memo(workspace, cache);
+                }
+                true
+            } else {
+                false
+            }
+        } else if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
             self.retire_lost_feed(workspace, feed, cache);
-            true
-        } else if feed.is_none() && self.published_memo_root_replaced(workspace, cache) {
-            self.retire_replaced_memo(workspace, cache);
             true
         } else {
             false
@@ -7869,7 +7935,15 @@ impl Registry {
         if let Some(feed) = feed.as_ref().filter(|_| !ordered) {
             feed.retry_helper();
         }
-        let cookie = feed.as_ref().filter(|_| ordered).map(|feed| {
+        let root_check = feed
+            .as_ref()
+            .map(|_| self.require_published_cache_root(workspace, cache));
+        let root_valid = !matches!(root_check, Some(Err(())));
+        let expected_root_id = match root_check {
+            Some(Ok(id)) => id,
+            _ => None,
+        };
+        let cookie = feed.as_ref().filter(|_| ordered && root_valid).map(|feed| {
             if doubt_on_timeout {
                 feed.cookie_barrier(workspace, timeout)
             } else {
@@ -7922,25 +7996,33 @@ impl Registry {
             }
         };
         let lock_wait_elapsed = lock_wait_started.elapsed();
-        let root_lost = feed.as_ref().is_some_and(|feed| feed.detect_root_lost());
+        let dir_replaced =
+            feed.is_some() && Self::dir_identity_mismatch(workspace, expected_root_id);
+        let root_lost = !root_valid
+            || dir_replaced
+            || feed.as_ref().is_some_and(|feed| feed.detect_root_lost());
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-        let trigger = if root_lost {
-            FloorTrigger::Collapse
+        let (vouched_root, trigger) = if root_lost {
+            (None, FloorTrigger::Collapse)
         } else if feed.is_some() && !ordered {
-            FloorTrigger::StreamUnordered
+            (None, FloorTrigger::StreamUnordered)
         } else {
             match vouch(cookie, collapse, &mut memo) {
-                Ok(root) => {
-                    vouched_span.stop();
-                    drop(memo);
-                    drop(cleanup);
-                    return Ok(root);
-                }
-                Err(trigger) => trigger,
+                Ok(root) => (Some(root), FloorTrigger::Collapse),
+                Err(trigger) => (None, trigger),
             }
         };
         drop(memo);
         drop(cleanup);
+        if dir_replaced && let Some(feed) = &feed {
+            Self::collapse_feed_root(feed);
+        }
+        if let Some(root) = vouched_root
+            && self.require_published_cache_root(workspace, cache).is_ok()
+        {
+            vouched_span.stop();
+            return Ok(root);
+        }
         if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref()) {
             let (_, refused) = trigger.door();
             floor_span.stop_as(refused);
@@ -8101,9 +8183,12 @@ impl Registry {
         let Some(feed) = self.feed_of(workspace, cache) else {
             return VouchedProbe::Unproven;
         };
-        if !self.stream_ordered(Some(&feed)) || feed.detect_root_lost() {
+        if !self.stream_ordered(Some(&feed)) {
             return VouchedProbe::Unproven;
         }
+        let Ok(expected_root_id) = self.require_published_cache_root(workspace, cache) else {
+            return VouchedProbe::Unproven;
+        };
         match feed.cookie_probe_outcome(workspace, budget) {
             feed::ProbeOutcome::Seen => {
                 let remaining = budget.saturating_sub(started.elapsed());
@@ -8112,7 +8197,8 @@ impl Registry {
                 else {
                     return VouchedProbe::Unproven;
                 };
-                let root_lost = feed.detect_root_lost();
+                let dir_replaced = Self::dir_identity_mismatch(workspace, expected_root_id);
+                let root_lost = dir_replaced || feed.detect_root_lost();
                 let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
                 let probe = if root_lost {
                     VouchedProbe::Unproven
@@ -8124,17 +8210,32 @@ impl Registry {
                 };
                 drop(memo);
                 drop(cleanup);
+                if dir_replaced {
+                    Self::collapse_feed_root(&feed);
+                }
+                if matches!(probe, VouchedProbe::Vouched(_))
+                    && self.require_published_cache_root(workspace, cache).is_err()
+                {
+                    return VouchedProbe::Unproven;
+                }
                 probe
             }
             feed::ProbeOutcome::LookTimedOut => {
-                if !feed.detect_root_lost()
-                    && let Ok((memo, _, cleanup)) =
-                        self.apply_pending_and_lock(workspace, cache, &feed, Some(Duration::ZERO))
+                if self.require_published_cache_root(workspace, cache).is_err() {
+                    return VouchedProbe::Unproven;
+                }
+                if let Ok((memo, _, cleanup)) =
+                    self.apply_pending_and_lock(workspace, cache, &feed, Some(Duration::ZERO))
                 {
+                    let dir_replaced = Self::dir_identity_mismatch(workspace, expected_root_id);
                     drop(memo);
                     drop(cleanup);
+                    if dir_replaced {
+                        Self::collapse_feed_root(&feed);
+                        return VouchedProbe::Unproven;
+                    }
                 }
-                if feed.detect_root_lost() {
+                if self.require_published_cache_root(workspace, cache).is_err() {
                     VouchedProbe::Unproven
                 } else {
                     VouchedProbe::LookTimedOut
@@ -8165,18 +8266,23 @@ impl Registry {
         let Some(feed) = self.feed_of(workspace, cache) else {
             return false;
         };
-        if !self.stream_ordered(Some(&feed))
-            || feed.degraded_cause().is_some()
-            || feed.detect_root_lost()
-        {
+        if !self.stream_ordered(Some(&feed)) || feed.degraded_cause().is_some() {
             return false;
         }
+        let Ok(expected_root_id) = self.require_published_cache_root(workspace, cache) else {
+            return false;
+        };
         // Quick pre-check before cookie I/O or feed.take(): bail if already
         // lost, colliding, wrong instance/scope, or evicted leaf log.
         {
             let Ok(memo) = fs::lock_within(cache, Some(left())) else {
                 return false;
             };
+            if Self::dir_identity_mismatch(workspace, expected_root_id) {
+                drop(memo);
+                Self::collapse_feed_root(&feed);
+                return false;
+            }
             if memo.pending_losses() != expected.losses
                 || memo.pending_losses() > 0
                 || memo.has_collisions()
@@ -8275,8 +8381,10 @@ impl Registry {
             }
         };
         let mut memo = memo;
+        let dir_replaced = Self::dir_identity_mismatch(workspace, expected_root_id);
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-        let ok = feed.degraded_cause().is_none()
+        let ok = !dir_replaced
+            && feed.degraded_cause().is_none()
             && !feed.detect_root_lost()
             && vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo).is_ok()
             && !memo.has_collisions()
@@ -8287,7 +8395,11 @@ impl Registry {
             && memo.changed_paths_since(expected.leaf_seq).is_some();
         drop(memo);
         drop(cleanup);
-        ok
+        if dir_replaced {
+            Self::collapse_feed_root(&feed);
+            return false;
+        }
+        ok && self.require_published_cache_root(workspace, cache).is_ok()
     }
 
     /// Restore this workspace's §6.5 checkpoint, adjudicating its journal

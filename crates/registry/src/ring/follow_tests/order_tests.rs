@@ -1664,7 +1664,10 @@ fn r2_p1_5a_staged_matches_memo_rejects_stale_step_after_debt_settles() {
         let seen = memo_observation(&cache).unwrap();
         let step = world.ring.state().watch.step(&seen).unwrap();
         assert!(
-            world.ring.staged_matches_memo(&cache, &step).unwrap(),
+            world
+                .ring
+                .staged_matches_memo(&world.root, &world.registry, &cache, &step)
+                .unwrap(),
             "step matches before debt settles"
         );
 
@@ -1676,7 +1679,10 @@ fn r2_p1_5a_staged_matches_memo_rejects_stale_step_after_debt_settles() {
 
         assert!(!world.ring.has_debt(), "drain settled debt");
         assert!(
-            !world.ring.staged_matches_memo(&cache, &step).unwrap(),
+            !world
+                .ring
+                .staged_matches_memo(&world.root, &world.registry, &cache, &step)
+                .unwrap(),
             "staged_matches_memo must reject stale step after watch.debt/body_ver changed"
         );
     });
