@@ -8522,6 +8522,9 @@ impl Registry {
             return;
         };
         let barrier = self.cookie_barrier_as(workspace, DOOR_COOKIE_TIMEOUT, false);
+        if barrier != Some(feed::CookieOutcome::Seen) || fs::caller::check().is_err() {
+            return;
+        }
         let base_span = timing::op::phase("warm.base_walk");
         let _ = self.base_walk_with_barrier(workspace, &domain, barrier, false);
         base_span.stop();

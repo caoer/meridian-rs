@@ -1397,8 +1397,13 @@ fn warm_beside(
                 remaining -= 1;
                 match outcome {
                     Ok(WarmStep::Vanished(path)) => vanished.push(path),
-                    Err(e) if first.is_ok() => first = Err(e),
-                    Ok(WarmStep::Warmed) | Err(_) => {}
+                    Err(e) => {
+                        cancel.store(true, Ordering::SeqCst);
+                        if first.is_ok() {
+                            first = Err(e);
+                        }
+                    }
+                    Ok(WarmStep::Warmed) => {}
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
