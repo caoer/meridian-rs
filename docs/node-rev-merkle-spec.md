@@ -915,15 +915,32 @@ engine-side.
   (`scope-change-sweep-concurrent-out-of-scope`) so one same-scope warm sweep
   absorbs newly admitted creates and removes before any caller vouches the
   tree as `Trusted`.
-- **Unlocked feed apply against a newer floor sweep.** `begin_unlocked_apply`
+- **Unlocked feed apply against a floor sweep.** `begin_unlocked_apply`
   records the memo's `next_sweep_start_seq` before releasing
   `Mutex<DomainCache>`. When `commit_paths_apply` finishes through
   `finish_unlocked_paths_apply` and `self.next_sweep_start_seq` has advanced
   (a newer unlocked floor sweep started after this apply's off-lock reads
-  opened), `finish_unlocked_paths_apply` returns `Invalidated` so the apply
-  retries its disk reads strictly after the newer sweep started instead of
-  stamping pre-sweep reads into `recent_overlays` and causing the newer sweep
-  to skip fresher disk bytes.
+  opened, `A_start < S_start`), `finish_unlocked_paths_apply` returns
+  `Invalidated` so the apply retries its disk reads strictly after the newer
+  sweep started (without calling `note_concurrent_membership()` in
+  `verify_commit_config` on an invalidated echo attempt, which would bounce
+  the in-flight sweep into a retry loop). For the opposite order
+  (`S_start < A_start`, where a floor sweep started before a feed apply or
+  echo), `recent_overlays.paths` distinguishes governed write-door overlays
+  (`WriteDoor`, written under `.meridian/write.lock` before updating the memo)
+  from feed absorbs (`FeedAbsorb`) and feed echoes (`FeedEcho`):
+  `try_commit_root_sweep_deferred` keeps write-door overlays without retry,
+  returns `SweepCommit::Retry` whenever the sweep's moved or vanished entries
+  disagree with a concurrent `FeedAbsorb` or `FeedEcho` (preventing torn
+  `Trusted` commits and `D1 -> D2 -> D1` phantoms), and notes
+  `sweep-overlapped-feed-absorb` when a `FeedAbsorb` path was unchanged in the
+  sweep so an ABA round-trip cannot vouch `Trusted`.
+- **Rebaseline concurrent overlays.** When `commit_rebaseline` hits
+  `ConcurrentPaths` and preserves a concurrent overlay onto `fresh` for
+  re-queued verification, it notes `rebaseline-preserved-concurrent-overlay` so
+  `GuardCurrency` stays `Untrusted` until reconciled, and
+  `adopt_from_rebaseline` clears `served` and `served_mirror` (`None`) instead
+  of publishing the unverified patched root.
 - **Take-and-apply lock grain.** Taking the feed's pending set and committing
   its result into the resident memo stay atomic to every §6.7 voucher through
   a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding

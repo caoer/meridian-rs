@@ -3697,7 +3697,13 @@ pub(crate) fn commit_rebaseline(
             );
         }
     }
-    fresh.adopt_from_rebaseline(cache, snap_order, !requeue_dirty.is_empty());
+    let preserved_concurrent = !requeue_dirty.is_empty();
+    if preserved_concurrent {
+        fresh
+            .feed_gen()
+            .note_loss("rebaseline-preserved-concurrent-overlay");
+    }
+    fresh.adopt_from_rebaseline(cache, snap_order, preserved_concurrent);
     let old = std::mem::replace(cache, fresh);
     (
         Applied::Rebaselined(cause),
@@ -4231,7 +4237,9 @@ fn verify_commit_config(
                     requeue_dirty: Vec::new(),
                 });
             }
-            cache.note_concurrent_membership();
+            if !matches!(diff, fs::UnlockedApplyDiff::Invalidated { .. }) {
+                cache.note_concurrent_membership();
+            }
             None
         }
         OffLockConfigCheck::Mismatch => {
@@ -9055,7 +9063,7 @@ mod tests {
         assert_eq!(feed.vouch_state(), VouchProbe::NeedsUnquiescedFloor);
     }
 
-    /// Round 11 Row 4 (S_start < A_start order, PR #705 R1): a floor sweep S
+    /// Round 11 Row 4 (`S_start` < `A_start` order, PR #705 R1): a floor sweep S
     /// starts BEFORE off-lock `prepare_paths_apply` A; A reads `a.md = v2`
     /// before S reads `a.md = v3` and `b.md = b2`; A commits `v2` into
     /// `recent_overlays.paths`; S must NOT skip `a.md = v3` and commit a torn
@@ -9122,9 +9130,15 @@ mod tests {
 
         // Retry sweep converges cleanly to disk (v3, b2) as Trusted.
         let retry_scope = fs::domain::Scope::load(&root).unwrap();
-        let retry_out = cache.prepare_root_sweep(&root, retry_scope).run(&root).unwrap();
+        let retry_out = cache
+            .prepare_root_sweep(&root, retry_scope)
+            .run(&root)
+            .unwrap();
         let (retry_commit, _cleanup2) = cache.try_commit_root_sweep_deferred(retry_out).unwrap();
-        assert_eq!(retry_commit, fs::SweepCommit::Committed(r_v3_b2));
+        assert!(
+            matches!(&retry_commit, fs::SweepCommit::Committed(r) if *r == r_v3_b2),
+            "retry sweep must commit r_v3_b2, got {retry_commit:?}"
+        );
         assert_eq!(
             cache.fold_at(Path::new("a.md")),
             Ok(fs::resident::ScopeFold::Value(v3_digest))
@@ -9219,9 +9233,11 @@ mod tests {
             cache.pending_losses() > 0,
             "commit_rebaseline with ConcurrentPaths must note_loss so pending_losses() > 0"
         );
-        assert_eq!(
-            cache.guard_currency(),
-            fs::stable::GuardCurrency::Untrusted,
+        assert!(
+            matches!(
+                cache.guard_currency(),
+                fs::stable::GuardCurrency::Untrusted { .. }
+            ),
             "commit_rebaseline with ConcurrentPaths must leave GuardCurrency::Untrusted"
         );
         assert_eq!(

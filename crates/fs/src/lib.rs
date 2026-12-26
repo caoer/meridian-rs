@@ -1665,20 +1665,40 @@ struct RecentPrefixes {
     overlapped: std::collections::BTreeSet<PathBuf>,
 }
 
-/// Event loss a sweep commit must record because of concurrent prefix notes.
+/// Event loss a sweep commit must record because of concurrent prefix or feed-absorb notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SweepPrefixLoss {
     None,
     ScopeChange,
     ScopeChangeOutOfScope,
     OverlappedLook,
+    OverlappedAbsorb,
+}
+
+/// Source of a concurrent path mutation recorded in [`RecentOverlays::paths`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathOverlayKind {
+    /// Governed write-door overlay (`overlay_leaf` / `overlay_remove`), written
+    /// to disk under `.meridian/write.lock` before updating the memo.
+    WriteDoor,
+    /// Feed-absorbed leaf change (`absorb_leaf` / `absorb_remove`), read from
+    /// disk at some point that may precede an in-flight floor sweep's read.
+    FeedAbsorb,
+    /// Same-digest feed echo (`note_concurrent_path`), e.g. `D1 -> D2 -> D1`.
+    FeedEcho,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecentPathOverlay {
+    mut_seq: u64,
+    kind: PathOverlayKind,
 }
 
 /// What the memo took from the disk itself while sweeps ran, each with the
-/// sequence it was taken at.
+/// sequence it was taken at and whether it came from a governed write door.
 #[derive(Debug, Default)]
 struct RecentOverlays {
-    paths: std::collections::HashMap<PathBuf, u64>,
+    paths: std::collections::HashMap<PathBuf, RecentPathOverlay>,
     /// Directories whose whole content was checked against the disk
     /// ([`DomainCache::note_concurrent_prefix_observed_at`]).
     prefixes: std::collections::HashMap<PathBuf, PrefixOverlay>,
@@ -1689,7 +1709,7 @@ impl RecentOverlays {
         let paths = self
             .paths
             .capacity()
-            .saturating_mul(size_of::<(PathBuf, u64)>())
+            .saturating_mul(size_of::<(PathBuf, RecentPathOverlay)>())
             .saturating_add(self.paths.keys().map(PathBuf::capacity).sum::<usize>());
         let prefixes = self
             .prefixes
@@ -1703,6 +1723,12 @@ impl RecentOverlays {
 /// What a sweep's commit leaves alone: [`RecentOverlays`] since it started.
 struct Overlaid {
     paths: std::collections::BTreeSet<PathBuf>,
+    /// Subset of `paths` whose latest mutation since `since_mut` was a
+    /// `FeedAbsorb` (`absorb_leaf` / `absorb_remove`).
+    absorb_paths: std::collections::BTreeSet<PathBuf>,
+    /// Subset of `paths` whose latest mutation since `since_mut` was a
+    /// `FeedEcho` (`note_concurrent_path`).
+    echo_paths: std::collections::BTreeSet<PathBuf>,
     prefixes: std::collections::BTreeSet<PathBuf>,
 }
 
@@ -2813,10 +2839,10 @@ impl DomainCache {
     pub fn preserve_concurrent_leaf(&mut self, rel: &Path, digest: Option<[u8; 32]>) {
         match digest {
             Some(digest) => {
-                let _ = self.set_overlay_leaf(rel, digest);
+                let _ = self.set_overlay_leaf(rel, digest, PathOverlayKind::FeedAbsorb);
             }
             None => {
-                let _ = self.remove_overlay_leaf(rel);
+                let _ = self.remove_overlay_leaf(rel, PathOverlayKind::FeedAbsorb);
             }
         }
     }
@@ -2973,6 +2999,9 @@ impl DomainCache {
             SweepPrefixLoss::OverlappedLook => {
                 self.feed.note_loss("unwatched-look-overlapped-sweep");
             }
+            SweepPrefixLoss::OverlappedAbsorb => {
+                self.feed.note_loss("sweep-overlapped-feed-absorb");
+            }
         }
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(out.sweep_start_seq);
@@ -3092,7 +3121,7 @@ impl DomainCache {
     /// No-op with zero allocation when no unlocked sweep is active.
     pub fn note_concurrent_path(&mut self, rel: &Path) {
         if self.scope_seen.is_some() && self.active_sweeps.load(Ordering::Acquire) > 0 {
-            self.record_overlay_path(rel);
+            self.record_overlay_path(rel, PathOverlayKind::FeedEcho);
         }
     }
 
@@ -3233,25 +3262,41 @@ impl DomainCache {
         }
     }
 
-    fn record_overlay_path(&mut self, rel: &Path) {
+    fn record_overlay_path(&mut self, rel: &Path, kind: PathOverlayKind) {
         self.mut_seq += 1;
         if self.active_sweeps.load(Ordering::Acquire) > 0 {
-            if let Some(seq) = self.recent_overlays.paths.get_mut(rel) {
-                *seq = self.mut_seq;
+            if let Some(entry) = self.recent_overlays.paths.get_mut(rel) {
+                entry.mut_seq = self.mut_seq;
+                // A same-digest feed echo must not downgrade an existing
+                // WriteDoor or FeedAbsorb entry for the same path.
+                if kind != PathOverlayKind::FeedEcho {
+                    entry.kind = kind;
+                }
             } else {
                 if self.recent_overlays.paths.len() >= RECENT_OVERLAY_CAP {
                     // Evict the oldest half by sequence number so freshly started
                     // overlapping sweeps keep their full skip set and never suffer
                     // a synchronized cliff invalidation.
-                    let mut seqs: Vec<u64> = self.recent_overlays.paths.values().copied().collect();
+                    let mut seqs: Vec<u64> = self
+                        .recent_overlays
+                        .paths
+                        .values()
+                        .map(|e| e.mut_seq)
+                        .collect();
                     let mid = seqs.len() / 2;
                     let (_, &mut cutoff, _) = seqs.select_nth_unstable(mid);
-                    self.recent_overlays.paths.retain(|_, seq| *seq > cutoff);
+                    self.recent_overlays
+                        .paths
+                        .retain(|_, entry| entry.mut_seq > cutoff);
                     self.evicted_mut_seq = self.evicted_mut_seq.max(cutoff);
                 }
-                self.recent_overlays
-                    .paths
-                    .insert(rel.to_path_buf(), self.mut_seq);
+                self.recent_overlays.paths.insert(
+                    rel.to_path_buf(),
+                    RecentPathOverlay {
+                        mut_seq: self.mut_seq,
+                        kind,
+                    },
+                );
             }
         } else {
             self.clear_idle_overlay_tracking();
@@ -3295,17 +3340,30 @@ impl DomainCache {
             return None;
         }
         let recent = self.recent_prefixes_since(since_prefix, sweep_started)?;
-        let paths = self
-            .recent_overlays
-            .paths
-            .iter()
-            .filter(|(_, seq)| **seq > since_mut)
-            .map(|(path, _)| path.clone())
-            .collect();
+        let mut paths = std::collections::BTreeSet::new();
+        let mut absorb_paths = std::collections::BTreeSet::new();
+        let mut echo_paths = std::collections::BTreeSet::new();
+        for (path, entry) in &self.recent_overlays.paths {
+            if entry.mut_seq <= since_mut {
+                continue;
+            }
+            paths.insert(path.clone());
+            match entry.kind {
+                PathOverlayKind::WriteDoor => {}
+                PathOverlayKind::FeedAbsorb => {
+                    absorb_paths.insert(path.clone());
+                }
+                PathOverlayKind::FeedEcho => {
+                    echo_paths.insert(path.clone());
+                }
+            }
+        }
         let overlapped = !recent.overlapped.is_empty();
         Some((
             Overlaid {
                 paths,
+                absorb_paths,
+                echo_paths,
                 prefixes: recent.suppress,
             },
             overlapped,
@@ -3319,7 +3377,9 @@ impl DomainCache {
     ///   any noted prefix (or prefix-map eviction), avoiding `Retry`/`WouldBlock`
     ///   livelock while preventing silent drops under scope widening;
     /// - `OverlappedLook` when a same-scope sweep overlapped a concurrent
-    ///   prefix observation window `[started_at, finished_at)`.
+    ///   prefix observation window `[started_at, finished_at)`;
+    /// - `OverlappedAbsorb` when a same-scope sweep left a concurrently
+    ///   feed-absorbed path unchanged (closing ABA round-trips without livelock).
     fn plan_sweep_skip(
         &self,
         out: &RootSweepOutput,
@@ -3332,21 +3392,48 @@ impl DomainCache {
             return Some((None, SweepPrefixLoss::None));
         }
         if same_scope {
-            return self
-                .recent_overlays_since(out.mut_seq, out.prefix_seq, out.started_order)
-                .map(|(overlaid, overlapped)| {
-                    let skip = if overlaid.paths.is_empty() && overlaid.prefixes.is_empty() {
-                        None
-                    } else {
-                        Some(overlaid)
-                    };
-                    let loss = if overlapped {
-                        SweepPrefixLoss::OverlappedLook
-                    } else {
-                        SweepPrefixLoss::None
-                    };
-                    (skip, loss)
-                });
+            let (overlaid, overlapped) =
+                self.recent_overlays_since(out.mut_seq, out.prefix_seq, out.started_order)?;
+            let mut unseen_absorb_count = overlaid.absorb_paths.len();
+            if !overlaid.absorb_paths.is_empty() || !overlaid.echo_paths.is_empty() {
+                for (rel, entry) in &out.moved {
+                    let is_absorb = overlaid.absorb_paths.contains(rel);
+                    let is_echo = !is_absorb && overlaid.echo_paths.contains(rel);
+                    if is_absorb || is_echo {
+                        if self.leaf_digest(rel) != Some(entry.digest) {
+                            return None;
+                        }
+                        if is_absorb {
+                            unseen_absorb_count = unseen_absorb_count.saturating_sub(1);
+                        }
+                    }
+                }
+                for rel in &out.vanished {
+                    let is_absorb = overlaid.absorb_paths.contains(rel);
+                    let is_echo = !is_absorb && overlaid.echo_paths.contains(rel);
+                    if is_absorb || is_echo {
+                        if self.leaf_digest(rel).is_some() {
+                            return None;
+                        }
+                        if is_absorb {
+                            unseen_absorb_count = unseen_absorb_count.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+            let skip = if overlaid.paths.is_empty() && overlaid.prefixes.is_empty() {
+                None
+            } else {
+                Some(overlaid)
+            };
+            let loss = if overlapped {
+                SweepPrefixLoss::OverlappedLook
+            } else if unseen_absorb_count > 0 {
+                SweepPrefixLoss::OverlappedAbsorb
+            } else {
+                SweepPrefixLoss::None
+            };
+            return Some((skip, loss));
         }
         if self.mut_seq != out.mut_seq {
             return None;
@@ -3965,7 +4052,7 @@ impl DomainCache {
     /// caller-order defect, refused rather than guessed around.
     pub fn overlay_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
         self.journal_own_leaf(rel, Some(digest));
-        self.set_overlay_leaf(rel, digest)
+        self.set_overlay_leaf(rel, digest, PathOverlayKind::WriteDoor)
     }
 
     /// [`Self::overlay_leaf`] for a change no door wrote, read from disk by
@@ -3978,10 +4065,15 @@ impl DomainCache {
         if self.overlay_scope()?.domain.contains(rel) {
             self.journal_foreign_move(rel, Some(digest));
         }
-        self.set_overlay_leaf(rel, digest)
+        self.set_overlay_leaf(rel, digest, PathOverlayKind::FeedAbsorb)
     }
 
-    fn set_overlay_leaf(&mut self, rel: &Path, digest: [u8; 32]) -> io::Result<bool> {
+    fn set_overlay_leaf(
+        &mut self,
+        rel: &Path,
+        digest: [u8; 32],
+        kind: PathOverlayKind,
+    ) -> io::Result<bool> {
         let domain = &self.overlay_scope()?.domain;
         if !domain.contains(rel) {
             if self.active_sweeps.load(Ordering::Acquire) > 0 {
@@ -3990,7 +4082,15 @@ impl DomainCache {
             return Ok(false);
         }
         if !self.tree.set_leaf(rel, digest) {
-            self.note_concurrent_path(rel);
+            if self.scope_seen.is_some() && self.active_sweeps.load(Ordering::Acquire) > 0 {
+                let echo_kind = match kind {
+                    PathOverlayKind::WriteDoor => PathOverlayKind::WriteDoor,
+                    PathOverlayKind::FeedAbsorb | PathOverlayKind::FeedEcho => {
+                        PathOverlayKind::FeedEcho
+                    }
+                };
+                self.record_overlay_path(rel, echo_kind);
+            }
             return Ok(false);
         }
         self.stamp_advance(rel);
@@ -4004,7 +4104,7 @@ impl DomainCache {
             true,
         );
         self.served = None;
-        self.record_overlay_path(rel);
+        self.record_overlay_path(rel, kind);
         Ok(true)
     }
 
@@ -4018,7 +4118,7 @@ impl DomainCache {
     /// No observation has landed yet (as [`Self::overlay_leaf`]).
     pub fn overlay_remove(&mut self, rel: &Path) -> io::Result<bool> {
         self.journal_own_leaf(rel, None);
-        self.remove_overlay_leaf(rel)
+        self.remove_overlay_leaf(rel, PathOverlayKind::WriteDoor)
     }
 
     /// [`Self::overlay_remove`] for an unlink no door made (as
@@ -4028,10 +4128,10 @@ impl DomainCache {
     /// As [`Self::overlay_leaf`].
     pub fn absorb_remove(&mut self, rel: &Path) -> io::Result<bool> {
         self.journal_foreign_move(rel, None);
-        self.remove_overlay_leaf(rel)
+        self.remove_overlay_leaf(rel, PathOverlayKind::FeedAbsorb)
     }
 
-    fn remove_overlay_leaf(&mut self, rel: &Path) -> io::Result<bool> {
+    fn remove_overlay_leaf(&mut self, rel: &Path, kind: PathOverlayKind) -> io::Result<bool> {
         let domain = &self.overlay_scope()?.domain;
         if !domain.contains(rel) {
             if self.active_sweeps.load(Ordering::Acquire) > 0 {
@@ -4040,13 +4140,21 @@ impl DomainCache {
             return Ok(false);
         }
         if !self.tree.remove_leaf(rel) {
-            self.note_concurrent_path(rel);
+            if self.scope_seen.is_some() && self.active_sweeps.load(Ordering::Acquire) > 0 {
+                let echo_kind = match kind {
+                    PathOverlayKind::WriteDoor => PathOverlayKind::WriteDoor,
+                    PathOverlayKind::FeedAbsorb | PathOverlayKind::FeedEcho => {
+                        PathOverlayKind::FeedEcho
+                    }
+                };
+                self.record_overlay_path(rel, echo_kind);
+            }
             return Ok(false);
         }
         self.stamp_advance(rel);
         self.remove_leaf_entry(rel, true);
         self.served = None;
-        self.record_overlay_path(rel);
+        self.record_overlay_path(rel, kind);
         Ok(true)
     }
 
@@ -4402,22 +4510,27 @@ impl DomainCache {
     ) {
         self.adopt_overlay_journal(old);
         self.served_mirror = Arc::clone(&old.served_mirror);
-        if let Some((_, root)) = &self.served {
-            *self
-                .served_mirror
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = Some(root.clone());
-        } else if self.scope_seen.is_some() {
-            let _ = self.overlay_root();
-        } else {
+        if preserved_concurrent {
+            self.served = None;
             *self
                 .served_mirror
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = None;
-        }
-        if preserved_concurrent {
             self.committed_sweep_order = ObservationOrder::default();
         } else {
+            if let Some((_, root)) = &self.served {
+                *self
+                    .served_mirror
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(root.clone());
+            } else if self.scope_seen.is_some() {
+                let _ = self.overlay_root();
+            } else {
+                *self
+                    .served_mirror
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+            }
             self.committed_sweep_order = self.committed_sweep_order.min(rebaseline_started);
         }
     }
