@@ -348,6 +348,68 @@ fn cross_root_pin_lifecycle() {
         read_page(&sb.ws, "plan.md").contains("object: \"[[plan2]]\""),
         "the lock row is byte-identical to a bare same-root pin"
     );
+
+    // — PR #643 Row 5: a same-root rooted spelling (`ws:plan2.md`) must still
+    //   be resolved into the pin door's `settled_root` targets so an outside
+    //   edit on `plan2.md` (with feed silent) is taken into the memo, passed
+    //   to `overwriting`, and refused by a stale `if_root` even when the
+    //   target already holds its anchor (no promotion needed).
+    {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use wire::{DeltaFile, DeltaFrame, Root};
+        use wire_serve::seq::SeqSink;
+        use wire_serve::write::ResidentDoor;
+
+        #[derive(Debug, Default)]
+        struct RecordOverwriting {
+            seen: Mutex<BTreeMap<String, Vec<u8>>>,
+        }
+        impl SeqSink for RecordOverwriting {
+            fn allocate(&self, _: &Root, _: &Root, _: &[DeltaFile]) -> u64 {
+                0
+            }
+            fn overwriting(&self, files: BTreeMap<String, Vec<u8>>) {
+                *self.seen.lock().unwrap() = files;
+            }
+            fn committed(&self, _: &DeltaFrame) {}
+        }
+
+        let cache = Arc::new(Mutex::new(fs::DomainCache::new()));
+        let head0 = {
+            let mut memo = cache.lock().unwrap();
+            memo.root(&sb.ws).expect("seed cache for ws");
+            memo.overlay_root().expect("head0")
+        };
+        let edited_plan2 = format!("{}outside edit on plan2.\n", read_page(&sb.ws, "plan2.md"));
+        std::fs::write(sb.ws.0.join("plan2.md"), &edited_plan2).expect("outside edit plan2");
+
+        let sink = RecordOverwriting::default();
+        let observe = || {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_root()
+        };
+        let mut rooted_if_root = pin_args("plan.md", "ws:plan2.md", "Plan2", true);
+        rooted_if_root.if_root = Some(Root(head0.0.clone()));
+        let err = splice(
+            &sb.ws,
+            Some(&sink),
+            &rooted_if_root,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("stale if_root on ws:plan2.md after outside edit must refuse RootMismatch");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+        assert!(
+            sink.seen.lock().unwrap().contains_key("plan2.md"),
+            "settled_root must resolve same-root rooted target ws:plan2.md into plan2.md"
+        );
+    }
 }
 
 // — parse-grain refusals: no mount table is consulted (ordered before the
