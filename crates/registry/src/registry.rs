@@ -286,6 +286,13 @@ impl SqlCloseFlight {
         self.cv.notify_all();
     }
 
+    fn wait(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.done {
+            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     fn note_repromoted(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.repromote_seq = state.repromote_seq.wrapping_add(1);
@@ -4622,6 +4629,7 @@ impl Registry {
         Option<SqlHandle>,
         Option<Arc<SqlOpenFlight>>,
         Vec<view::store::SqlFencer>,
+        Vec<Arc<SqlCloseFlight>>,
     ) {
         let mut stores = self
             .sql_stores
@@ -4648,17 +4656,20 @@ impl Registry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         Self::prune_sql_closing_for(&mut closing, key);
-        let mut detached_fencers: Vec<view::store::SqlFencer> = closing
-            .get(key)
-            .into_iter()
-            .flat_map(|entries| entries.iter())
-            .filter(|entry| entry.store.strong_count() > 0)
-            .map(|entry| {
+        let mut detached_fencers = Vec::new();
+        let mut closing_flights = Vec::new();
+        if let Some(entries) = closing.get(key) {
+            for entry in entries {
                 entry.fencer.set_detached();
-                entry.fencer.clone()
-            })
-            .collect();
+                if entry.store.strong_count() > 0 {
+                    detached_fencers.push(entry.fencer.clone());
+                } else {
+                    closing_flights.push(Arc::clone(&entry.flight));
+                }
+            }
+        }
         if let Some(handle) = &removed {
+            handle.fencer.set_detached();
             if Arc::strong_count(&handle.store) > 1 {
                 Self::push_detached_live(&mut closing, key.to_path_buf(), handle);
                 detached_fencers.push(handle.fencer.clone());
@@ -4666,7 +4677,7 @@ impl Registry {
                 Self::push_closing_barrier(&mut closing, key.to_path_buf(), handle);
             }
         }
-        (removed, flight, detached_fencers)
+        (removed, flight, detached_fencers, closing_flights)
     }
 
     /// Close every open sql cache that no query or compaction currently holds,
@@ -6731,6 +6742,7 @@ impl Registry {
                                     drop(stores);
                                     drop(eng_guard);
                                     drop(reg_guard);
+                                    drop(live);
                                     if caller_left() || fs::caller::check().is_err() {
                                         return Err(SqlStoreError::CallerLeft);
                                     }
@@ -6781,15 +6793,37 @@ impl Registry {
                                 return Ok(live);
                             }
                             // Concurrent `fence()` raced in before `try_clear_detached`:
-                            // fall through to Branch 3 to wait for teardown.
-                        } else {
+                            // drop every registry lock BEFORE dropping `live` and
+                            // awaiting teardown off-lock (never drop `SqlStore` under lock
+                            // and never await `wait_close` while still holding `live`).
+                            let wait_entry = &entries[0];
+                            wait_entry.fencer.fence(
+                                "sql cache drawer replaced or unregistered; awaiting teardown",
+                            );
+                            let wait_close = Arc::clone(&wait_entry.flight);
                             drop(closing);
                             drop(opening);
                             drop(stores);
                             drop(eng_guard);
                             drop(reg_guard);
-                            return Ok(live);
+                            drop(live);
+                            if require_registered_and_existing {
+                                return Err(SqlStoreError::View(view::ViewError::Io(
+                                    io::Error::new(
+                                        io::ErrorKind::WouldBlock,
+                                        "sql preopen skipped: awaiting detached sql store teardown",
+                                    ),
+                                )));
+                            }
+                            wait_close.wait_for_caller(caller_left, deadline)?;
+                            continue;
                         }
+                        drop(closing);
+                        drop(opening);
+                        drop(stores);
+                        drop(eng_guard);
+                        drop(reg_guard);
+                        return Ok(live);
                     }
                     // 3. Any live detached handle on a different/unlinked inode
                     //    (or unknown/non-Unix identity, or multiple entries):
@@ -11414,7 +11448,8 @@ impl Registry {
         // `sql` call instead of the cold build the removal asked for. Cancel
         // any open in flight so it neither resurrects a handle nor races drawer
         // removal.
-        let (sql_store, sql_flight, detached_fencers) = self.detach_sql_handle_on_unregister(&key);
+        let (sql_store, sql_flight, detached_fencers, closing_flights) =
+            self.detach_sql_handle_on_unregister(&key);
         if let Some(flight) = sql_flight {
             flight.wait();
         }
@@ -11456,11 +11491,14 @@ impl Registry {
         drop(engine);
         drop(ring);
         drop(modules);
-        drop(sql_store);
         // The census takes memo and ring locks: never under the saver's gate.
+        // Drop `sql_store` and await closing barriers / active file ops outside
+        // `persistence_gate` before returning to `mrd unregister` drawer removal.
         drop(save);
-        // Wait off-lock for any path-mutating / `CHECKPOINT` op that entered
-        // before `set_detached()` to finish before returning to drawer removal.
+        drop(sql_store);
+        for flight in closing_flights {
+            flight.wait();
+        }
         for fencer in detached_fencers {
             fencer.wait_file_ops();
         }
@@ -21986,5 +22024,62 @@ mod engine_tests {
             .expect("re-promoted handle must checkpoint cleanly");
         drop(s1_repromoted);
         drop(s1);
+    }
+
+    /// PR #701 R5 P1 #2 (`registry.rs:4651-4660`): when an idle handle has
+    /// already been moved behind a `closing_barrier` (`strong_count == 0`) in
+    /// `sql_closing` and is mid-`SqlStore::drop`, `unregister` must wait
+    /// off-lock for its `SqlCloseFlight` to finish before returning to drawer
+    /// removal.
+    #[test]
+    fn unregister_waits_for_closing_barrier_drop_before_returning() {
+        use std::sync::mpsc;
+
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        s1.lock()
+            .unwrap()
+            .set_before_close_hook(view::store::SqlCloseHook::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }));
+        drop(s1);
+
+        let reg_close = Arc::clone(&reg);
+        let closer = std::thread::spawn(move || reg_close.close_idle_sql_stores());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("idle store entered SqlStore::drop behind closing barrier");
+
+        let (unreg_done_tx, unreg_done_rx) = mpsc::channel();
+        let reg_unreg = Arc::clone(&reg);
+        let ws_unreg = ws.clone();
+        let unreg_thread = std::thread::spawn(move || {
+            let removed = reg_unreg.unregister(&ws_unreg);
+            let _ = unreg_done_tx.send(removed);
+        });
+
+        assert!(
+            matches!(
+                unreg_done_rx.recv_timeout(Duration::from_millis(120)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "unregister must wait for active closing-barrier SqlStore::drop before returning"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(closer.join().unwrap(), 1);
+        assert!(
+            unreg_done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("unregister must complete once closing-barrier drop finishes")
+        );
+        unreg_thread.join().unwrap();
     }
 }

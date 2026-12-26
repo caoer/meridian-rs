@@ -2000,6 +2000,11 @@ pub struct SqlStore {
     /// every in-place reopen/swap (`adopt_base` via `replace_instance`). Shared
     /// with the registry so `DetachedSqlHandle` always observes the live inode.
     opened_file_id: SqlFileIdentity,
+    /// True ONLY when this store itself unlinked `&self.file` during a failed
+    /// `recreate` / reopen while still owned (`!fenced && !detached`) and no
+    /// file currently stands at `&self.file` on disk; lets the next
+    /// `recover_retired()` recreate cleanly instead of wedging with `Busy`.
+    unlinked_by_self: bool,
     /// Shared lock-free fencer updated across `replace_instance`; once fenced,
     /// active reads are interrupted and `recover_retired` refuses to touch
     /// `&self.file`.
@@ -3165,12 +3170,24 @@ impl SqlStore {
     fn file_identity_matches_disk(&self) -> bool {
         #[cfg(unix)]
         {
+            let disk = sql_file_identity(&self.file);
+            if self.unlinked_by_self && disk.is_none() {
+                return true;
+            }
             let opened = self.opened_file_id.get();
-            opened.is_some() && sql_file_identity(&self.file) == opened
+            opened.is_some() && disk == opened
         }
         #[cfg(not(unix))]
         {
             true
+        }
+    }
+
+    fn sync_identity_after_failed_reopen(&mut self) {
+        if !self.fencer.is_fenced() && !self.fencer.is_detached() {
+            let disk = sql_file_identity(&self.file);
+            self.opened_file_id.set(disk);
+            self.unlinked_by_self = disk.is_none();
         }
     }
 
@@ -3188,7 +3205,13 @@ impl SqlStore {
         let guard = match self.fencer.begin_file_op(op) {
             Ok(guard) => guard,
             Err(err) => {
-                self.prepare_close_without_checkpoint();
+                // Only disable shutdown checkpoint when permanently fenced; a
+                // transient `detached` state is reversible via Branch-2
+                // re-promotion (and `Drop` still disables checkpoint if dropped
+                // while detached).
+                if self.fencer.is_fenced() {
+                    self.prepare_close_without_checkpoint();
+                }
                 return Err(err);
             }
         };
@@ -3203,7 +3226,9 @@ impl SqlStore {
 
     fn verify_file_op_still_valid(&mut self, op: &str) -> Result<(), ViewError> {
         if let Err(err) = self.fencer.check_not_fenced_or_detached(op) {
-            self.prepare_close_without_checkpoint();
+            if self.fencer.is_fenced() {
+                self.prepare_close_without_checkpoint();
+            }
             return Err(err);
         }
         if !self.file_identity_matches_disk() {
@@ -3568,6 +3593,7 @@ impl SqlStore {
             commit_epoch: 0,
             checkpoint_failed: false,
             opened_file_id: SqlFileIdentity::new(sql_file_identity(file)),
+            unlinked_by_self: false,
             fencer,
             before_close: None,
             on_closed: None,
@@ -3716,11 +3742,13 @@ impl SqlStore {
             Connection::open_in_memory()?,
         ));
         self.verify_file_op_still_valid("sql cache reopen")?;
-        self.replace_instance(Self::open_limited_with_max_threads(
-            &self.file,
-            self.memory_limit,
-            self.max_threads,
-        )?)
+        match Self::open_limited_with_max_threads(&self.file, self.memory_limit, self.max_threads) {
+            Ok(next) => self.replace_instance(next),
+            Err(err) => {
+                self.sync_identity_after_failed_reopen();
+                Err(err)
+            }
+        }
     }
 
     /// The file's current committed pin (`gen > 0`), `None` for a fresh
@@ -3866,11 +3894,13 @@ impl SqlStore {
                 Connection::open_in_memory()?,
             ));
             self.verify_file_op_still_valid("sql cache domain recreate")?;
-            self.replace_instance(Self::recreate(
-                &self.file,
-                self.memory_limit,
-                self.max_threads,
-            )?)?;
+            match Self::recreate(&self.file, self.memory_limit, self.max_threads) {
+                Ok(next) => self.replace_instance(next)?,
+                Err(err) => {
+                    self.sync_identity_after_failed_reopen();
+                    return Err(err);
+                }
+            }
             pin = None;
         }
 
@@ -4132,6 +4162,7 @@ impl SqlStore {
         // There is no exclusion with an executing query: later caller SETs
         // can temporarily change this policy during the append.
         self.policy.check()?;
+        let _file_op = self.begin_file_op("sql cache append")?;
         let required: Vec<_> = self
             .baseline
             .iter()
@@ -4154,6 +4185,13 @@ impl SqlStore {
             let mut staged_bytes = 0usize;
             let mut flush = |rows: &mut Rows, manifest: &mut Manifest| -> Result<(), ViewError> {
                 self.policy.check()?;
+                self.fencer
+                    .check_not_fenced_or_detached("sql cache append")?;
+                if !self.file_identity_matches_disk() {
+                    return Err(policy_error(
+                        "sql cache append: sql cache file unlinked or replaced on disk",
+                    ));
+                }
                 if rows.doc.is_empty() && rows.base.is_empty() {
                     return Ok(());
                 }
@@ -4215,19 +4253,13 @@ impl SqlStore {
         })();
         let final_rg = match appended {
             Ok(rg) => {
-                let _file_op =
-                    match self
-                        .begin_file_op("sql cache append commit")
-                        .and_then(|guard| {
-                            self.policy.check()?;
-                            Ok(guard)
-                        }) {
-                        Ok(guard) => guard,
-                        Err(err) => {
-                            self.rollback_or_retire("sql cache append rollback failed");
-                            return Err(err);
-                        }
-                    };
+                if let Err(err) = self
+                    .verify_file_op_still_valid("sql cache append commit")
+                    .and_then(|()| self.policy.check())
+                {
+                    self.rollback_or_retire("sql cache append rollback failed");
+                    return Err(err);
+                }
                 if let Err(err) = self.conn.execute_batch("COMMIT") {
                     // A failed `COMMIT` (e.g. `DuckDB` autocheckpoint OOM after
                     // writing the transaction durably to the WAL) can still
@@ -5059,9 +5091,7 @@ impl SqlStore {
                 // `rename` already installed `built` at `&self.file`; update
                 // `opened_file_id` while still owned so a subsequent
                 // `recover_retired()` recognizes the renamed file.
-                if !self.fencer.is_fenced() && !self.fencer.is_detached() {
-                    self.opened_file_id.set(sql_file_identity(&self.file));
-                }
+                self.sync_identity_after_failed_reopen();
                 Err(err)
             }
         }
@@ -8226,6 +8256,55 @@ pub(crate) mod tests {
             .query_row("SELECT v FROM s2_neighbour_check", [], |r| r.get(0))
             .expect("I2 WAL sentinel must survive refused neighbours");
         assert_eq!(val, 55);
+    }
+
+    /// PR #701 R5 P1 #1 (`store.rs:3869,3719`): if domain-version `Self::recreate`
+    /// fails AFTER unlinking `&self.file` (leaving a new inode or absent file on
+    /// disk), `opened_file_id` must not stay stuck on the dead inode and
+    /// permanently wedge subsequent `recover_retired()` calls with `Busy`.
+    #[test]
+    fn failed_recreate_after_unlink_does_not_wedge_recover_retired() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let docs = fixture_v1();
+        let ambient = RootedCorpus::ambient(&docs);
+
+        let mut store = SqlStore::open(&file).expect("open");
+        sync_ambient(&mut store, &docs, "b3a:v1");
+        let old_id = store.file_identity().get();
+
+        // Force `Self::recreate` to fail inside `adopt_base` (`SET memory_limit='1KiB'`)
+        // AFTER `Self::recreate` has already unlinked `old_id` and created a new inode.
+        store.memory_limit = Some(1);
+        let err = store
+            .sync(&docs, &ambient, None, None, "b3b:v2", None)
+            .expect_err("recreate with 1-byte memory_limit must fail");
+        assert!(
+            !matches!(err, ViewError::Busy(_)),
+            "expected DuckDB memory_limit error, got {err}"
+        );
+        assert!(
+            store.is_retired(),
+            "failed domain recreate leaves store retired"
+        );
+        #[cfg(unix)]
+        assert_ne!(
+            sql_file_identity(&file),
+            old_id,
+            "Self::recreate unlinked old_id before failing"
+        );
+
+        // Once the transient failure condition clears, `recover_retired()` must
+        // succeed instead of failing permanently with `Busy` (dead-inode wedge).
+        store.memory_limit = None;
+        store
+            .recover_retired()
+            .expect("recover_retired must not wedge after failed recreate");
+        let _ = sync_ambient(&mut store, &docs, "b3b:v2");
+        assert_eq!(
+            store.pin().expect("pin").map(|p| p.fingerprint).as_deref(),
+            Some("b3b:v2")
+        );
     }
 }
 
