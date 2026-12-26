@@ -374,6 +374,9 @@ pub(crate) struct WorkspaceFeed {
     /// Test seam: count of `ProbeOutcome::Seen` returns from `cookie_probe_outcome`.
     #[cfg(test)]
     cookie_seen: AtomicU64,
+    /// Test seam: lock-free count of exclusion-index commits (`commit_exclusion_*`).
+    #[cfg(test)]
+    exclusion_commits: AtomicU64,
 }
 
 /// Bookkeeping for [`COOKIE_DIR`]'s direct non-recursive watch on
@@ -1392,6 +1395,8 @@ impl WorkspaceFeed {
             cookie_written: AtomicU64::new(0),
             #[cfg(test)]
             cookie_seen: AtomicU64::new(0),
+            #[cfg(test)]
+            exclusion_commits: AtomicU64::new(0),
         };
         if let Some(socket) = helper_socket() {
             feed.link_helper(workspace, socket);
@@ -1667,6 +1672,13 @@ impl WorkspaceFeed {
     #[cfg(test)]
     pub(crate) fn cookie_written(&self) -> u64 {
         self.cookie_written.load(Ordering::Relaxed)
+    }
+
+    /// Test seam: lock-free count of exclusion-index commits (safe to poll
+    /// from a `fs::caller::watch_flag` callback without touching `sync.state`).
+    #[cfg(test)]
+    pub(crate) fn exclusion_commits(&self) -> u64 {
+        self.exclusion_commits.load(Ordering::Acquire)
     }
 
     /// The §6.4 currency barrier: write this barrier's own sentinel under
@@ -2747,6 +2759,8 @@ impl WorkspaceFeed {
             )
         };
         drop(displaced);
+        #[cfg(test)]
+        self.exclusion_commits.fetch_add(1, Ordering::Release);
     }
 
     /// The custom-ignored directories' listings from the last exclusion walk.
@@ -2783,6 +2797,8 @@ impl WorkspaceFeed {
             .exclusion
             .commit_patch(epoch, domain, base, updated);
         drop(displaced);
+        #[cfg(test)]
+        self.exclusion_commits.fetch_add(1, Ordering::Release);
     }
 
     /// Shed the kept `.base` snapshot and exclusion fallback index (dropping
