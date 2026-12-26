@@ -1548,6 +1548,13 @@ pub struct RunningServer {
     accept: Option<JoinHandle<()>>,
     reaper: Option<JoinHandle<()>>,
     prewarm: Option<JoinHandle<()>>,
+    sql_preopen: Option<SqlPreopenTask>,
+    /// True when `stop_serving` timed out waiting for `sql_preopen` during a
+    /// non-handover stop: `stop()` keeps the singleton flock held and
+    /// `stop_process()` exits via `_exit(0)` so the kernel closes the flock
+    /// and any detached `DuckDB` file handles atomically without running C++
+    /// atexit destructors under the live `DuckDB` thread.
+    sql_preopen_detached: bool,
     saver: Option<JoinHandle<()>>,
     registry: Arc<Registry>,
     socket_path: PathBuf,
@@ -1606,7 +1613,14 @@ impl RunningServer {
         // from a crashed predecessor — remove it before binding.
         let _ = std::fs::remove_file(&config.socket_path);
         let listener = UnixListener::bind(&config.socket_path)?;
-        Self::serve(config, registry, listener, singleton, Vec::new())
+        Self::serve(
+            config,
+            registry,
+            listener,
+            singleton,
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
     /// Start a daemon that replaces the one serving `config`'s cache root
@@ -1637,6 +1651,7 @@ impl RunningServer {
     ///
     /// As [`RunningServer::succeed`], plus [`io::ErrorKind::Interrupted`] when
     /// `stop` is raised before the handover commits.
+    #[allow(clippy::too_many_lines)]
     pub fn succeed_until(config: Config, stop: &AtomicBool) -> io::Result<Self> {
         if stop.load(Ordering::SeqCst) {
             return Err(succession_interrupted());
@@ -1727,13 +1742,20 @@ impl RunningServer {
                         .filter(|e| e.workspace.is_dir())
                         .collect();
                     registry.adopt_entries(entries);
+                    let preopen_sql = select_sql_preopen_targets(&registry, &warm, &subscribed);
                     timing::say!(
                         "registry: took over from the serving daemon ({} workspace(s) warm, {} connection(s) carried)",
                         warm.len(),
                         conns.len()
                     );
-                    let server =
-                        Self::serve(config, Arc::clone(&registry), listener, singleton, conns)?;
+                    let server = Self::serve(
+                        config,
+                        Arc::clone(&registry),
+                        listener,
+                        singleton,
+                        conns,
+                        preopen_sql,
+                    )?;
                     abort_store.disarm();
                     return Ok(server);
                 }
@@ -1810,6 +1832,7 @@ impl RunningServer {
         listener: UnixListener,
         singleton: DrawerLock,
         carried: Vec<Parked>,
+        preopen_sql: Vec<PathBuf>,
     ) -> io::Result<Self> {
         let dir = config.registry_dir().to_path_buf();
         listener.set_nonblocking(true)?;
@@ -1858,6 +1881,18 @@ impl RunningServer {
             build_sha: config.build_sha.clone().map(Arc::from),
             succession: succession.clone(),
         });
+        // Start post-takeover SQL cache pre-open right after the outgoing
+        // daemon closed its DuckDB handles (`Offer::Granted`) and before
+        // resuming carried connections so any early `sql` call coalesces onto
+        // the in-flight open while `read`/`put` experience zero extra silence.
+        let sql_preopen = (!preopen_sql.is_empty()).then(|| {
+            spawn_sql_preopen(
+                registry.clone(),
+                shutdown.clone(),
+                succession.clone(),
+                preopen_sql,
+            )
+        });
         // Connections a predecessor passed resume before the first accept:
         // their callers have waited longest.
         for parked in carried {
@@ -1892,6 +1927,8 @@ impl RunningServer {
             accept: Some(accept),
             reaper: Some(reaper),
             prewarm: Some(prewarm),
+            sql_preopen,
+            sql_preopen_detached: false,
             saver: Some(saver),
             registry,
             socket_path: config.socket_path,
@@ -1969,7 +2006,7 @@ impl RunningServer {
         // is settled after the stop.
         self.stop();
         before_exit();
-        if !self.handed_over() {
+        if !self.handed_over() && !self.sql_preopen_detached {
             return;
         }
         self.registry.abort_residency_store();
@@ -1994,7 +2031,9 @@ impl RunningServer {
         self.succession.close_listener();
         self.shutdown.store(true, Ordering::SeqCst);
         self.stop_serving();
-        self.succession.release_singleton();
+        if !self.sql_preopen_detached {
+            self.succession.release_singleton();
+        }
     }
 
     /// Wait for in-flight commits across all served workspaces BEFORE removing
@@ -2099,6 +2138,13 @@ impl RunningServer {
         }
         if let Some(handle) = self.prewarm.take() {
             let _ = handle.join();
+        }
+        if let Some(task) = self.sql_preopen.take() {
+            self.registry.cancel_in_flight_sql_opens();
+            if !task.join_bounded(self.drain_cold_builds) {
+                self.sql_preopen_detached = true;
+                timing::say!("registry: shutdown while sql pre-open is still in flight");
+            }
         }
         if let Some(handle) = self.saver.take() {
             let _ = handle.join();
@@ -2614,6 +2660,128 @@ fn spawn_reaper(
             }
         }
     })
+}
+
+/// Order warmed workspaces that already have an on-disk `sql.duckdb` cache for
+/// post-takeover pre-open: subscribed workspaces first, then most recently
+/// used, capped to the configured SQL cache open budget.
+fn select_sql_preopen_targets(
+    registry: &Registry,
+    warm: &[PathBuf],
+    subscribed: &[SubscribedState],
+) -> Vec<PathBuf> {
+    let sub_set: std::collections::HashSet<&Path> =
+        subscribed.iter().map(|s| s.workspace.as_path()).collect();
+    let last_use: HashMap<PathBuf, u64> = registry
+        .entries()
+        .into_iter()
+        .map(|entry| (entry.workspace, entry.last_use))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut targets: Vec<PathBuf> = warm
+        .iter()
+        .filter(|ws| seen.insert((*ws).clone()) && registry.has_sql_cache_file(ws))
+        .cloned()
+        .collect();
+    targets.sort_by(|a, b| {
+        let a_sub = sub_set.contains(a.as_path());
+        let b_sub = sub_set.contains(b.as_path());
+        b_sub.cmp(&a_sub).then_with(|| {
+            let a_used = last_use.get(a).copied().unwrap_or(0);
+            let b_used = last_use.get(b).copied().unwrap_or(0);
+            b_used.cmp(&a_used).then_with(|| a.cmp(b))
+        })
+    });
+    if let Some(max_open) = registry.sql_budget_max_open() {
+        targets.truncate(max_open);
+    }
+    targets
+}
+
+/// Bounded-join handle for the post-takeover SQL pre-open thread so graceful
+/// shutdown (`SIGTERM`) cannot hang indefinitely behind a slow WAL replay while
+/// test fixtures (`drain_cold_builds = 30s`) still wait for clean completion.
+#[derive(Debug)]
+struct SqlPreopenTask {
+    handle: JoinHandle<()>,
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl SqlPreopenTask {
+    fn join_bounded(self, budget: Duration) -> bool {
+        let (lock, cv) = &*self.done;
+        let mut finished = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = Instant::now() + budget;
+        while !*finished {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, _) = cv
+                .wait_timeout(finished, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            finished = guard;
+        }
+        drop(finished);
+        let _ = self.handle.join();
+        true
+    }
+}
+
+/// Post-takeover background pre-open of existing `sql.duckdb` caches
+/// (`tasks/first-sql-after-takeover-slow`): runs after `Offer::Granted` once
+/// the outgoing daemon has released every `DuckDB` handle, gated on
+/// `succession.background_pass()` per workspace so a subsequent handover never
+/// races `close_clean_sql_stores`.
+///
+/// Strictly pre-opens existing handles without running inline `prewarm_sql`
+/// projections, so schema bumps or stale caches never block foreground `sql`,
+/// handover drain, `unregister`, or `SIGTERM` behind an uninterruptible rebuild.
+fn spawn_sql_preopen(
+    registry: Arc<Registry>,
+    shutdown: Arc<AtomicBool>,
+    succession: Arc<Succession>,
+    targets: Vec<PathBuf>,
+) -> SqlPreopenTask {
+    struct SignalDone(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for SignalDone {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut finished = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *finished = true;
+            cv.notify_all();
+        }
+    }
+
+    let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let signal = Arc::clone(&done);
+    let handle = thread::spawn(move || {
+        let _done = SignalDone(signal);
+        let stopping = Arc::clone(&shutdown);
+        let _watch = fs::caller::watch(move || {
+            stopping
+                .load(Ordering::SeqCst)
+                .then_some(fs::caller::Gone::Stopping)
+        });
+        for ws in targets {
+            let _pass = loop {
+                if shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(pass) = succession.background_pass() {
+                    break pass;
+                }
+                thread::sleep(PREWARM_TICK);
+            };
+            let span = timing::op::phase("warm.sql_preopen");
+            let _ = registry.preopen_sql_store_if_existing(&ws);
+            span.stop();
+        }
+    });
+    SqlPreopenTask { handle, done }
 }
 
 /// Pre-warm thread (P2): every `interval`, sweep warm workspaces so file
