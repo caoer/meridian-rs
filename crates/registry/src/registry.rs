@@ -271,6 +271,20 @@ struct SqlOpenFlight {
     unregistered: AtomicBool,
 }
 
+/// Outcome of one non-blocking pre-open attempt for an existing SQL cache
+/// (`spawn_sql_preopen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqlPreopenOutcome {
+    /// Handle is open (already open or freshly opened).
+    Opened,
+    /// Transient `sql_stores` lock contention (`WouldBlock`); retry after a
+    /// brief pause while not shutting down.
+    RetryBusy,
+    /// Terminal skip for this pre-open pass (absent file, cold/unregistered,
+    /// open already in flight by a caller, budget full, cancelled, or error).
+    Skipped,
+}
+
 /// Error from [`Registry::sql_store_until`], distinguishing caller departure
 /// and wait-bound expiry from underlying `DuckDB` / I/O open failures.
 #[derive(Debug)]
@@ -5853,12 +5867,37 @@ impl Registry {
     /// checkpoint), skips when another open is already in flight or the SQL
     /// open-cache budget is full, and re-checks budget + caller status at
     /// publish time.
-    pub(crate) fn preopen_sql_store_if_existing(&self, workspace: &Path) -> bool {
+    #[cfg(test)]
+    pub(crate) fn lock_sql_stores_for_test(&self) -> impl Drop + '_ {
+        self.sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Pre-open `workspace`'s SQL cache if an on-disk `sql.duckdb` already
+    /// exists, distinguishing transient `sql_stores` lock contention
+    /// (`RetryBusy`) from terminal skips (`Skipped`).
+    pub(crate) fn preopen_sql_store_outcome(&self, workspace: &Path) -> SqlPreopenOutcome {
         if fs::caller::check().is_err() {
-            return false;
+            return SqlPreopenOutcome::Skipped;
         }
-        self.sql_store_inner(workspace, &|| false, None, true)
-            .is_ok()
+        match self.sql_store_inner(workspace, &|| false, None, true) {
+            Ok(_) => SqlPreopenOutcome::Opened,
+            Err(SqlStoreError::View(view::ViewError::Io(err)))
+                if err.kind() == io::ErrorKind::WouldBlock =>
+            {
+                SqlPreopenOutcome::RetryBusy
+            }
+            Err(_) => SqlPreopenOutcome::Skipped,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preopen_sql_store_if_existing(&self, workspace: &Path) -> bool {
+        matches!(
+            self.preopen_sql_store_outcome(workspace),
+            SqlPreopenOutcome::Opened
+        )
     }
 
     pub(crate) fn sql_store_until(
@@ -5942,7 +5981,7 @@ impl Registry {
                 if let Some(existing) = opening.get(workspace) {
                     if require_registered_and_existing {
                         return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
-                            io::ErrorKind::WouldBlock,
+                            io::ErrorKind::AlreadyExists,
                             "sql preopen skipped: open already in flight",
                         ))));
                     }
@@ -5991,8 +6030,7 @@ impl Registry {
                     && let Some(budget) = budget
                     && stores.len() + opening.len() >= budget.open_caches
                 {
-                    return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
-                        io::ErrorKind::WouldBlock,
+                    return Err(SqlStoreError::View(view::ViewError::Io(io::Error::other(
                         "sql preopen skipped: sql cache open budget full",
                     ))));
                 }
