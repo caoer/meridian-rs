@@ -6781,13 +6781,6 @@ where
     Slot: Send,
     F: Fn(&str, model::Document, [u8; 32]) -> io::Result<Slot> + Sync,
 {
-    let workers = std::thread::available_parallelism()
-        .map_or(2, |n| n.get().clamp(2, 8))
-        .min(work.len());
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let asker = caller::asker();
-
     struct AbortOnDrop<'a> {
         armed: bool,
         failed: &'a AtomicBool,
@@ -6799,6 +6792,13 @@ where
             }
         }
     }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get().clamp(2, 8))
+        .min(work.len());
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let asker = caller::asker();
 
     let mut rows: Vec<(usize, io::Result<PublishedMover<Slot>>)> = std::thread::scope(|scope| {
         let mut spawner_guard = AbortOnDrop {
