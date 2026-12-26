@@ -1599,6 +1599,79 @@ fn first_mention(text: &str, (schema, name): &(String, String)) -> Option<usize>
         })
 }
 
+/// Live Unix `(dev, ino)` identity of the on-disk file currently held by a
+/// [`SqlStore`], shared with the registry so in-place reopens/swaps
+/// (`recover_retired`, `recreate`, `swap_in`) keep detached-handle matching
+/// accurate without locking `Mutex<SqlStore>`.
+#[derive(Clone, Debug, Default)]
+pub struct SqlFileIdentity(Arc<Mutex<Option<(u64, u64)>>>);
+
+impl SqlFileIdentity {
+    fn new(id: Option<(u64, u64)>) -> Self {
+        Self(Arc::new(Mutex::new(id)))
+    }
+
+    /// The current `(dev, ino)` opened by this store, or `None` if unavailable.
+    #[must_use]
+    pub fn get(&self) -> Option<(u64, u64)> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set(&self, id: Option<(u64, u64)>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = id;
+    }
+}
+
+/// Lock-free fence handle for a [`SqlStore`]: allows the registry to retire a
+/// detached handle and interrupt its active reads without acquiring
+/// `Mutex<SqlStore>`, and prevents `recover_retired` from touching `&self.file`
+/// after the handle has been fenced.
+#[derive(Clone, Debug)]
+pub struct SqlFencer(Arc<(AtomicBool, Mutex<std::sync::Weak<InstancePolicy>>)>);
+
+impl SqlFencer {
+    fn new(policy: &Arc<InstancePolicy>) -> Self {
+        Self(Arc::new((
+            AtomicBool::new(false),
+            Mutex::new(Arc::downgrade(policy)),
+        )))
+    }
+
+    fn update_policy(&self, policy: &Arc<InstancePolicy>) {
+        *self
+            .0
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(policy);
+    }
+
+    /// Whether this store has been fenced by the registry.
+    #[must_use]
+    pub fn is_fenced(&self) -> bool {
+        self.0.0.load(Ordering::Acquire)
+    }
+
+    /// Fence this store and retire/interrupt its active `InstancePolicy`.
+    pub fn fence(&self, reason: &str) {
+        self.0.0.store(true, Ordering::Release);
+        let policy = self
+            .0
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade();
+        if let Some(policy) = policy {
+            InstancePolicy::retire(&policy, reason);
+        }
+    }
+}
+
 /// Callback fired on drop STRICTLY AFTER [`SqlStore`]'s `DuckDB` connection
 /// and `SnapshotReader` source have closed and released the OS file lock.
 pub struct SqlCloseHook(Option<Box<dyn FnOnce() + Send>>);
@@ -1712,11 +1785,14 @@ pub struct SqlStore {
     /// checkpoint (`PRAGMA disable_checkpoint_on_shutdown`) and drops the handle
     /// without refusing handover, leaving the intact WAL for the successor.
     checkpoint_failed: bool,
-    /// Unix `(dev, ino)` of `self.file` captured at open and refreshed on every
-    /// in-place reopen/swap (`adopt_base` via `replace_instance`). Used in
-    /// `Drop` to disable shutdown checkpointing if the drawer file was unlinked
-    /// or replaced with a different inode.
-    opened_file_id: Option<(u64, u64)>,
+    /// Live Unix `(dev, ino)` of `self.file` captured at open and refreshed on
+    /// every in-place reopen/swap (`adopt_base` via `replace_instance`). Shared
+    /// with the registry so `DetachedSqlHandle` always observes the live inode.
+    opened_file_id: SqlFileIdentity,
+    /// Shared lock-free fencer updated across `replace_instance`; once fenced,
+    /// active reads are interrupted and `recover_retired` refuses to touch
+    /// `&self.file`.
+    fencer: SqlFencer,
     /// Test-only hook invoked in `Drop` while `self.conn` is still open (after
     /// `Arc::strong_count` reaches 0, before `DuckDB` teardown finishes).
     before_close: Option<SqlCloseHook>,
@@ -1741,15 +1817,20 @@ impl Drop for SqlStore {
         drop(slot);
 
         // If the drawer file was unlinked or replaced on disk (or its inode
-        // could not be captured), disable DuckDB's implicit shutdown checkpoint
-        // so this detached handle does not touch `.wal`/`.tmp` at a path now
-        // owned by a newer instance.
+        // could not be captured, or the handle was fenced), disable DuckDB's
+        // implicit shutdown checkpoint as defense-in-depth.
         #[cfg(unix)]
-        if self.opened_file_id.is_none() || sql_file_identity(&self.file) != self.opened_file_id {
-            let _ = self.conn.execute_batch("ROLLBACK");
-            let _ = self
-                .conn
-                .execute_batch("PRAGMA disable_checkpoint_on_shutdown");
+        {
+            let opened = self.opened_file_id.get();
+            if self.fencer.is_fenced()
+                || opened.is_none()
+                || sql_file_identity(&self.file) != opened
+            {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                let _ = self
+                    .conn
+                    .execute_batch("PRAGMA disable_checkpoint_on_shutdown");
+            }
         }
 
         if let Some(hook) = self.before_close.take() {
@@ -2864,6 +2945,12 @@ impl SqlStore {
     fn replace_instance(&mut self, mut next: Self) -> Result<(), ViewError> {
         next.snapshots = std::mem::take(&mut self.snapshots);
         next.synced_seq = self.synced_seq;
+        // Refresh the shared live file identity and fencer policy so registry
+        // handles always observe the post-swap/post-reopen inode and policy.
+        self.opened_file_id.set(next.opened_file_id.get());
+        next.opened_file_id = self.opened_file_id.clone();
+        self.fencer.update_policy(&next.policy);
+        next.fencer = self.fencer.clone();
         next.on_closed = self.on_closed.take();
         next.before_close = self.before_close.take();
         *self = next;
@@ -2871,6 +2958,18 @@ impl SqlStore {
             self.snapshot_reader()?;
         }
         Ok(())
+    }
+
+    /// Shared live Unix `(dev, ino)` identity cell for this store.
+    #[must_use]
+    pub fn file_identity(&self) -> SqlFileIdentity {
+        self.opened_file_id.clone()
+    }
+
+    /// Shared lock-free fencer for this store.
+    #[must_use]
+    pub fn fencer(&self) -> SqlFencer {
+        self.fencer.clone()
     }
 
     /// Install a callback that runs strictly after `self.conn` has finished
@@ -3148,12 +3247,14 @@ impl SqlStore {
         max_threads: Option<u64>,
         dirty: bool,
     ) -> Result<SqlStore, ViewError> {
+        let policy = Arc::default();
+        let fencer = SqlFencer::new(&policy);
         let store = SqlStore {
             conn,
             snapshots: SnapshotReader::default(),
             file: file.to_path_buf(),
             baseline: Arc::new(Vec::new()),
-            policy: Arc::default(),
+            policy,
             memory_limit,
             max_threads,
             threads: 1,
@@ -3164,7 +3265,8 @@ impl SqlStore {
             uncheckpointed: dirty || wal_nonempty(file),
             synced_seq: 0,
             checkpoint_failed: false,
-            opened_file_id: sql_file_identity(file),
+            opened_file_id: SqlFileIdentity::new(sql_file_identity(file)),
+            fencer,
             before_close: None,
             on_closed: None,
         };
@@ -3276,6 +3378,11 @@ impl SqlStore {
     /// still open (re-interrupting every registered read first), or a `DuckDB`
     /// / I/O failure if reopening the file fails.
     pub fn recover_retired(&mut self) -> Result<(), ViewError> {
+        if self.fencer.is_fenced() {
+            return Err(policy_error(
+                "sql cache handle detached from registry; refusing reopen",
+            ));
+        }
         if self.policy.check().is_ok() {
             return Ok(());
         }

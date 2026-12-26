@@ -230,13 +230,15 @@ pub(crate) enum NamedReadPins {
     CheckTargets,
 }
 
-/// One workspace's open SQL cache, its drop-completion tracker, and the tick
-/// of its last use.
+/// One workspace's open SQL cache, its shared live file identity & fencer, its
+/// drop-completion tracker, and the tick of its last use.
 #[derive(Debug)]
 struct SqlHandle {
     snapshots: view::store::SnapshotReader,
     store: Arc<Mutex<view::store::SqlStore>>,
     used: u64,
+    file_id: view::store::SqlFileIdentity,
+    fencer: view::store::SqlFencer,
     close_flight: Arc<SqlCloseFlight>,
 }
 
@@ -258,6 +260,21 @@ impl SqlCloseFlight {
         let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
         *done = true;
         self.cv.notify_all();
+    }
+
+    fn wait_until(&self, deadline: Instant) -> bool {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, _) = self
+                .cv
+                .wait_timeout(done, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            done = guard;
+        }
+        true
     }
 
     fn wait_for_caller(
@@ -295,7 +312,8 @@ impl SqlCloseFlight {
 /// live `Weak` eligible for same-inode reuse and re-promotion).
 #[derive(Debug)]
 struct DetachedSqlHandle {
-    file_id: Option<(u64, u64)>,
+    file_id: view::store::SqlFileIdentity,
+    fencer: view::store::SqlFencer,
     store: Weak<Mutex<view::store::SqlStore>>,
     snapshots: view::store::SnapshotReader,
     flight: Arc<SqlCloseFlight>,
@@ -3603,13 +3621,27 @@ impl Registry {
     /// in the returned guards so [`Self::close_sql_stores`] still sees exact
     /// outstanding-handle counts.
     pub(crate) fn begin_sql_read_drain(&self) -> Vec<view::store::ReadDrainGuard> {
-        let stores: Vec<Arc<Mutex<view::store::SqlStore>>> = self
+        let mut stores: Vec<Arc<Mutex<view::store::SqlStore>>> = self
             .sql_stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
             .map(|handle| Arc::clone(&handle.store))
             .collect();
+        {
+            let mut closing = self
+                .sql_closing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Self::prune_sql_closing(&mut closing);
+            for entries in closing.values() {
+                for entry in entries {
+                    if let Some(live) = entry.store.upgrade() {
+                        stores.push(live);
+                    }
+                }
+            }
+        }
         stores
             .into_iter()
             .filter_map(|store| store.try_lock().ok().map(|guard| guard.begin_read_drain()))
@@ -3719,6 +3751,25 @@ impl Registry {
             if !flight.wait_until(overall_deadline) {
                 timing::say!(
                     "registry: pre-handover sql checkpoint timed out waiting for in-flight open"
+                );
+                return false;
+            }
+        }
+        let closing_flights: Vec<Arc<SqlCloseFlight>> = {
+            let mut closing = self
+                .sql_closing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Self::prune_sql_closing(&mut closing);
+            closing
+                .values()
+                .flat_map(|entries| entries.iter().map(|entry| Arc::clone(&entry.flight)))
+                .collect()
+        };
+        for flight in closing_flights {
+            if !flight.wait_until(overall_deadline) {
+                timing::say!(
+                    "registry: pre-handover sql checkpoint timed out waiting for detached/closing sql store"
                 );
                 return false;
             }
@@ -3986,14 +4037,14 @@ impl Registry {
     fn push_closing_barrier(
         closing: &mut HashMap<PathBuf, Vec<DetachedSqlHandle>>,
         workspace: PathBuf,
-        file_id: Option<(u64, u64)>,
         handle: &SqlHandle,
     ) {
         closing
             .entry(workspace)
             .or_default()
             .push(DetachedSqlHandle {
-                file_id,
+                file_id: handle.file_id.clone(),
+                fencer: handle.fencer.clone(),
                 store: Weak::new(),
                 snapshots: handle.snapshots.clone(),
                 flight: Arc::clone(&handle.close_flight),
@@ -4003,14 +4054,14 @@ impl Registry {
     fn push_detached_live(
         closing: &mut HashMap<PathBuf, Vec<DetachedSqlHandle>>,
         workspace: PathBuf,
-        file_id: Option<(u64, u64)>,
         handle: &SqlHandle,
     ) {
         closing
             .entry(workspace)
             .or_default()
             .push(DetachedSqlHandle {
-                file_id,
+                file_id: handle.file_id.clone(),
+                fencer: handle.fencer.clone(),
                 store: Arc::downgrade(&handle.store),
                 snapshots: handle.snapshots.clone(),
                 flight: Arc::clone(&handle.close_flight),
@@ -4047,11 +4098,10 @@ impl Registry {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             Self::prune_sql_closing_for(&mut closing, key);
-            let file_id = self.sql_file_identity(key);
             if Arc::strong_count(&handle.store) > 1 {
-                Self::push_detached_live(&mut closing, key.to_path_buf(), file_id, handle);
+                Self::push_detached_live(&mut closing, key.to_path_buf(), handle);
             } else {
-                Self::push_closing_barrier(&mut closing, key.to_path_buf(), file_id, handle);
+                Self::push_closing_barrier(&mut closing, key.to_path_buf(), handle);
             }
         }
         (removed, flight)
@@ -4085,12 +4135,7 @@ impl Registry {
             let mut removed = Vec::with_capacity(idle.len());
             for key in idle {
                 if let Some(handle) = stores.remove(&key) {
-                    Self::push_closing_barrier(
-                        &mut closing,
-                        key.clone(),
-                        self.sql_file_identity(&key),
-                        &handle,
-                    );
+                    Self::push_closing_barrier(&mut closing, key, &handle);
                     removed.push(handle);
                 }
             }
@@ -5503,7 +5548,6 @@ impl Registry {
     /// Evict least-recently-used idle open sql caches under `sql_stores` until
     /// `stores.len() + reserve <= budget.open_caches` or no idle handle remains.
     fn take_idle_sql_stores_over_budget(
-        &self,
         stores: &mut HashMap<PathBuf, SqlHandle>,
         closing: &mut HashMap<PathBuf, Vec<DetachedSqlHandle>>,
         budget: crate::residency::SqlBudget,
@@ -5518,12 +5562,7 @@ impl Registry {
                 .map(|(key, _)| key.clone());
             let Some(key) = idle else { break };
             if let Some(handle) = stores.remove(&key) {
-                Self::push_closing_barrier(
-                    closing,
-                    key.clone(),
-                    self.sql_file_identity(&key),
-                    &handle,
-                );
+                Self::push_closing_barrier(closing, key, &handle);
                 evicted.push(handle);
             }
         }
@@ -5634,15 +5673,12 @@ impl Registry {
             }
             let tick = self.sql_clock.fetch_add(1, Ordering::Relaxed);
             let (flight, evicted_before_open) = {
-                let reg_guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-                let is_registered = reg_guard.contains_key(workspace);
+                let reg_guard = require_registered_and_existing
+                    .then(|| self.inner.read().unwrap_or_else(PoisonError::into_inner));
                 let eng_guard = require_registered_and_existing
                     .then(|| self.engines.read().unwrap_or_else(PoisonError::into_inner));
-                if require_registered_and_existing
-                    && (!is_registered
-                        || eng_guard
-                            .as_ref()
-                            .is_some_and(|engines| !engines.contains_key(workspace)))
+                if let (Some(map), Some(engines)) = (&reg_guard, &eng_guard)
+                    && (!map.contains_key(workspace) || !engines.contains_key(workspace))
                 {
                     return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
                         io::ErrorKind::NotFound,
@@ -5687,7 +5723,7 @@ impl Registry {
                     let opening_len = opening.len();
                     let evicted = budget
                         .map(|budget| {
-                            self.take_idle_sql_stores_over_budget(
+                            Self::take_idle_sql_stores_over_budget(
                                 &mut stores,
                                 &mut closing,
                                 budget,
@@ -5703,85 +5739,8 @@ impl Registry {
                     drop(evicted);
                     return Ok(store);
                 }
-                // Closing-first scan: wait off-lock for any handle whose
-                // `SqlStore::drop` is still in progress (`upgrade() == None`
-                // and `!flight.is_done()`) before reusing or opening a file.
-                if let Some(wait_close) = closing.get(workspace).and_then(|entries| {
-                    entries
-                        .iter()
-                        .find(|entry| entry.store.upgrade().is_none())
-                        .map(|entry| Arc::clone(&entry.flight))
-                }) {
-                    if require_registered_and_existing {
-                        return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "sql preopen skipped: sql store closing in flight",
-                        ))));
-                    }
-                    drop(closing);
-                    drop(opening);
-                    drop(stores);
-                    drop(eng_guard);
-                    drop(reg_guard);
-                    wait_close.wait_for_caller(caller_left, deadline)?;
-                    continue;
-                }
-                // Same-inode live detached handle reuse (and re-promotion back
-                // into `sql_stores` when the workspace is registered).
-                let current_file_id = self.sql_file_identity(workspace);
-                let live_same_inode = closing.get(workspace).and_then(|entries| {
-                    entries.iter().enumerate().find_map(|(idx, entry)| {
-                        let live = entry.store.upgrade()?;
-                        #[cfg(unix)]
-                        let matches = current_file_id.is_some() && entry.file_id == current_file_id;
-                        #[cfg(not(unix))]
-                        let matches = true;
-                        matches.then_some((idx, live))
-                    })
-                });
-                if let Some((idx, live)) = live_same_inode {
-                    let evicted = if is_registered {
-                        let entry = {
-                            let entries = closing
-                                .get_mut(workspace)
-                                .expect("closing entry still present");
-                            let entry = entries.swap_remove(idx);
-                            if entries.is_empty() {
-                                closing.remove(workspace);
-                            }
-                            entry
-                        };
-                        stores.insert(
-                            workspace.to_path_buf(),
-                            SqlHandle {
-                                snapshots: entry.snapshots,
-                                store: Arc::clone(&live),
-                                used: tick,
-                                close_flight: entry.flight,
-                            },
-                        );
-                        let opening_len = opening.len();
-                        budget
-                            .map(|budget| {
-                                self.take_idle_sql_stores_over_budget(
-                                    &mut stores,
-                                    &mut closing,
-                                    budget,
-                                    opening_len,
-                                )
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    drop(closing);
-                    drop(opening);
-                    drop(stores);
-                    drop(eng_guard);
-                    drop(reg_guard);
-                    drop(evicted);
-                    return Ok(live);
-                }
+                // Check `sql_opening` BEFORE detached reuse/re-promotion so an
+                // in-flight open can never race and overwrite a re-promoted handle.
                 if let Some(existing) = opening.get(workspace) {
                     if require_registered_and_existing {
                         return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
@@ -5825,6 +5784,115 @@ impl Registry {
                         FlightOutcome::Pending => unreachable!("wait_for_caller returned pending"),
                     }
                 }
+                // Inspect `sql_closing[workspace]` (every entry still has
+                // `!flight.is_done()`). Never open a fresh `SqlStore` at the
+                // same drawer path while ANY detached or closing handle still
+                // exists — even on a different/unlinked inode, because DuckDB
+                // accesses `.wal` and `recover_retired`/`recreate` by path.
+                if let Some(entries) = closing.get(workspace) {
+                    // 1. Closing-first: any handle already mid-Drop (`upgrade() == None`).
+                    if let Some(wait_close) = entries
+                        .iter()
+                        .find(|entry| entry.store.upgrade().is_none())
+                        .map(|entry| Arc::clone(&entry.flight))
+                    {
+                        if require_registered_and_existing {
+                            return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "sql preopen skipped: sql store closing in flight",
+                            ))));
+                        }
+                        drop(closing);
+                        drop(opening);
+                        drop(stores);
+                        drop(eng_guard);
+                        drop(reg_guard);
+                        wait_close.wait_for_caller(caller_left, deadline)?;
+                        continue;
+                    }
+                    // 2. Single live same-inode detached handle (Unix only, live
+                    //    `SqlStore::opened_file_id` matching disk): reuse and
+                    //    re-promote into `sql_stores` when registered.
+                    let current_file_id = self.sql_file_identity(workspace);
+                    let single_same_inode = if entries.len() == 1 {
+                        let entry = &entries[0];
+                        entry.store.upgrade().filter(|_| {
+                            current_file_id.is_some() && entry.file_id.get() == current_file_id
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(live) = single_same_inode {
+                        let is_registered = match &reg_guard {
+                            Some(map) => map.contains_key(workspace),
+                            None => self
+                                .inner
+                                .try_read()
+                                .is_ok_and(|map| map.contains_key(workspace)),
+                        };
+                        let evicted = if is_registered {
+                            let entry = closing
+                                .remove(workspace)
+                                .expect("closing entry present")
+                                .pop()
+                                .expect("single entry present");
+                            stores.insert(
+                                workspace.to_path_buf(),
+                                SqlHandle {
+                                    snapshots: entry.snapshots,
+                                    store: Arc::clone(&live),
+                                    used: tick,
+                                    file_id: entry.file_id,
+                                    fencer: entry.fencer,
+                                    close_flight: entry.flight,
+                                },
+                            );
+                            let opening_len = opening.len();
+                            budget
+                                .map(|budget| {
+                                    Self::take_idle_sql_stores_over_budget(
+                                        &mut stores,
+                                        &mut closing,
+                                        budget,
+                                        opening_len,
+                                    )
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        drop(closing);
+                        drop(opening);
+                        drop(stores);
+                        drop(eng_guard);
+                        drop(reg_guard);
+                        drop(evicted);
+                        return Ok(live);
+                    }
+                    // 3. Any live detached handle on a different/unlinked inode
+                    //    (or unknown/non-Unix identity, or multiple entries):
+                    //    fence it lock-free so active writers/reopens stop
+                    //    immediately, then wait off-lock for its `SqlStore::drop`
+                    //    to return before opening a fresh store at this path.
+                    let wait_entry = &entries[0];
+                    wait_entry
+                        .fencer
+                        .fence("sql cache drawer replaced or unregistered; awaiting teardown");
+                    let wait_close = Arc::clone(&wait_entry.flight);
+                    if require_registered_and_existing {
+                        return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "sql preopen skipped: awaiting detached sql store teardown",
+                        ))));
+                    }
+                    drop(closing);
+                    drop(opening);
+                    drop(stores);
+                    drop(eng_guard);
+                    drop(reg_guard);
+                    wait_close.wait_for_caller(caller_left, deadline)?;
+                    continue;
+                }
                 if caller_left() || fs::caller::check().is_err() {
                     return Err(SqlStoreError::CallerLeft);
                 }
@@ -5845,7 +5913,7 @@ impl Registry {
                 let opening_len = opening.len();
                 let evicted = budget
                     .map(|budget| {
-                        self.take_idle_sql_stores_over_budget(
+                        Self::take_idle_sql_stores_over_budget(
                             &mut stores,
                             &mut closing,
                             budget,
@@ -5860,11 +5928,10 @@ impl Registry {
                 drop(reg_guard);
                 (flight, evicted)
             };
-            // Drop LRU-evicted idle caches OFF-LOCK (each already guarded by
-            // its `SqlCloseFlight` in `sql_closing`) before opening the new
-            // cache so DuckDB shutdown checkpoints never stall other workspaces.
-            drop(evicted_before_open);
 
+            // Arm `FinishSqlOpen` BEFORE dropping `evicted_before_open` so even
+            // a panic during off-lock eviction removes `flight` from
+            // `sql_opening` and wakes all waiters.
             let mut finish_guard = FinishSqlOpen {
                 sql_opening: &self.sql_opening,
                 workspace: workspace.to_path_buf(),
@@ -5872,6 +5939,7 @@ impl Registry {
                 outcome: None,
                 finished: false,
             };
+            drop(evicted_before_open);
 
             #[cfg(test)]
             park_at(&self.pause_in_sql_open, workspace);
@@ -5902,10 +5970,18 @@ impl Registry {
             let close_flight = Arc::new(SqlCloseFlight::default());
             let close_signal = Arc::clone(&close_flight);
             let mut store = store;
+            let file_id = store.file_identity();
+            let fencer = store.fencer();
             store.set_on_closed(view::store::SqlCloseHook::new(move || {
                 close_signal.mark_done();
             }));
-            let mut pending = Some((snapshots, Arc::new(Mutex::new(store)), close_flight));
+            let mut pending = Some((
+                snapshots,
+                Arc::new(Mutex::new(store)),
+                file_id,
+                fencer,
+                close_flight,
+            ));
             let published = {
                 let mut stores = self
                     .sql_stores
@@ -5916,13 +5992,14 @@ impl Registry {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if flight.cancelled.load(Ordering::Acquire)
+                    || stores.contains_key(workspace)
                     || (require_registered_and_existing
                         && (fs::caller::check().is_err()
                             || budget.is_some_and(|b| stores.len() >= b.open_caches)))
                 {
                     None
                 } else {
-                    let (snapshots, store, close_flight) =
+                    let (snapshots, store, file_id, fencer, close_flight) =
                         pending.take().expect("pending handle present");
                     stores.insert(
                         workspace.to_path_buf(),
@@ -5930,6 +6007,8 @@ impl Registry {
                             snapshots,
                             store: Arc::clone(&store),
                             used: tick,
+                            file_id,
+                            fencer,
                             close_flight,
                         },
                     );
@@ -10252,12 +10331,7 @@ impl Registry {
                         .is_some_and(|handle| Arc::strong_count(&handle.store) == 1)
                         && let Some(handle) = stores.remove(key)
                     {
-                        Self::push_closing_barrier(
-                            &mut closing,
-                            key.clone(),
-                            self.sql_file_identity(key),
-                            &handle,
-                        );
+                        Self::push_closing_barrier(&mut closing, key.clone(), &handle);
                         demoted.insert(key.clone());
                         removed.push(handle);
                     }
@@ -10659,12 +10733,7 @@ impl Registry {
                     .is_some_and(|handle| Arc::strong_count(&handle.store) == 1)
                     && let Some(handle) = stores.remove(key)
                 {
-                    Self::push_closing_barrier(
-                        &mut closing,
-                        key.clone(),
-                        self.sql_file_identity(key),
-                        &handle,
-                    );
+                    Self::push_closing_barrier(&mut closing, key.clone(), &handle);
                     removed.push(handle);
                 }
             }
@@ -12628,20 +12697,27 @@ mod engine_tests {
         let canonical = workspace::canonicalize(&ws).unwrap();
         reg.register(&canonical);
         let before = reg.sql_store(&canonical).expect("the sql cache opens");
+        let before_weak = Arc::downgrade(&before);
 
         assert!(reg.unregister(&canonical));
         assert!(
             !reg.sql_stores.lock().unwrap().contains_key(&canonical),
             "the sql handle leaves with the registration"
         );
+        // Release the caller's handle (representing an active query finishing)
+        // before reopening a fresh file at the same drawer path: the registry
+        // refuses to open a second DuckDB instance on that path while the old
+        // unlinked handle is still live so its WAL/recreate cannot clobber the
+        // new file.
+        drop(before);
 
         let drawer = cache::drawer_dir(&reg.cache_root, &canonical);
         fs::remove_dir_all(&drawer).unwrap();
         reg.register(&canonical);
-        let after = reg.sql_store(&canonical).expect("a fresh sql cache opens");
+        let _after = reg.sql_store(&canonical).expect("a fresh sql cache opens");
         assert!(
-            !Arc::ptr_eq(&before, &after),
-            "re-registration opens a new handle, not the removed file's"
+            before_weak.upgrade().is_none(),
+            "re-registration opens a new handle after the old one dropped"
         );
         assert!(
             drawer.join(view::store::SQL_CACHE_FILENAME).exists(),
@@ -18772,60 +18848,88 @@ mod engine_tests {
         drop(reopened);
     }
 
-    /// PR #701 R2 (R1 P1 #2): `sql_closing` tracks multiple live detached
-    /// handles without overwriting or dropping on inode mismatch, re-promotes
-    /// a reused same-inode handle into `sql_stores` when registered, and
-    /// dropping an unlinked-drawer detached handle never clobbers the fresh
-    /// file at the same path.
+    /// PR #701 R3 (P0 #1 + P1 #2/#5):
+    /// - Re-registering without deleting the drawer reuses and re-promotes a
+    ///   live same-inode detached handle into `sql_stores` (visible to
+    ///   `open_sql_store` and `sql_reader`).
+    /// - When the drawer is removed while a detached handle `s1` is still live,
+    ///   `sql_store_until` fences `s1` (`is_retired()` + `recover_retired()`
+    ///   refused) and waits for `s1`'s `SqlStore::drop` to return instead of
+    ///   opening a fresh `s2` over `s1`'s drawer path.
+    /// - `checkpoint_dirty_sql_stores_unquiesced` waits for (and times out on)
+    ///   live detached/closing handles so handover never raises `quiesce` early.
     #[test]
-    fn detached_sql_handles_track_multiple_repromote_on_reuse_and_drop_unlinked_safely() {
+    fn detached_sql_handles_repromote_same_inode_and_fence_await_unlinked_before_reopen() {
         let home = tempfile::tempdir().unwrap();
         let reg = registry_in(home.path());
         let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
         reg.register(&ws);
 
+        // 1. Same-inode reuse + re-promotion into `sql_stores`.
         let s1 = reg.sql_store(&ws).expect("open s1");
         assert!(reg.unregister(&ws));
-        let drawer = cache::drawer_dir(&reg.cache_root, &ws);
-        fs::remove_dir_all(&drawer).unwrap();
-
-        // Re-register with fresh drawer while s1 is still held: s1 stays tracked.
-        reg.register(&ws);
-        let s2 = reg.sql_store(&ws).expect("open fresh s2");
-        assert!(!Arc::ptr_eq(&s1, &s2));
-        assert_eq!(
-            reg.close_clean_sql_stores(),
-            Err(SqlCloseRefused::InUse),
-            "live unlinked-inode s1 must remain tracked until drop completes"
-        );
-
-        // Second in-use unregister appends s2 without overwriting s1.
-        assert!(reg.unregister(&ws));
         assert!(reg.open_sql_store(&ws).is_none());
-
-        // Re-register WITHOUT deleting drawer: sql_store reuses AND re-promotes s2.
         reg.register(&ws);
-        let s2_reused = reg.sql_store(&ws).expect("reuse s2");
-        assert!(Arc::ptr_eq(&s2, &s2_reused));
+        let s1_reused = reg.sql_store(&ws).expect("reuse s1");
+        assert!(Arc::ptr_eq(&s1, &s1_reused));
         assert!(
             reg.open_sql_store(&ws)
-                .is_some_and(|live| Arc::ptr_eq(&live, &s2)),
+                .is_some_and(|live| Arc::ptr_eq(&live, &s1)),
             "reused same-inode detached handle must be re-promoted into sql_stores"
         );
         assert!(
             reg.sql_reader(&ws).is_some(),
             "re-promoted handle must be visible to sql_reader"
         );
+        drop(s1_reused);
 
-        // Drop unlinked s1 while s2 owns the new drawer file: s2 remains intact.
+        // 2. Unlinked drawer while s1 is still live: handover waits/refuses,
+        //    and sql_store_until fences s1 and waits for drop before opening s2.
+        assert!(reg.unregister(&ws));
+        let drawer = cache::drawer_dir(&reg.cache_root, &ws);
+        fs::remove_dir_all(&drawer).unwrap();
+        reg.register(&ws);
+
+        assert!(
+            !reg.checkpoint_dirty_sql_stores_unquiesced(Duration::from_millis(60)),
+            "pre-handover checkpoint must not report clean while detached s1 is still live"
+        );
+        assert_eq!(
+            reg.close_clean_sql_stores(),
+            Err(SqlCloseRefused::InUse),
+            "close_clean_sql_stores must refuse while detached s1 is still live"
+        );
+
+        let blocked = reg.sql_store_until(
+            &ws,
+            &|| false,
+            Some(Instant::now() + Duration::from_millis(80)),
+        );
+        assert!(
+            matches!(blocked, Err(SqlStoreError::TimedOut)),
+            "sql_store_until must NOT open a fresh store while unlinked s1 is still live, got {blocked:?}"
+        );
+        {
+            let mut guard = s1.lock().unwrap();
+            assert!(
+                guard.is_retired(),
+                "unlinked detached s1 must be fenced/retired when a fresh open awaits it"
+            );
+            assert!(
+                guard.recover_retired().is_err(),
+                "fenced detached s1 must refuse recover_retired so it never touches the drawer path"
+            );
+        }
+
+        // Once s1 drops, a fresh store opens cleanly at the drawer path.
         drop(s1);
-        drop(s2_reused);
+        let s2 = reg.sql_store(&ws).expect("fresh s2 opens after s1 drops");
         {
             let mut guard = s2.lock().unwrap();
             let one: i64 = guard
                 .connection()
                 .query_row("SELECT 1", [], |r| r.get(0))
-                .expect("s2 connection intact after unlinked s1 dropped");
+                .expect("s2 connection intact");
             assert_eq!(one, 1);
             guard.checkpoint().expect("s2 checkpoints cleanly");
         }
