@@ -636,14 +636,28 @@ engine-side.
   observation across `WorkspaceRing::settle`, `cycle_locked(Work::Tell)`,
   `prepare_unvouchable_unquiesced`, `cycle_inner`, and `sync_baseline_silent`
   (every quiet adoption arm verifies `state.watch.stands_at(&memo_root, &memo_scope)`
-  under that same `state` lock; `WorkspaceRing::settle` returns `Err(WouldBlock)`
-  if `state.watch.root().is_some()` and `state.root_id` cannot be adopted onto
-  `checked.root_id()`; `sync_baseline_silent` falls through to the slow path
-  when `!disk_matches_ring_root`; priming in `prime_beside` and
+  under that same `state` lock, including `WorkspaceRing::settle`'s `None` arm
+  when `baseline == None` races a prime or `root_id` differs;
+  `WorkspaceRing::settle` checks `root_id` adoption preconditions BEFORE
+  `take_scope` mutates `WatchState` or prunes debt in `ScopeOnly`, `settle_on`,
+  and `settle_on_moved`, returning `Err(WouldBlock)` if `state.watch.root().is_some()`
+  and `state.root_id` cannot be adopted onto `checked.root_id()`;
+  `sync_baseline_silent` falls through to the slow path when
+  `!disk_matches_ring_root`; priming in `prime_beside` and
   `cycle_locked(Work::Prime)` stamps `state.root_id` strictly from a
   `CheckedRoot` minted by `lock_published_memo`, never falling back to live-disk
-  `dir_identity`; `reconcile_seen` refuses unprimed or mismatched rings and
-  re-verifies `matches_checked` after its off-lock disk walk before publishing).
+  `dir_identity`; on a mover race or root swap in `cycle_locked(Work::Prime)`
+  where `wire_serve::watch::prime` leaves the watch unprimed, `cycle_locked`
+  drops `.meridian/write.lock` immediately and returns `Locked::PrimeRaced` or
+  `Locked::StalePair` so `cycle_unless` re-observes and re-captures
+  `PrimeSnapshot` off-lock (never walking the full corpus under
+  `.meridian/write.lock`, and treating a swap-gap `NotFound` as retryable
+  `WorkspaceBusy`); `reconcile_seen` refuses unprimed or mismatched rings and
+  re-verifies `matches_checked` after its off-lock mover disk walk before
+  publishing; handover `acquire_handover_write_lock` and `map_prep_obs_err`
+  map `NotFound` or an invalid published root to `WorkspaceBusy` after
+  retiring/collapsing any live feed so handover never commits unflushed across
+  a root swap gap).
   Steady-state `drain_inner` (`checked == None`) pins `snapshotted_root_id` /
   `behind_root_id` (`is_some()`) when reading a hole or `behind` and enforces
   BOTH `state.root_id == pinned` and live disk identity before `watch::fill`,
@@ -1969,8 +1983,13 @@ pass so `SIGKILL` or crash debris is reclaimed without restarting the resident.
 The raw-store primitive (`crates/registry/src/raw_store.rs`) retains identity,
 length and a relocatable record handle, never a second in-memory body. Its
 deduplication index holds weak references, so it cannot keep obsolete versions
-alive. Reads verify the record framing, checksum and content digest; an error
-is a fallible read, never absence or a live-source fallback. Compaction writes
+alive. Appends may shard across a fixed set of digest-keyed writer stripes so
+concurrent writers for distinct digests write and verify independent segment
+files in parallel while concurrent retentions of the same digest still
+serialize on one stripe and publish one physical record; compaction locks all
+stripes in fixed order before relocating live records. Reads verify the record
+framing, checksum and content digest; an error is a fallible read, never
+absence or a live-source fallback. Compaction writes
 and verifies all replacement records before moving handles, while readers
 retain the exact segment they opened. The owner explicitly runs reclamation;
 no background worker or startup recovery grants old segments authority.
@@ -3053,7 +3072,7 @@ boundary includes:
 | `crates/registry/src/script_op.rs` | Pure hash-domain reads retain entry-version handles across rebuilds and watcher advances; own-write overlays and live commit guards remain intact. Keep the existing out-of-domain and effects-mode live-read boundaries. |
 | `crates/query/src/relocate.rs`, `crates/wire-serve/src/{relocate,remove,middleware}.rs`, `crates/check/src/`, `crates/mrd/src/{check_cmd,check_armed,repair_cmd,status_cmd,walk_cmd}.rs` | Referrer, link, check and policy scans enumerate every member and stream pinned documents; cold residency never means absence. Preserve the existing atomic write-plan/guard rules. |
 | `crates/view/src/{facts,lib,read_face,store,walk}.rs`, `crates/registry/src/{sql_op,mw_sql}.rs`, `crates/mrd/src/sql.rs` | Build or refresh SQL from a bounded stream over complete membership, retaining atomic generation publication/rollback; a cache shed is not a deletion from SQL. Existing SQL memory settings are independent. |
-| `crates/fs/src/lib.rs`, `crates/registry/src/{registry,parsed_cache}.rs`, `crates/parse-cache/src/snapshot.rs` | Cold build, incremental movers and snapshot save/restore stream through the same slots without accumulating a second eager corpus. |
+| `crates/fs/src/lib.rs`, `crates/registry/src/{registry,parsed_cache}.rs`, `crates/parse-cache/src/snapshot.rs` | Cold build, incremental movers and snapshot save/restore stream through the same slots without accumulating a second eager corpus; bulk cold/mover passes and snapshot adoption may run across a bounded worker pool where each worker publishes its slot and drops the parsed tree before claiming the next member, preserving deterministic lowest-index error semantics and exact `CorpusIndex` parity. |
 | `crates/policy/src/`, `crates/wire-serve/src/watch.rs` | Rule/reaction inputs use explicit pins and retain before/after identity; subscription classification uses the backed baseline of §6.4. |
 
 An operation that needs a multi-file write plan may retain its plan, but
@@ -3124,15 +3143,18 @@ later pass validated. `WarmOutcome::Built.docs` continues to
 count actual parses, including zero when a cold engine restores completely.
 
 **Restore under a host.** With a residency host (§6.8, the engine's bodies)
-the adoption is streamed (`parse_cache::snapshot::scan`): each verified
-record the current leaf set wants is decoded, published as a cold slot over
-retained backing at every current path whose leaf is its digest, entered
-into the name index at the position a from-scratch build gives it, and
-dropped before the next record is read. The adopted slots, conditions,
-leaves and index are the prior of the §6.8 pass over slots, so the pass
-reads and parses exactly the leaves no record covered. A slot that cannot be
-published ends the adoption, and the build is the pass over the empty
-generation.
+the adoption streams bounded batches from `corpus.v1` across a bounded worker
+pool: the reader verifies the header and stream framing while workers verify
+record checksums, decode each wanted record, publish it as a cold slot over
+retained backing, and drop the decoded tree before claiming the next record,
+keeping transient payload and parse-tree memory bounded to the in-flight batch
+and worker count rather than the corpus size. First-valid-record-per-digest
+order is preserved, and the name index is built in one sorted pass over the
+adopted slots' paths and aliases to match a from-scratch build identically.
+The adopted slots, conditions, leaves and index are the prior of the §6.8 pass
+over slots, so the pass reads and parses exactly the leaves no record covered.
+A slot that cannot be published ends the adoption, and the build is the pass
+over the empty generation.
 
 **Storage and saving.** A streaming, checksummed snapshot keeps restore to
 one sequential file instead of one file per document. Entries are keyed by

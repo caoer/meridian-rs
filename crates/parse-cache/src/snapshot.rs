@@ -1,7 +1,7 @@
 //! Sequential snapshot framing. Generic byte streams only; no filesystem I/O.
 //! Entries are independent checksummed objects. A torn tail preserves earlier
 //! verified entries; the footer distinguishes a complete save from a prefix.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -369,6 +369,161 @@ pub struct Scanned {
     pub fingerprint: String,
     /// False after any damaged record or missing/invalid footer.
     pub complete: bool,
+}
+
+/// One raw wanted record streamed from a snapshot for parallel verification
+/// and decoding (merkle-spec §6.9).
+#[derive(Debug)]
+pub struct RawRecord {
+    /// Zero-based stream order, so first-valid-record-per-digest wins even
+    /// when workers finish out of order.
+    pub seq: u64,
+    pub tag: u8,
+    pub digest: [u8; 32],
+    pub sum: [u8; 32],
+    pub payload: Vec<u8>,
+}
+
+/// Verify one [`RawRecord`]'s checksum and decode it into an [`Object`].
+/// - `None`: checksum mismatch or malformed payload (caller marks `complete = false`).
+/// - `Some(None)`: valid abstention record (`tag == 2`, empty payload).
+/// - `Some(Some(object))`: valid decoded document or invalid-UTF-8 condition.
+#[must_use]
+pub fn verify_and_decode(record: &RawRecord) -> Option<Option<Object>> {
+    if checksum(record.tag, &record.digest, &record.payload) != record.sum {
+        return None;
+    }
+    match record.tag {
+        0 => crate::decode(&record.payload, &record.digest).map(|doc| Some(Object::Doc(doc))),
+        1 => String::from_utf8(record.payload.clone())
+            .ok()
+            .filter(|why| why.starts_with("is not UTF-8 ("))
+            .map(|why| Some(Object::Unserved(why))),
+        2 if record.payload.is_empty() => Some(None),
+        _ => None,
+    }
+}
+
+/// Read `len` raw bytes without hashing and without pre-allocating `len` up
+/// front so a corrupt length on a truncated stream cannot over-allocate.
+fn read_raw_payload(input: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(len.min(64 * 1024));
+    let mut buffer = [0; 16 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = remaining.min(buffer.len());
+        input.read_exact(&mut buffer[..n])?;
+        bytes.extend_from_slice(&buffer[..n]);
+        remaining -= n;
+    }
+    Ok(bytes)
+}
+
+/// Stream raw wanted records in bounded batches (at most `max_records` or
+/// `max_bytes` of raw payloads per batch) so a residency host can verify,
+/// decode, and publish records in parallel with bounded transient memory
+/// (merkle-spec §6.9).
+///
+/// Unwanted records are streamed and checksum-checked without retaining their
+/// payloads, matching [`scan`]'s `complete` semantics. The caller must also
+/// AND `Scanned.complete` with whether every [`verify_and_decode`] returned
+/// `Some(_)`.
+///
+/// # Errors
+/// A missing/incompatible/corrupt header, or what `on_batch` returns.
+pub fn scan_raw_batches<S: std::hash::BuildHasher>(
+    mut input: impl Read,
+    workspace: &Path,
+    wanted: &HashSet<[u8; 32], S>,
+    max_records: usize,
+    max_bytes: usize,
+    should_stop: impl Fn() -> bool,
+    mut on_batch: impl FnMut(Vec<RawRecord>) -> io::Result<()>,
+) -> io::Result<Scanned> {
+    let (fingerprint, header) = read_header(&mut input, workspace)?;
+    let max_records = max_records.max(1);
+    let max_bytes = max_bytes.max(1);
+    let mut stream = blake3::Hasher::new();
+    stream.update(&header);
+    let mut sound = true;
+    let mut seq = 0u64;
+    let mut batch: Vec<RawRecord> = Vec::with_capacity(max_records.min(256));
+    let mut batch_bytes = 0usize;
+    let footer_ok = loop {
+        if should_stop() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "snapshot scan aborted",
+            ));
+        }
+        let mut tag = [0];
+        if input.read_exact(&mut tag).is_err() {
+            break false;
+        }
+        if tag[0] == END {
+            let mut sum = [0; 32];
+            let mut extra = [0];
+            break input.read_exact(&mut sum).is_ok()
+                && sum == *stream.finalize().as_bytes()
+                && input.read(&mut extra).is_ok_and(|n| n == 0)
+                && sound;
+        }
+        if tag[0] > 2 {
+            break false;
+        }
+        let mut digest = [0; 32];
+        let mut length = [0; 8];
+        let mut sum = [0; 32];
+        if input.read_exact(&mut digest).is_err()
+            || input.read_exact(&mut length).is_err()
+            || input.read_exact(&mut sum).is_err()
+        {
+            break false;
+        }
+        let Ok(len) = usize::try_from(u64::from_le_bytes(length)) else {
+            break false;
+        };
+        if len > crate::MAX_ENTRY_BYTES {
+            break false;
+        }
+        stream.update(&tag);
+        stream.update(&digest);
+        stream.update(&length);
+        stream.update(&sum);
+        if wanted.contains(&digest) {
+            let Ok(payload) = read_raw_payload(&mut input, len) else {
+                break false;
+            };
+            batch_bytes = batch_bytes.saturating_add(payload.len());
+            batch.push(RawRecord {
+                seq,
+                tag: tag[0],
+                digest,
+                sum,
+                payload,
+            });
+            seq += 1;
+            if batch.len() >= max_records || batch_bytes >= max_bytes {
+                let send = std::mem::replace(&mut batch, Vec::with_capacity(max_records.min(256)));
+                batch_bytes = 0;
+                on_batch(send)?;
+            }
+        } else {
+            let Ok((_, actual_sum)) = read_payload(&mut input, len, tag[0], &digest, false) else {
+                break false;
+            };
+            if actual_sum != sum {
+                sound = false;
+            }
+        }
+    };
+    if !batch.is_empty() {
+        on_batch(batch)?;
+    }
+    Ok(Scanned {
+        fingerprint,
+        complete: footer_ok,
+    })
 }
 
 /// Stream a snapshot's usable prefix: each verified object whose digest

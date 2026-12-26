@@ -1499,8 +1499,14 @@ it is `mrd daemon`.
   `quiesce`) or marked checkpoint-failed is closed with
   `PRAGMA disable_checkpoint_on_shutdown`, so no `DuckDB` checkpoint runs while
   callers are held and the small intact WAL is left on disk for the successor
-  to replay (the same rule daemon stop uses). Only a cache still in use refuses
-  (`busy: "a sql cache in use"`).
+  to replay (the same rule daemon stop uses). A cache still in use refuses
+  (`busy: "a sql cache in use"`). If `PRAGMA disable_checkpoint_on_shutdown`
+  fails on any dirty or checkpoint-failed cache (for example after a query ran
+  `SET lock_configuration=true`), the error is logged (including for retired
+  caches), no cache is dropped under `quiesce`, and the resident refuses
+  (`busy: "a sql cache could not skip shutdown checkpoint"`), resuming parked
+  callers immediately so pre-quiesce recovery and checkpointing run outside
+  `quiesce` on the next try.
 - **The commit.** The successor answers `{"adopted":true}`; the resident
   answers `{"released":true}` and exits 0 without saving and without removing
   the socket, pidfile or pointer. It ends the process without freeing its
