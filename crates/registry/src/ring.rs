@@ -4407,6 +4407,183 @@ mod tests {
             "folder-guarded DoorPlane::observe must apply queued feed edits on cookie miss"
         );
     }
+
+    /// PR #695 R2 (Barrier hole): when `SetCommitEvent::Barrier` drops
+    /// `Mutex<DomainCache>` during `syncs.flush()` and an outsider edits an
+    /// already-landed target (`V_commit -> V_outside` or ABA bounce
+    /// `V_commit -> V_before`) whose event is absorbed by the live feed during
+    /// the barrier, `overlay_reserved` must NOT mask that outside edit until
+    /// the 30 s `DETECT_FLOOR_CADENCE` backstop — the ordinary 250 ms detect
+    /// cycle must deliver it promptly (and an unrelated outside edit during the
+    /// barrier must stay excluded from the commit frame and prompt too).
+    #[test]
+    fn barrier_already_landed_target_outside_edit_and_aba_stay_prompt() {
+        use wire::{Edit, EditShape, HpathSeg, PutAt, ReceiptAddr, SecRef};
+        use wire_serve::guard::Origin;
+        use wire_serve::write::{ResidentDoor, SpliceArgs, splice};
+
+        for scenario in [
+            "unrelated_other",
+            "already_landed_target",
+            "already_landed_aba",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let orig_target = "# Target\n\ninitial body.\n";
+            let orig_other = "# Other\n\ninitial other.\n";
+            let ws = workspace(
+                tmp.path(),
+                &[
+                    ("area/target.md", orig_target),
+                    ("other.md", orig_other),
+                    ("a_receipts/log.md", "# Receipts\n"),
+                ],
+            );
+            let reg = Arc::new(registry_in(tmp.path()));
+            reg.register(&ws.0);
+            let (ring, cache) = reg
+                .door_pair_within(&ws.0, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)
+                .unwrap();
+            let _sub = ring.subscribe();
+            let (base_root, _seq0) = ring.prime(&ws, &reg).unwrap();
+            assert_eq!(base_root, disk_root(&ws));
+
+            let plane = DoorPlane::published(&reg, &ws, &ring, &cache);
+            let observe = || plane.chain_head();
+            let resident = Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: Some(&plane),
+            });
+            let sp = SpliceArgs {
+                id: None,
+                origin: Origin::Wire,
+                path: wire::Path("area/target.md".into()),
+                actor: Some("agent:test".into()),
+                now: Some("2026-12-26T01:05:00Z".into()),
+                receipt: Some(ReceiptAddr {
+                    path: wire::Path("a_receipts/log.md".into()),
+                    anchor: "r-000301".into(),
+                }),
+                if_root: None,
+                premises: Vec::new(),
+                dry: false,
+                force: true,
+                edits: vec![Edit {
+                    target: SecRef::Hpath {
+                        hpath: vec![HpathSeg {
+                            h: "Target".into(),
+                            n: None,
+                        }],
+                    },
+                    edit: EditShape::Put {
+                        at: PutAt::Content,
+                        text: "\ncommitted body.\n".into(),
+                    },
+                    if_node_rev: None,
+                }],
+                plan_edits: Vec::new(),
+                pin: None,
+                fields: BTreeMap::default(),
+            };
+
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_h = Arc::clone(&fired);
+            let ws_h = ws.clone();
+            let reg_h = Arc::clone(&reg);
+            let cache_h = Arc::clone(&cache);
+            let scenario_owned = scenario.to_owned();
+            let orig_target_owned = orig_target.to_owned();
+
+            let out = fs::with_force_cross_mount_receipt(|| {
+                fs::with_on_fsync_dir(
+                    move |_dir| {
+                        if !fired_h.swap(true, Ordering::SeqCst) {
+                            let (rel, new_bytes) = match scenario_owned.as_str() {
+                                "unrelated_other" => {
+                                    ("other.md", "# Other\n\noutsider during barrier.\n")
+                                }
+                                "already_landed_target" => (
+                                    "area/target.md",
+                                    "# Target\n\noutsider overwrite during barrier.\n",
+                                ),
+                                "already_landed_aba" => {
+                                    ("area/target.md", orig_target_owned.as_str())
+                                }
+                                _ => unreachable!(),
+                            };
+                            write(&ws_h.0, rel, new_bytes);
+                            let feed = reg_h.live_feed(&ws_h.0).expect("live feed");
+                            let cookie = feed.cookie_barrier(
+                                &ws_h.0,
+                                crate::registry::DOOR_COOKIE_TIMEOUT,
+                            );
+                            assert_eq!(cookie, crate::feed::CookieOutcome::Seen);
+                            let _ = reg_h.domain_cache(&ws_h.0);
+                            let absorbed = cache_h.lock().unwrap().leaf_digest(Path::new(rel));
+                            assert_eq!(
+                                absorbed,
+                                Some(model::leaf_digest(new_bytes.as_bytes())),
+                                "{scenario_owned}: outside edit must be absorbed during Barrier"
+                            );
+                        }
+                    },
+                    || splice(&ws, Some(&plane), &sp, &[], resident).expect("splice succeeds"),
+                )
+            });
+            assert!(fired.load(Ordering::SeqCst), "{scenario}: barrier fired");
+            let commit_frame = out.committed.expect("commit frame");
+            let commit_files: Vec<&str> = commit_frame
+                .delta
+                .files
+                .iter()
+                .map(|f| f.path.0.as_str())
+                .collect();
+            assert_eq!(
+                commit_files,
+                vec!["area/target.md", "a_receipts/log.md"],
+                "{scenario}: commit frame must name only this commit's files"
+            );
+
+            let seq_after_commit = ring.seq();
+            let (watch_root, watch_scope) = {
+                let st = ring.state();
+                (
+                    st.watch.root().cloned().expect("watch root"),
+                    st.watch.scope().cloned().expect("watch scope"),
+                )
+            };
+            assert!(
+                !reg.vouched_quiet_under(
+                    &ws.0,
+                    &model::MerkleRoot(watch_root.0.clone()),
+                    &watch_scope,
+                ),
+                "{scenario}: vouched_quiet_under must not mask outside edit made during Barrier"
+            );
+            assert!(
+                ring.cycle(&ws, &reg, false).expect("ordinary cycle"),
+                "{scenario}: ordinary 250ms detect cycle must deliver outside edit without waiting for 30s backstop"
+            );
+            let frames = ring.frames_after(seq_after_commit);
+            assert_eq!(frames.len(), 1, "{scenario}: one follow-up frame");
+            let expected_path = if scenario == "unrelated_other" {
+                "other.md"
+            } else {
+                "area/target.md"
+            };
+            assert_eq!(
+                told(&frames[0]),
+                vec![expected_path],
+                "{scenario}: follow-up frame must name the outside edit"
+            );
+            assert_eq!(
+                ring.state().watch.root(),
+                Some(&disk_root(&ws)),
+                "{scenario}: watch root must match disk after ordinary detect cycle"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

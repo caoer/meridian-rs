@@ -15961,6 +15961,114 @@ mod stable_trust_tests {
         assert_eq!(root_after, crate::domain_snapshot(&root).unwrap().1);
     }
 
+    /// PR #695 R2 (seq-gating `PartialSweep` / `retain_unobserved_reads`):
+    /// (1) an aborted warm/cold sweep whose reads were taken BEFORE
+    /// `invalidate_for_reobserve` must NOT re-insert transient pre-rollback
+    /// leaves into `self.leaves` once `scope_seen` is cleared;
+    /// (2) an aborted cold sweep across a concurrent `note_concurrent_membership`
+    /// must likewise be discarded rather than retaining reads taken under a
+    /// superseded membership generation.
+    #[test]
+    fn retain_unobserved_reads_discards_partial_sweep_after_invalidation_or_seq_move() {
+        // Case 1: warm sweep reads transient D2 and aborts with Gone::Left;
+        // rollback runs invalidate_for_reobserve (clearing scope_seen and
+        // bumping observe_seq/membership_seq/mut_seq). retain_unobserved_reads
+        // must discard partial.moved so phantom D2 never re-enters self.leaves.
+        {
+            let files: Vec<(String, Vec<u8>)> = (0..80)
+                .map(|i| (format!("f{i:02}.md"), format!("# File {i}\n").into_bytes()))
+                .collect();
+            let borrowed: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+            let (_tmp, root) = workspace(&borrowed);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            let mut cache = DomainCache::new();
+            let _ = cache.root(&root).unwrap();
+
+            // Write transient D2 on f00.md..f19.md; settle past granule so
+            // the aborted sweep stamps `seen: Some(...)` on f00.md before aborting.
+            let d2 = b"# Transient D2\n";
+            for i in 0..20 {
+                std::fs::write(root.0.join(format!("f{i:02}.md")), d2).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            let scope = crate::domain::Scope::load(&root).unwrap();
+            let prep = cache.prepare_root_sweep(&root, scope);
+            let outcome = {
+                let looks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let _watch = crate::caller::watch_every(std::time::Duration::ZERO, move || {
+                    (looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 90)
+                        .then_some(crate::caller::Gone::Left)
+                });
+                prep.run_retaining(&root)
+            };
+            let (err, partial) = outcome.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+            let partial = partial.expect("aborted sweep must carry partial reads including f00.md");
+            assert!(
+                partial
+                    .moved
+                    .iter()
+                    .any(|(p, e)| p == Path::new("f00.md") && e.seen.is_some()),
+                "aborted sweep must have read settled f00.md = D2"
+            );
+
+            // Rollback restores D1 on disk and invalidates cache.
+            for (rel_str, bytes) in &files[..20] {
+                std::fs::write(root.0.join(rel_str), bytes).unwrap();
+            }
+            cache.invalidate_for_reobserve(&[Path::new("f00.md")]);
+            assert!(cache.leaf_digest(Path::new("f00.md")).is_none());
+
+            // Now the aborted sweep returns its PartialSweep.
+            cache.retain_unobserved_reads(partial);
+            assert!(
+                cache.leaf_digest(Path::new("f00.md")).is_none(),
+                "retain_unobserved_reads must discard PartialSweep after invalidate_for_reobserve"
+            );
+        }
+
+        // Case 2: cold sweep reads members and aborts with Gone::Left after a
+        // concurrent `note_concurrent_membership` bumped membership_seq/mut_seq.
+        {
+            let files: Vec<(String, Vec<u8>)> = (0..80)
+                .map(|i| (format!("f{i:02}.md"), format!("# File {i}\n").into_bytes()))
+                .collect();
+            let borrowed: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+            let (_tmp, root) = workspace(&borrowed);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            let mut cache = DomainCache::new();
+            let scope = crate::domain::Scope::load(&root).unwrap();
+            let prep = cache.prepare_root_sweep(&root, scope);
+            let outcome = {
+                let looks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let _watch = crate::caller::watch_every(std::time::Duration::ZERO, move || {
+                    (looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 110)
+                        .then_some(crate::caller::Gone::Left)
+                });
+                prep.run_retaining(&root)
+            };
+            let (err, partial) = outcome.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+            let partial = partial.expect("cold sweep must carry partial reads");
+
+            cache.note_concurrent_membership();
+            cache.retain_unobserved_reads(partial);
+            assert!(
+                cache.leaves.is_empty(),
+                "retain_unobserved_reads must discard cold PartialSweep after note_concurrent_membership"
+            );
+        }
+    }
+
     #[test]
     fn chain_root_records_ahead_paths_for_root_moves_plan_and_leaf_delta_plan() {
         use super::{LeafDeltaPlan, RootMovesPlan};
