@@ -69,10 +69,9 @@ impl Sandbox {
         std::fs::canonicalize(&ws).expect("canonical ws")
     }
 
-    /// Where the daemon this sandbox spawns speaks: `<socket-stem>.log`, the
-    /// stem the socket and the pidfile already key off.
+    /// Where the daemon this sandbox spawns speaks: `<cache-root>/registry/daemon.log`.
     fn lane(&self) -> PathBuf {
-        common::child_socket_path(&self.home, &self.cache_home).with_extension("log")
+        common::child_daemon_log(&self.cache_home)
     }
 
     /// `mrd links --json` in `ws`, with the timing mode explicitly OFF — the

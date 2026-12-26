@@ -264,6 +264,10 @@ const STATE_NAME: &str = "state.json";
 /// The published socket pointer's name, inside the registry directory (module
 /// header § Socket placement).
 const SOCKET_POINTER_NAME: &str = "socket";
+/// The persistent daemon log filename, inside the registry directory beside
+/// `state.json` and `socket` (survives reboots; unlike `$XDG_RUNTIME_DIR/mrd/`
+/// on Linux, which is a tmpfs).
+const VOICE_NAME: &str = "daemon.log";
 
 /// Where and how a daemon runs. Construct with [`Config::resolve`] for the
 /// production layout, or build the fields directly to place everything under a
@@ -1535,6 +1539,26 @@ pub fn reachable_socket_path(cache_root: &Path) -> PathBuf {
 /// Returns [`io::ErrorKind::NotFound`] when no cache root resolves.
 pub fn default_socket_path() -> io::Result<PathBuf> {
     Ok(socket_path_for_cache_root(&cache::cache_root()?))
+}
+
+/// The persistent daemon log path for `cache_root`:
+/// `<cache-root>/registry/daemon.log`, beside `state.json` and the `socket`
+/// pointer. Keyed by `cache_root` alone (never `$XDG_RUNTIME_DIR`, which is a
+/// tmpfs erased on reboot on Linux), so the log survives reboots and every
+/// client and daemon sharing a cache root agrees on one path.
+#[must_use]
+pub fn voice_path_for_cache_root(cache_root: &Path) -> PathBuf {
+    cache_root.join(REGISTRY_DIR).join(VOICE_NAME)
+}
+
+/// The default per-user daemon log path: [`voice_path_for_cache_root`] of the
+/// env-resolved cache root.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::NotFound`] when no cache root resolves.
+pub fn default_voice_path() -> io::Result<PathBuf> {
+    Ok(voice_path_for_cache_root(&cache::cache_root()?))
 }
 
 /// A running daemon: the accept loop and reaper thread, the shared registry,
@@ -5002,7 +5026,8 @@ pub(crate) fn write_door_pair(
     // them, without a bound: not a write's to pay.
     let feed = registry.feed_of(ws, &cache);
     if feed.is_some_and(|feed| feed.incomplete_watch_count() == 0) {
-        let _ = registry.door_observation_vouched(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
+        let _ =
+            registry.door_observation_vouched_coalesced(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
     }
     Ok((ring, cache))
 }
@@ -5025,7 +5050,8 @@ pub(crate) fn write_door_memo(
     // them, without a bound: not a write's to pay.
     let feed = registry.feed_of(ws, &cache);
     if feed.is_some_and(|feed| feed.incomplete_watch_count() == 0) {
-        let _ = registry.door_observation_vouched(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
+        let _ =
+            registry.door_observation_vouched_coalesced(ws, &cache, timeout.min(DOOR_PROBE_BUDGET));
     }
     Ok(cache)
 }
