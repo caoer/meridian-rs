@@ -508,3 +508,112 @@ fn sql_store_incremental_sync_reprojects_when_secondary_prefix_toggles() {
         .is_some()
     );
 }
+
+#[test]
+fn sql_store_incremental_sync_reprojects_secondary_with_inline_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+    let mut store = SqlStore::open(&db_path).unwrap();
+
+    // Gen 1: block list with inline comments (including a comma inside a comment).
+    let docs_v1 = duplicate_corpus(Some(
+        "---\nversion: 2\nsecondary:\n  - \"past/\"  # older, legacy copy\n  - \"archive/\"\n---\n# Domain\n",
+    ));
+    store
+        .sync(
+            &docs_v1,
+            &RootedCorpus::ambient(&docs_v1),
+            None,
+            None,
+            "b3:v1",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+
+    // Gen 2: remove `secondary:` — incremental sync must revert unchanged pages.
+    let docs_v2 = duplicate_corpus(Some("---\nversion: 2\n---\n# Domain\n"));
+    store
+        .sync(
+            &docs_v2,
+            &RootedCorpus::ambient(&docs_v2),
+            None,
+            None,
+            "b3:v2",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+    );
+    assert!(
+        store_opt_str(
+            &store,
+            "SELECT candidates::VARCHAR FROM link WHERE src_path='tasks/t1.md' AND target_raw='a1b2c3d4'"
+        )
+        .is_some()
+    );
+
+    // Gen 3: multiline flow list with inline comments.
+    let docs_v3 = duplicate_corpus(Some(
+        "---\nversion: 2\nsecondary: [\n  \"past/\", # older copy\n  \"archive/\"\n]\n---\n# Domain\n",
+    ));
+    store
+        .sync(
+            &docs_v3,
+            &RootedCorpus::ambient(&docs_v3),
+            None,
+            None,
+            "b3:v3",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT candidates::VARCHAR FROM link WHERE src_path='tasks/t1.md' AND target_raw='a1b2c3d4'"
+        ),
+        None
+    );
+
+    // Gen 4: remove `secondary:` again — must revert cleanly from multiline flow too.
+    let docs_v4 = duplicate_corpus(Some("---\nversion: 2\n---\n# Domain\n"));
+    store
+        .sync(
+            &docs_v4,
+            &RootedCorpus::ambient(&docs_v4),
+            None,
+            None,
+            "b3:v4",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+    );
+}

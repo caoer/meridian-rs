@@ -367,6 +367,9 @@ CREATE TABLE IF NOT EXISTS hist.pin_meta (
     gen BIGINT PRIMARY KEY,
     sampled_utc_ms BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hist.secondary_prefixes (
+    prefixes TEXT NOT NULL
+);
 ";
 
 /// Append-only superseded ledgers shared verbatim between fresh v18 creation
@@ -543,6 +546,43 @@ fn is_missing_body_text_rg_table(err: &duckdb::Error) -> bool {
     msg.contains("body_text_rg") && msg.contains("does not exist")
 }
 
+const CREATE_SECONDARY_PREFIXES_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS hist.secondary_prefixes (\
+    prefixes TEXT NOT NULL\
+)";
+
+fn write_secondary_prefixes(conn: &Connection, prefixes: &[String]) -> Result<(), duckdb::Error> {
+    conn.execute_batch(CREATE_SECONDARY_PREFIXES_SQL)?;
+    conn.execute("DELETE FROM hist.secondary_prefixes", [])?;
+    let encoded = serde_json::to_string(prefixes).unwrap_or_else(|_| "[]".to_owned());
+    conn.execute(
+        "INSERT INTO hist.secondary_prefixes (prefixes) VALUES (?)",
+        [encoded],
+    )?;
+    Ok(())
+}
+
+fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<String>>, ViewError> {
+    let mut stmt = match conn.prepare("SELECT prefixes FROM hist.secondary_prefixes") {
+        Ok(stmt) => stmt,
+        Err(ref err) if is_missing_secondary_prefixes_table(err) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut rows = stmt.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let encoded: String = row.get(0)?;
+    let prefixes: Vec<String> = serde_json::from_str(&encoded)
+        .map_err(|e| ViewError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(Some(prefixes))
+}
+
+fn is_missing_secondary_prefixes_table(err: &duckdb::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("secondary_prefixes") && msg.contains("does not exist")
+}
+
 fn body_tables_present(conn: &Connection) -> Result<bool, ViewError> {
     let count: i64 = conn.query_row(
         "SELECT count(*) FROM duckdb_tables() \
@@ -603,6 +643,7 @@ fn init_cache_schema(conn: &Connection) -> Result<(), duckdb::Error> {
             duckdb::params![env!("CARGO_PKG_VERSION"), CACHE_SCHEMA_VERSION],
         )?;
         write_body_text_rg(conn, 0, BodyTextRg::default())?;
+        write_secondary_prefixes(conn, &[])?;
         Ok(())
     })();
     match res {
@@ -4680,6 +4721,9 @@ impl SqlStore {
     }
 
     fn committed_secondary_prefixes(&self) -> Result<Vec<String>, ViewError> {
+        if let Some(prefixes) = read_secondary_prefixes(&self.conn)? {
+            return Ok(prefixes);
+        }
         let mut stmt = self
             .conn
             .prepare("SELECT value FROM main.frontmatter WHERE path = ? AND key = 'secondary'")?;
@@ -4898,6 +4942,12 @@ impl SqlStore {
         }
         if self.body_text_rg_state != BodyTextRgState::TransientFallback {
             write_body_text_rg(&self.conn, plan.counts.generation, body_text_rg)?;
+        }
+        if plan.counts.generation == 1
+            || plan.reproject.contains(model::DOMAIN_CONFIG_PATH)
+            || plan.removed.iter().any(|p| p == model::DOMAIN_CONFIG_PATH)
+        {
+            write_secondary_prefixes(&self.conn, plan.index.secondary_prefixes())?;
         }
         Ok(())
     }

@@ -304,6 +304,9 @@ impl Prepared {
         docs: &Docs,
         touched: &[String],
     ) -> Option<Vec<(String, Option<FileRewrite>)>> {
+        if self.after.secondary_prefixes() != index.secondary_prefixes() {
+            return None;
+        }
         for path in touched {
             let (before, now) = (was.get(path), docs.get(path));
             let old_aliases = before.map(|d| model::doc_aliases(d)).unwrap_or_default();
@@ -402,7 +405,11 @@ fn answer_keys(
 
 /// Build the post-move index: unmoved pages in path order, then each moved page
 /// at its sorted destination.
-fn build_after_index(docs: &Docs, mapping: &BTreeMap<String, String>) -> CorpusIndex {
+fn build_after_index(
+    index: &CorpusIndex,
+    docs: &Docs,
+    mapping: &BTreeMap<String, String>,
+) -> CorpusIndex {
     let mut after = CorpusIndex::new();
     for (path, doc) in docs {
         if !mapping.contains_key(path) {
@@ -413,6 +420,14 @@ fn build_after_index(docs: &Docs, mapping: &BTreeMap<String, String>) -> CorpusI
         if let Some(doc) = docs.get(old) {
             after.insert_ordered(new, doc);
         }
+    }
+    if !docs.contains_key(model::DOMAIN_CONFIG_PATH)
+        && !mapping
+            .values()
+            .any(|dest| dest == model::DOMAIN_CONFIG_PATH)
+        && !index.secondary_prefixes().is_empty()
+    {
+        after.set_secondary_prefixes(index.secondary_prefixes());
     }
     after
 }
@@ -468,7 +483,7 @@ pub fn resolve_edited_resuming(
         return admitted;
     }
     let mapping = mapping_of(docs, spec);
-    let after = build_after_index(docs, &mapping);
+    let after = build_after_index(index, docs, &mapping);
     let destinations: HashSet<String> = mapping.values().cloned().collect();
     let ctx = Ctx {
         index,
@@ -567,7 +582,7 @@ pub fn resolve_edited_resuming(
 #[allow(clippy::too_many_lines)]
 pub fn prepare(index: &CorpusIndex, docs: &Docs, canvases: &Canvases, spec: &MoveSpec) -> Prepared {
     let mapping = mapping_of(docs, spec);
-    let after = build_after_index(docs, &mapping);
+    let after = build_after_index(index, docs, &mapping);
     let after_keys: BTreeSet<String> = docs.keys().map(|p| mapped(&mapping, p)).collect();
     let destinations: HashSet<String> = mapping.values().cloned().collect();
     let ctx = Ctx {
@@ -1827,6 +1842,80 @@ mod tests {
         assert!(
             refreshed.is_none(),
             "slash-alias d/m matching destination basename m must invalidate refresh"
+        );
+    }
+
+    /// Concurrent `meridian/domain.md` edits that add, change, or remove
+    /// `secondary:` change stage-1 resolution across the whole corpus, so
+    /// `Prepared::refresh` must return `None` to force a full replan.
+    #[test]
+    fn refresh_invalidates_when_domain_secondary_prefixes_change() {
+        let none = Canvases::new();
+        let s = spec("live/a1b2c3d4/a1b2c3d4.md", "moved/x1.md", false);
+
+        // Case 1: existing `meridian/domain.md` edited to declare `secondary: ["past/"]`.
+        let (was_index, was_docs) = corpus(&[
+            ("live/a1b2c3d4/a1b2c3d4.md", "# Live\n"),
+            ("past/a1/a1b2c3d4/a1b2c3d4.md", "# Past\n"),
+            ("past/a1/a1b2c3d4/note.md", "See [[a1b2c3d4]].\n"),
+            ("meridian/domain.md", "---\nversion: 2\n---\n# Domain\n"),
+        ]);
+        let (now_index, now_docs) = corpus(&[
+            ("live/a1b2c3d4/a1b2c3d4.md", "# Live\n"),
+            ("past/a1/a1b2c3d4/a1b2c3d4.md", "# Past\n"),
+            ("past/a1/a1b2c3d4/note.md", "See [[a1b2c3d4]].\n"),
+            (
+                "meridian/domain.md",
+                "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+            ),
+        ]);
+        let mut prepared = prepare(&was_index, &was_docs, &none, &s);
+        assert!(
+            prepared
+                .refresh(
+                    &s,
+                    &was_docs,
+                    &now_index,
+                    &now_docs,
+                    &[model::DOMAIN_CONFIG_PATH.to_owned()],
+                )
+                .is_none(),
+            "editing meridian/domain.md secondary: must invalidate refresh"
+        );
+
+        // Case 2: `meridian/domain.md` newly added with `secondary: ["past/"]`.
+        let (was_no_dom_idx, was_no_dom_docs) = corpus(&[
+            ("live/a1b2c3d4/a1b2c3d4.md", "# Live\n"),
+            ("past/a1/a1b2c3d4/a1b2c3d4.md", "# Past\n"),
+            ("past/a1/a1b2c3d4/note.md", "See [[a1b2c3d4]].\n"),
+        ]);
+        let mut prepared_add = prepare(&was_no_dom_idx, &was_no_dom_docs, &none, &s);
+        assert!(
+            prepared_add
+                .refresh(
+                    &s,
+                    &was_no_dom_docs,
+                    &now_index,
+                    &now_docs,
+                    &[model::DOMAIN_CONFIG_PATH.to_owned()],
+                )
+                .is_none(),
+            "adding meridian/domain.md with secondary: must invalidate refresh"
+        );
+
+        // Case 3: `meridian/domain.md` declaring `secondary: ["past/"]` removed.
+        let mut prepared_rm = prepare(&now_index, &now_docs, &none, &s);
+        assert!(
+            prepared_rm
+                .refresh(
+                    &s,
+                    &now_docs,
+                    &was_no_dom_idx,
+                    &was_no_dom_docs,
+                    &[model::DOMAIN_CONFIG_PATH.to_owned()],
+                )
+                .is_none(),
+            "removing meridian/domain.md with secondary: must invalidate refresh"
         );
     }
 

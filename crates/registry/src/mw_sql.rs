@@ -300,6 +300,37 @@ impl model::catalog::NameCorpus for OverlayNameCorpus<'_> {
     }
 }
 
+impl ResidentSnapshot {
+    fn toggled_secondary_names(
+        &self,
+        pending: &BTreeMap<String, Arc<model::Document>>,
+        base_secondary: &[String],
+        next_secondary: &[String],
+    ) -> std::collections::BTreeSet<String> {
+        let old_set: std::collections::BTreeSet<&str> =
+            base_secondary.iter().map(String::as_str).collect();
+        let new_set: std::collections::BTreeSet<&str> =
+            next_secondary.iter().map(String::as_str).collect();
+        let toggled: Vec<&str> = old_set.symmetric_difference(&new_set).copied().collect();
+        let mut names = std::collections::BTreeSet::new();
+        for (path, _) in self.engine.revisions() {
+            if toggled.iter().any(|p| path.starts_with(p)) {
+                names.extend(view::store::name_keys(path));
+                if let Some(aliases) = self.engine.aliases_of(path) {
+                    names.extend(aliases.iter().cloned());
+                }
+            }
+        }
+        for (path, doc) in pending {
+            if toggled.iter().any(|p| path.starts_with(p)) {
+                names.extend(view::store::name_keys(path));
+                names.extend(model::doc_aliases(doc));
+            }
+        }
+        names
+    }
+}
+
 impl ResidentSqlSnapshot for ResidentSnapshot {
     fn head(&self) -> &wire::Root {
         &self.head
@@ -310,19 +341,27 @@ impl ResidentSqlSnapshot for ResidentSnapshot {
         pending: &BTreeMap<String, Arc<model::Document>>,
     ) -> Result<Box<dyn SqlProjection>, SqlWorldError> {
         let projecting = timing::phase("mw.sql.project");
-        let needs_overlay_index = pending.iter().any(|(path, doc)| {
-            if self.engine.revision(path).is_none() {
-                return true;
-            }
-            let new_aliases = model::doc_aliases(doc);
-            let old_aliases = self
-                .engine
-                .pin_read(path)
-                .ok()
-                .flatten()
-                .and_then(|lease| lease.document().ok().map(model::doc_aliases));
-            old_aliases.as_deref() != Some(new_aliases.as_slice())
-        });
+        let base_secondary = self.engine.index.secondary_prefixes();
+        let pending_secondary = pending
+            .get(model::DOMAIN_CONFIG_PATH)
+            .map(|doc| model::secondary_prefixes_from_doc(doc));
+        let secondary_changed = pending_secondary
+            .as_deref()
+            .is_some_and(|next| next != base_secondary);
+        let needs_overlay_index = secondary_changed
+            || pending.iter().any(|(path, doc)| {
+                if self.engine.revision(path).is_none() {
+                    return true;
+                }
+                let new_aliases = model::doc_aliases(doc);
+                let old_aliases = self
+                    .engine
+                    .pin_read(path)
+                    .ok()
+                    .flatten()
+                    .and_then(|lease| lease.document().ok().map(model::doc_aliases));
+                old_aliases.as_deref() != Some(new_aliases.as_slice())
+            });
         let owned_index = if needs_overlay_index {
             let mut idx = (*self.engine.index).clone();
             for (path, doc) in pending {
@@ -341,14 +380,39 @@ impl ResidentSqlSnapshot for ResidentSnapshot {
         } else {
             None
         };
+        let toggled_names = pending_secondary
+            .as_deref()
+            .filter(|_| secondary_changed)
+            .map_or_else(std::collections::BTreeSet::new, |next| {
+                self.toggled_secondary_names(pending, base_secondary, next)
+            });
         let index_ref = owned_index.as_ref().unwrap_or(&self.engine.index);
         let corpus = OverlayNameCorpus {
             engine: &self.engine,
             pending,
         };
+        let read_doc =
+            |path: &str, read: &mut dyn FnMut(&model::Document)| -> Result<(), view::ViewError> {
+                let absent = || std::io::Error::other(format!("no member {path:?} to project"));
+                let lease = self
+                    .engine
+                    .pin_read(path)
+                    .and_then(|lease| lease.ok_or_else(absent))
+                    .map_err(view::ViewError::Io)?;
+                read(lease.document().map_err(view::ViewError::Io)?);
+                Ok(())
+            };
         let overlay = self
             .read
-            .open_overlay(pending, index_ref, &corpus, None, None)
+            .open_overlay_with_moved(
+                pending,
+                index_ref,
+                &corpus,
+                None,
+                None,
+                &toggled_names,
+                (!toggled_names.is_empty()).then_some(&read_doc as &view::store::PageReader<'_>),
+            )
             .map_err(|e| {
                 view_err_to_wire("cannot open middleware sql overlay", &e)
                     .map_or_else(|| SqlWorldError::Fault(e.to_string()), SqlWorldError::Wire)
@@ -915,5 +979,113 @@ def middleware(ctx):
 
         let snap_head = handle.join().unwrap();
         assert_eq!(snap_head, live.at_fingerprint.0);
+    }
+
+    /// Pending edits to an existing `meridian/domain.md` that toggle `secondary:`
+    /// must rebuild the overlay index and reproject both pending AND unchanged
+    /// corpus pages whose link/pin resolution moved under middleware `ctx.sql`.
+    #[test]
+    fn resident_overlay_applies_pending_domain_secondary_edit_to_pending_and_unchanged_pages() {
+        use std::collections::BTreeMap;
+        use wire_serve::middleware::ResidentSqlWorld;
+
+        let home = tempfile::tempdir().expect("home");
+        let cache_dir = home.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let registry = crate::Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        );
+        let ws_dir = tempfile::tempdir().expect("workspace");
+        let ws = workspace::canonicalize(ws_dir.path()).expect("canonicalize");
+
+        let write_page = |rel: &str, bytes: &str| {
+            let full = ws.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, bytes).unwrap();
+        };
+        let parse_doc = |raw: &str| Arc::new(model::build(raw.to_owned(), syntax::parse(raw)));
+
+        write_page("live/a1b2c3d4/a1b2c3d4.md", "# Live\n");
+        write_page("past/a1/a1b2c3d4/a1b2c3d4.md", "# Older\n");
+        write_page("past/a1/a1b2c3d4/note.md", "See [[a1b2c3d4]].\n");
+        write_page(
+            "tasks/t1.md",
+            "---\ntype: task\nowner: \"[[a1b2c3d4]]\"\n---\n# T1\n\nRef [[a1b2c3d4]].\n",
+        );
+        write_page("meridian/domain.md", "---\nversion: 2\n---\n# Domain\n");
+
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+        let domain_cache = registry.domain_cache(&ws);
+        let world = super::ResidentSql::new(&registry, &ws, &domain_cache);
+        let snap = world.open_snapshot().unwrap().unwrap();
+
+        // Pending modifies existing `meridian/domain.md` (adding `secondary: ["past/"]`)
+        // and existing `past/a1/a1b2c3d4/note.md`, while `tasks/t1.md` stays unchanged.
+        let mut pending: BTreeMap<String, Arc<model::Document>> = BTreeMap::new();
+        pending.insert(
+            model::DOMAIN_CONFIG_PATH.to_owned(),
+            parse_doc("---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n"),
+        );
+        pending.insert(
+            "past/a1/a1b2c3d4/note.md".to_owned(),
+            parse_doc("Updated: see [[a1b2c3d4]].\n"),
+        );
+
+        let mut ov = snap.overlay(&pending).expect("open overlay");
+        // Pending page resolves to live copy unambiguously.
+        assert_eq!(
+            column(
+                &mut *ov,
+                "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'"
+            ),
+            ["live/a1b2c3d4/a1b2c3d4.md"]
+        );
+        assert_eq!(
+            column(
+                &mut *ov,
+                "SELECT COALESCE(candidates::VARCHAR, 'NULL') FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'"
+            ),
+            ["NULL"]
+        );
+        // Unchanged corpus page `tasks/t1.md` is also reprojected to the live copy.
+        assert_eq!(
+            column(
+                &mut *ov,
+                "SELECT dest_path FROM link WHERE src_path='tasks/t1.md'"
+            ),
+            ["live/a1b2c3d4/a1b2c3d4.md"]
+        );
+        assert_eq!(
+            column(
+                &mut *ov,
+                "SELECT dest_path FROM frontmatter_link WHERE src_path='tasks/t1.md'"
+            ),
+            ["live/a1b2c3d4/a1b2c3d4.md"]
+        );
+        drop(ov);
+        drop(snap);
+
+        // Reverse toggle: commit `secondary: ["past/"]`, then pending removes it.
+        write_page(
+            "meridian/domain.md",
+            "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+        );
+        crate::sql_op::serve_warm(&registry, &ws, "SELECT 1").unwrap();
+        let snap2 = world.open_snapshot().unwrap().unwrap();
+        let mut pending_remove: BTreeMap<String, Arc<model::Document>> = BTreeMap::new();
+        pending_remove.insert(
+            model::DOMAIN_CONFIG_PATH.to_owned(),
+            parse_doc("---\nversion: 2\n---\n# Domain\n"),
+        );
+        let mut ov2 = snap2.overlay(&pending_remove).expect("open overlay 2");
+        assert_eq!(
+            column(
+                &mut *ov2,
+                "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'"
+            ),
+            ["past/a1/a1b2c3d4/a1b2c3d4.md"]
+        );
     }
 }

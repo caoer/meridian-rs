@@ -239,6 +239,33 @@ mod tests {
         assert_eq!(crate::probe(&current), crate::Probe::Miss);
     }
 
+    /// A drawer built by a pre-U27 binary (`RESOLVE_REV = 1`, `-r1`) must cold
+    /// start under U27 (`RESOLVE_REV >= 2`) so a workspace whose
+    /// `meridian/domain.md` already declared `secondary:` never serves stale
+    /// pre-U27 `link.dest_path` rows.
+    #[test]
+    fn a_drawer_under_pre_u27_r1_segment_cold_starts() {
+        const {
+            assert!(
+                model::RESOLVE_REV >= 2,
+                "U27 secondary-prefix yielding must bump model::RESOLVE_REV past 1"
+            );
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let workspace = Path::new("/home/zt/wiki");
+        let version = sanitize_segment(env!("CARGO_PKG_VERSION"));
+        let pre_u27 = root
+            .join(drawer_key(workspace))
+            .join(format!("{version}-{SCHEMA_SALT}-r1"));
+        crate::register(&pre_u27, workspace).unwrap();
+        assert!(matches!(crate::probe(&pre_u27), crate::Probe::Hit(_)));
+
+        let current = drawer_dir(root, workspace);
+        assert_ne!(current, pre_u27, "pre-U27 -r1 drawer must not be reopened");
+        assert_eq!(crate::probe(&current), crate::Probe::Miss);
+    }
+
     #[test]
     fn cache_root_prefers_xdg_then_home() {
         // Pure function of two inputs; assert the join shape without mutating
