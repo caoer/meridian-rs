@@ -187,6 +187,31 @@ struct WriteCacheHandle<'a> {
     /// Multi-premise file verification completed off `.meridian/write.lock`
     /// during [`Self::refresh`].
     preverified: std::cell::RefCell<Option<PreverifiedPremises>>,
+    /// Armed while a pin+mw splice enters [`Self::hold`] with `mw.used_sql`:
+    /// `MustMatch(expected)` compares `memo.overlay_root()` inside the hold
+    /// against `expected` (`MustMatch(None)` still mismatches any live head).
+    sql_head_check: std::cell::RefCell<SqlHeadExpectation>,
+    /// Set by [`Self::hold_inner`] when `sql_head_check` mismatched inside the
+    /// hold, separating a retryable SQL-head drift from a hard refusal.
+    sql_head_drifted: Cell<bool>,
+}
+
+/// Scoped SQL-head check carried by [`WriteCacheHandle`] while a pin+mw splice
+/// enters [`WriteCacheHandle::hold`].
+enum SqlHeadExpectation {
+    Inactive,
+    MustMatch(Option<Root>),
+}
+
+/// Clears [`WriteCacheHandle::sql_head_check`] on drop so a scoped SQL-head
+/// check cannot leak across retries or calls.
+struct SqlHeadCheckGuard<'d, 'a>(&'d WriteCacheHandle<'a>);
+
+impl Drop for SqlHeadCheckGuard<'_, '_> {
+    fn drop(&mut self) {
+        *self.0.sql_head_check.borrow_mut() = SqlHeadExpectation::Inactive;
+        self.0.sql_head_drifted.set(false);
+    }
 }
 
 /// One covered target's bytes and leaf digest read under the memo lock so
@@ -199,7 +224,7 @@ struct LiveLeaf {
 /// The memo guard and raw target bytes captured by [`WriteCacheHandle::hold_capturing`].
 type HeldTargets<'a> = (fs::MemoGuard<'a, fs::DomainCache>, HashMap<String, Vec<u8>>);
 
-impl WriteCacheHandle<'_> {
+impl<'a> WriteCacheHandle<'a> {
     fn check_deadline(&self) -> Result<(), Box<ErrorBody>> {
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
             let mut error = ErrorBody::new(ErrorCode::WorkspaceBusy);
@@ -208,6 +233,16 @@ impl WriteCacheHandle<'_> {
             return Err(Box::new(error));
         }
         Ok(())
+    }
+
+    fn arm_sql_head_check<'d>(&'d self, expected: Option<Root>) -> SqlHeadCheckGuard<'d, 'a> {
+        self.sql_head_drifted.set(false);
+        *self.sql_head_check.borrow_mut() = SqlHeadExpectation::MustMatch(expected);
+        SqlHeadCheckGuard(self)
+    }
+
+    fn take_sql_head_drifted(&self) -> bool {
+        self.sql_head_drifted.replace(false)
     }
 
     /// [`DoorFeed::refresh`] alone (without file pre-verification).
@@ -350,35 +385,45 @@ impl WriteCacheHandle<'_> {
         .map_err(|e| door_memo_refusal(&e))?;
         // An uncontended lock can succeed even after its time ran out.
         self.check_deadline()?;
-        if guards.is_empty() {
-            return Ok(memo);
-        }
-        let mut absorbed: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
-        for path in targets.iter().filter(|path| guards.cover(path)) {
-            if let Some(leaf) = absorb_live_leaf(root, &mut memo, path)? {
-                absorbed.insert(PathBuf::from(&path.0), leaf.digest);
-                if let Some(cap) = captured.as_deref_mut() {
-                    cap.insert(path.0.clone(), leaf.bytes);
+        if !guards.is_empty() {
+            let mut absorbed: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
+            for path in targets.iter().filter(|path| guards.cover(path)) {
+                if let Some(leaf) = absorb_live_leaf(root, &mut memo, path)? {
+                    absorbed.insert(PathBuf::from(&path.0), leaf.digest);
+                    if let Some(cap) = captured.as_deref_mut() {
+                        cap.insert(path.0.clone(), leaf.bytes);
+                    }
                 }
             }
+            let head = Root(
+                memo.overlay_root()
+                    .map_err(|e| io_refusal(e.to_string()))?
+                    .0,
+            );
+            world_guard(guards.if_root, &head)?;
+            premise_guard_with_preverified(
+                root,
+                &mut memo,
+                guards.premises,
+                &head,
+                self.wide.get(),
+                &read,
+                &absorbed,
+                active_preverified,
+                vouched_now,
+            )?;
         }
-        let head = Root(
-            memo.overlay_root()
-                .map_err(|e| io_refusal(e.to_string()))?
-                .0,
-        );
-        world_guard(guards.if_root, &head)?;
-        premise_guard_with_preverified(
-            root,
-            &mut memo,
-            guards.premises,
-            &head,
-            self.wide.get(),
-            &read,
-            &absorbed,
-            active_preverified,
-            vouched_now,
-        )?;
+        if let SqlHeadExpectation::MustMatch(expected_sql_head) = &*self.sql_head_check.borrow() {
+            let live_head = Root(
+                memo.overlay_root()
+                    .map_err(|e| io_refusal(e.to_string()))?
+                    .0,
+            );
+            if expected_sql_head.as_ref() != Some(&live_head) {
+                self.sql_head_drifted.set(true);
+                return Err(Box::new(ErrorBody::new(ErrorCode::WriteConflict)));
+            }
+        }
         Ok(memo)
     }
 }
@@ -487,6 +532,8 @@ fn door_cache<'a>(
             feed: door.feed,
             wide: Cell::new(door.feed.is_none()),
             preverified: std::cell::RefCell::new(None),
+            sql_head_check: std::cell::RefCell::new(SqlHeadExpectation::Inactive),
+            sql_head_drifted: Cell::new(false),
         },
         None => WriteCacheHandle {
             deadline: None,
@@ -496,6 +543,8 @@ fn door_cache<'a>(
             feed: None,
             wide: Cell::new(true),
             preverified: std::cell::RefCell::new(None),
+            sql_head_check: std::cell::RefCell::new(SqlHeadExpectation::Inactive),
+            sql_head_drifted: Cell::new(false),
         },
     }
 }
@@ -3318,7 +3367,7 @@ fn splice_pin_commit_only_lock(
         run_before_commit_lock();
 
         door.check_deadline()?;
-        door.refresh(root, guards)?;
+        door.refresh_with_sql(root, guards, mw.used_sql)?;
 
         // ── Commit instant (tree flock held only from here to return/retry) ──
         let flock = acquire_write_lock(root)?;
@@ -3457,7 +3506,28 @@ fn splice_pin_commit_only_lock(
             return Err(mw_retry_exhausted_refusal(&conflict));
         }
 
+        let sql_guard = mw
+            .used_sql
+            .then(|| door.arm_sql_head_check(mw.sql_head.clone()));
+
         if args.dry {
+            if mw.used_sql {
+                match door.hold(root, guards, &targets) {
+                    Ok(memo) => drop(memo),
+                    Err(_) if door.take_sql_head_drifted() => {
+                        drop(sql_guard);
+                        drop(pin);
+                        drop(flock);
+                        if attempt < MAX_MW_RETRIES {
+                            continue;
+                        }
+                        return Err(mw_retry_exhausted_refusal(&RetryDrift::SqlHead(
+                            args.path.clone(),
+                        )));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
             let candidate = after_doc.document().raw.as_str().to_owned();
             return Ok(SpliceOutcome {
                 candidate: Some(candidate),
@@ -3526,7 +3596,7 @@ fn splice_pin_commit_only_lock(
             guards,
             targets,
         };
-        let (frame, publish) = if mw_entries.is_empty() && mw.births.is_empty() {
+        let commit_res = if mw_entries.is_empty() && mw.births.is_empty() {
             commit_batch(
                 seq,
                 &flock,
@@ -3547,7 +3617,7 @@ fn splice_pin_commit_only_lock(
                 CommitError::Refused(v) => verdict_to_wire(&v, &effective_edits, &doc, &args.path),
                 CommitError::Env(err) => err,
                 CommitError::Io(err) => map_commit_io(err),
-            })?
+            })
         } else {
             let mut entries: Vec<CommitSetEntry> = Vec::with_capacity(1 + mw_entries.len());
             entries.push(CommitSetEntry::Edit {
@@ -3598,7 +3668,22 @@ fn splice_pin_commit_only_lock(
                 }
                 CommitSetError::Env(err) => err,
                 CommitSetError::Io(err) => map_commit_io(err),
-            })?
+            })
+        };
+        let (frame, publish) = match commit_res {
+            Ok(ok) => ok,
+            Err(_) if door.take_sql_head_drifted() => {
+                drop(sql_guard);
+                drop(pin);
+                drop(flock);
+                if attempt < MAX_MW_RETRIES {
+                    continue;
+                }
+                return Err(mw_retry_exhausted_refusal(&RetryDrift::SqlHead(
+                    args.path.clone(),
+                )));
+            }
+            Err(err) => return Err(err),
         };
 
         let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
@@ -14161,7 +14246,10 @@ mod c1_unit6_rule_before_lock_tests {
 
     use policy::SqlValue;
     use policy::armed::Mode;
-    use wire::{Edit, EditShape, ErrorCode, Path, PutAt, Recovery, ResponseBody, Root, SecRef};
+    use wire::{
+        Edit, EditShape, ErrorCode, HpathSeg, Path, PinSpec, PutAt, ReadSel, Recovery,
+        ResponseBody, Root, SecRef,
+    };
 
     use super::{MAX_MW_RETRIES, ResidentDoor, SpliceArgs, WriteCache, before_commit_lock, splice};
     use crate::middleware::{ResidentSqlSnapshot, ResidentSqlWorld, SqlProjection};
@@ -15319,6 +15407,149 @@ mod c1_unit6_rule_before_lock_tests {
             outside_d
         );
         assert_no_tmp_litter(dir.path());
+    }
+
+    fn pin_sql_splice_args(c_tok: Option<String>, dry: bool) -> SpliceArgs {
+        let mut splice_args = status_splice("tasks/a.md", "review");
+        splice_args.actor = None;
+        splice_args.dry = dry;
+        splice_args.pin = Some(PinSpec {
+            target: Path("docs/target.md".into()),
+            selector: ReadSel::Hpath {
+                hpath: vec![
+                    HpathSeg {
+                        h: "Spec".into(),
+                        n: None,
+                    },
+                    HpathSeg {
+                        h: "Alpha".into(),
+                        n: None,
+                    },
+                ],
+            },
+            vibe: None,
+            fingerprint: None,
+            sec_rev: None,
+            retire: None,
+        });
+        if let Some(tok) = c_tok {
+            splice_args.premises.push(crate::guard::Premise {
+                scope: Some(std::path::PathBuf::from("tasks/c.md")),
+                value: crate::guard::PremiseValue::Token(tok),
+            });
+        }
+        splice_args
+    }
+
+    fn run_ctx_sql_pin_hold_drain_case(with_member: bool, with_file_premise: bool, dry: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        for (rel, body) in [
+            ("tasks/a.md", "---\nstatus: open\n---\n# A\n"),
+            ("tasks/b.md", "---\nstatus: open\n---\n# B\n"),
+            ("tasks/c.md", "---\nstatus: open\n---\n# C\n"),
+            ("docs/target.md", "# Spec\n\n## Alpha\n^alpha\n\nbody.\n"),
+        ] {
+            write_page(&root, rel, body);
+        }
+        let target_expr = if with_member {
+            "\"tasks/c.md\""
+        } else {
+            "ctx.after.path"
+        };
+        let starlark = format!(
+            "def middleware(ctx):\n    rows = ctx.sql(\"SELECT 1 AS n\")\n    set_field(path = {target_expr}, key = \"seen\", value = str(rows[0][\"n\"]))\n"
+        );
+        arm_mw(&root, "000-pr655-p1-pin", "tasks/a.md", &starlark);
+
+        let (cache, head0) = seed_cache(&root);
+        let c_tok = with_file_premise.then(|| {
+            let fs::ScopeToken::Token(tok) = cache
+                .lock()
+                .unwrap()
+                .scope_token(std::path::Path::new("tasks/c.md"))
+                .expect("c token")
+            else {
+                panic!("tasks/c.md token missing");
+            };
+            tok.0
+        });
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = HookSqlWorld {
+            cache: Arc::clone(&cache),
+            attempts: Arc::clone(&attempts),
+            on_query: Arc::new(|attempt, _head| i64::try_from(attempt).unwrap_or(0)),
+        };
+
+        let moved = "---\nstatus: queued-event\n---\n# B\n";
+        std::fs::write(root.0.join("tasks/b.md"), moved).expect("write moved b");
+        let feed = GuardFeedGatedFeed {
+            root: root.clone(),
+            guard_feed_armed: AtomicBool::new(false),
+            queued_change: Mutex::new(Some((
+                std::path::PathBuf::from("tasks/b.md"),
+                model::leaf_digest(moved.as_bytes()),
+            ))),
+        };
+
+        let splice_args = pin_sql_splice_args(c_tok, dry);
+        let observe = || cache.lock().unwrap().overlay_root();
+        let out = splice(
+            &root,
+            None,
+            &splice_args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: Some(&world),
+                feed: Some(&feed),
+            }),
+        )
+        .expect("pin+mw splice with ctx.sql must retry on drained feed event");
+
+        assert!(feed.guard_feed_armed.load(Ordering::SeqCst));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let text = if dry {
+            out.candidate.expect("dry candidate")
+        } else {
+            assert_ne!(out.committed.expect("delta").delta.root_before, head0);
+            let check_path = if with_member {
+                "tasks/c.md"
+            } else {
+                "tasks/a.md"
+            };
+            std::fs::read_to_string(dir.path().join(check_path)).unwrap()
+        };
+        assert!(
+            text.contains("seen: \"1\"") || text.contains("seen: 1"),
+            "must carry retry attempt's ctx.sql output: {text}"
+        );
+        assert_no_tmp_litter(dir.path());
+    }
+
+    /// Older P1 beside PR #655 (`splice_pin_commit_only_lock`): a pin+mw splice
+    /// whose middleware runs `ctx.sql` (on `commit_batch`, `commit_set`, with
+    /// file-only premises, and on `dry: true`) must call `refresh_with_sql` AND
+    /// verify `mw.sql_head` against `memo.overlay_root()` inside the commit hold.
+    #[test]
+    fn ctx_sql_pin_splice_arms_wide_feed_refresh_and_retries_on_hold_drain() {
+        for (with_member, with_file_premise, dry) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            run_ctx_sql_pin_hold_drain_case(with_member, with_file_premise, dry);
+        }
     }
 }
 
