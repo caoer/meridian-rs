@@ -701,6 +701,11 @@ pub struct Registry {
     /// running the unlocked disk walk.
     #[cfg(test)]
     pub(crate) pause_in_floor_sweep: WorkspaceGate,
+    /// Test-only gate: the named workspace's `DETECT_FLOOR_CADENCE` backstop
+    /// pass announces itself and parks after releasing the memo mutex, before
+    /// running the unlocked stat walk (`fs::backstop_movers`).
+    #[cfg(test)]
+    pub(crate) pause_in_backstop: WorkspaceGate,
     /// Test-only gate: the named workspace's unlocked `feed::apply` parks
     /// between its off-lock disk read (or rebaseline rebuild) and its commit
     /// lock, while holding `feed.apply_gate` and with `Mutex<DomainCache>` free.
@@ -2873,6 +2878,8 @@ impl Registry {
             pause_in_exclusion_walk: Mutex::new(None),
             #[cfg(test)]
             pause_in_floor_sweep: Mutex::new(None),
+            #[cfg(test)]
+            pause_in_backstop: Mutex::new(None),
             #[cfg(test)]
             pause_in_feed_apply: Mutex::new(None),
             #[cfg(test)]
@@ -7627,6 +7634,8 @@ impl Registry {
         let Some(snapshot) = snapshot else {
             return Ok(0);
         };
+        #[cfg(test)]
+        park_at(&self.pause_in_backstop, workspace);
         if !fs::domain::Scope::load(&root).is_ok_and(|scope| scope == *snapshot.scope()) {
             feed.rescan(feed::RescanCause::VouchFailure);
             return Ok(0);

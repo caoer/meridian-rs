@@ -10129,3 +10129,156 @@ mod read_during_batch_apply_tests {
         server.shutdown();
     }
 }
+
+#[cfg(all(test, unix))]
+mod push_loop_floor_tests {
+    use super::{Config, RunningServer};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    #[allow(clippy::duration_suboptimal_units)]
+    fn test_config(tmp: &TempDir) -> Config {
+        let forever = Duration::from_secs(365 * 24 * 60 * 60);
+        let dir = tmp.path().join("registry");
+        let mut config = Config::for_cache_root(tmp.path().join("cache"));
+        config.socket_path = dir.join("daemon.sock");
+        config.state_path = dir.join("state.json");
+        config.idle_threshold = forever;
+        config.reap_interval = forever;
+        config.prewarm_interval = forever;
+        config.prewarm_quiet_max = forever;
+        config.idle_exit = None;
+        config.drain_cold_builds = Duration::from_secs(30);
+        config.sub_idle_write_timeout = forever;
+        config
+    }
+
+    struct Conn {
+        writer: UnixStream,
+        reader: BufReader<UnixStream>,
+    }
+
+    impl Conn {
+        fn open(socket: &Path) -> Self {
+            let stream = UnixStream::connect(socket).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            Conn {
+                writer: stream.try_clone().unwrap(),
+                reader: BufReader::new(stream),
+            }
+        }
+
+        fn set_read_timeout(&self, timeout: Duration) {
+            self.writer.set_read_timeout(Some(timeout)).unwrap();
+        }
+
+        fn call(&mut self, request: &Value) -> Value {
+            let mut line = serde_json::to_string(request).unwrap();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).unwrap();
+            self.writer.flush().unwrap();
+            self.read_frame().expect("response frame")
+        }
+
+        fn read_frame(&mut self) -> std::io::Result<Value> {
+            let mut line = String::new();
+            let n = self.reader.read_line(&mut line)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof",
+                ));
+            }
+            serde_json::from_str(&line).map_err(std::io::Error::other)
+        }
+    }
+
+    /// Regression for finding-mrd-push-loop-floor-stalls-sub:
+    /// A committed `splice` delta must be delivered on the `sub` stream while
+    /// a `DETECT_FLOOR_CADENCE` floor pass (`Registry::backstop`) is running,
+    /// without waiting for the floor pass to return.
+    #[test]
+    fn push_loop_delivers_committed_frame_while_floor_pass_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("plan.md"), "# Notes\n\ninitial\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        // Subscribe and prime the workspace ring.
+        let mut sub = Conn::open(&sock);
+        let hi = sub.call(&json!({
+            "op": "hello", "proto": 1, "workspace": ws.to_str().unwrap(),
+        }));
+        assert_eq!(hi["ok"], json!(true), "{hi}");
+        let ack = sub.call(&json!({"op": "sub"}));
+        assert_eq!(ack["ok"], json!(true), "{ack}");
+
+        // Arm the backstop pause gate and expire both detect clocks so the
+        // next detect cycle enters `Registry::backstop` (floor pass).
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered_tx, release_rx));
+        reg.ring(&ws).expire_detect_clocks_for_test();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("floor pass must enter Registry::backstop");
+
+        // While the floor pass is parked in `backstop`, commit a wire `splice`.
+        let mut ops = Conn::open(&sock);
+        let ops_hi = ops.call(&json!({
+            "op": "hello", "proto": 1, "workspace": ws.to_str().unwrap(),
+        }));
+        assert_eq!(ops_hi["ok"], json!(true), "{ops_hi}");
+        let splice = ops.call(&json!({
+            "id": 1, "op": "splice", "path": "plan.md", "force": true,
+            "actor": "agent:writer", "now": "2026-12-26T02:20:00Z",
+            "edits": [{
+                "target": {"hpath": [{"h": "Notes"}]},
+                "edit": {"put": {"at": "end", "text": "committed during floor pass\n"}},
+            }],
+        }));
+        assert_eq!(splice["ok"], json!(true), "{splice}");
+
+        // The subscriber must receive the committed delta promptly BEFORE
+        // `release_tx` lets the floor pass finish.
+        sub.set_read_timeout(Duration::from_secs(1));
+        let started = Instant::now();
+        let frame = sub.read_frame();
+        let elapsed = started.elapsed();
+
+        // Always release the parked floor pass before asserting so Drop/shutdown
+        // cannot hang when the test fails on RED.
+        let _ = release_tx.send(());
+
+        let frame = frame.unwrap_or_else(|e| {
+            panic!("committed frame was not delivered while floor pass was running ({elapsed:?}): {e}")
+        });
+        assert_eq!(frame["op"], json!("delta"), "{frame}");
+        let paths: Vec<&str> = frame["delta"]["files"]
+            .as_array()
+            .expect("delta.files")
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"plan.md"),
+            "expected plan.md in committed delta while floor pass ran: {frame}"
+        );
+
+        server.shutdown();
+    }
+}
