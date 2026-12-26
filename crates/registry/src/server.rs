@@ -1303,6 +1303,7 @@ fn warm_one_beside(registry: &Registry, workspace: PathBuf) -> io::Result<WarmSt
                 "registry: warm beside the serving daemon for {} ({outcome:?})",
                 workspace.display()
             );
+            registry.prewarm_sql_planes(&workspace);
             Ok(WarmStep::Warmed)
         }
         Err(e) if is_vanished_workspace(&workspace, &e) => {
@@ -1345,13 +1346,20 @@ fn warm_beside(
         return Err(succession_interrupted());
     }
 
+    let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel();
     let mut remaining = pending.len();
     let mut handles = Vec::with_capacity(remaining);
     for workspace in pending {
         let registry = Arc::clone(registry);
         let tx = tx.clone();
+        let stopping = Arc::clone(&cancel);
         handles.push(thread::spawn(move || {
+            let _watch = fs::caller::watch(move || {
+                stopping
+                    .load(Ordering::SeqCst)
+                    .then_some(fs::caller::Gone::Stopping)
+            });
             let _ = tx.send(warm_one_beside(&registry, workspace));
         }));
     }
@@ -1361,6 +1369,7 @@ fn warm_beside(
     let mut vanished = Vec::new();
     while remaining > 0 {
         if stop.load(Ordering::SeqCst) {
+            cancel.store(true, Ordering::SeqCst);
             // Close and purge the backing store immediately so worker threads
             // fail fast on their next retain() and no backing directory
             // remains on disk even if a slow parse is still unwinding.
@@ -1388,8 +1397,13 @@ fn warm_beside(
                 remaining -= 1;
                 match outcome {
                     Ok(WarmStep::Vanished(path)) => vanished.push(path),
-                    Err(e) if first.is_ok() => first = Err(e),
-                    Ok(WarmStep::Warmed) | Err(_) => {}
+                    Err(e) => {
+                        cancel.store(true, Ordering::SeqCst);
+                        if first.is_ok() {
+                            first = Err(e);
+                        }
+                    }
+                    Ok(WarmStep::Warmed) => {}
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
