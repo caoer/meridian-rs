@@ -10872,4 +10872,111 @@ mod push_loop_floor_tests {
             "detect worker slot must be clear after shutdown drains"
         );
     }
+
+    /// Regression for PR #715 R1 P1 #1: an abandoned handover (`quiesce` raised,
+    /// successor disconnects before `adopted`, `resume_all` clears `quiesce`)
+    /// must NOT leave the detect worker's `fs::caller::watch` latched at
+    /// `Gone::Stopping` — a subsequent outside edit must still be detected and
+    /// delivered to the live subscriber.
+    #[test]
+    fn abandoned_handover_still_delivers_subsequent_outside_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let mut sub = Conn::open(&sock);
+        assert_eq!(
+            sub.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
+            json!(true)
+        );
+        assert_eq!(sub.call(&json!({"op": "sub"}))["ok"], json!(true));
+
+        // Probe warm and subscribed sets so our dying successor gets `grant: true`.
+        let told = Conn::open(&sock).call(&json!({"op": "handover", "warm": [], "primed": []}));
+        assert_eq!(told["grant"], json!(false), "{told}");
+        let warm = told["warm"].clone();
+        let primed: Vec<Value> = told["subscribed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["workspace"].clone())
+            .collect();
+        assert_eq!(primed.len(), 1, "expected 1 subscribed workspace: {told}");
+
+        // Park the floor pass inside `Registry::backstop` (before `backstop_movers`).
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered_tx, release_rx));
+        reg.ring(&ws).expire_detect_clocks_for_test();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("floor pass must enter Registry::backstop");
+
+        // Start a real handover from a successor that drops without sending `adopted`.
+        let sock_for_ho = sock.clone();
+        let handover = std::thread::spawn(move || {
+            let mut dying = Conn::open(&sock_for_ho);
+            let granted = dying.call(&json!({
+                "op": "handover",
+                "warm": warm,
+                "primed": primed,
+            }));
+            assert_eq!(granted["grant"], json!(true), "{granted}");
+            drop(dying);
+        });
+
+        // Wait until the handover has raised `quiesce`, then wait past
+        // `fs::caller::LOOK_EVERY` (50 ms) before releasing `backstop` so
+        // `backstop_movers`'s `caller::check()` polls `quiescing() == true`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.succession.quiescing() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            server.succession.quiescing(),
+            "handover must raise quiesce while backstop holds cycle_gate"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = release_tx.send(());
+
+        handover.join().unwrap();
+
+        // Wait for `resume_all` to clear `quiesce`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.succession.quiescing() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !server.succession.quiescing(),
+            "abandoned handover must clear quiesce via resume_all"
+        );
+        assert!(!server.handed_over(), "abandoned handover must not commit");
+
+        // Write an outside edit after `resume_all`; the live subscriber must be told.
+        std::fs::write(ws.join("after_abandon.md"), "# After\n\noutside edit\n").unwrap();
+        sub.set_read_timeout(Duration::from_secs(3));
+        let frame = sub.read_frame().unwrap_or_else(|e| {
+            panic!("outside edit after abandoned handover was not delivered: {e}")
+        });
+        assert!(frame["delta"].is_object(), "{frame}");
+        let paths: Vec<&str> = frame["delta"]["files"]
+            .as_array()
+            .expect("delta.files")
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"after_abandon.md"),
+            "expected after_abandon.md after resume_all: {frame}"
+        );
+
+        server.shutdown();
+    }
 }
