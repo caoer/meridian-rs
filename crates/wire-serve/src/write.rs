@@ -8343,8 +8343,12 @@ pub fn take_in_live<'a>(
                 ));
             }
             match live_digest {
-                Some(digest) => memo.absorb_leaf_at(rel, digest, read_started)?,
-                None => memo.absorb_remove_at(rel, read_started)?,
+                Some(digest) => {
+                    memo.absorb_leaf_at(rel, digest, read_started)?;
+                }
+                None => {
+                    memo.absorb_remove_at(rel, read_started)?;
+                }
             }
         }
         if let Some(bytes) = live {
