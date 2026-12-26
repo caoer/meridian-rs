@@ -888,7 +888,9 @@ impl WorkspaceRing {
         what: &str,
     ) -> Result<bool, Box<ErrorBody>> {
         Ok(self
-            .drain_within_checked_outcome(ws_root, registry, cache, checked, locked, deadline, what)?
+            .drain_within_checked_outcome(
+                ws_root, registry, cache, checked, locked, deadline, what,
+            )?
             .0)
     }
 
@@ -993,8 +995,9 @@ impl WorkspaceRing {
                 ));
             }
             let Some(step) = state.watch.step(seen) else {
-                state.watch.take_scope(&seen.scope);
+                let retired = state.watch.take_scope(&seen.scope);
                 drop(state);
+                drop(retired);
                 let _ = self.require_published_prime_root(
                     ws_root,
                     registry,
@@ -3068,11 +3071,11 @@ impl WorkspaceRing {
                         .watch
                         .follow_written(ws_root, moved, written_prepared, &scope, &onto)
                 }
-                None => state.watch.follow_blind(
-                    &frame.delta.files,
-                    frame.rescope.is_some(),
-                    &onto,
-                ),
+                None => {
+                    state
+                        .watch
+                        .follow_blind(&frame.delta.files, frame.rescope.is_some(), &onto)
+                }
             });
             break (debt_retired, follow_retired, all_debt_handles);
         };
@@ -3182,8 +3185,8 @@ impl WorkspaceRing {
         let step = {
             let (mut state, has_reader) = self.state_to_push_with_reader();
             let Some(step) = state.watch.step_moved(root_after, scope, moves) else {
-                let retired = (state.watch.root() == Some(root_after))
-                    .then(|| state.watch.take_scope(scope));
+                let retired =
+                    (state.watch.root() == Some(root_after)).then(|| state.watch.take_scope(scope));
                 drop(state);
                 return (false, retired);
             };

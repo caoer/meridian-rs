@@ -2394,8 +2394,8 @@ mod tests {
             // stays in `behind` without bumping `body_ver`).
             if blind {
                 let files = vec![DeltaFile {
-                    path: wire::Path("a.md".into()),
-                    change: wire::FileChange::Modified,
+                    path: Path("a.md".into()),
+                    change: FileChange::Modified,
                     from_path: None,
                     file_rev_before: None,
                     file_rev_after: None,
