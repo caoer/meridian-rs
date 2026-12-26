@@ -1149,18 +1149,45 @@ impl Behind {
     /// [`WatchState::absorb`]. One that is not there, or that its backing
     /// refuses, goes on lagging.
     pub fn read(&self, ws_root: &fs::WorkspaceRoot) -> fs::PreparedBaseline {
+        self.read_with_fault(ws_root).0
+    }
+
+    /// Like [`Self::read`], also reporting whether any lagging path hit a
+    /// retryable transient disk read error (`Interrupted`/`WouldBlock`/`TimedOut`)
+    /// or `prepare_snapshot` / `retention.retain` failure (PR #716 R1 #2) so
+    /// `flush_drain_only` distinguishes retryable faults (`WorkspaceBusy`) from
+    /// final unreadable / disk-moved state (`IoError`).
+    #[must_use]
+    pub fn read_with_fault(&self, ws_root: &fs::WorkspaceRoot) -> (fs::PreparedBaseline, bool) {
         let mut bodies = Vec::new();
+        let mut retryable_fault = false;
         for (path, leaf) in &self.leaves {
-            if let Ok(Some(bytes)) = read_verified(ws_root, path, Some(*leaf)) {
-                bodies.push((path.clone(), bytes));
+            match fs::read_regular_nonblock(&ws_root.0.join(path)) {
+                Ok(bytes) if model::leaf_digest(&bytes) == *leaf => {
+                    bodies.push((path.clone(), bytes));
+                }
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    timing::say!("watch: transient read error for lagging {path}: {e}");
+                    retryable_fault = true;
+                }
+                Err(_) => {}
             }
         }
-        preparer(ws_root, self.retention.as_ref())
-            .prepare_snapshot(bodies)
-            .unwrap_or_else(|error| {
+        match preparer(ws_root, self.retention.as_ref()).prepare_snapshot(bodies) {
+            Ok(prepared) => (prepared, retryable_fault),
+            Err(error) => {
                 timing::say!("watch: a baseline body stays unread: {error}");
-                fs::PreparedBaseline::default()
-            })
+                (fs::PreparedBaseline::default(), true)
+            }
+        }
     }
 }
 

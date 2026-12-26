@@ -1357,7 +1357,10 @@ impl WorkspaceRing {
             "pre-handover hole drain",
         )?;
         let state = self.state();
-        if !state.holes.is_empty() || retryable_debt_fault {
+        if !state.holes.is_empty()
+            || retryable_debt_fault
+            || (state.watch.has_debt() && Instant::now() >= deadline)
+        {
             return Err(Self::busy_err(
                 "dirty workspace retained untold holes or retryable unsettled hook debt during \
                  pre-handover hole drain",
@@ -2513,7 +2516,8 @@ impl WorkspaceRing {
             settled.then(|| state.watch.behind()).flatten()
         };
         if let Some(behind) = behind {
-            let bodies = behind.read(ws_root);
+            let (bodies, read_retryable_fault) = behind.read_with_fault(ws_root);
+            retryable_debt_fault |= read_retryable_fault;
             if checked.is_some_and(|c| !c.still_matches(&ws_root.0)) {
                 return DrainOutcome::RootReplaced;
             }
@@ -4072,6 +4076,9 @@ fn collect_record_debt_targets(
                         continue;
                     }
                     target_paths.push(path.to_owned());
+                    if let Some(leaf) = watch.behind_leaf(path) {
+                        departing.insert(path.to_owned(), leaf);
+                    }
                 }
             } else {
                 let Some(scope) = watch.scope() else {

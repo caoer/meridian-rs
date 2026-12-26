@@ -2258,19 +2258,23 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   leaf and inside `scope.domain`: `watch::fill` inserts debt only when
   `behind[P] == Some(step.moved[P].after)` and `scope.domain` contains `P`; when
   a committing door moves, removes, rescopes out, or blindly follows that path
-  (including a rescope collapsed into `frame.rescope`), `record` settles it
+  (including a rescope collapsed into `frame.rescope`, where every live debt
+  path is evaluated against its verified `O_NOFOLLOW` disk bytes at
+  `behind[P]` before clearing), `record` settles it
   against `pre_commit` (or a non-blocking `O_NOFOLLOW` verified read via
-  `fs::read_member_nofollow` for departing rescoped members, under both
-  `Follow::Journal` and `Follow::Whole`) or drops and logs it honestly in one
-  place (`WatchState::move_onto` and `WatchState::take_scope` enforce this
-  infallibly under the state lock) rather than stranding debt or firing on the
-  door's own edit. While a path still stands in `behind`, `drain` preserves debt
-  on retryable `pin_bytes` refusals (`model::catalog::is_transient` or transient
-  I/O) and clears it on lasting backing faults so handover flushes never wedge;
-  `flush_drain_only` (for `skipped_io` workspaces) refuses `WorkspaceBusy` only
-  on open holes, deadline expiry, or retryable `pin_bytes` faults, returning
-  `IoError` on unreadable or disk-moved debt so one broken workspace never
-  blocks succession for healthy ones.
+  `fs::read_member_nofollow` for departing/rescoped members, under
+  `Follow::Journal`, `Follow::Whole`, and rescoped `Follow::Blind`) or drops
+  and logs it honestly in one place (`WatchState::move_onto` and
+  `WatchState::take_scope` enforce this infallibly under the state lock) rather
+  than stranding debt or firing on the door's own edit. While a path still
+  stands in `behind`, `drain` preserves debt on retryable `pin_bytes` refusals
+  (`model::catalog::is_transient` or transient I/O) and clears it on lasting
+  backing faults so handover flushes never wedge; `flush_drain_only` (for
+  `skipped_io` workspaces) refuses `WorkspaceBusy` on open holes, deadline
+  expiry with debt, transient `Behind::read_with_fault` disk/retention faults,
+  or retryable `pin_bytes` faults, returning `IoError` only on final unreadable
+  or disk-moved debt so one broken workspace never blocks succession for
+  healthy ones.
   So while a place is open no lagging body is read ahead, and once one is told,
   the later steps and the watch that lagged on its old body lag on its new one.
   A file off the disk that nobody told a change of, one saved in place, keeps
