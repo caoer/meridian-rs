@@ -6322,6 +6322,81 @@ mod tests {
             );
         }
     }
+
+    /// PR #728 R1 P0 regression: a reader parked on `Mutex<DomainCache>` in
+    /// `apply_pending_and_lock_inner` AFTER calling `feed.take() -> Pending::Clean`
+    /// must NOT vouch a stale `V_commit` root overwritten by `overlay_reserved`
+    /// when `BarrierDirtyHint::note_dirty_under_memo` queues dirty paths under
+    /// `Mutex<DomainCache>` before unlock.
+    #[test]
+    fn parked_reader_after_clean_take_sees_under_memo_barrier_note_dirty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("area/target.md", "# Target\n\ninitial\n")]);
+        let reg = Arc::new(registry_in(tmp.path()));
+        reg.register(&ws.0);
+        let (ring, cache) = reg
+            .door_pair_within(&ws.0, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)
+            .unwrap();
+        let _sub = ring.subscribe();
+        let _ = ring.prime(&ws, &reg).unwrap();
+        let feed = reg.live_feed(&ws.0).expect("live feed");
+
+        // Outside edit absorbed into memo so feed is Clean and disk holds outsider bytes.
+        let outsider = "# Target\n\noutsider during barrier\n";
+        write(&ws.0, "area/target.md", outsider);
+        assert_eq!(
+            feed.cookie_barrier(&ws.0, crate::registry::DOOR_COOKIE_TIMEOUT),
+            crate::feed::CookieOutcome::Seen
+        );
+        let _ = reg.domain_cache(&ws.0);
+        assert_eq!(
+            cache.lock().unwrap().leaf_digest(Path::new("area/target.md")),
+            Some(model::leaf_digest(outsider.as_bytes()))
+        );
+
+        // Hold `Mutex<DomainCache>` and clobber `area/target.md` back to stale `V_commit`
+        // (matching `overlay_reserved` after a contended Barrier), while feed is Clean.
+        let mut memo = cache.lock().unwrap();
+        let committed = b"# Target\n\ncommitted body\n";
+        memo.overlay_leaf(Path::new("area/target.md"), model::leaf_digest(committed))
+            .expect("overlay_leaf");
+        let clobbered_root = memo.overlay_root().expect("clobbered root");
+        let scope = memo.overlay_scope().expect("scope").clone();
+
+        // Spawn concurrent reader calling `vouched_quiet_under`: it acquires
+        // `apply_gate`, runs `feed.take() -> Pending::Clean`, and parks on `cache`.
+        let reg_r = Arc::clone(&reg);
+        let ws_r = ws.clone();
+        let root_r = clobbered_root.clone();
+        let scope_r = scope.clone();
+        let reader = std::thread::spawn(move || reg_r.vouched_quiet_under(&ws_r.0, &root_r, &scope_r));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while feed.try_lock_apply().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            feed.try_lock_apply().is_none(),
+            "reader must hold apply_gate and park on cache"
+        );
+        // Allow reader to complete `feed.take() -> Clean` and enter `fs::lock_within(cache)`.
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Exact `BarrierDirtyHint::note_dirty_under_memo` action under `Mutex<DomainCache>`:
+        feed.note_dirty([Path::new("area/target.md")]);
+        drop(memo);
+
+        let vouched = reader.join().expect("reader thread");
+        assert!(
+            !vouched,
+            "parked reader that took Pending::Clean before note_dirty_under_memo must NOT vouch clobbered V_commit root"
+        );
+        assert_eq!(
+            cache.lock().unwrap().leaf_digest(Path::new("area/target.md")),
+            Some(model::leaf_digest(outsider.as_bytes())),
+            "parked reader must apply late dirty hint and restore outsider bytes from disk"
+        );
+    }
 }
 
 #[cfg(test)]
