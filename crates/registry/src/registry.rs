@@ -2026,7 +2026,7 @@ fn apply_pending_and_lock_inner<'a>(
     // commit so no concurrent voucher sees `Pending::Clean` and vouches an
     // older root before this apply commits.
     let _apply_guard = feed.lock_apply(left())?;
-    let (mut held_memo, looked, pending) = if feed.has_unwatched_looked() {
+    let (mut held_memo, looked, pending, barrier_gen) = if feed.has_unwatched_looked() {
         let mut memo = fs::lock_within(cache, left())?;
         if !check_apply_root(workspace, expected_root) {
             drop(memo);
@@ -2061,9 +2061,9 @@ fn apply_pending_and_lock_inner<'a>(
         }
         // `enter_unlisted` diffs unwatched directories against `memo` and
         // injects differing paths into `feed` (or overflows `doubt`), so it
-        // MUST run before `feed.take()`.
+        // MUST run before `feed.take_with_barrier_gen()`.
         let looked = feed.enter_unlisted(&mut memo);
-        let pending = feed.take();
+        let (pending, barrier_gen) = feed.take_with_barrier_gen();
         if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
             feed.restore_unwatched_looked(looked);
             feed.requeue_pending(pending);
@@ -2085,9 +2085,9 @@ fn apply_pending_and_lock_inner<'a>(
             looked.note_prefixes(&mut memo);
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
-        (Some(memo), looked, pending)
+        (Some(memo), looked, pending, barrier_gen)
     } else {
-        let pending = feed.take();
+        let (pending, barrier_gen) = feed.take_with_barrier_gen();
         if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
             feed.requeue_pending(pending);
             return Err(io::Error::new(
@@ -2105,12 +2105,24 @@ fn apply_pending_and_lock_inner<'a>(
                     "workspace root replaced before empty-pending apply return",
                 ));
             }
-            // Re-check `feed.take()` UNDER `Mutex<DomainCache>`: a concurrent
-            // write door finishing a mid-commit durability barrier may have
-            // queued `BarrierDirtyHint::note_dirty_under_memo` while we were
+            // Re-check `barrier_dirty_gen` UNDER `Mutex<DomainCache>` (zero
+            // disk I/O, zero mutation): a concurrent write door finishing a
+            // mid-commit durability barrier may have clobbered `memo` via
+            // `overlay_reserved` and queued `note_barrier_dirty` while we were
             // parked on `cache` (strict lock order
-            // `apply_gate -> Mutex<DomainCache> -> sync.state`).
-            let late = feed.take();
+            // `apply_gate -> Mutex<DomainCache> -> sync.state`). Ordinary OS
+            // watcher events never bump `barrier_dirty_gen`, avoiding
+            // `s.helper` disk I/O and spurious re-takes on the fast clean path.
+            if feed.barrier_dirty_gen() == barrier_gen {
+                if refuse_pending_loss && memo.pending_losses() > 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "refusing quiesced apply on memo with pending losses",
+                    ));
+                }
+                return Ok((memo, None, feed::ApplyCleanup::default()));
+            }
+            let (late, late_barrier_gen) = feed.take_with_barrier_gen();
             if late == feed::Pending::Clean {
                 if refuse_pending_loss && memo.pending_losses() > 0 {
                     return Err(io::Error::new(
@@ -2138,9 +2150,14 @@ fn apply_pending_and_lock_inner<'a>(
                 feed.requeue_pending(late);
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
-            (Some(memo), feed::UnwatchedLooked::default(), late)
+            (
+                Some(memo),
+                feed::UnwatchedLooked::default(),
+                late,
+                late_barrier_gen,
+            )
         } else {
-            (None, feed::UnwatchedLooked::default(), pending)
+            (None, feed::UnwatchedLooked::default(), pending, barrier_gen)
         }
     };
     let was_pending_all = matches!(pending, feed::Pending::All(_));
@@ -2200,6 +2217,7 @@ fn apply_pending_and_lock_inner<'a>(
             paths,
             Vec::new(),
             looked,
+            barrier_gen,
             was_pending_all,
             mode,
             expected_root,
@@ -2219,6 +2237,7 @@ fn apply_pending_and_lock_inner<'a>(
             paths,
             feed::dedup_sorted_prefixes(removed_prefixes),
             looked,
+            barrier_gen,
             was_pending_all,
             mode,
             expected_root,
@@ -2328,6 +2347,7 @@ fn apply_paths_unlocked_inner<'a>(
     mut cur_paths: Vec<PathBuf>,
     mut cur_prefixes: Vec<PathBuf>,
     mut looked: feed::UnwatchedLooked,
+    barrier_gen_at_take: u64,
     was_pending_all: bool,
     mode: ApplyMode,
     expected_root: Option<&CheckedRoot>,
@@ -2395,15 +2415,16 @@ fn apply_paths_unlocked_inner<'a>(
                 requeue_dirty,
             } => {
                 feed.requeue_dirty(requeue_dirty);
-                // Re-check `feed.has_pending()` UNDER `Mutex<DomainCache>`: a
+                // Re-check `barrier_dirty_gen` UNDER `Mutex<DomainCache>`: a
                 // concurrent write door finishing a mid-commit durability
-                // barrier may have queued `BarrierDirtyHint::note_dirty_under_memo`
-                // while we were off-lock in `read_paths_off_lock` (strict lock
-                // order `apply_gate -> Mutex<DomainCache> -> sync.state`). Never
-                // return non-collapsing `Applied::Members(_)` while dirty/doubt
-                // work remains queued in `feed`.
+                // barrier may have clobbered `memo` via `overlay_reserved` and
+                // queued `note_barrier_dirty` while we were off-lock in
+                // `read_paths_off_lock` (strict lock order
+                // `apply_gate -> Mutex<DomainCache> -> sync.state`). Ordinary
+                // OS watcher events do NOT bump `barrier_dirty_gen`, so they
+                // never downgrade clean `Applied::Members(_)` to `Requeued(_)`.
                 if let feed::Applied::Members(n) = applied
-                    && feed.has_pending()
+                    && feed.barrier_dirty_gen() != barrier_gen_at_take
                 {
                     applied = feed::Applied::Requeued(n);
                 }
@@ -8690,47 +8711,23 @@ impl Registry {
     /// `false` is not a fact about the corpus — it only means "do the real
     /// pass".
     pub(crate) fn vouched_quiet(&self, workspace: &Path, at: &model::MerkleRoot) -> bool {
-        self.vouched_where(workspace, |memo| memo.served_cached() == Some(at))
+        self.vouched_where_within(workspace, None, |memo| memo.served_cached() == Some(at))
+            .unwrap_or(false)
     }
 
     /// Bounded [`Self::vouched_quiet`] for middleware `ctx.sql` under a write
-    /// door's admission deadline: uses [`Self::patched_cache_within`] and
-    /// [`fs::lock_within`] so a held memo never parks the fast path past the
-    /// door's remaining budget.
+    /// door's admission deadline: evaluates `GuardCurrency::Trusted` and
+    /// `served_cached()` under the same `MemoGuard` returned by
+    /// `apply_pending_and_lock_inner` so a held memo never parks the fast path
+    /// past the door's remaining budget and no concurrent `Barrier` can slip
+    /// into a drop/re-lock gap.
     pub(crate) fn vouched_quiet_within(
         &self,
         workspace: &Path,
         at: &model::MerkleRoot,
         budget: Option<Duration>,
     ) -> io::Result<bool> {
-        let deadline = budget.map(|b| Instant::now() + b);
-        {
-            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
-            if !matches!(feeds.get(workspace), Some(FeedSlot::Live(_))) {
-                return Ok(false);
-            }
-        }
-        let (cache, applied) = self.patched_cache_within(workspace, budget)?;
-        if !matches!(applied, None | Some(feed::Applied::Members(0))) {
-            return Ok(false);
-        }
-        let rem = deadline.map(|end| end.saturating_duration_since(Instant::now()));
-        if rem.is_some_and(|d| d.is_zero()) {
-            return Err(deadline_would_block());
-        }
-        let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
-            return Ok(false);
-        };
-        let memo = fs::lock_within(&cache, rem)?;
-        if !checked.still_matches(workspace) {
-            drop(memo);
-            let _ = self.require_published_cache_root(workspace, &cache);
-            return Ok(false);
-        }
-        Ok(
-            matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
-                && memo.served_cached() == Some(at),
-        )
+        self.vouched_where_within(workspace, budget, |memo| memo.served_cached() == Some(at))
     }
 
     /// [`Self::vouched_quiet`] for the detect pre-check: a config can move
@@ -8753,32 +8750,95 @@ impl Registry {
         if feed.unwatched_probe_due() {
             return false;
         }
-        self.vouched_where(workspace, |memo| {
+        self.vouched_where_within(workspace, None, |memo| {
             memo.served_cached() == Some(at) && memo.overlay_scope().is_ok_and(|seen| seen == scope)
         })
+        .unwrap_or(false)
     }
 
-    fn vouched_where(
+    /// Single-lock implementation shared by `vouched_quiet`,
+    /// `vouched_quiet_within`, and `vouched_quiet_under`: evaluates
+    /// `GuardCurrency::Trusted && stands(&memo)` under the SAME `MemoGuard`
+    /// returned by `apply_pending_and_lock_inner` without releasing `memo` in
+    /// between, closing the drop/re-lock race with a concurrent mid-commit
+    /// `Barrier` -> `overlay_reserved` + `note_barrier_dirty`.
+    fn vouched_where_within(
         &self,
         workspace: &Path,
+        budget: Option<Duration>,
         stands: impl FnOnce(&fs::DomainCache) -> bool,
-    ) -> bool {
+    ) -> io::Result<bool> {
+        let started = Instant::now();
+        let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
         {
             let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
             if !matches!(feeds.get(workspace), Some(FeedSlot::Live(_))) {
-                return false;
+                return Ok(false);
             }
         }
-        let Ok((cache, applied)) = self.patched_cache_within(workspace, None) else {
-            return false;
+        let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
+        #[cfg(test)]
+        park_at(&self.pause_after_resolve_memo, workspace);
+        let Some(feed) = feed else {
+            return Ok(false);
         };
-        if !matches!(applied, None | Some(feed::Applied::Members(0))) {
-            return false;
+        let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
+            let _ = self.retire_if_root_invalid(workspace, &cache, Some(&feed));
+            Self::mark_retired_cache_untrusted(&cache, &left)?;
+            return Ok(false);
+        };
+        let applying = timing::op::phase("memo.apply");
+        let apply_outcome = apply_pending_and_lock_inner(
+            workspace,
+            &cache,
+            &feed,
+            left(),
+            ApplyMode::Full,
+            Some(&checked),
+            #[cfg(test)]
+            Some(&self.pause_in_feed_apply),
+        );
+        let (quiet, cleanup) = match apply_outcome {
+            Ok((mut memo, applied, cleanup)) => {
+                applying.stop();
+                Self::bind_memo_stamps(&mut memo, ring);
+                let quiet = checked.still_matches(workspace)
+                    && matches!(applied, None | Some(feed::Applied::Members(0)))
+                    && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
+                    && stands(&memo);
+                drop(memo);
+                (quiet, cleanup)
+            }
+            Err(e) => {
+                drop(applying);
+                if e.kind() == io::ErrorKind::WouldBlock
+                    && (self.retire_if_root_invalid(workspace, &cache, Some(&feed))
+                        || !checked.still_matches(workspace)
+                        || budget.is_none()
+                        || self
+                            .published_memo(workspace)
+                            .is_none_or(|(p, _)| !Arc::ptr_eq(&p, &cache)))
+                {
+                    Self::mark_retired_cache_untrusted(&cache, &left)?;
+                    return Ok(false);
+                }
+                return Err(e);
+            }
+        };
+        drop(cleanup);
+        if self.retire_if_root_invalid(workspace, &cache, Some(&feed))
+            || !checked.still_matches(workspace)
+        {
+            Self::mark_retired_cache_untrusted(&cache, &left)?;
+            return Ok(false);
         }
-        let Ok(memo) = self.lock_published_memo(workspace, &cache, None) else {
-            return false;
-        };
-        matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) && stands(&memo)
+        if self
+            .require_published_cache_root(workspace, &cache)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        Ok(quiet)
     }
 
     /// The read plane's named-document check (merkle-spec §6.7): where the
@@ -9621,12 +9681,15 @@ impl Registry {
         if feed.has_unwatched_looked() {
             return false;
         }
-        let pending = feed.take();
+        let (pending, barrier_gen) = feed.take_with_barrier_gen();
         let (memo, applied, cleanup) = match pending {
             feed::Pending::Clean => {
                 let Ok(memo) = self.lock_published_memo(workspace, cache, Some(left())) else {
                     return false;
                 };
+                if feed.barrier_dirty_gen() != barrier_gen {
+                    return false;
+                }
                 (memo.into_memo(), None, feed::ApplyCleanup::default())
             }
             feed::Pending::All(cause) => {
@@ -9650,6 +9713,7 @@ impl Registry {
                     paths,
                     Vec::new(),
                     feed::UnwatchedLooked::default(),
+                    barrier_gen,
                     false,
                     ApplyMode::SkipOnPendingLoss,
                     Some(&checked),
@@ -9684,6 +9748,7 @@ impl Registry {
                     paths,
                     removed_prefixes,
                     feed::UnwatchedLooked::default(),
+                    barrier_gen,
                     false,
                     ApplyMode::SkipOnPendingLoss,
                     Some(&checked),

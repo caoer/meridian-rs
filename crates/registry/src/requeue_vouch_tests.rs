@@ -729,7 +729,7 @@ fn barrier_note_dirty_under_memo_during_unrelated_paths_apply_must_not_vouch_sta
                 model::leaf_digest(committed.as_bytes()),
             )
             .unwrap();
-            feed.note_dirty([Path::new("notes/plan.md")]);
+            feed.note_barrier_dirty([Path::new("notes/plan.md")]);
         }
         release.now();
 
@@ -777,7 +777,7 @@ fn barrier_note_dirty_under_memo_during_unrelated_paths_apply_must_not_vouch_sta
             .unwrap();
             assert_eq!(memo.overlay_root().unwrap(), clobbered_root);
             assert_eq!(memo.served_cached(), Some(&clobbered_root));
-            feed.note_dirty([Path::new("notes/plan.md")]);
+            feed.note_barrier_dirty([Path::new("notes/plan.md")]);
         }
         release.now();
 
@@ -977,7 +977,7 @@ fn vouched_quiet_within_and_vouched_where_must_not_vouch_barrier_clobber_in_lock
             .unwrap();
             assert_eq!(memo.overlay_root().unwrap(), clobbered_root);
             assert_eq!(memo.served_cached(), Some(&clobbered_root));
-            feed.note_dirty([Path::new("notes/plan.md")]);
+            feed.note_barrier_dirty([Path::new("notes/plan.md")]);
             // Hold `cache` briefly so any reader in the drop/re-lock gap parks here.
             std::thread::sleep(Duration::from_micros(400));
         }

@@ -5016,7 +5016,7 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
             // strictly obeying `(optional write flock) -> apply_gate ->
             // Mutex<DomainCache> -> sync.state` (never touching registry maps).
             fn note_dirty_under_memo(&self, paths: &[&std::path::Path]) {
-                self.0.note_dirty(paths.iter().copied());
+                self.0.note_barrier_dirty(paths.iter().copied());
             }
         }
 
@@ -6616,7 +6616,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(25));
 
         // Exact `BarrierDirtyHint::note_dirty_under_memo` action under `Mutex<DomainCache>`:
-        feed.note_dirty([Path::new("area/target.md")]);
+        feed.note_barrier_dirty([Path::new("area/target.md")]);
         drop(memo);
 
         let vouched = reader.join().expect("reader thread");

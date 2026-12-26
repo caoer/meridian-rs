@@ -1052,6 +1052,12 @@ struct FeedState {
     /// out-of-band dirty insertions (`note_dirty`) admit a path with
     /// `Instant::now()`, invalidating pre-existing [`FeedAgeMark`]s.
     age_invalidation_epoch: u64,
+    /// Monotonic generation bumped ONLY by [`WorkspaceFeed::note_barrier_dirty`]
+    /// (called exclusively by `BarrierDirtyHint::note_dirty_under_memo` under
+    /// `Mutex<DomainCache>` after a mid-commit durability barrier clobbered the
+    /// memo via `overlay_reserved`). Ordinary OS watcher events and general
+    /// `note_dirty` hints never bump this counter.
+    barrier_dirty_gen: u64,
     /// The `.base` plane's kept snapshot, incremental dirty queue, and counters
     /// (`base-projection.md` §7).
     base: PlaneCache<fs::base::BaseSnapshot>,
@@ -2321,6 +2327,41 @@ impl WorkspaceFeed {
         self.sync.answer_parked(&s);
     }
 
+    /// Record dirty paths from a write-door mid-commit durability barrier
+    /// (`BarrierDirtyHint::note_dirty_under_memo`, called while holding
+    /// `Mutex<DomainCache>` right after `overlay_reserved`).
+    ///
+    /// Like [`Self::note_dirty`], and ALSO bumps `barrier_dirty_gen` whenever
+    /// any path is passed, so a concurrent `apply_pending_and_lock_inner` /
+    /// `apply_paths_unlocked_inner` that called `take_with_barrier_gen` before
+    /// the under-memo overlay sees the generation advance under
+    /// `Mutex<DomainCache>` without downgrading on ordinary OS watcher events.
+    pub(crate) fn note_barrier_dirty<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = s.events;
+        let had_doubt = s.doubt.is_some();
+        let mut any = false;
+        for path in paths {
+            any = true;
+            if path == Path::new(fs::domain::CONFIG_FILE_NAME) {
+                s.collapse(RescanCause::DomainConfig);
+            } else {
+                s.insert(path);
+            }
+        }
+        if any {
+            s.barrier_dirty_gen = s.barrier_dirty_gen.wrapping_add(1);
+        }
+        if s.events > before || (!had_doubt && s.doubt.is_some()) {
+            s.age_invalidation_epoch = s.age_invalidation_epoch.wrapping_add(1);
+        }
+        self.sync.answer_parked(&s);
+    }
+
     /// The suspicious-only trigger door (pre-merge ruling 3): mark a rescan
     /// under its named cause. The rescan executes by piggybacking on the
     /// next borrow — nothing here schedules work.
@@ -2476,7 +2517,14 @@ impl WorkspaceFeed {
     /// repeats the previous one, and the mark puts an event of this process
     /// after every event the take consumes, so a later write to a taken
     /// member is announced (`docs/fsevents-helper.md` §4).
+    #[cfg(test)]
     pub(crate) fn take(&self) -> Pending {
+        self.take_with_barrier_gen().0
+    }
+
+    /// Take whatever is pending alongside the `barrier_dirty_gen` snapshot
+    /// under the same `sync.state` lock.
+    pub(crate) fn take_with_barrier_gen(&self) -> (Pending, u64) {
         let mut s = self
             .sync
             .state
@@ -2486,20 +2534,19 @@ impl WorkspaceFeed {
         {
             let _ = std::fs::write(&self.take_mark, b"1");
         }
-        s.take()
+        let barrier_gen = s.barrier_dirty_gen;
+        (s.take(), barrier_gen)
     }
 
-    /// Whether any unapplied doubt, dirty path, or removed prefix is currently
-    /// queued in this feed's inner event state. Acquires ONLY `sync.state`
-    /// (strict lock order `apply_gate -> Mutex<DomainCache> -> sync.state`),
-    /// performing zero disk I/O and no mutation.
-    pub(crate) fn has_pending(&self) -> bool {
-        let s = self
-            .sync
+    /// Read the current `barrier_dirty_gen` under `sync.state` only — zero disk
+    /// I/O, zero mutation. Acquires ONLY `sync.state` (strict lock order
+    /// `apply_gate -> Mutex<DomainCache> -> sync.state`).
+    pub(crate) fn barrier_dirty_gen(&self) -> u64 {
+        self.sync
             .state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        s.doubt.is_some() || !s.dirty.is_empty() || !s.removed_prefixes.is_empty()
+            .unwrap_or_else(PoisonError::into_inner)
+            .barrier_dirty_gen
     }
 
     /// Record an APPLY-BORN rescan ([`RescanCause::DomainConfig`], [`RescanCause::UnreadableMember`])
