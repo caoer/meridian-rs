@@ -2786,7 +2786,9 @@ impl DomainCache {
             self.recent_overlays_since(snap.mut_seq, snap.prefix_seq, snap.started_order);
         self.release_sweep_guard(snap.guard);
         match overlaid {
-            Some((overlaid, false)) if overlaid.prefixes.is_empty() => {
+            Some((overlaid, overlapped))
+                if overlaid.prefixes.is_empty() && overlapped.is_empty() =>
+            {
                 UnlockedApplyDiff::ConcurrentPaths(overlaid.paths)
             }
             _ => UnlockedApplyDiff::Invalidated {
@@ -2939,7 +2941,7 @@ impl DomainCache {
             return Ok((SweepCommit::Retry, cleanup));
         }
 
-        let Some((skip, prefix_loss)) = self.plan_sweep_skip(&out) else {
+        let Some((skip, overlapped, prefix_loss)) = self.plan_sweep_skip(&out) else {
             let cleanup = SweepCleanup {
                 _old_dirs: Some(out.fresh_dirs),
             };
@@ -2949,6 +2951,9 @@ impl DomainCache {
 
         if let Some(skip) = &skip {
             Self::strip_overlay_dir_ancestors(&mut out.fresh_dirs, skip);
+        }
+        if !overlapped.is_empty() {
+            Self::strip_dir_prefixes(&mut out.fresh_dirs, &overlapped);
         }
 
         let advanced = self.apply_sweep_leaves(&out.vanished, out.moved, skip.as_ref());
@@ -3062,8 +3067,8 @@ impl DomainCache {
         }
     }
 
-    fn strip_overlay_dir_ancestors(dirs: &mut DirMemo, skip: &Overlaid) {
-        for prefix in &skip.prefixes {
+    fn strip_dir_prefixes(dirs: &mut DirMemo, prefixes: &std::collections::BTreeSet<PathBuf>) {
+        for prefix in prefixes {
             let under: Vec<PathBuf> = dirs
                 .range_from(prefix.as_path())
                 .map(|(dir, _)| dir)
@@ -3073,8 +3078,20 @@ impl DomainCache {
             for dir in under {
                 dirs.remove(dir.as_path());
             }
+            let mut parent = prefix.parent();
+            while let Some(dir) = parent {
+                dirs.remove(dir);
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                parent = dir.parent();
+            }
         }
-        for rel in skip.paths.iter().chain(&skip.prefixes) {
+    }
+
+    fn strip_overlay_dir_ancestors(dirs: &mut DirMemo, skip: &Overlaid) {
+        Self::strip_dir_prefixes(dirs, &skip.prefixes);
+        for rel in &skip.paths {
             let mut parent = rel.parent();
             while let Some(dir) = parent {
                 dirs.remove(dir);
@@ -3291,7 +3308,7 @@ impl DomainCache {
         since_mut: u64,
         since_prefix: u64,
         sweep_started: ObservationOrder,
-    ) -> Option<(Overlaid, bool)> {
+    ) -> Option<(Overlaid, std::collections::BTreeSet<PathBuf>)> {
         if since_mut < self.evicted_mut_seq {
             return None;
         }
@@ -3303,50 +3320,122 @@ impl DomainCache {
             .filter(|(_, seq)| **seq > since_mut)
             .map(|(path, _)| path.clone())
             .collect();
-        let overlapped = !recent.overlapped.is_empty();
         Some((
             Overlaid {
                 paths,
                 prefixes: recent.suppress,
             },
-            overlapped,
+            recent.overlapped,
         ))
     }
 
+    /// Whether `out` (a same-scope floor sweep) and `self.leaves` (after any
+    /// overlapping unwatched look applied into this memo) observed the exact
+    /// same leaf set and digests under every prefix in `overlapped`.
+    ///
+    /// When true, neither the sweep nor the overlapping look saw any phantom
+    /// file, missing file, or differing digest under those prefixes, so the
+    /// sweep can commit `Trusted` without noting
+    /// `unwatched-look-overlapped-sweep` (while still stripping `out.fresh_dirs`
+    /// under `overlapped`).
+    fn overlapped_prefixes_agree(
+        &self,
+        out: &RootSweepOutput,
+        overlaid: &Overlaid,
+        overlapped: &std::collections::BTreeSet<PathBuf>,
+    ) -> bool {
+        if overlapped.is_empty() {
+            return true;
+        }
+        let under_overlapped = |p: &Path| overlapped.iter().any(|prefix| p.starts_with(prefix));
+
+        let mut vanished_under: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+        for rel in &out.vanished {
+            if under_overlapped(rel) {
+                if self.leaves.get(rel).is_some() {
+                    return false;
+                }
+                vanished_under.insert(rel.as_path());
+            }
+        }
+
+        let mut moved_under: std::collections::HashMap<&Path, [u8; 32]> =
+            std::collections::HashMap::new();
+        for (rel, entry) in &out.moved {
+            if under_overlapped(rel) {
+                if self.leaves.get(rel).map(|l| l.digest) != Some(entry.digest) {
+                    return false;
+                }
+                moved_under.insert(rel.as_path(), entry.digest);
+            }
+        }
+
+        for rel in &overlaid.paths {
+            if !under_overlapped(rel) {
+                continue;
+            }
+            match self.leaves.get(rel) {
+                Some(leaf) => {
+                    if moved_under.get(rel.as_path()) != Some(&leaf.digest) {
+                        return false;
+                    }
+                }
+                None => {
+                    if !vanished_under.contains(rel.as_path()) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
     /// Plan which leaves `out` must skip on commit, or return `None` to ask the
-    /// caller to retry. The second element names any event loss that must keep
-    /// guard currency `Untrusted` for one follow-up same-scope warm sweep:
+    /// caller to retry. The second element carries any overlapped prefix set
+    /// whose `DirMemo` entries must be stripped from `out.fresh_dirs`, and the
+    /// third names any event loss that must keep guard currency `Untrusted`
+    /// for one follow-up same-scope warm sweep:
     /// - `ScopeChange` when a scope-changing sweep commits whole after meeting
     ///   any noted prefix (or prefix-map eviction), avoiding `Retry`/`WouldBlock`
     ///   livelock while preventing silent drops under scope widening;
     /// - `OverlappedLook` when a same-scope sweep overlapped a concurrent
-    ///   prefix observation window `[started_at, finished_at)`.
+    ///   prefix observation window `[started_at, finished_at)` AND disagreed
+    ///   with the post-look memo under that prefix.
     fn plan_sweep_skip(
         &self,
         out: &RootSweepOutput,
-    ) -> Option<(Option<Overlaid>, SweepPrefixLoss)> {
+    ) -> Option<(
+        Option<Overlaid>,
+        std::collections::BTreeSet<PathBuf>,
+        SweepPrefixLoss,
+    )> {
         let same_scope = self.scope_seen.as_ref() == Some(&out.scope);
         if self.mut_seq == out.mut_seq
             && self.prefix_seq == out.prefix_seq
             && (same_scope || self.out_of_scope_seq == out.out_of_scope_seq)
         {
-            return Some((None, SweepPrefixLoss::None));
+            return Some((
+                None,
+                std::collections::BTreeSet::new(),
+                SweepPrefixLoss::None,
+            ));
         }
         if same_scope {
             return self
                 .recent_overlays_since(out.mut_seq, out.prefix_seq, out.started_order)
                 .map(|(overlaid, overlapped)| {
+                    let loss = if self.overlapped_prefixes_agree(out, &overlaid, &overlapped) {
+                        SweepPrefixLoss::None
+                    } else {
+                        SweepPrefixLoss::OverlappedLook
+                    };
                     let skip = if overlaid.paths.is_empty() && overlaid.prefixes.is_empty() {
                         None
                     } else {
                         Some(overlaid)
                     };
-                    let loss = if overlapped {
-                        SweepPrefixLoss::OverlappedLook
-                    } else {
-                        SweepPrefixLoss::None
-                    };
-                    (skip, loss)
+                    (skip, overlapped, loss)
                 });
         }
         if self.mut_seq != out.mut_seq {
@@ -3363,7 +3452,7 @@ impl DomainCache {
         } else {
             SweepPrefixLoss::ScopeChangeOutOfScope
         };
-        Some((None, loss))
+        Some((None, std::collections::BTreeSet::new(), loss))
     }
 
     /// The served fold of the current resident state (merkle-spec §6.8): the
@@ -15395,6 +15484,121 @@ mod stable_trust_tests {
         assert!(
             memo.pending_losses() > 0,
             "scope-widening sweep that met a noted prefix must stay Untrusted so a same-scope warm sweep absorbs d/new.md"
+        );
+    }
+
+    /// An overlapping prefix window `[started_at, finished_at)` around a
+    /// same-scope floor sweep must commit `Trusted` (zero
+    /// `unwatched-look-overlapped-sweep` loss) when the sweep and the memo
+    /// after the look agree on every leaf under the prefix (quiet overlap or
+    /// identical update), while still noting `unwatched-look-overlapped-sweep`
+    /// whenever the sweep and look disagree (phantom file, stale digest,
+    /// overlay missed by the sweep, or deletion missed by the look).
+    #[test]
+    fn overlapping_prefix_window_without_disagreement_commits_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().canonicalize().unwrap());
+        std::fs::create_dir_all(root.0.join("d")).unwrap();
+        std::fs::write(root.0.join("a.md"), "# A\n").unwrap();
+        std::fs::write(root.0.join("d/keep.md"), "# Keep\n").unwrap();
+
+        let mut memo = DomainCache::default();
+        memo.root(&root).unwrap();
+        let scope = crate::domain::Scope::load(&root).unwrap();
+
+        // A. Quiet overlap: neither the sweep nor the memo changed under `d`.
+        let look_started = crate::ObservationOrder::now();
+        let s_quiet = memo
+            .prepare_root_sweep(&root, scope.clone())
+            .run(&root)
+            .unwrap();
+        let look_finished = crate::ObservationOrder::now();
+        memo.note_concurrent_prefix_window(Path::new("d"), look_started, look_finished);
+        let committed = memo.try_commit_root_sweep(s_quiet).unwrap();
+        assert!(matches!(committed, crate::SweepCommit::Committed(_)));
+        assert_eq!(
+            memo.pending_losses(),
+            0,
+            "quiet overlapping look under `d` must not note unwatched-look-overlapped-sweep"
+        );
+
+        // B. Identical update: both the look and the sweep observed `d/new.md`
+        // with the exact same digest.
+        let new_bytes = b"# New\n";
+        std::fs::write(root.0.join("d/new.md"), new_bytes).unwrap();
+        let look_started = crate::ObservationOrder::now();
+        let s_agree = memo
+            .prepare_root_sweep(&root, scope.clone())
+            .run(&root)
+            .unwrap();
+        let _ = memo.set_overlay_leaf(Path::new("d/new.md"), model::leaf_digest(new_bytes));
+        let look_finished = crate::ObservationOrder::now();
+        memo.note_concurrent_prefix_window(Path::new("d"), look_started, look_finished);
+        let committed = memo.try_commit_root_sweep(s_agree).unwrap();
+        assert!(matches!(committed, crate::SweepCommit::Committed(_)));
+        assert_eq!(
+            memo.pending_losses(),
+            0,
+            "overlapping look and sweep agreeing on d/new.md must commit Trusted"
+        );
+
+        // C. Genuine disagreement (PR #647 Row 3): sweep saw transient
+        // `d/phantom.md` that the look observed absent.
+        let look_started = crate::ObservationOrder::now();
+        std::fs::write(root.0.join("d/phantom.md"), "# Phantom\n").unwrap();
+        let s_phantom = memo
+            .prepare_root_sweep(&root, scope.clone())
+            .run(&root)
+            .unwrap();
+        std::fs::remove_file(root.0.join("d/phantom.md")).unwrap();
+        let look_finished = crate::ObservationOrder::now();
+        memo.note_concurrent_prefix_window(Path::new("d"), look_started, look_finished);
+        let committed = memo.try_commit_root_sweep(s_phantom).unwrap();
+        assert!(matches!(committed, crate::SweepCommit::Committed(_)));
+        assert_eq!(
+            memo.pending_losses(),
+            1,
+            "sweep reading transient d/phantom.md absent from memo must stay Untrusted"
+        );
+
+        // D. Genuine disagreement: look observed `d/from_look.md` that the
+        // sweep did not see.
+        memo.root(&root).unwrap();
+        assert_eq!(memo.pending_losses(), 0);
+        let look_started = crate::ObservationOrder::now();
+        let s_missed = memo
+            .prepare_root_sweep(&root, scope.clone())
+            .run(&root)
+            .unwrap();
+        let look_bytes = b"# From Look\n";
+        std::fs::write(root.0.join("d/from_look.md"), look_bytes).unwrap();
+        let _ = memo.set_overlay_leaf(Path::new("d/from_look.md"), model::leaf_digest(look_bytes));
+        let look_finished = crate::ObservationOrder::now();
+        memo.note_concurrent_prefix_window(Path::new("d"), look_started, look_finished);
+        let committed = memo.try_commit_root_sweep(s_missed).unwrap();
+        assert!(matches!(committed, crate::SweepCommit::Committed(_)));
+        assert_eq!(
+            memo.pending_losses(),
+            1,
+            "look overlay absent from overlapping sweep must stay Untrusted"
+        );
+
+        // E. Genuine disagreement: sweep observed `d/new.md` vanished while
+        // the memo (and look) still hold it.
+        memo.root(&root).unwrap();
+        assert_eq!(memo.pending_losses(), 0);
+        let look_started = crate::ObservationOrder::now();
+        std::fs::remove_file(root.0.join("d/new.md")).unwrap();
+        let s_del = memo.prepare_root_sweep(&root, scope).run(&root).unwrap();
+        std::fs::write(root.0.join("d/new.md"), new_bytes).unwrap();
+        let look_finished = crate::ObservationOrder::now();
+        memo.note_concurrent_prefix_window(Path::new("d"), look_started, look_finished);
+        let committed = memo.try_commit_root_sweep(s_del).unwrap();
+        assert!(matches!(committed, crate::SweepCommit::Committed(_)));
+        assert_eq!(
+            memo.pending_losses(),
+            1,
+            "sweep observing vanished d/new.md still present in memo must stay Untrusted"
         );
     }
 

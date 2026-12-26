@@ -535,6 +535,13 @@ impl WorkspaceFeed {
         !self.lock_state().unwatched.looked.is_empty()
     }
 
+    /// Whether the feed currently owes a `look_at_unwatched` walk on the next
+    /// cookie barrier (at least one unwatched or recently re-armed directory).
+    pub(crate) fn has_unwatched_owed(&self) -> bool {
+        let s = self.lock_state();
+        !s.unwatched.now.is_empty() || !s.unwatched.left.is_empty()
+    }
+
     /// Compare `looked` with `memo` and collect every member that differs:
     /// listed with other bytes, listed and not held, held and not listed, plus
     /// `meridian/domain.md` when under a looked prefix and out of step with
