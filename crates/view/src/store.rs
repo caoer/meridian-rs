@@ -1678,6 +1678,16 @@ pub struct SqlStore {
     /// (in-process, preserved across reopens/swaps). Prevents a late caller
     /// carrying an older generation from reverting the shared store.
     synced_seq: u64,
+    /// Highest committed `hist.pin` generation (`0` on an empty cache),
+    /// populated at open/reopen and updated in memory immediately after
+    /// `COMMIT` succeeds in [`Self::append_batched`] so callers can check
+    /// committed state without executing a fallible `DuckDB` query.
+    committed_gen: i64,
+    /// Monotonic counter incremented immediately after `COMMIT` succeeds in
+    /// [`Self::append_batched`] and preserved across [`Self::replace_instance`],
+    /// so callers can detect that an append committed a new generation even if
+    /// a post-`COMMIT` step failed or a recreate reset `committed_gen`.
+    commit_epoch: u64,
     /// Whether an explicit pre-handover [`SqlStore::checkpoint`] failed on this
     /// store; when set, handover close disables `DuckDB`'s implicit shutdown
     /// checkpoint (`PRAGMA disable_checkpoint_on_shutdown`) and drops the handle
@@ -2789,6 +2799,7 @@ impl SqlStore {
     fn replace_instance(&mut self, mut next: Self) -> Result<(), ViewError> {
         next.snapshots = self.snapshots.clone();
         next.synced_seq = self.synced_seq;
+        next.commit_epoch = self.commit_epoch;
         *self = next;
         if Arc::strong_count(&self.snapshots.0) > 1 {
             self.snapshot_reader()?;
@@ -3072,6 +3083,8 @@ impl SqlStore {
             manifest: None,
             uncheckpointed: dirty || wal_nonempty(file),
             synced_seq: 0,
+            committed_gen: 0,
+            commit_epoch: 0,
             checkpoint_failed: false,
         };
         apply_spill_containment(&store.conn, &store.spill_dir())?;
@@ -3137,6 +3150,7 @@ impl SqlStore {
         store.baseline = baseline;
         store.threads = threads;
         store.body_text_rg = body_text_rg;
+        store.committed_gen = store.pin().ok().flatten().map_or(0, |p| p.generation);
         Ok(store)
     }
 
@@ -3695,6 +3709,8 @@ impl SqlStore {
                     self.retire_invalidated("sql cache append commit failed");
                     return Err(err.into());
                 }
+                self.committed_gen = self.committed_gen.max(plan.counts.generation);
+                self.commit_epoch = self.commit_epoch.wrapping_add(1);
                 rg
             }
             Err(e) => {
@@ -4527,6 +4543,21 @@ impl SqlStore {
     /// Record that the store has been synced to at least generation sequence `seq`.
     pub fn record_synced_seq(&mut self, seq: u64) {
         self.synced_seq = self.synced_seq.max(seq);
+    }
+
+    /// Highest committed `hist.pin` generation known in memory (`0` on an empty
+    /// cache), updated atomically right after `COMMIT` without executing a
+    /// `DuckDB` query.
+    #[must_use]
+    pub fn committed_gen(&self) -> i64 {
+        self.committed_gen
+    }
+
+    /// Monotonic counter incremented on every committed append transaction in
+    /// this `SqlStore` (preserved across in-place reopens).
+    #[must_use]
+    pub fn commit_epoch(&self) -> u64 {
+        self.commit_epoch
     }
 
     /// Whether `hist.body_text_rg` has a measured value that has not yet been

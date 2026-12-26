@@ -10164,11 +10164,16 @@ impl Registry {
             if !current || guard.is_retired() || guard.synced_seq() > engine.generation_seq() {
                 return Ok(None);
             }
+            let epoch_before = guard.commit_epoch();
             let res = crate::sql_op::append_escalating(self, &mut guard, append);
-            if res.is_ok() {
-                guard.record_synced_seq(engine.generation_seq());
-                self.record_sql_synced_seq(workspace, engine.generation_seq());
-            }
+            crate::sql_op::record_synced_seq_after_append(
+                self,
+                workspace,
+                &mut guard,
+                engine.generation_seq(),
+                epoch_before,
+                &res,
+            );
             res
         });
     }
