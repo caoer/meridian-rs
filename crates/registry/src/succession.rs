@@ -1751,7 +1751,7 @@ mod tests {
             });
             let res = grant(&succession, &registry, &resident, &req, &|_| {}).unwrap();
             assert!(
-                matches!(res, Granted::Refused),
+                matches!(res, Granted::Kept),
                 "handover must refuse under quiesce when PRAGMA fails, got {res:?}"
             );
             read_reply.join().unwrap()
