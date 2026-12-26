@@ -1139,12 +1139,16 @@ impl Ctx<'_> {
             return Decision::Keep;
         };
         let (_, has_md) = split_md(path);
+        let new = format!(
+            "{}{}",
+            &target[..=colon],
+            with_md(strip_md(new_dest), has_md)
+        );
+        if new == target.trim() {
+            return Decision::Keep;
+        }
         Decision::Rewrite {
-            new: format!(
-                "{}{}",
-                &target[..=colon],
-                with_md(strip_md(new_dest), has_md)
-            ),
+            new,
             minted_dest: None,
         }
     }
@@ -1179,7 +1183,11 @@ impl Ctx<'_> {
         };
         let dest = self.resolve_now(path, src)?;
         let new_dest = self.mapping.get(&dest)?;
-        Some(format!("{prefix}{}", strip_md(new_dest)))
+        let new_object = format!("{prefix}{}", strip_md(new_dest));
+        if new_object == object {
+            return None;
+        }
+        Some(new_object)
     }
 }
 
@@ -2218,5 +2226,55 @@ mod tests {
         assert_eq!(moved_cjk.after.dangling, 0);
         let applied = rewrites_of(&moved_cjk, "目录/中文a.md").apply(&docs["目录/中文a.md"].raw);
         assert!(applied.contains("[[归档/中文a]]"), "{applied}");
+    }
+
+    /// PR #665 R3 P1 #2 (`query/src/relocate.rs:482-484,:532-536`): on an
+    /// upward move (`drafts/notes` -> `notes`), `decide_rooted` must return
+    /// `Decision::Keep` when the mapped target equals the existing target, and
+    /// `repoint_object` must return `None` when the mapped object equals the
+    /// existing object — emitting no no-op rewrite and admitting outside-edited
+    /// resuming files in `resolve_edited_resuming`.
+    #[test]
+    fn decide_rooted_and_repoint_object_suppress_noop_rewrites_on_upward_move() {
+        let mut lock_after = lock::Lock::new();
+        lock_after.upsert_pin(lock::PinEntry::new(
+            "notes/foo",
+            "9ae3f1deadbeef",
+            lock::Selector::Path(vec!["Foo".to_owned()]),
+            "fp1.span2.b3.a8222f5a",
+        ));
+        let pinner = format!(
+            "[[wiki:notes/foo]]\n[[wiki:notes/foo | label]]\n[[notes/bar]]\n# note\n\n{}\n",
+            lock::render(&lock_after)
+        );
+        let (index, docs) = corpus(&[
+            ("drafts/notes/foo.md", "# Foo\n"),
+            ("drafts/notes/bar.md", "# Bar\n"),
+            ("x/notes/bar.md", "# Twin Bar\n"),
+            ("b/one.md", pinner.as_str()),
+        ]);
+        let mut s = spec("drafts/notes", "notes", true);
+        s.root_names = vec!["wiki".to_owned()];
+
+        let edited = BTreeMap::from([(
+            "b/one.md".to_owned(),
+            ResumingMinted {
+                minted: BTreeMap::from([("notes/bar".to_owned(), "notes/bar.md".to_owned())]),
+                legacy_full_path: false,
+            },
+        )]);
+        let admitted = resolve_edited_resuming(&index, &docs, &Canvases::new(), &s, &edited);
+        assert!(
+            admitted.contains("b/one.md"),
+            "already-rewritten rooted link and lock row must not disqualify b/one.md: {admitted:?}"
+        );
+
+        s.resuming_minted = edited;
+        let plan = plan_md(&index, &docs, &s);
+        assert!(
+            plan.rewrites.is_empty(),
+            "already-rewritten rooted links and lock rows must emit no no-op rewrites: {:#?}",
+            plan.rewrites
+        );
     }
 }
