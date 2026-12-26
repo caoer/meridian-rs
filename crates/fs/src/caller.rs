@@ -68,17 +68,29 @@ struct Watched {
 
 impl Watched {
     fn gone(&self) -> Option<Gone> {
-        let now = u64::try_from(self.since.elapsed().as_micros()).unwrap_or(u64::MAX);
-        if self.gone.load(Ordering::Relaxed) < 2 && now >= self.next_look.load(Ordering::Relaxed) {
-            let every = u64::try_from(self.look_every.as_micros()).unwrap_or(u64::MAX);
-            self.next_look
-                .store(now.saturating_add(every), Ordering::Relaxed);
-            let seen = match (self.look)() {
-                None => 0,
-                Some(Gone::Left) => 1,
-                Some(Gone::Stopping) => 2,
+        let already = self.gone.load(Ordering::Relaxed);
+        if already < 2 {
+            let check_now = if self.look_every.is_zero() {
+                true
+            } else {
+                let now = u64::try_from(self.since.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if now >= self.next_look.load(Ordering::Relaxed) {
+                    let every = u64::try_from(self.look_every.as_micros()).unwrap_or(u64::MAX);
+                    self.next_look
+                        .store(now.saturating_add(every), Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
             };
-            self.gone.fetch_max(seen, Ordering::Relaxed);
+            if check_now {
+                let seen = match (self.look)() {
+                    None => 0,
+                    Some(Gone::Left) => 1,
+                    Some(Gone::Stopping) => 2,
+                };
+                self.gone.fetch_max(seen, Ordering::Relaxed);
+            }
         }
         match self.gone.load(Ordering::Relaxed) {
             0 => None,
@@ -120,6 +132,14 @@ pub struct Watch {
 /// from this thread and from the workers of its scans.
 pub fn watch(look: impl Fn() -> Option<Gone> + Send + Sync + 'static) -> Watch {
     watch_with_cadence(LOOK_EVERY, look)
+}
+
+/// Watch a cheap in-process cancellation flag (e.g. an atomic stop/cancel
+/// boolean): `look` is asked immediately on every [`check`] with no 50 ms
+/// blind window, while condvar waits ([`wait_while`], [`wait_timeout_while`])
+/// still poll at [`LOOK_EVERY`].
+pub fn watch_flag(look: impl Fn() -> Option<Gone> + Send + Sync + 'static) -> Watch {
+    watch_with_cadence(Duration::ZERO, look)
 }
 
 /// Test helper: like [`watch`] with an explicit poll cadence.
@@ -297,6 +317,20 @@ pub(crate) fn watched() -> bool {
     with(|_| ()).is_some()
 }
 
+/// Poll cadence while this thread's watch is active and not held/landed.
+fn watch_poll_interval() -> Option<Duration> {
+    with(|state| {
+        (!state.landed && state.holds == 0).then(|| {
+            if state.watched.look_every.is_zero() {
+                LOOK_EVERY
+            } else {
+                state.watched.look_every
+            }
+        })
+    })
+    .flatten()
+}
+
 /// [`Condvar::wait_while`] that also ends once nobody waits for this thread's
 /// work. The guard comes back either way, for the bookkeeping of a waiter that
 /// leaves; `condition` may still hold when the second value is an error.
@@ -305,24 +339,55 @@ pub fn wait_while<'a, T>(
     mut guard: MutexGuard<'a, T>,
     mut condition: impl FnMut(&mut T) -> bool,
 ) -> (MutexGuard<'a, T>, io::Result<()>) {
-    if !watched() {
+    let Some(step) = watch_poll_interval() else {
         return (
             signal
                 .wait_while(guard, condition)
                 .unwrap_or_else(PoisonError::into_inner),
             Ok(()),
         );
-    }
+    };
     while condition(&mut guard) {
         if let Err(gone) = check() {
             return (guard, Err(gone));
         }
         guard = signal
-            .wait_timeout(guard, LOOK_EVERY)
+            .wait_timeout(guard, step)
             .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
     (guard, Ok(()))
+}
+
+/// Bounded [`wait_while`]: waits until `condition` becomes `false`, `deadline`
+/// elapses, or nobody waits for this thread's work any more.
+///
+/// Returns `Ok(true)` when `condition` became `false`, `Ok(false)` when
+/// `deadline` elapsed with `condition` still `true`, and `Err(gone)` when
+/// [`check`] ended the wait early.
+pub fn wait_timeout_while<'a, T>(
+    signal: &Condvar,
+    mut guard: MutexGuard<'a, T>,
+    deadline: Instant,
+    mut condition: impl FnMut(&mut T) -> bool,
+) -> (MutexGuard<'a, T>, io::Result<bool>) {
+    let step = watch_poll_interval();
+    while condition(&mut guard) {
+        if step.is_some()
+            && let Err(gone) = check()
+        {
+            return (guard, Err(gone));
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return (guard, Ok(false));
+        };
+        let wait = step.map_or(left, |s| left.min(s));
+        guard = signal
+            .wait_timeout(guard, wait)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+    (guard, Ok(true))
 }
 
 #[cfg(test)]
@@ -493,6 +558,42 @@ mod tests {
                 .kind(),
             io::ErrorKind::WouldBlock,
             "held memo must still refuse a zero-budget lock_within with WouldBlock"
+        );
+    }
+
+    #[test]
+    fn wait_timeout_while_ends_on_cancel_and_deadline() {
+        let (state, signal) = (Mutex::new(true), Condvar::new());
+        let started = Instant::now();
+        let _watch = super::watch_every(Duration::from_millis(5), move || {
+            (started.elapsed() >= Duration::from_millis(20)).then_some(Gone::Stopping)
+        });
+        let (guard, res) = super::wait_timeout_while(
+            &signal,
+            state.lock().unwrap(),
+            Instant::now() + Duration::from_secs(2),
+            |waiting| *waiting,
+        );
+        drop(guard);
+        assert_eq!(
+            res.expect_err("cancelled wait_timeout_while must return Err")
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Under `hold()`, wait_timeout_while ignores cancellation and waits for deadline.
+        let _hold = hold();
+        let (guard, res) = super::wait_timeout_while(
+            &signal,
+            state.lock().unwrap(),
+            Instant::now() + Duration::from_millis(25),
+            |waiting| *waiting,
+        );
+        drop(guard);
+        assert!(
+            matches!(res, Ok(false)),
+            "held wait_timeout_while must reach deadline; got {res:?}"
         );
     }
 }

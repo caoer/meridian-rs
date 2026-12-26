@@ -18,7 +18,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -743,6 +743,10 @@ pub struct Registry {
     /// lock, while holding `feed.apply_gate` and with `Mutex<DomainCache>` free.
     #[cfg(test)]
     pub(crate) pause_in_feed_apply: WorkspaceGate,
+    /// Test-only gate: `cache_within` parks immediately after
+    /// `resolve_memo_and_ring` and before `require_published_cache_root`.
+    #[cfg(test)]
+    pub(crate) pause_after_resolve_memo: WorkspaceGate,
     /// Test-only: what [`Self::stream_ordered`] answers. It starts at the
     /// platform's [`feed::STREAM_ORDERED`].
     #[cfg(test)]
@@ -819,7 +823,8 @@ struct ColdBuilds {
     /// Background `drawer-rebuild` threads currently running post-publish
     /// secondary-plane pre-warm (`prewarm_sql_planes`). Not consulted by
     /// `cold_gate` (so reads and `sub` unblock immediately when the drawer
-    /// publishes), but waited on by `drain_cold_builds` and `cold_builds_idle`.
+    /// publishes) and excluded from `cold_builds_idle` (so handover is never
+    /// starved), but waited on by `drain_cold_builds`.
     post_warm: usize,
     /// The last background rebuild failure per workspace. Served (and
     /// cleared) by the next cold read as `io_error{cause}` — warming never
@@ -919,6 +924,7 @@ enum PlaneFlightOutcome<T> {
 struct PlaneInFlight<T> {
     domain: fs::domain::Domain,
     result: Mutex<PlaneFlightOutcome<T>>,
+    waiters: AtomicUsize,
     done: Condvar,
 }
 
@@ -928,6 +934,8 @@ enum PlaneFlightEntry<'a, T> {
         domain: fs::domain::Domain,
         result: Option<(u64, Arc<T>)>,
     },
+    /// Nobody waits for this caller's work any more: it left the wait.
+    Gone(io::Error),
 }
 
 struct PlaneFlightGuard<'a, T> {
@@ -935,6 +943,16 @@ struct PlaneFlightGuard<'a, T> {
     workspace: PathBuf,
     slot: Arc<PlaneInFlight<T>>,
     finished: bool,
+}
+
+impl<T: Send + Sync + 'static> PlaneFlightGuard<'_, T> {
+    /// Keep a shared flight running across the leader's own caller leaving
+    /// (`Gone::Left`) while another caller waits on it; `Gone::Stopping` still
+    /// aborts immediately and drops the guard as `Failed` so waiters wake.
+    fn while_waited_on(&self) -> fs::caller::WhileWanted {
+        let slot = Arc::clone(&self.slot);
+        fs::caller::while_wanted(move || slot.waiters.load(Ordering::Acquire) > 0)
+    }
 }
 
 impl<T> PlaneFlightGuard<'_, T> {
@@ -1005,6 +1023,12 @@ impl<T> PlaneFlights<T> {
         wait_phase: &'static str,
         snapshot: bool,
     ) -> Option<PlaneFlightEntry<'_, T>> {
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let existing = {
             let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = live.get(workspace).cloned() {
@@ -1016,6 +1040,7 @@ impl<T> PlaneFlights<T> {
                 let slot = Arc::new(PlaneInFlight {
                     domain: domain.clone(),
                     result: Mutex::new(PlaneFlightOutcome::Running),
+                    waiters: AtomicUsize::new(0),
                     done: Condvar::new(),
                 });
                 live.insert(workspace.to_path_buf(), Arc::clone(&slot));
@@ -1028,24 +1053,34 @@ impl<T> PlaneFlights<T> {
             }
         };
         let existing = existing.expect("checked Some above");
+        existing.waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter = WaiterGuard(&existing.waiters);
         #[cfg(test)]
         self.waits.fetch_add(1, Ordering::SeqCst);
         let waiting = timing::op::phase(wait_phase);
-        let result = {
+        let (result, gone) = {
             let guard = existing
                 .result
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let guard = existing
-                .done
-                .wait_while(guard, |res| matches!(res, PlaneFlightOutcome::Running))
-                .unwrap_or_else(PoisonError::into_inner);
-            match &*guard {
-                PlaneFlightOutcome::Ready(epoch, val) => Some((*epoch, Arc::clone(val))),
-                PlaneFlightOutcome::Running | PlaneFlightOutcome::Failed => None,
+            let (guard, waited) = fs::caller::wait_while(&existing.done, guard, |res| {
+                matches!(res, PlaneFlightOutcome::Running)
+            });
+            match waited {
+                Err(gone) => (None, Some(gone)),
+                Ok(()) => (
+                    match &*guard {
+                        PlaneFlightOutcome::Ready(epoch, val) => Some((*epoch, Arc::clone(val))),
+                        PlaneFlightOutcome::Running | PlaneFlightOutcome::Failed => None,
+                    },
+                    None,
+                ),
             }
         };
         waiting.stop();
+        if let Some(gone) = gone {
+            return Some(PlaneFlightEntry::Gone(gone));
+        }
         Some(PlaneFlightEntry::Waited {
             domain: existing.domain.clone(),
             result,
@@ -1852,6 +1887,19 @@ fn bounded_refusal_reason(
 pub(crate) struct CheckedRoot(Option<(u64, u64)>);
 
 impl CheckedRoot {
+    /// Recorded Unix `(dev, ino)` identity of the checked workspace root.
+    #[cfg(unix)]
+    pub(crate) fn root_id(&self) -> Option<(u64, u64)> {
+        self.0
+    }
+
+    /// Whether `ring_root_id` (a primed `WorkspaceRing`'s recorded Unix
+    /// `(dev, ino)`) matches this proof's root identity.
+    #[cfg(unix)]
+    pub(crate) fn matches_ring_root(&self, ring_root_id: Option<(u64, u64)>) -> bool {
+        self.0.is_some() && self.0 == ring_root_id
+    }
+
     /// Lock-free check that `workspace` on disk still matches the root identity
     /// captured when this proof was minted (Unix `(dev, ino)` equality;
     /// non-Unix directory presence).
@@ -3251,6 +3299,8 @@ impl Registry {
             #[cfg(test)]
             pause_in_feed_apply: Mutex::new(None),
             #[cfg(test)]
+            pause_after_resolve_memo: Mutex::new(None),
+            #[cfg(test)]
             stream_ordered: AtomicBool::new(feed::STREAM_ORDERED),
             #[cfg(any(test, feature = "test-support"))]
             fail_feed_start: Mutex::new(HashMap::new()),
@@ -3778,7 +3828,7 @@ impl Registry {
                     // full-tree walks inline. No-op when `sql.duckdb` is absent;
                     // cancelled promptly via `fs::caller::watch` on shutdown/retire.
                     let reg_watch = Arc::clone(self);
-                    let _watch = fs::caller::watch(move || {
+                    let _watch = fs::caller::watch_flag(move || {
                         reg_watch
                             .should_cancel_post_warm()
                             .then_some(fs::caller::Gone::Stopping)
@@ -3890,14 +3940,16 @@ impl Registry {
         cold_idle && batch_idle
     }
 
-    /// Whether `workspace` already holds a primed watch ring (read without
-    /// creating a ring or taking a subscriber claim).
-    pub(crate) fn has_primed_ring(&self, workspace: &Path) -> bool {
-        let ring = {
-            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
-            rings.get(workspace).cloned()
-        };
-        ring.is_some_and(|ring| ring.watch_root().is_some())
+    /// Take a live subscription claim on `workspace`'s ring ONLY if it already
+    /// holds a primed watch ring, atomically under the `rings` map lock without
+    /// acquiring per-ring `ring.state` (uses lock-free `WorkspaceRing::is_primed`)
+    /// so the reaper cannot evict the ring between the check and the claim and
+    /// no other workspace stalls behind `self.rings`.
+    #[must_use]
+    pub fn subscribe_if_primed(&self, workspace: &Path) -> Option<crate::ring::SubGuard> {
+        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+        let ring = rings.get(workspace)?;
+        ring.is_primed().then(|| ring.subscribe())
     }
 
     /// Cancel optional post-warm SQL plane pre-warming on detached
@@ -5518,7 +5570,7 @@ impl Registry {
     /// Unix `(dev, ino)` recorded for `cache` when it is still the workspace's
     /// published memo (`Arc::ptr_eq` in `memo_root_ids`), or `None` otherwise.
     #[cfg(unix)]
-    fn memo_root_id_of(
+    pub(crate) fn memo_root_id_of(
         &self,
         workspace: &Path,
         cache: &Arc<Mutex<fs::DomainCache>>,
@@ -6323,7 +6375,7 @@ impl Registry {
                     budget.map(|budget| budget.cache_limit),
                 )?;
                 let high_water = self.sql_synced_seq(workspace);
-                if high_water > 0 && store.pin().ok().flatten().is_some() {
+                if high_water > 0 && store.committed_gen() > 0 {
                     store.record_synced_seq(high_water);
                 }
                 let snapshots = store.snapshot_reader()?;
@@ -6830,11 +6882,12 @@ impl Registry {
     fn mark_retired_cache_untrusted(
         cache: &Arc<Mutex<fs::DomainCache>>,
         left: &dyn Fn() -> Option<Duration>,
-    ) {
-        if let Ok(memo) = fs::lock_within(cache, left()) {
-            memo.feed_gen()
-                .note_loss(feed::RescanCause::MissedEvent.name());
-        }
+    ) -> io::Result<()> {
+        let mut memo = fs::lock_within(cache, left())?;
+        memo.feed_gen()
+            .note_loss(feed::RescanCause::MissedEvent.name());
+        Self::bind_memo_stamps(&mut memo, None);
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6850,12 +6903,14 @@ impl Registry {
         let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
         for attempt in 0..2 {
             let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
+            #[cfg(test)]
+            park_at(&self.pause_after_resolve_memo, workspace);
             if !apply_feed {
                 if self.retire_if_root_invalid(workspace, &cache, feed.as_ref()) {
                     if attempt == 0 && workspace.is_dir() {
                         continue;
                     }
-                    Self::mark_retired_cache_untrusted(&cache, &left);
+                    Self::mark_retired_cache_untrusted(&cache, &left)?;
                     return Ok((
                         cache,
                         Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
@@ -6868,7 +6923,7 @@ impl Registry {
                     if attempt == 0 && workspace.is_dir() {
                         continue;
                     }
-                    Self::mark_retired_cache_untrusted(&cache, &left);
+                    Self::mark_retired_cache_untrusted(&cache, &left)?;
                     return Ok((
                         cache,
                         Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
@@ -6877,20 +6932,19 @@ impl Registry {
                 return Ok((cache, None));
             }
             let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
-                if self.retire_if_root_invalid(workspace, &cache, feed.as_ref()) {
-                    Self::mark_retired_cache_untrusted(&cache, &left);
-                    return Ok((
-                        cache,
-                        Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
-                    ));
-                }
-                // Concurrent budget eviction or unregister (not root
-                // replacement): keep the detached private handle without
-                // ever returning WouldBlock out of an unbounded borrow.
-                let mut memo = fs::lock_within(&cache, left())?;
-                Self::bind_memo_stamps(&mut memo, ring);
-                drop(memo);
-                return Ok((cache, None));
+                let _ = self.retire_if_root_invalid(workspace, &cache, feed.as_ref());
+                // Whether retired here, already retired by a rival thread
+                // (including `FeedSlot::Failed` root replacement), or detached
+                // by concurrent eviction/unregister: `feed` was NOT applied and
+                // `cache` is no longer published. Mark it untrusted, unbind
+                // stamps, and report a collapsing sweep so `vouched_quiet*`
+                // never vouches a dirty or replaced detached handle (and never
+                // returns `WouldBlock` on an unbounded borrow).
+                Self::mark_retired_cache_untrusted(&cache, &left)?;
+                return Ok((
+                    cache,
+                    Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                ));
             };
             // Take-and-apply is ATOMIC to concurrent vouchers via `feed.apply_gate`
             // while keeping `Mutex<DomainCache>` free across all off-lock disk I/O.
@@ -6917,24 +6971,19 @@ impl Registry {
                     }
                     Err(e) => {
                         drop(applying);
-                        if e.kind() == io::ErrorKind::WouldBlock {
-                            if self.retire_if_root_invalid(workspace, &cache, Some(feed)) {
-                                Self::mark_retired_cache_untrusted(&cache, &left);
-                                return Ok((
-                                    Arc::clone(&cache),
-                                    Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
-                                ));
-                            }
-                            if budget.is_none()
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && (self.retire_if_root_invalid(workspace, &cache, Some(feed))
+                                || !checked.still_matches(workspace)
+                                || budget.is_none()
                                 || self
                                     .published_memo(workspace)
-                                    .is_none_or(|(p, _)| !Arc::ptr_eq(&p, &cache))
-                            {
-                                let mut memo = fs::lock_within(&cache, left())?;
-                                Self::bind_memo_stamps(&mut memo, ring);
-                                drop(memo);
-                                return Ok((Arc::clone(&cache), None));
-                            }
+                                    .is_none_or(|(p, _)| !Arc::ptr_eq(&p, &cache)))
+                        {
+                            Self::mark_retired_cache_untrusted(&cache, &left)?;
+                            return Ok((
+                                Arc::clone(&cache),
+                                Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                            ));
                         }
                         return Err(e);
                     }
@@ -6942,9 +6991,11 @@ impl Registry {
             } else {
                 let mut memo = fs::lock_within(&cache, left())?;
                 if !checked.still_matches(workspace) {
+                    memo.feed_gen()
+                        .note_loss(feed::RescanCause::MissedEvent.name());
+                    Self::bind_memo_stamps(&mut memo, None);
                     drop(memo);
                     let _ = self.retire_if_root_invalid(workspace, &cache, None);
-                    Self::mark_retired_cache_untrusted(&cache, &left);
                     return Ok((
                         cache,
                         Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
@@ -6954,8 +7005,10 @@ impl Registry {
                 (None, feed::ApplyCleanup::default())
             };
             drop(cleanup);
-            if self.retire_if_root_invalid(workspace, &cache, feed.as_ref()) {
-                Self::mark_retired_cache_untrusted(&cache, &left);
+            if self.retire_if_root_invalid(workspace, &cache, feed.as_ref())
+                || !checked.still_matches(workspace)
+            {
+                Self::mark_retired_cache_untrusted(&cache, &left)?;
                 return Ok((
                     cache,
                     Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
@@ -8641,14 +8694,26 @@ impl Registry {
             }
         }
         let (cache, applied) = self.patched_cache_within(workspace, budget)?;
+        if !matches!(applied, None | Some(feed::Applied::Members(0))) {
+            return Ok(false);
+        }
         let rem = deadline.map(|end| end.saturating_duration_since(Instant::now()));
         if rem.is_some_and(|d| d.is_zero()) {
             return Err(deadline_would_block());
         }
+        let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
+            return Ok(false);
+        };
         let memo = fs::lock_within(&cache, rem)?;
-        Ok(matches!(applied, None | Some(feed::Applied::Members(0)))
-            && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
-            && memo.served_cached() == Some(at))
+        if !checked.still_matches(workspace) {
+            drop(memo);
+            let _ = self.require_published_cache_root(workspace, &cache);
+            return Ok(false);
+        }
+        Ok(
+            matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
+                && memo.served_cached() == Some(at),
+        )
     }
 
     /// [`Self::vouched_quiet`] for the detect pre-check: a config can move
@@ -8690,12 +8755,13 @@ impl Registry {
         let Ok((cache, applied)) = self.patched_cache_within(workspace, None) else {
             return false;
         };
-        let Ok(memo) = fs::lock_memo_for_caller(&cache) else {
+        if !matches!(applied, None | Some(feed::Applied::Members(0))) {
+            return false;
+        }
+        let Ok(memo) = self.lock_published_memo(workspace, &cache, None) else {
             return false;
         };
-        matches!(applied, None | Some(feed::Applied::Members(0)))
-            && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
-            && stands(&memo)
+        matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) && stands(&memo)
     }
 
     /// The read plane's named-document check (merkle-spec §6.7): where the
@@ -8815,6 +8881,21 @@ impl Registry {
         let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         };
+        // Snapshot the ring (dropping `self.rings` before taking `ring.state`)
+        // and require a primed ring's `root_id` to match `checked` so a
+        // normal `R1 -> R2` warm never answers `Vouched` while the ring still
+        // holds `I1` (which would skip unquiesced prep and fail `flush_detect`).
+        let ring = self
+            .rings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(workspace)
+            .cloned();
+        if let Some(ring) = ring.as_ref()
+            && !ring.root_id_matches(&checked)
+        {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
         // Coordinate with unlocked `feed::apply` in strict lock order
         // (`apply_gate -> Mutex<DomainCache> -> sync.state`) so a mid-rebaseline
         // or mid-collapse apply that already called `feed.take()` cannot make
@@ -8842,12 +8923,15 @@ impl Registry {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         }
         let probed = feed.probe_vouch_status(workspace, rem().max(Duration::from_millis(1)));
-        if probed != feed::VouchProbe::NeedsUnquiescedFloor
-            && self
-                .require_published_cache_root(workspace, &cache)
-                .is_err()
-        {
-            return feed::VouchProbe::NeedsUnquiescedFloor;
+        if probed != feed::VouchProbe::NeedsUnquiescedFloor {
+            let Ok(post_checked) = self.require_published_cache_root(workspace, &cache) else {
+                return feed::VouchProbe::NeedsUnquiescedFloor;
+            };
+            if let Some(ring) = ring.as_ref()
+                && !ring.root_id_matches(&post_checked)
+            {
+                return feed::VouchProbe::NeedsUnquiescedFloor;
+            }
         }
         probed
     }
@@ -9994,6 +10078,10 @@ impl Registry {
     }
 
     /// [`Self::walk_base`] for the link fallback index.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::ConnectionAborted`] when caller/stop cancellation
+    /// ended the walk (never commits a truncated index to `feed`).
     fn walk_exclusion(
         &self,
         workspace: &Path,
@@ -10001,15 +10089,15 @@ impl Registry {
         domain: &fs::domain::Domain,
         feed: Option<&Arc<feed::WorkspaceFeed>>,
         epoch: Option<u64>,
-    ) -> Arc<fs::domain::FallbackIndex> {
+    ) -> io::Result<Arc<fs::domain::FallbackIndex>> {
         let epoch = epoch.or_else(|| feed.map(|f| f.exclusion_epoch()));
         let kept = self.plane_listings(workspace, root, feed);
-        let (index, ignored, listed) = fs::domain::build_fallback_index_from(root, domain, &kept);
+        let (index, ignored, listed) = fs::domain::build_fallback_index_from(root, domain, &kept)?;
         let index = Arc::new(index);
         if let (Some(feed), Some(epoch)) = (feed, epoch) {
             feed.commit_exclusion_full(epoch, domain.clone(), Arc::clone(&index), ignored, listed);
         }
-        index
+        Ok(index)
     }
 
     /// [`Self::base_walk`] against a pre-taken [`Self::cookie_barrier`]
@@ -10037,6 +10125,7 @@ impl Registry {
             WaveEntry::Adopted(walk) => Ok(Some(walk)),
             WaveEntry::Gone(gone) => Err(gone),
             WaveEntry::Lead(guard) => {
+                let _wanted = guard.while_waited_on();
                 #[cfg(test)]
                 park_at(&self.pause_in_base_walk, workspace);
                 let walk = self.walk_base(workspace, root, domain, feed, None)?;
@@ -10075,7 +10164,9 @@ impl Registry {
                 return Ok(None);
             };
             match entry {
+                PlaneFlightEntry::Gone(gone) => return Err(gone),
                 PlaneFlightEntry::Lead(guard) => {
+                    let _wanted = guard.while_waited_on();
                     return match feed.plan_base_walk(domain) {
                         feed::PlanePlan::Reuse { epoch, value: walk } => {
                             guard.finish(epoch, Arc::clone(&walk));
@@ -10089,6 +10180,7 @@ impl Registry {
                         } => {
                             #[cfg(test)]
                             park_at(&self.pause_in_base_walk, workspace);
+                            fs::caller::check()?;
                             let patch = timing::op::phase("base.walk.patch");
                             let patched = fs::base::patch_base_snapshot(
                                 &root,
@@ -10131,6 +10223,7 @@ impl Registry {
                 dirty,
                 removed_prefixes,
             } => {
+                fs::caller::check()?;
                 let patch = timing::op::phase("base.walk.patch");
                 let patched =
                     fs::base::patch_base_snapshot(&root, domain, &base, &dirty, &removed_prefixes)
@@ -10158,29 +10251,76 @@ impl Registry {
         domain: &fs::domain::Domain,
         feed: Option<&Arc<feed::WorkspaceFeed>>,
         snapshot: bool,
-    ) -> Option<Arc<fs::domain::FallbackIndex>> {
-        // No error to end with, so this wait is not left.
-        let _finish = fs::caller::hold();
-        Some(
-            match self.exclusion_unproven_flights.enter(
-                workspace,
-                domain.clone(),
-                "exclusion.flight.wait",
-                snapshot,
-            )? {
-                WaveEntry::Adopted(index) => index,
-                WaveEntry::Lead(guard) => {
-                    #[cfg(test)]
+    ) -> io::Result<Option<Arc<fs::domain::FallbackIndex>>> {
+        let Some(entry) = self.exclusion_unproven_flights.enter(
+            workspace,
+            domain.clone(),
+            "exclusion.flight.wait",
+            snapshot,
+        ) else {
+            return Ok(None);
+        };
+        match entry {
+            WaveEntry::Adopted(index) => Ok(Some(index)),
+            WaveEntry::Gone(gone) => Err(gone),
+            WaveEntry::Lead(guard) => {
+                let _wanted = guard.while_waited_on();
+                #[cfg(test)]
+                park_at(&self.pause_in_exclusion_walk, workspace);
+                let index = self.walk_exclusion(workspace, root, domain, feed, None)?;
+                guard.finish(Arc::clone(&index));
+                Ok(Some(index))
+            }
+            WaveEntry::RunDirect => self
+                .walk_exclusion(workspace, root, domain, feed, None)
+                .map(Some),
+        }
+    }
+
+    fn execute_exclusion_plan(
+        &self,
+        workspace: &Path,
+        root: &fs::WorkspaceRoot,
+        domain: &fs::domain::Domain,
+        feed: &Arc<feed::WorkspaceFeed>,
+        pause: bool,
+    ) -> io::Result<(u64, Arc<fs::domain::FallbackIndex>)> {
+        #[cfg(not(test))]
+        let _ = pause;
+        match feed.plan_exclusion_index(domain) {
+            feed::PlanePlan::Reuse {
+                epoch,
+                value: index,
+            } => Ok((epoch, index)),
+            feed::PlanePlan::Patch {
+                epoch,
+                base,
+                dirty,
+                removed_prefixes,
+            } => {
+                #[cfg(test)]
+                if pause {
                     park_at(&self.pause_in_exclusion_walk, workspace);
-                    let index = self.walk_exclusion(workspace, root, domain, feed, None);
-                    guard.finish(Arc::clone(&index));
-                    index
                 }
-                WaveEntry::RunDirect | WaveEntry::Gone(_) => {
-                    self.walk_exclusion(workspace, root, domain, feed, None)
+                fs::caller::check()?;
+                let patch = timing::op::phase("exclusion.patch");
+                let patched = base
+                    .patch(root, domain, &dirty, &removed_prefixes)
+                    .map(Arc::new);
+                patch.stop();
+                feed.commit_exclusion_patch(epoch, domain.clone(), &base, patched.clone());
+                Ok((epoch, patched.unwrap_or(base)))
+            }
+            feed::PlanePlan::FullWalk { epoch } => {
+                #[cfg(test)]
+                if pause {
+                    park_at(&self.pause_in_exclusion_walk, workspace);
                 }
-            },
-        )
+                let index =
+                    self.walk_exclusion(workspace, root, domain, Some(feed), Some(epoch))?;
+                Ok((epoch, index))
+            }
+        }
     }
 
     pub(crate) fn exclusion_index_with_barrier(
@@ -10189,7 +10329,7 @@ impl Registry {
         domain: &fs::domain::Domain,
         barrier: Option<feed::CookieOutcome>,
         snapshot: bool,
-    ) -> Option<Arc<fs::domain::FallbackIndex>> {
+    ) -> io::Result<Option<Arc<fs::domain::FallbackIndex>>> {
         let root = fs::WorkspaceRoot(workspace.to_path_buf());
         let feed = self.live_feed(workspace);
         if feed.is_none() || barrier != Some(feed::CookieOutcome::Seen) {
@@ -10206,90 +10346,34 @@ impl Registry {
         let min_epoch = feed.exclusion_epoch();
         for _ in 0..2 {
             if let feed::PlanePlan::Reuse { value: index, .. } = feed.plan_exclusion_index(domain) {
-                return Some(index);
+                return Ok(Some(index));
             }
-            match self.exclusion_flights.enter(
-                workspace,
-                domain,
-                "exclusion.flight.wait",
-                snapshot,
-            )? {
+            let Some(entry) =
+                self.exclusion_flights
+                    .enter(workspace, domain, "exclusion.flight.wait", snapshot)
+            else {
+                return Ok(None);
+            };
+            match entry {
+                PlaneFlightEntry::Gone(gone) => return Err(gone),
                 PlaneFlightEntry::Lead(guard) => {
-                    return Some(match feed.plan_exclusion_index(domain) {
-                        feed::PlanePlan::Reuse {
-                            epoch,
-                            value: index,
-                        } => {
-                            guard.finish(epoch, Arc::clone(&index));
-                            index
-                        }
-                        feed::PlanePlan::Patch {
-                            epoch,
-                            base,
-                            dirty,
-                            removed_prefixes,
-                        } => {
-                            #[cfg(test)]
-                            park_at(&self.pause_in_exclusion_walk, workspace);
-                            let patch = timing::op::phase("exclusion.patch");
-                            let patched = base
-                                .patch(&root, domain, &dirty, &removed_prefixes)
-                                .map(Arc::new);
-                            patch.stop();
-                            feed.commit_exclusion_patch(
-                                epoch,
-                                domain.clone(),
-                                &base,
-                                patched.clone(),
-                            );
-                            let result = patched.unwrap_or(base);
-                            guard.finish(epoch, Arc::clone(&result));
-                            result
-                        }
-                        feed::PlanePlan::FullWalk { epoch } => {
-                            #[cfg(test)]
-                            park_at(&self.pause_in_exclusion_walk, workspace);
-                            let index = self.walk_exclusion(
-                                workspace,
-                                &root,
-                                domain,
-                                Some(&feed),
-                                Some(epoch),
-                            );
-                            guard.finish(epoch, Arc::clone(&index));
-                            index
-                        }
-                    });
+                    let _wanted = guard.while_waited_on();
+                    let (epoch, index) =
+                        self.execute_exclusion_plan(workspace, &root, domain, &feed, true)?;
+                    guard.finish(epoch, Arc::clone(&index));
+                    return Ok(Some(index));
                 }
                 PlaneFlightEntry::Waited {
                     domain: f_domain,
                     result: Some((f_epoch, index)),
                 } if f_domain == *domain && f_epoch >= min_epoch => {
-                    return Some(index);
+                    return Ok(Some(index));
                 }
                 PlaneFlightEntry::Waited { .. } => {}
             }
         }
-        Some(match feed.plan_exclusion_index(domain) {
-            feed::PlanePlan::Reuse { value: index, .. } => index,
-            feed::PlanePlan::Patch {
-                epoch,
-                base,
-                dirty,
-                removed_prefixes,
-            } => {
-                let patch = timing::op::phase("exclusion.patch");
-                let patched = base
-                    .patch(&root, domain, &dirty, &removed_prefixes)
-                    .map(Arc::new);
-                patch.stop();
-                feed.commit_exclusion_patch(epoch, domain.clone(), &base, patched.clone());
-                patched.unwrap_or(base)
-            }
-            feed::PlanePlan::FullWalk { epoch } => {
-                self.walk_exclusion(workspace, &root, domain, Some(&feed), Some(epoch))
-            }
-        })
+        let (_, index) = self.execute_exclusion_plan(workspace, &root, domain, &feed, false)?;
+        Ok(Some(index))
     }
 
     /// Pre-warm the feed-maintained `.base` snapshot and out-of-domain link
@@ -10519,11 +10603,16 @@ impl Registry {
             if !current || guard.is_retired() || guard.synced_seq() > engine.generation_seq() {
                 return Ok(None);
             }
+            let epoch_before = guard.commit_epoch();
             let res = crate::sql_op::append_escalating(self, &mut guard, append);
-            if res.is_ok() {
-                guard.record_synced_seq(engine.generation_seq());
-                self.record_sql_synced_seq(workspace, engine.generation_seq());
-            }
+            crate::sql_op::record_synced_seq_after_append(
+                self,
+                workspace,
+                &mut guard,
+                engine.generation_seq(),
+                epoch_before,
+                &res,
+            );
             res
         });
     }
@@ -15143,6 +15232,7 @@ mod engine_tests {
                 .expect("a waiting walk");
             let index = reg
                 .exclusion_index_with_barrier(&canonical, &domain, barrier, false)
+                .unwrap()
                 .expect("a waiting walk");
             (at, base, index)
         };
@@ -17279,12 +17369,14 @@ mod engine_tests {
         let excl_leader = std::thread::spawn(move || {
             r1.exclusion_index_with_barrier(&c1, &d1, unproven, false)
                 .unwrap()
+                .unwrap()
         });
         arrived_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("exclusion leader paused");
         assert!(
             reg.exclusion_index_with_barrier(&canonical, &domain, unproven, true)
+                .unwrap()
                 .is_none()
         );
 
@@ -17296,6 +17388,7 @@ mod engine_tests {
                 let d = domain.clone();
                 std::thread::spawn(move || {
                     r.exclusion_index_with_barrier(&c, &d, unproven, false)
+                        .unwrap()
                         .unwrap()
                 })
             })
@@ -18712,7 +18805,7 @@ mod engine_tests {
 
         // Abort the first sweep mid-way so a settled subset of leaves is
         // retained without publishing a baseline.
-        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let looks = AtomicUsize::new(0);
         let partial = {
             let _watch = ::fs::caller::watch_every(Duration::ZERO, move || {
                 (looks.fetch_add(1, Ordering::Relaxed) >= 110).then_some(::fs::caller::Gone::Left)
@@ -20031,6 +20124,457 @@ mod engine_tests {
         assert!(
             matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
             "cancel_post_warm must skip post-warm base_walk"
+        );
+    }
+
+    fn seed_sql_cached_tree(dir: &Path, name: &str) -> (PathBuf, PathBuf, ::fs::domain::Domain) {
+        let ws = dir.join(name);
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        for i in 0..8 {
+            let sub = ws.join(format!("d{i}"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("doc.md"), format!("# D{i}\n")).unwrap();
+            fs::write(sub.join("notes.base"), "views: []\n").unwrap();
+            fs::write(sub.join("extra.txt"), "excluded\n").unwrap();
+        }
+        let can = workspace::canonicalize(&ws).unwrap();
+        let dom = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can.clone())).unwrap();
+        {
+            let prior = Registry::new(
+                crate::state::StateStore::new(dir.join(format!("state-seed-{name}.json"))),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            prior.register(&can);
+            prior.warm_or_build(&can).unwrap();
+            let _ = prior.sql_store(&can).unwrap();
+            assert!(prior.close_sql_stores());
+        }
+        (can, cache_dir, dom)
+    }
+
+    #[test]
+    fn in_flight_post_warm_base_walk_aborts_on_cancel_without_committing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_base_cancel");
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *cold.pause_in_base_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(Instant::now() < deadline, "cold_gate never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("post-warm drawer-rebuild reached pause_in_base_walk");
+
+        cold.cancel_post_warm();
+        let _ = release_tx.send(());
+        assert!(
+            cold.drain_cold_builds(Duration::from_secs(5)),
+            "cancelled post-warm base_walk must exit promptly"
+        );
+        let feed = cold.live_feed(&can).expect("live feed after warm");
+        assert!(
+            matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
+            "cancelled post-warm base_walk must NOT commit a snapshot to feed"
+        );
+        assert!(
+            matches!(
+                feed.plan_exclusion_index(&dom),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cancelled post-warm must NOT start exclusion_index"
+        );
+    }
+
+    #[test]
+    fn in_flight_post_warm_exclusion_walk_aborts_on_cancel_without_committing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_excl_cancel");
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *cold.pause_in_exclusion_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(Instant::now() < deadline, "cold_gate never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("post-warm drawer-rebuild reached pause_in_exclusion_walk");
+
+        cold.cancel_post_warm();
+        let _ = release_tx.send(());
+        assert!(
+            cold.drain_cold_builds(Duration::from_secs(5)),
+            "cancelled post-warm exclusion_index must exit promptly"
+        );
+        let feed = cold.live_feed(&can).expect("live feed after warm");
+        assert!(
+            matches!(
+                feed.plan_exclusion_index(&dom),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cancelled post-warm exclusion_index must NOT commit an index to feed"
+        );
+    }
+
+    #[test]
+    fn plane_flights_waiter_exits_promptly_when_caller_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_flight_wait");
+        let reg = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        reg.register(&can);
+        reg.warm_or_build(&can).unwrap();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_base_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let r_lead = Arc::clone(&reg);
+        let c_lead = can.clone();
+        let d_lead = dom.clone();
+        let leader = std::thread::spawn(move || {
+            r_lead.base_walk_with_barrier(&c_lead, &d_lead, Some(feed::CookieOutcome::Seen), false)
+        });
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader parked in base_walk");
+
+        let (waiter_tx, waiter_rx) = std::sync::mpsc::channel();
+        let r_wait = Arc::clone(&reg);
+        let c_wait = can.clone();
+        let d_wait = dom.clone();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let _watch = ::fs::caller::watch_every(Duration::from_millis(5), move || {
+                (started.elapsed() >= Duration::from_millis(20))
+                    .then_some(::fs::caller::Gone::Stopping)
+            });
+            let res = r_wait.base_walk_with_barrier(
+                &c_wait,
+                &d_wait,
+                Some(feed::CookieOutcome::Seen),
+                false,
+            );
+            let _ = waiter_tx.send((res.map(|_| ()), started.elapsed()));
+        });
+
+        let wait_outcome = waiter_rx.recv_timeout(Duration::from_millis(500));
+        let _ = release_tx.send(());
+        let _ = leader.join();
+        let _ = waiter.join();
+
+        let (res, elapsed) = wait_outcome.expect("cancelled PlaneFlights waiter must not hang");
+        let err = res.expect_err("cancelled PlaneFlights waiter must return Err");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled waiter took too long: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn succession_grant_cancels_in_flight_post_warm_walk() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_grant_cancel");
+        let listener = UnixListener::bind(dir.path().join("daemon.sock")).unwrap();
+        let lock = cache::DrawerLock::try_acquire(dir.path()).unwrap().unwrap();
+        let succession = Arc::new(crate::succession::Succession::new(listener, lock));
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *cold.pause_in_base_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(Instant::now() < deadline, "cold_gate never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("post-warm reached pause_in_base_walk");
+
+        let (resident, mut successor) = UnixStream::pair().unwrap();
+        let adoptee = std::thread::spawn(move || {
+            let _ = successor.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut reader = BufReader::new(successor.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            if line.contains("\"grant\":true") {
+                let _ = successor.write_all(b"{\"status\":\"adopted\"}\n");
+                let _ = successor.flush();
+                let mut released = String::new();
+                let _ = reader.read_line(&mut released);
+            }
+        });
+        let req = serde_json::json!({
+            "op": "handover",
+            "warm": [can.display().to_string()],
+            "primed": [],
+        })
+        .to_string();
+        let granted =
+            crate::succession::grant(&succession, &cold, &resident, &req, &|_| {}).unwrap();
+        adoptee.join().unwrap();
+        assert_eq!(
+            granted,
+            crate::succession::Granted::Handed,
+            "handover must complete even while optional post_warm is running"
+        );
+
+        let _ = release_tx.send(());
+        assert!(
+            cold.drain_cold_builds(Duration::from_secs(5)),
+            "post-warm walk must stop promptly once handover commits"
+        );
+        let feed = cold.live_feed(&can).expect("live feed");
+        assert!(
+            matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
+            "succession::grant commit must cancel in-flight post-warm walk before it commits"
+        );
+    }
+
+    #[test]
+    fn cancelled_post_warm_shared_flight_lets_live_waiter_retry_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_shared_flight");
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *cold.pause_in_base_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(Instant::now() < deadline, "cold_gate never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("post-warm leader parked in base_walk");
+
+        // Live SQL caller joins the post-warm flight as a waiter.
+        let r_wait = Arc::clone(&cold);
+        let c_wait = can.clone();
+        let d_wait = dom.clone();
+        let waiter = std::thread::spawn(move || {
+            let _hold = ::fs::caller::hold();
+            r_wait
+                .base_walk_with_barrier(&c_wait, &d_wait, Some(feed::CookieOutcome::Seen), false)
+                .unwrap()
+                .expect("live waiting sql caller must succeed")
+        });
+        let wait_join = Instant::now() + Duration::from_secs(5);
+        while cold.base_flight_waits() == 0 {
+            assert!(Instant::now() < wait_join, "sql waiter never joined flight");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Cancel post-warm and release: leader aborts as Failed without
+        // committing a partial snapshot; live waiter retries and finishes full.
+        cold.cancel_post_warm();
+        let _ = release_tx.send(());
+        let walk = waiter.join().unwrap();
+        assert!(walk.complete, "retried waiter must observe complete walk");
+        assert_eq!(walk.members.len(), 8, "all 8 .base members must be present");
+        assert!(cold.drain_cold_builds(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn subscribe_if_primed_atomic_check_and_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws_sub_primed");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let can = workspace::canonicalize(&ws).unwrap();
+        let reg = registry_in(dir.path());
+        reg.register(&can);
+
+        // Cold/unprimed: returns None without creating a ring or taking a claim.
+        assert!(reg.subscribe_if_primed(&can).is_none());
+        assert!(!reg.rings.lock().unwrap().contains_key(&can));
+
+        // Unprimed ring present: still None.
+        let _ = reg.ring(&can);
+        assert!(reg.subscribe_if_primed(&can).is_none());
+
+        // Primed ring: returns Some(SubGuard) atomically, preventing reap.
+        reg.warm_or_build(&can).unwrap();
+        let root = ::fs::WorkspaceRoot(can.clone());
+        reg.ring(&can).prime(&root, &reg).unwrap();
+        let guard = reg
+            .subscribe_if_primed(&can)
+            .expect("primed ring must yield SubGuard atomically");
+        assert!(guard.ring().watch_root().is_some());
+        assert!(guard.ring().has_subscribers());
+        drop(guard);
+    }
+
+    #[test]
+    fn subscribe_if_primed_does_not_hold_rings_lock_across_ring_state_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws1_dir = dir.path().join("ws1");
+        let ws2_dir = dir.path().join("ws2");
+        fs::create_dir_all(&ws1_dir).unwrap();
+        fs::create_dir_all(&ws2_dir).unwrap();
+        fs::write(ws1_dir.join("a.md"), "# A\n").unwrap();
+        fs::write(ws2_dir.join("b.md"), "# B\n").unwrap();
+        let ws1 = workspace::canonicalize(&ws1_dir).unwrap();
+        let ws2 = workspace::canonicalize(&ws2_dir).unwrap();
+
+        let reg = Arc::new(registry_in(dir.path()));
+        reg.register(&ws1);
+        reg.register(&ws2);
+        reg.warm_or_build(&ws1).unwrap();
+        let ring1 = reg.ring(&ws1);
+        ring1
+            .prime(&::fs::WorkspaceRoot(ws1.clone()), &reg)
+            .unwrap();
+
+        // Hold ws1's per-ring `state` mutex (simulating prime / reconcile_seen).
+        let held_state = ring1.hold_state_for_test();
+
+        let (sub_tx, sub_rx) = std::sync::mpsc::channel();
+        let r1 = Arc::clone(&reg);
+        let c1 = ws1.clone();
+        let t1 = std::thread::spawn(move || {
+            let started = Instant::now();
+            let guard = r1.subscribe_if_primed(&c1);
+            let _ = sub_tx.send((guard.is_some(), started.elapsed()));
+        });
+
+        // Give t1 a moment to enter `subscribe_if_primed` before probing ws2.
+        std::thread::sleep(Duration::from_millis(30));
+
+        let (other_tx, other_rx) = std::sync::mpsc::channel();
+        let r2 = Arc::clone(&reg);
+        let c2 = ws2.clone();
+        let t2 = std::thread::spawn(move || {
+            let started = Instant::now();
+            let _ = r2.ring(&c2);
+            let _ = other_tx.send(started.elapsed());
+        });
+
+        let other_res = other_rx.recv_timeout(Duration::from_millis(250));
+        let sub_res = sub_rx.recv_timeout(Duration::from_millis(250));
+        drop(held_state);
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let other_elapsed = other_res.expect(
+            "unrelated workspace ring() must not stall behind self.rings while ws1 holds ring.state",
+        );
+        let (primed, sub_elapsed) = sub_res.expect(
+            "subscribe_if_primed must check primed lock-free without waiting on ring.state",
+        );
+        assert!(primed, "primed ring must still return Some(SubGuard)");
+        assert!(
+            other_elapsed < Duration::from_millis(250) && sub_elapsed < Duration::from_millis(250),
+            "convoy delay: other={other_elapsed:?} sub={sub_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn sql_op_serve_cancels_in_flight_base_walk_on_caller_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_sql_op_cancel");
+        let reg = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        reg.register(&can);
+        reg.warm_or_build(&can).unwrap();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_base_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_watch = Arc::clone(&cancel);
+        let r_sql = Arc::clone(&reg);
+        let c_sql = can.clone();
+        let sql_thread = std::thread::spawn(move || {
+            let _watch = ::fs::caller::watch_flag(move || {
+                cancel_watch
+                    .load(Ordering::Acquire)
+                    .then_some(::fs::caller::Gone::Stopping)
+            });
+            let res = crate::sql_op::serve(&r_sql, &c_sql, "SELECT 1", false, &|| false, None);
+            (res.is_err(), ::fs::caller::dropped())
+        });
+
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("sql_op::serve reached pause_in_base_walk");
+
+        cancel.store(true, Ordering::Release);
+        let _ = release_tx.send(());
+        let (errored, dropped) = sql_thread.join().unwrap();
+        assert!(
+            errored,
+            "cancelled sql_op::serve must abort during base_walk instead of serving"
+        );
+        assert_eq!(
+            dropped,
+            Some(::fs::caller::Gone::Stopping),
+            "sql_op::serve must observe Gone::Stopping during base_walk (not suppressed by hold)"
+        );
+        let feed = reg.live_feed(&can).expect("live feed");
+        assert!(
+            matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
+            "cancelled sql_op::serve must not commit a base_walk snapshot"
         );
     }
 

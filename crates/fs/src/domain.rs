@@ -449,9 +449,33 @@ impl<'a> LinkTargetProbe<'a> {
 /// excludes, keyed by exact basename, candidate lists in tie-break order.
 /// Per-entry I/O errors skip the entry (absence posture, as `is_file`) and mark
 /// the index incomplete so a caching caller will not keep a partial snapshot.
+/// Build a [`FallbackIndex`] for `root` under `domain`, running to completion
+/// even under an active caller watch (use [`try_build_fallback_index`] when
+/// caller/stop cancellation should abort the walk).
 #[must_use]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "caller::hold() suppresses the only Err build_fallback_index_from can return"
+)]
 pub fn build_fallback_index(root: &WorkspaceRoot, domain: &Domain) -> FallbackIndex {
-    build_fallback_index_from(root, domain, &Listings::none()).0
+    let _hold = crate::caller::hold();
+    build_fallback_index_from(root, domain, &Listings::none())
+        .expect("held fallback walk cannot be cancelled")
+        .0
+}
+
+/// [`build_fallback_index`], aborting with `ConnectionAborted` when the
+/// thread's [`crate::caller::watch`] reports the caller left or the engine is
+/// stopping.
+///
+/// # Errors
+/// [`io::ErrorKind::ConnectionAborted`] when caller/stop cancellation ended
+/// the walk before completion.
+pub fn try_build_fallback_index(
+    root: &WorkspaceRoot,
+    domain: &Domain,
+) -> io::Result<FallbackIndex> {
+    build_fallback_index_from(root, domain, &Listings::none()).map(|(index, _, _)| index)
 }
 
 /// Every non-dot-segment regular file at or under `rel` that `domain` excludes
@@ -508,12 +532,15 @@ pub fn excluded_files_under(root: &WorkspaceRoot, domain: &Domain, rel: &Path) -
 /// `kept` (`base-projection.md` §7). Also answers the listings of the
 /// directories the md memo behind `kept` does not hold, for the next build,
 /// and how many directories this one listed.
-#[must_use]
+///
+/// # Errors
+/// [`io::ErrorKind::ConnectionAborted`] when caller/stop cancellation ended
+/// the walk before completion (never returns a truncated index).
 pub fn build_fallback_index_from(
     root: &WorkspaceRoot,
     domain: &Domain,
     kept: &Listings,
-) -> (FallbackIndex, IgnoredListings, u64) {
+) -> io::Result<(FallbackIndex, IgnoredListings, u64)> {
     let phase = timing::op::phase("exclusion.walk");
     let scan = scan_tree(
         &kept.prior(),
@@ -541,7 +568,7 @@ pub fn build_fallback_index_from(
             }
             (files, subdirs)
         },
-    );
+    )?;
     let mut by_name: BTreeMap<Arc<str>, Vec<Arc<str>>> = BTreeMap::new();
     let mut paths = BTreeSet::new();
     for path in scan.found.into_iter().flat_map(|(_, files)| files) {
@@ -564,7 +591,7 @@ pub fn build_fallback_index_from(
         paths,
         complete: scan.err.is_none(),
     };
-    (index, kept.beyond_memo(scan.dirs), scan.enumerated)
+    Ok((index, kept.beyond_memo(scan.dirs), scan.enumerated))
 }
 
 fn normalized_non_dot_rel(rel: &Path) -> Option<String> {
@@ -1860,5 +1887,28 @@ mod tests {
         let scope = Scope::load(&WorkspaceRoot(ws)).expect("symlink to regular config loads");
         assert_eq!(scope.config, Some(DOMAIN_CONFIG_PATH));
         assert!(!scope.domain.contains(Path::new("scratch/a.md")));
+    }
+
+    #[test]
+    fn build_fallback_index_from_aborts_on_caller_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        for i in 0..8 {
+            let sub = ws.join(format!("d{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("extra.txt"), "excluded\n").unwrap();
+        }
+        let root = WorkspaceRoot(ws);
+        let domain = Domain::load(&root).unwrap();
+
+        let _watch = crate::caller::watch(|| Some(crate::caller::Gone::Stopping));
+        let err = build_fallback_index_from(&root, &domain, &Listings::none())
+            .expect_err("cancelled build_fallback_index_from must abort instead of truncating");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+
+        // Infallible `build_fallback_index` holds caller and finishes complete.
+        let index = build_fallback_index(&root, &domain);
+        assert!(index.complete());
+        assert_eq!(index.paths.len(), 8);
     }
 }

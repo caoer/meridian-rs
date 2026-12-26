@@ -617,8 +617,56 @@ engine-side.
   distinguishing still-published replaced caches from evicted private handles),
   and handover `drain_checked`/`publish_staged_checked`/`reconcile_seen_checked`
   (checking `require_published_prime_root` before every drain including
-  `flush_drain_only` and verifying `CheckedRoot::still_matches` inside
-  `state_to_push` before mutating ring/watch).
+  `flush_drain_only` and verifying `CheckedRoot::still_matches` and
+  `CheckedRoot::matches_ring_root` against the ring's primed Unix `(dev, ino)`
+  `RingState::root_id` inside `state_to_push` before mutating ring/watch, so a
+  concurrent warm on a replacement root `R2` can never pair an `R1` ring and
+  its `holes`/`debt` with `CheckedRoot(R2)` or drain `R1` debt off `R2`'s disk).
+  On an already-replaced root (`R1 -> R2`), two-phase transition separates
+  abandoning dead `R1` state from adopting `R2`: (1) abandoning unrecoverable
+  `R1` open holes (`RootRing::skip_unread` so subscribers see an
+  `OutsideHistory` resync gap) and `watch.debt` (`WatchState::clear_all_debt`,
+  preserving `debt ⊆ behind` and retiring handles off-lock) runs ONLY while
+  holding `.meridian/write.lock` AND `ring.state` (`state_to_push`), keeping
+  `state.root_id` at `Some(I1)` until `state.watch` itself settles or reconciles
+  onto `R2` so `probe_subscribed_vouch` (which checks `ring.root_id_matches(&checked)`
+  against the primed ring) never answers `Vouched` while `watch` still holds `R1`;
+  (2) `state.root_id = Some(I2)` commits ONLY inside the same `state_to_push` /
+  `state` critical section that advances or verifies `state.watch` onto an `R2`
+  observation across `WorkspaceRing::settle`, `cycle_locked(Work::Tell)`,
+  `prepare_unvouchable_unquiesced`, `cycle_inner`, and `sync_baseline_silent`
+  (every quiet adoption arm verifies `state.watch.stands_at(&memo_root, &memo_scope)`
+  under that same `state` lock; `WorkspaceRing::settle` returns `Err(WouldBlock)`
+  if `state.watch.root().is_some()` and `state.root_id` cannot be adopted onto
+  `checked.root_id()`; `sync_baseline_silent` falls through to the slow path
+  when `!disk_matches_ring_root`; priming in `prime_beside` and
+  `cycle_locked(Work::Prime)` stamps `state.root_id` strictly from a
+  `CheckedRoot` minted by `lock_published_memo`, never falling back to live-disk
+  `dir_identity`; `reconcile_seen` refuses unprimed or mismatched rings and
+  re-verifies `matches_checked` after its off-lock disk walk before publishing).
+  Steady-state `drain_inner` (`checked == None`) pins `snapshotted_root_id` /
+  `behind_root_id` (`is_some()`) when reading a hole or `behind` and enforces
+  BOTH `state.root_id == pinned` and live disk identity before `watch::fill`,
+  debt frame emission, `clear_debt`, or `watch::absorb`, never draining `R1`
+  holes or debt off `R2`'s disk or into an adopted `R2` ring.
+  Across Unix flocks on distinct directory inodes (`L1` on `R1.old` vs `L2` on
+  `R2`), `RootRing::advance` drops frames with `seq <= evicted`,
+  `RootRing::trim` keeps `evicted` monotone, `WorkspaceRing::advance` enforces
+  `seq_at_or_above` before `WatchState::follow_blind` and `RootRing::advance`,
+  `RingSink::opening` captures `door_root_id` and threads it into
+  `RingSink::committed`, and `WorkspaceRing::record` enforces `seq_at_or_above`,
+  fails closed on Unix when `state.watch.root().is_some()` and
+  `door_root_id.is_none() || door_root_id != state.root_id`, and verifies live
+  disk `dir_identity(&ws_root.0) == door_root_id` so a late `R1` door neither
+  corrupts `RootRing` nor rewinds `WatchState` back onto `R1` (including during
+  Phase 1 before `R2` adopts `state.root_id`). `cache_within(apply_feed=true)` never returns an unapplied `Trusted`
+  detached cache with `applied == None` (whether from concurrent eviction or
+  unregister, a rival `FeedSlot::Failed` retirement, or mid-apply detachment):
+  it locks the cache (propagating lock timeouts or caller-gone errors rather
+  than swallowing them in `mark_retired_cache_untrusted`), marks it untrusted,
+  unbinds stale stamps, and reports `Some(Applied::Sweep(MissedEvent))`, while
+  `vouched_quiet` / `vouched_quiet_within` / `vouched_quiet_under` re-verify
+  `CheckedRoot` under `Mutex<DomainCache>` before answering quiet.
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
@@ -1069,12 +1117,12 @@ L is shared by every thread a statement runs on, so each cache also runs
 under a steady thread count T = min(P, max(1, ⌊L / M⌋)), where P is
 the process's available parallelism (`std::thread::available_parallelism`:
 its CPU affinity and cgroup quota, not the machine's core count) and
-M = max(64 MiB, 2 × next_pow2(max_body_rg_bytes)) accounts for both baseline
-per-thread working memory and `DuckDB` 2.0's ZSTD string row-group
-decompression buffer (a 2,048-row `hist.body_text` group allocates
-`next_pow2(rg_bytes)` per scanning thread, reaching 256–512 MiB on bloated
-caches with groups ≤ 32 MiB stay at
-64 MiB/thread); without an L, T is P. Each append commit (and fresh schema init,
+M = max(128 MiB, 2 × next_pow2(max_body_rg_bytes)) accounts for both baseline
+per-thread working memory (`SQL_THREAD_MEMORY = 128 MiB`) and `DuckDB` 2.0's
+ZSTD string row-group decompression buffer (a 2,048-row `hist.body_text` group
+allocates `next_pow2(rg_bytes)` per scanning thread, reaching 256–512 MiB on
+bloated caches, while clean caches with groups ≤ 64 MiB stay at
+128 MiB/thread); without an L, T is P. Each append commit (and fresh schema init,
 v17→v18 migration, and first checkpoint of an uncached v18 file) persists the
 running `(gen, max_rg_bytes, tail_rows, tail_rg_bytes)` geometry in the
 single-row `hist.body_text_rg` table inside the same transaction as `hist.pin`.
@@ -1105,7 +1153,8 @@ callers on the same workspace coalesce into one open and handover close treats
 an in-flight open as in-use. Because
 `DuckDB`'s `threads` bounds the worker pool while each concurrent executing
 statement also scans on its own client thread, a cache with a finite L and
-oversized row groups (M > 64 MiB) serializes statement execution to one
+oversized row groups (`max_body_rg_bytes > 32 MiB`, where
+`2 × next_pow2(max_body_rg_bytes) > 64 MiB`) serializes statement execution to one
 active read at a time (snapshots still pin under the store mutex, and queued
 reads honor retirement, `caller_left`, and swap/handover drain — waking
 immediately with `workspace_busy` during compaction swap or succession drain
@@ -1130,7 +1179,18 @@ root's task snapshot (a `record` join over 4.8 M `hist.frontmatter` rows)
 was refused at 24 threads under 256, 320 and 384 MiB alike, in every run,
 and at 8 threads under 256 MiB; at 64 MiB per thread (4 under 256 MiB, and,
 set by hand on the same 4 CPUs, 8 under 512 MiB and 16 under 1 GiB) it
-and a full `body` scan answered in every run, in 1.1 to 2.1 s.
+and a full `body` scan answered in every run, in 1.1 to 2.1 s. Under
+concurrent load on a 16 GiB desk (L = 512 MiB, `MALLOC_ARENA_MAX = 4`,
+2.83 M `hist.frontmatter` rows across 1,383 row groups), 8 threads
+(64 MiB/thread) exceeded the 4 glibc arenas and spilled under four
+concurrent queries (5.7–8.1 s wall), whereas 128 MiB/thread (T = 4 under
+512 MiB, T = 2 under 256 MiB, T = 8 under 1 GiB, T = 16 under 2 GiB)
+matched the 4 glibc arenas, cut 4-concurrent wall time to 2.1–4.4 s,
+trimmed contended 1,200-doc sync stretch from 1.41× to 1.37× (0.239 s to
+0.226 s median) and 4-/8-concurrent frontmatter self-anti-join bursts by
+15–19%, and cut daemon `VmHWM` from 861.3 to 647.8 MiB (-24.8%) and
+post-contended `VmRSS` from 419.2 to 205.7 MiB (-50.9%) without raising
+L or changing `ROW_GROUP_SIZE`.
 
 L is a steady limit, not a bound on what an append needs. The append that
 brings a cache to the generation a call answers from runs before the
