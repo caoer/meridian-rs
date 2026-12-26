@@ -1214,6 +1214,12 @@ fn adopt_subscribed_baselines(
     stop: &AtomicBool,
 ) -> AdoptDecision {
     let deadline = Instant::now() + ADOPT_CHECK_BUDGET;
+    // Bound any floor walk inside `sync_baseline_silent` to the adopt deadline
+    // so an unordered or unproven feed cannot outlast the resident's
+    // `ADOPT_BOUND` while callers are held (`docs/wire-contract.md` §A.3).
+    let _watch = fs::caller::watch_every(Duration::from_millis(20), move || {
+        (Instant::now() >= deadline).then_some(fs::caller::Gone::Stopping)
+    });
     for entry in subscribed {
         if stop.load(Ordering::SeqCst) {
             return AdoptDecision::Interrupted;

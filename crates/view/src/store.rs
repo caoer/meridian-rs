@@ -3478,6 +3478,9 @@ impl SqlStore {
             &mut manifest,
         )?;
         app_span.stop();
+        // If `DuckDB` auto-checkpointed during `COMMIT` and truncated the WAL,
+        // reflect the clean state rather than leaving `uncheckpointed` sticky.
+        self.uncheckpointed = wal_nonempty(&self.file);
         self.body_text_rg = body_text_rg;
         if self.body_text_rg_state != BodyTextRgState::TransientFallback {
             self.body_text_rg_state = BodyTextRgState::Persisted;

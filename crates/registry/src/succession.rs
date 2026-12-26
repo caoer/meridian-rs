@@ -39,6 +39,11 @@ pub(crate) const DRAIN_BOUND: Duration = Duration::from_secs(5);
 /// How long the resident waits for `adopted` after it passed its descriptors.
 pub(crate) const ADOPT_BOUND: Duration = Duration::from_secs(5);
 
+/// Combined ceiling for the entire quiesced span (drain + wait for `adopted`),
+/// strictly below the 8 s `splice` admission deadline so one try never sums
+/// `DRAIN_BOUND + ADOPT_BOUND` (10 s) of held callers (`docs/wire-contract.md` §A.3).
+pub(crate) const QUIESCE_BOUND: Duration = Duration::from_secs(7);
+
 /// How long the successor waits before it asks again after the first `busy`;
 /// the wait doubles with each further one, up to [`BUSY_RETRY_MAX`].
 pub(crate) const BUSY_RETRY: Duration = Duration::from_secs(2);
@@ -797,14 +802,19 @@ fn drain_quiesced<'a>(
     Ok(background)
 }
 
-/// Send the grant line with every descriptor and wait for `adopted`.
-/// `Ok(false)`: the successor did not adopt inside the bound.
+/// Send the grant line with every descriptor and wait for `adopted` within
+/// `adopt_timeout`. `Ok(false)`: the successor did not adopt inside the bound
+/// (or no time remained in the combined quiesce budget).
 fn pass(
     stream: &UnixStream,
     conns: Vec<ConnState>,
     subscribed: Vec<SubscribedState>,
     mut fds: Vec<RawFd>,
+    adopt_timeout: Duration,
 ) -> io::Result<bool> {
+    if adopt_timeout.is_zero() {
+        return Ok(false);
+    }
     let answer = Answer {
         status: "handover".to_owned(),
         grant: true,
@@ -822,8 +832,9 @@ fn pass(
         let chunk: Vec<RawFd> = fds.drain(..fds.len().min(FDS_PER_MESSAGE)).collect();
         send_with_fds(stream, b" ", &chunk)?;
     }
-    // The commit: `adopted` inside the bound, or this daemon serves on.
-    stream.set_read_timeout(Some(ADOPT_BOUND))?;
+    // The commit: `adopted` inside the remaining quiesce bound, or this daemon
+    // serves on.
+    stream.set_read_timeout(Some(adopt_timeout))?;
     let mut word = String::new();
     Ok(BufReader::new(stream).read_line(&mut word).is_ok() && word.contains("\"adopted\""))
 }
@@ -876,6 +887,7 @@ pub(crate) fn grant(
     if succession.quiesce.swap(true, Ordering::SeqCst) {
         return refuse(stream, registry, Undrained::Taken);
     }
+    let quiesce_deadline = Instant::now() + QUIESCE_BOUND;
     let _resume_on_panic = ResumeOnPanic { succession, resume };
     let background = match drain_quiesced(
         succession,
@@ -924,7 +936,10 @@ pub(crate) fn grant(
     };
     let passed = conns.len();
     let subscribed = subscribed_wire(registry);
-    let adopted = pass(stream, conns, subscribed, fds);
+    let adopt_timeout = quiesce_deadline
+        .saturating_duration_since(Instant::now())
+        .min(ADOPT_BOUND);
+    let adopted = pass(stream, conns, subscribed, fds, adopt_timeout);
     if !matches!(adopted, Ok(true)) {
         let _ = put(stream, b"{\"aborted\":true}\n");
         drop((listener, singleton, background));
@@ -2455,6 +2470,102 @@ mod tests {
         assert!(
             succession.background_pass().is_some(),
             "background_pass must resume once granting clears"
+        );
+    }
+
+    /// PR #573 R2 row 4: drain + wait for `adopted` must share one quiesced
+    /// ceiling strictly below the 8 s `splice` admission deadline (`QUIESCE_BOUND`
+    /// = 7 s), rather than summing `DRAIN_BOUND` (5 s) + `ADOPT_BOUND` (5 s) = 10 s.
+    #[test]
+    fn quiesced_drain_plus_adopt_stays_below_splice_admission_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+        let (resident, _successor) = UnixStream::pair().unwrap();
+        let request_in_flight = succession.enter_held();
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            drop(request_in_flight);
+        });
+        let done = Arc::new(AtomicBool::new(false));
+        let (s, d) = (Arc::clone(&succession), Arc::clone(&done));
+        let watcher = std::thread::spawn(move || {
+            let mut from = None;
+            let mut held = Duration::ZERO;
+            while !d.load(Ordering::SeqCst) {
+                if s.quiescing() {
+                    held = from.get_or_insert_with(Instant::now).elapsed();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            held
+        });
+        let _ = grant(
+            &succession,
+            &registry,
+            &resident,
+            "{\"op\":\"handover\",\"warm\":[]}",
+            &|_| {},
+        );
+        done.store(true, Ordering::SeqCst);
+        ending.join().unwrap();
+        let held = watcher.join().unwrap();
+        assert!(
+            held < Duration::from_secs(8),
+            "quiesced hold must stay below 8 s splice admission deadline, got {held:?}"
+        );
+    }
+
+    /// PR #609 P2: a poisoned idle clean `SqlStore` mutex must be recovered via
+    /// `TryLockError::Poisoned(p) => p.into_inner()` in both
+    /// `close_clean_sql_stores` and `close_idle_clean_sql_stores_locked` instead
+    /// of permanently refusing handover as `InUse`.
+    #[test]
+    fn close_clean_sql_stores_recovers_poisoned_store_mutex() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (_, reg) = resident_in(tmp.path());
+        reg.register(&canonical);
+        let _ = reg.warm_generation(&canonical).unwrap();
+        let first = reg.sql_store(&canonical).unwrap();
+        {
+            let mut guard = first.lock().unwrap();
+            guard.checkpoint().unwrap();
+            assert!(guard.is_clean_for_close());
+        }
+        // Poison the store mutex on a separate thread while leaving it clean.
+        let poison_first = Arc::clone(&first);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_first.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        drop(first);
+        assert!(
+            reg.close_clean_sql_stores().is_ok(),
+            "close_clean_sql_stores must recover a poisoned clean store mutex instead of returning InUse"
+        );
+
+        // Re-open, checkpoint, poison again, and verify `close_idle_clean_sql_stores_locked`.
+        let second = reg.sql_store(&canonical).unwrap();
+        {
+            let mut guard = second.lock().unwrap();
+            guard.checkpoint().unwrap();
+            assert!(guard.is_clean_for_close());
+        }
+        let poison_second = Arc::clone(&second);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_second.lock().unwrap();
+            panic!("intentional poison 2");
+        })
+        .join();
+        drop(second);
+        assert_eq!(
+            reg.close_idle_clean_sql_stores_locked(),
+            1,
+            "close_idle_clean_sql_stores_locked must recover and close a poisoned clean store"
         );
     }
 }

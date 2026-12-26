@@ -1492,7 +1492,11 @@ it is `mrd daemon`.
   under `quiesce`; vouched workspaces observe via `door_observation_as` with
   `doubt_on_timeout: false`, never starting a §6.7 holdoff on a short remaining
   deadline and never running an unbounded floor walk under `quiesce`), and push
-  flush; past 5 s the resident abandons the try and serves on. Closing open sql caches under
+  flush; past 5 s (`DRAIN_BOUND`) the resident abandons the try and serves on.
+  The entire quiesced span (drain plus the wait for `adopted`) is additionally
+  capped by a single combined 7 s bound (`QUIESCE_BOUND`, strictly below the
+  8 s `splice` admission deadline), so a slow drain narrows the remaining
+  `adopted` wait rather than summing `5 s + 5 s = 10 s` of parked callers. Closing open sql caches under
   `quiesce` (`close_clean_sql_stores`) runs only when every open cache is idle
   (no open in flight and no query holding a handle): any cache that is still
   dirty (writes or a non-empty WAL added between pre-quiesce preparation and

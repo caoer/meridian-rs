@@ -4065,6 +4065,16 @@ impl Registry {
     /// so closing under `quiesce` never triggers a blocking `DuckDB` checkpoint
     /// and leaves the intact WAL on disk for the successor to replay (the same
     /// rule [`Self::close_sql_stores_for_stop`] uses). Closes nothing on `Err`.
+    fn try_lock_sql_store(
+        store: &Mutex<view::store::SqlStore>,
+    ) -> Option<std::sync::MutexGuard<'_, view::store::SqlStore>> {
+        match store.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     pub(crate) fn close_clean_sql_stores(&self) -> Result<(), SqlCloseRefused> {
         let mut stores = self
             .sql_stores
@@ -4081,12 +4091,12 @@ impl Registry {
             if Arc::strong_count(&handle.store) > 1 {
                 return Err(SqlCloseRefused::InUse);
             }
-            if handle.store.try_lock().is_err() {
+            if Self::try_lock_sql_store(&handle.store).is_none() {
                 return Err(SqlCloseRefused::InUse);
             }
         }
         for (ws, handle) in &*stores {
-            if let Ok(mut guard) = handle.store.try_lock()
+            if let Some(mut guard) = Self::try_lock_sql_store(&handle.store)
                 && (!guard.is_clean_for_close() || guard.checkpoint_failed())
             {
                 let wal_bytes = guard.wal_bytes();
@@ -4244,17 +4254,16 @@ impl Registry {
             .iter()
             .filter(|(_, handle)| {
                 Arc::strong_count(&handle.store) == 1
-                    && handle
-                        .store
-                        .try_lock()
-                        .is_ok_and(|guard| guard.is_clean_for_close() || guard.checkpoint_failed())
+                    && Self::try_lock_sql_store(&handle.store).is_some_and(|guard| {
+                        guard.is_clean_for_close() || guard.checkpoint_failed()
+                    })
             })
             .map(|(key, _)| key.clone())
             .collect();
         let closed = idle_closable.len();
         for key in idle_closable {
             if let Some(handle) = stores.remove(&key) {
-                if let Ok(mut guard) = handle.store.try_lock()
+                if let Some(mut guard) = Self::try_lock_sql_store(&handle.store)
                     && !guard.is_clean_for_close()
                     && guard.checkpoint_failed()
                 {
