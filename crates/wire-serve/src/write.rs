@@ -428,6 +428,61 @@ impl<'a> WriteCacheHandle<'a> {
     }
 }
 
+/// Handle a mid-commit [`fs::SetCommitEvent`] off `Mutex<DomainCache>`:
+/// - On [`fs::SetCommitEvent::Barrier`], drop `memo`, flush prerequisite
+///   parent directories while `.meridian/write.lock` stays held, and
+///   unconditionally re-acquire the raw memo mutex without calling
+///   `feed.lock()` or checking deadline/stopping — once the first rename has
+///   landed (`caller::landed`), an in-flight commit must finish rather than
+///   aborting mid-sequence on graceful shutdown or deadline expiry.
+/// - On [`fs::SetCommitEvent::BeforeRollback`], mark `memo_dropped` and drop
+///   `memo` so rollback `honest_sync` + `fsync_dir` never run under
+///   `Mutex<DomainCache>` and the error path reconciles any observation that
+///   landed while `memo` was unlocked.
+fn handle_set_commit_event<'d>(
+    memo: &mut Option<fs::MemoGuard<'d, fs::DomainCache>>,
+    door: &'d WriteCacheHandle<'_>,
+    memo_dropped: &mut bool,
+    event: fs::SetCommitEvent,
+) {
+    match event {
+        fs::SetCommitEvent::Barrier(syncs) => {
+            *memo_dropped = true;
+            drop(memo.take());
+            syncs.flush();
+            *memo = Some(fs::lock_memo(&door.cache));
+        }
+        fs::SetCommitEvent::BeforeRollback => {
+            *memo_dropped = true;
+            drop(memo.take());
+        }
+    }
+}
+
+/// Reconcile `DomainCache` after a post-rename commit rollback: a concurrent
+/// reader or feed may have observed already-renamed files while `memo` was
+/// dropped at a durability barrier or `BeforeRollback`, so note a loss, restore
+/// the live state (re-observing the workspace if a domain config file was
+/// among the rolled-back targets), and fold `overlay_root()` so `served_mirror`
+/// never retains a rolled-back phantom root (PR #686 R1/R2 P1).
+fn reconcile_memo_after_rollback(root: &fs::WorkspaceRoot, cache: &WriteCache, paths: &[&Path]) {
+    let mut memo = fs::lock_memo(cache);
+    memo.feed_gen().note_loss("write-door-commit-rollback");
+    if paths
+        .iter()
+        .any(|p| p.0 == fs::domain::DOMAIN_CONFIG_PATH || p.0 == fs::domain::CONFIG_FILE_NAME)
+    {
+        if memo.overlay_scope().is_ok() {
+            let _ = memo.root(root);
+        }
+        return;
+    }
+    for path in paths {
+        let _ = absorb_live_leaf(root, &mut memo, path);
+    }
+    let _ = memo.overlay_root();
+}
+
 /// How a commit gets its hold: taken by the seam right before the renames,
 /// after every file (including any pin promotion) has been staged off-hold.
 struct Admission<'a> {
@@ -2305,11 +2360,24 @@ fn splice_commit_only_lock(
             }
             list
         });
-        pending_syncs = guard
+        let mut memo = Some(memo);
+        let mut memo_dropped = false;
+        pending_syncs = match guard
             .take()
             .expect("staged commit present")
-            .commit_with_defer_dir_sync(staged_members, births)
-            .map_err(|e| commit_io_to_wire_in_root(root, &e, &args.path))?;
+            .commit_with_defer_dir_sync_with_hook(staged_members, births, |event| {
+                handle_set_commit_event(&mut memo, door, &mut memo_dropped, event);
+            }) {
+            Ok(syncs) => syncs,
+            Err(e) => {
+                drop(memo);
+                if memo_dropped {
+                    reconcile_memo_after_rollback(root, &door.cache, &targets);
+                }
+                return Err(commit_io_to_wire_in_root(root, &e, &args.path));
+            }
+        };
+        let mut memo = memo.expect("memo re-acquired after dir-sync barrier");
 
         // Overlay written leaf(s) and fold `root_after` (~21 µs), assembling
         // one ordered Delta frame matching `commit_set`'s exact order:
@@ -4466,9 +4534,11 @@ fn commit_set<'s>(
         };
         staged.prepend_replace(staged_promo);
     }
+    let door = admission.door;
+    let rollback_targets = admission.targets.clone();
     let pending_syncs;
     let mut memo = match admission.hold(root) {
-        Ok(memo) => memo,
+        Ok(memo) => Some(memo),
         Err(refusal) => {
             staged.discard();
             return Err(CommitSetError::Env(refusal));
@@ -4509,7 +4579,20 @@ fn commit_set<'s>(
         }
         list
     });
-    pending_syncs = staged.commit_defer_dir_sync().map_err(CommitSetError::Io)?;
+    let mut memo_dropped = false;
+    pending_syncs = match staged.commit_defer_dir_sync_with_hook(|event| {
+        handle_set_commit_event(&mut memo, door, &mut memo_dropped, event);
+    }) {
+        Ok(syncs) => syncs,
+        Err(e) => {
+            drop(memo);
+            if memo_dropped {
+                reconcile_memo_after_rollback(root, &door.cache, &rollback_targets);
+            }
+            return Err(CommitSetError::Io(e));
+        }
+    };
+    let mut memo = memo.expect("memo re-acquired after dir-sync barrier");
 
     // The set's own overlay (§6.1): runs only AFTER the commit succeeded, so a
     // refusal never mutates the shared resident memo.
@@ -11179,8 +11262,10 @@ fn commit_batch<'s>(
         Vec::new()
     };
 
+    let door = admission.door;
+    let rollback_targets = admission.targets.clone();
     let pending_syncs;
-    let mut memo = admission.hold(root).map_err(CommitError::Env)?;
+    let mut memo = Some(admission.hold(root).map_err(CommitError::Env)?);
     let promo_path_for_pre = if promo_standalone
         && let Some(p) = &pending_promotion
         && promotion_under(root, p)
@@ -11206,11 +11291,23 @@ fn commit_batch<'s>(
         }
         list
     });
-    pending_syncs = staged
+    let mut memo_dropped = false;
+    pending_syncs = match staged
         .take()
         .expect("staged commit present")
-        .commit_with_leading_defer_dir_sync(replaces, Vec::new(), Vec::new())
-        .map_err(CommitError::Io)?;
+        .commit_with_leading_defer_dir_sync_with_hook(replaces, Vec::new(), Vec::new(), |event| {
+            handle_set_commit_event(&mut memo, door, &mut memo_dropped, event);
+        }) {
+        Ok(syncs) => syncs,
+        Err(e) => {
+            drop(memo);
+            if memo_dropped {
+                reconcile_memo_after_rollback(root, &door.cache, &rollback_targets);
+            }
+            return Err(CommitError::Io(e));
+        }
+    };
+    let mut memo = memo.expect("memo re-acquired after dir-sync barrier");
 
     // Overlay from the engine's own bytes — ONLY after the commit succeeded,
     // never on a refusal and never a post-apply reload.
