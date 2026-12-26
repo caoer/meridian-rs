@@ -43,8 +43,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1217,11 +1217,13 @@ fn adopt_subscribed_baselines(
     adopt_timeout: Option<Duration>,
     stop: &AtomicBool,
 ) -> AdoptDecision {
-    struct StopDone(Arc<(Mutex<bool>, Condvar)>);
+    struct StopDone(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
     impl Drop for StopDone {
         fn drop(&mut self) {
             let (lock, cv) = &*self.0;
-            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             cv.notify_all();
         }
     }
@@ -1238,13 +1240,15 @@ fn adopt_subscribed_baselines(
     });
     let deadline = Instant::now() + budget;
     let cancel = Arc::new(AtomicBool::new(stop.load(Ordering::SeqCst)));
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     thread::scope(|scope| {
         let cancel_tx = Arc::clone(&cancel);
         let done_bg = Arc::clone(&done);
         scope.spawn(move || {
             let (lock, cv) = &*done_bg;
-            let mut finished = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut finished = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             while !*finished {
                 if stop.load(Ordering::SeqCst) {
                     cancel_tx.store(true, Ordering::SeqCst);
@@ -1252,7 +1256,7 @@ fn adopt_subscribed_baselines(
                 }
                 let (g, _) = cv
                     .wait_timeout(finished, Duration::from_millis(20))
-                    .unwrap_or_else(PoisonError::into_inner);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 finished = g;
             }
         });
@@ -11491,31 +11495,38 @@ mod push_loop_floor_tests {
     /// quiesce bursts; and `stop == true` returns `AdoptDecision::Interrupted`.
     #[test]
     fn pr741_r1_adopt_subscribed_baselines_budget_returns_busy_and_stop_interrupts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("a.md"), "# A\n").unwrap();
         let canonical = workspace::canonicalize(&ws).unwrap();
-        let reg = Registry::new(
+        let reg = super::Registry::new(
             crate::state::StateStore::new(tmp.path().join("state.json")),
             tmp.path().to_path_buf(),
             Vec::new(),
         );
-        let subscribed = vec![SubscribedState {
+        let subscribed = vec![super::SubscribedState {
             workspace: canonical,
             root: Some("0000000000000000".to_owned()),
             pending_frames: Vec::new(),
         }];
         let stop = AtomicBool::new(false);
-        let decision =
-            adopt_subscribed_baselines(&reg, &subscribed, &[], true, Some(Duration::ZERO), &stop);
+        let decision = super::adopt_subscribed_baselines(
+            &reg,
+            &subscribed,
+            &[],
+            true,
+            Some(Duration::ZERO),
+            &stop,
+        );
         assert!(
-            matches!(decision, AdoptDecision::Busy(ref why) if why.contains("adopt budget")),
+            matches!(decision, super::AdoptDecision::Busy(ref why) if why.contains("adopt budget")),
             "zero adopt budget must return Busy (not Resync) even with allow_resync=true, got {decision:?}"
         );
 
         stop.store(true, Ordering::SeqCst);
-        let interrupted = adopt_subscribed_baselines(
+        let interrupted = super::adopt_subscribed_baselines(
             &reg,
             &subscribed,
             &[],
@@ -11523,6 +11534,6 @@ mod push_loop_floor_tests {
             Some(Duration::from_secs(4)),
             &stop,
         );
-        assert_eq!(interrupted, AdoptDecision::Interrupted);
+        assert_eq!(interrupted, super::AdoptDecision::Interrupted);
     }
 }
