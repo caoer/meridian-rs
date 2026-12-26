@@ -16,6 +16,7 @@
 //! — is unlisted on the read door and therefore unresolvable on this one:
 //! never a wider write door than the read door beside it.
 
+use model::replace_section::normalize_payload;
 use wire::{Edit, EditShape, ErrorBody, ErrorCode, HpathSeg, NodeRev, PutAt, SecRef};
 
 use crate::bad_request;
@@ -577,19 +578,7 @@ fn contain_append_payload(
     use std::fmt::Write as _;
 
     let title = node.raw_hpath.last().map(|s| &*s.h).unwrap_or_default();
-    let headings = syntax::parse(body).into_iter().filter_map(|n| {
-        if let syntax::DialectKind::Heading { level, text } = n.kind {
-            Some(PayloadHeading {
-                line: 1 + body[..n.span.start].matches('\n').count(),
-                level: u32::from(level),
-                text,
-            })
-        } else {
-            None
-        }
-    });
-
-    for h in headings {
+    for h in model::replace_section::payload_headings(body) {
         if h.level <= node.level {
             let own_name = h.level == node.level && h.text == title;
             let mut msg = format!(
@@ -674,26 +663,6 @@ fn opens_list_item(payload: &str) -> bool {
     match t[digits..].strip_prefix(['.', ')']) {
         Some(rest) => rest.is_empty() || rest.starts_with(' '),
         None => false,
-    }
-}
-
-/// Payload edge normalization (§ A.3 hygiene: boundaries are the engine's,
-/// interior bytes the caller's): leading blank lines dropped, trailing
-/// whitespace collapsed to one terminator. Empty in, empty out.
-fn normalize_payload(body: &str) -> String {
-    let mut s = body;
-    while let Some(nl) = s.find('\n') {
-        if s[..nl].trim().is_empty() {
-            s = &s[nl + 1..];
-        } else {
-            break;
-        }
-    }
-    let s = s.trim_end();
-    if s.is_empty() {
-        String::new()
-    } else {
-        format!("{s}\n")
     }
 }
 
@@ -1217,40 +1186,14 @@ fn lower_replace_section(
         )));
     }
     // Containment first (the gate speaks the caller's own payload
-    // coordinates), then hygiene composes the contained remainder — the echo
-    // strip leaves a leading blank line and normalize_payload collapses it.
-    let body = contain_replace_payload(node, hpath, body, rev)?;
+    // coordinates), then hygiene composes the contained remainder — one
+    // lowering, shared with the `check_write` candidate
+    // (`model::replace_section`).
+    let title = node.raw_hpath.last().map(|s| &*s.h).unwrap_or_default();
     let (cs, e) = content_span_of(node);
-    let raw = doc.raw.as_bytes();
-    let followed = e < raw.len();
-    // The heading's own block id: own-line `^id` lines flush under the heading
-    // line are its address, not the body — kept byte-exact, and their echo in
-    // the payload's leading run of anchor lines (a read serves them as content)
-    // dropped in any order or subset. A blank line composed above them would
-    // detach the id from the heading.
-    let (kept, ids) = model::heading_anchor::heading_anchor_run(&doc.raw, cs, e);
-    let mut payload = normalize_payload(body);
-    if !ids.is_empty() {
-        payload = normalize_payload(&model::heading_anchor::strip_heading_anchor_echo(
-            &payload, &ids,
-        ));
-    }
-    let mut text = String::with_capacity(kept - cs + payload.len() + 3);
-    // A bare, unterminated heading line needs its own terminator first.
-    if cs == e && cs > 0 && raw[cs - 1] != b'\n' {
-        text.push('\n');
-    }
-    text.push_str(&doc.raw[cs..kept]);
-    if kept > cs && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    if !payload.is_empty() {
-        text.push('\n');
-        text.push_str(&payload);
-    }
-    if followed {
-        text.push('\n');
-    }
+    let text =
+        model::replace_section::replace_section_content(&doc.raw, cs..e, node.level, title, body)
+            .map_err(|esc| escape_refusal(node, hpath, &esc, rev))?;
     Ok(Edit {
         target: SecRef::Hpath {
             hpath: node.raw_hpath.clone(),
@@ -1263,71 +1206,6 @@ fn lower_replace_section(
     })
 }
 
-/// One payload heading as the dialect parse sees it (ATX only; `#`-lines
-/// inside fences are Fence content and never reach here — the containment
-/// law's "judged on the PARSED payload, never line-regex").
-struct PayloadHeading {
-    /// 1-based line in the caller's own payload — refusals must speak the
-    /// caller's coordinates, so this is computed on the ORIGINAL body.
-    line: usize,
-    level: u32,
-    text: String,
-}
-
-/// The §A.3 containment gate + echo normalization for a `replace_section`
-/// payload. Returns the body to splice — the original, or its remainder after
-/// the first-line address echo is stripped.
-///
-/// The invariant: the target's subtree is exactly the payload, so a payload
-/// heading at or above the target's own level cannot nest and refuses whole.
-/// The ONE normalization: a first line echoing the target's own heading (same
-/// level, same title) is the caller repeating the address — stripped
-/// silently. Judged before any strip, so refusal line numbers are the
-/// caller's own.
-///
-/// # Errors
-/// `bad_request` in the `payload_escapes_section` grammar: offending line,
-/// both levels, honest alternative — folding in the stale-rev fact when
-/// `rev_given` no longer matches the target (one refusal, both facts; W-4).
-fn contain_replace_payload<'b>(
-    node: &HeadingFacts,
-    hpath: &[HpathSeg],
-    body: &'b str,
-    rev_given: &str,
-) -> Result<&'b str, Box<ErrorBody>> {
-    let title = node.raw_hpath.last().map(|s| &*s.h).unwrap_or_default();
-    let headings = syntax::parse(body).into_iter().filter_map(|n| {
-        if let syntax::DialectKind::Heading { level, text } = n.kind {
-            Some(PayloadHeading {
-                line: 1 + body[..n.span.start].matches('\n').count(),
-                level: u32::from(level),
-                text,
-            })
-        } else {
-            None
-        }
-    });
-
-    let mut echo = false;
-    for h in headings {
-        let own_name = h.level == node.level && h.text == title;
-        if own_name && h.line == 1 {
-            // The address echo — normalized away below, never an escape.
-            echo = true;
-            continue;
-        }
-        if h.level <= node.level {
-            return Err(escape_refusal(node, hpath, &h, own_name, rev_given));
-        }
-    }
-
-    Ok(if echo {
-        body.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        body
-    })
-}
-
 /// The `payload_escapes_section` refusal (wire-contract §A.3 containment law;
 /// grammar from the ratified spec): names the offending body line, both
 /// levels, and the honest alternative — restructuring is a write to the
@@ -1337,33 +1215,11 @@ fn contain_replace_payload<'b>(
 fn escape_refusal(
     node: &HeadingFacts,
     hpath: &[HpathSeg],
-    h: &PayloadHeading,
-    duplicate_name: bool,
+    esc: &model::replace_section::PayloadEscape,
     rev_given: &str,
 ) -> Box<ErrorBody> {
-    let mut msg = format!(
-        "payload_escapes_section — body line {} is a level-{} heading ({}{}); target {} is \
-         level {}, so payload headings must be level {}+. replace_section replaces the \
-         target's subtree only. To create a sibling, target the parent section or use \
-         create_section.",
-        h.line,
-        h.level,
-        policy::defs::go_quote(&h.text),
-        if duplicate_name {
-            " — the target's own name, so it would mint a duplicate sibling"
-        } else {
-            ""
-        },
-        policy::defs::go_quote(&crate::display_hpath(hpath)),
-        node.level,
-        node.level + 1,
-    );
-    if duplicate_name {
-        msg.push_str(
-            " An echo of the target's heading is normalized away only as the payload's \
-             FIRST line.",
-        );
-    }
+    let mut msg =
+        policy::defs::payload_escape_message(esc, &crate::display_hpath(hpath), node.level);
     if rev_given != node.sec_rev {
         use std::fmt::Write as _;
         // Infallible on String; the write! form is the workspace's

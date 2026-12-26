@@ -48,33 +48,41 @@ impl StateStore {
     /// Load the registered set. Any failure — absent, unreadable, corrupt, or
     /// a future schema — returns the empty set and logs to stderr.
     pub(crate) fn load(&self) -> Vec<WorkspaceEntry> {
+        self.try_load().unwrap_or_default()
+    }
+
+    /// Load the registered set, returning `None` when the file is absent
+    /// (`NotFound`) or cannot be read or parsed (so handover adoption does not
+    /// wipe warmed registrations on a missing, corrupt, or transiently
+    /// unreadable state file — e.g. a legacy/mock resident or swallowed flush).
+    pub(crate) fn try_load(&self) -> Option<Vec<WorkspaceEntry>> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
             Err(e) => {
                 timing::say!(
                     "registry: cannot read state file {} ({e}); starting cold",
                     self.path.display()
                 );
-                return Vec::new();
+                return None;
             }
         };
         match serde_json::from_slice::<StateFile>(&bytes) {
-            Ok(state) if state.schema <= STATE_SCHEMA => state.entries,
+            Ok(state) if state.schema <= STATE_SCHEMA => Some(state.entries),
             Ok(state) => {
                 timing::say!(
                     "registry: state file {} is schema {} (newer than {STATE_SCHEMA}); starting cold",
                     self.path.display(),
                     state.schema
                 );
-                Vec::new()
+                None
             }
             Err(e) => {
                 timing::say!(
                     "registry: state file {} is corrupt ({e}); starting cold",
                     self.path.display()
                 );
-                Vec::new()
+                None
             }
         }
     }
