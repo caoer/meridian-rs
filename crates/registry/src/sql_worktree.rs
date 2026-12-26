@@ -1093,6 +1093,26 @@ impl Difference {
             .into_iter()
             .filter(|(path, _)| out.changed.contains(path))
             .collect();
+        let live_secondary = reading.domain.secondary_prefixes();
+        if out.index.secondary_prefixes() != live_secondary {
+            let old_set: BTreeSet<&str> = out
+                .index
+                .secondary_prefixes()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let new_set: BTreeSet<&str> = live_secondary.iter().map(String::as_str).collect();
+            let toggled: Vec<&str> = old_set.symmetric_difference(&new_set).copied().collect();
+            for (path, _) in engine.revisions() {
+                if toggled.iter().any(|p| path.starts_with(p)) {
+                    out.names.extend(name_keys(path));
+                    if let Some(aliases) = engine.aliases_of(path) {
+                        out.names.extend(aliases.iter().cloned());
+                    }
+                }
+            }
+            out.index.set_secondary_prefixes(live_secondary);
+        }
         Ok(out)
     }
 

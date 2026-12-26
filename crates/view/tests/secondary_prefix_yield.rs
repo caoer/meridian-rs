@@ -1,0 +1,513 @@
+//! Duplicate-copy resolution when an active folder and an older copy in a
+//! secondary place stand in the corpus at the same time (card U27).
+//!
+//! Covers both halves:
+//! 1. Without `secondary:` in `meridian/domain.md`: `[[<id>]]` is ambiguous
+//!    (`link.candidates` / `frontmatter_link.candidates` list both copies), a
+//!    sibling inside the older folder resolves `[[<id>]]` and pins on `<id>` to
+//!    the older copy, and a shorter secondary prefix wins even from external
+//!    pages.
+//! 2. With `secondary:` declared in `meridian/domain.md`: candidates under any
+//!    declared prefix yield to any candidate outside them across `[[<id>]]`,
+//!    pins (`walk` / `lock_pin_colors` / `sql lock`), `backlink`, and
+//!    incremental `SqlStore` updates — while untouched records only under the
+//!    secondary prefix, explicit full paths into it, and `record` rows for both
+//!    on-disk files keep working.
+
+use std::sync::Arc;
+
+use addr::MountSet;
+use model::selector::Color;
+use model::{Docs, Document, RootedCorpus};
+use view::store::SqlStore;
+use view::walk::{Direction, lock_pin_colors, walk};
+
+fn doc(path: &str, raw: &str) -> Arc<Document> {
+    let mut d = model::build(raw.to_owned(), syntax::parse(raw));
+    if let model::NodeKind::Document { path: p, .. } = &mut d.root.kind {
+        *p = path.to_owned();
+    }
+    Arc::new(d)
+}
+
+fn anchor_fp(d: &Document, anchor_id: &str) -> String {
+    let target = model::resolve(d, &model::Ref::anchor(anchor_id.to_owned()).unwrap())
+        .expect("anchor resolves");
+    model::fingerprint::block(&d.raw[target.span])
+}
+
+fn lock_block(object: &str, anchor_id: &str, fp: &str) -> String {
+    format!(
+        "```meridian-lock\n\
+         version: 1\n\
+         pins:\n\
+         - object: {object}\n\
+           path: [\"^{anchor_id}\"]\n\
+           fingerprint: {fp}\n\
+           hash: 0123456789abcdef0123456789abcdef01234567\n\
+         ```\n"
+    )
+}
+
+/// Build a corpus with:
+/// - `live/a1b2c3d4/a1b2c3d4.md`: active copy (updated content + `status: In Progress`)
+/// - `past/a1/a1b2c3d4/a1b2c3d4.md`: older copy (stale content + `status: Done`)
+/// - `past/b2/b2c3d4e5/b2c3d4e5.md`: untouched record only in the second place
+/// - `tasks/t1.md`: external referrer with frontmatter `owner: "[[a1b2c3d4]]"`,
+///   body `[[a1b2c3d4]]`, `[[b2c3d4e5]]`, explicit `[[past/a1/a1b2c3d4/a1b2c3d4]]`,
+///   and a pin on bare `a1b2c3d4` matching the active copy's `^n1`
+/// - `past/a1/a1b2c3d4/note.md`: sibling inside the older folder linking to
+///   `[[a1b2c3d4]]` and pinning bare `a1b2c3d4` at the active copy's `^n1`
+fn duplicate_corpus(domain_md: Option<&str>) -> Docs {
+    let active_raw = "---\ntype: agent\nstatus: In Progress\nsession: s1\naliases: [live-alias]\n---\n\
+                      # Card\n\nActive state after waking. ^n1\n";
+    let older_raw = "---\ntype: agent\nstatus: Done\nsession: s0\naliases: [live-alias]\n---\n\
+                     # Card\n\nStale state before waking. ^n1\n";
+    let past_only_raw = "---\ntype: agent\nstatus: Done\nsession: s0\n---\n\
+                         # Past Only\n\nUntouched record. ^p1\n";
+
+    let active_doc = doc("live/a1b2c3d4/a1b2c3d4.md", active_raw);
+    let active_fp = anchor_fp(&active_doc, "n1");
+
+    let task_raw = format!(
+        "---\ntype: task\nstatus: In Progress\nowner: \"[[a1b2c3d4]]\"\n---\n\
+         # Task\n\nSee [[a1b2c3d4]], [[b2c3d4e5]], [[live-alias]], and [[past/a1/a1b2c3d4/a1b2c3d4]].\n\n\
+         {}",
+        lock_block("a1b2c3d4", "n1", &active_fp)
+    );
+    let sibling_raw = format!(
+        "---\ntype: memo\n---\n\
+         # Sibling Note\n\nBack to [[a1b2c3d4]] and [[a1b2c3d4/a1b2c3d4]].\n\n\
+         {}",
+        lock_block("a1b2c3d4", "n1", &active_fp)
+    );
+
+    let mut docs = Docs::new();
+    docs.insert("live/a1b2c3d4/a1b2c3d4.md".to_owned(), active_doc);
+    docs.insert(
+        "past/a1/a1b2c3d4/a1b2c3d4.md".to_owned(),
+        doc("past/a1/a1b2c3d4/a1b2c3d4.md", older_raw),
+    );
+    docs.insert(
+        "past/b2/b2c3d4e5/b2c3d4e5.md".to_owned(),
+        doc("past/b2/b2c3d4e5/b2c3d4e5.md", past_only_raw),
+    );
+    docs.insert("tasks/t1.md".to_owned(), doc("tasks/t1.md", &task_raw));
+    docs.insert(
+        "past/a1/a1b2c3d4/note.md".to_owned(),
+        doc("past/a1/a1b2c3d4/note.md", &sibling_raw),
+    );
+    if let Some(md) = domain_md {
+        docs.insert(
+            model::DOMAIN_CONFIG_PATH.to_owned(),
+            doc(model::DOMAIN_CONFIG_PATH, md),
+        );
+    }
+    docs
+}
+
+fn query_pairs(conn: &duckdb::Connection, sql: &str) -> Vec<(String, String)> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn query_opt_str(conn: &duckdb::Connection, sql: &str) -> Option<String> {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn without_secondary_prefix_duplicate_name_is_ambiguous_and_sibling_hits_older_copy() {
+    let docs = duplicate_corpus(Some("---\nversion: 2\n---\n# Domain\n"));
+    let conn = view::build_memory(&docs, "b3:base", "/tmp/ws", "test").unwrap();
+
+    // 1. [[a1b2c3d4]] from external tasks/t1.md picks live/ only by path length,
+    //    and records BOTH candidates (ambiguous) in `link` and `frontmatter_link`.
+    assert_eq!(
+        query_opt_str(
+            &conn,
+            "SELECT dest_path FROM link WHERE src_path='tasks/t1.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+    assert_eq!(
+        query_opt_str(
+            &conn,
+            "SELECT candidates::VARCHAR FROM link WHERE src_path='tasks/t1.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("[live/a1b2c3d4/a1b2c3d4.md, past/a1/a1b2c3d4/a1b2c3d4.md]")
+    );
+    assert_eq!(
+        query_opt_str(
+            &conn,
+            "SELECT candidates::VARCHAR FROM frontmatter_link WHERE src_path='tasks/t1.md' AND key='owner'"
+        )
+        .as_deref(),
+        Some("[live/a1b2c3d4/a1b2c3d4.md, past/a1/a1b2c3d4/a1b2c3d4.md]")
+    );
+
+    // 2. From inside the older folder, [[a1b2c3d4]] resolves to the OLDER copy
+    //    because same-directory wins in `pick_source_relative`.
+    assert_eq!(
+        query_opt_str(
+            &conn,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+    );
+
+    // 3. The pin on bare `a1b2c3d4` from inside the older folder resolves to the
+    //    older copy and colors RED (content-drifted against the live copy's fp).
+    assert_eq!(
+        query_opt_str(
+            &conn,
+            "SELECT dest_path FROM lock WHERE src_path='past/a1/a1b2c3d4/note.md'"
+        )
+        .as_deref(),
+        Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+    );
+    let corpus = RootedCorpus::ambient(&docs);
+    let colors = lock_pin_colors(&corpus, &MountSet::default());
+    let sibling_pin = colors
+        .iter()
+        .find(|p| p.src_path == "past/a1/a1b2c3d4/note.md")
+        .unwrap();
+    assert!(
+        matches!(sibling_pin.color, Color::Red(_)),
+        "without secondary:, sibling pin hits stale copy and drifts: {:?}",
+        sibling_pin.color
+    );
+
+    // 4. Backlinks split: the sibling links to the older copy.
+    let older_backlinks = query_pairs(
+        &conn,
+        "SELECT src_path, kind FROM backlink WHERE path='past/a1/a1b2c3d4/a1b2c3d4.md' ORDER BY src_path, kind",
+    );
+    assert!(
+        older_backlinks
+            .iter()
+            .any(|(src, _)| src == "past/a1/a1b2c3d4/note.md")
+    );
+
+    // 5. `record` lists both copies while both files exist in the hash domain.
+    let records = query_pairs(
+        &conn,
+        "SELECT path, status FROM record WHERE type='agent' ORDER BY path",
+    );
+    assert_eq!(
+        records,
+        vec![
+            ("live/a1b2c3d4/a1b2c3d4.md".into(), "In Progress".into()),
+            ("past/a1/a1b2c3d4/a1b2c3d4.md".into(), "Done".into()),
+            ("past/b2/b2c3d4e5/b2c3d4e5.md".into(), "Done".into()),
+        ]
+    );
+}
+
+#[test]
+fn secondary_prefix_yields_for_links_pins_backlinks_and_keeps_past_only_reachable() {
+    let docs = duplicate_corpus(Some(
+        "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+    ));
+    let conn = view::build_memory(&docs, "b3:sec", "/tmp/ws", "test").unwrap();
+
+    // 1. [[a1b2c3d4]], [[a1b2c3d4/a1b2c3d4]], and shared alias [[live-alias]]
+    //    all resolve unambiguously (candidates IS NULL) to the live copy —
+    //    even from a sibling inside `past/a1/a1b2c3d4/`.
+    for (src, target) in [
+        ("tasks/t1.md", "a1b2c3d4"),
+        ("tasks/t1.md", "live-alias"),
+        ("past/a1/a1b2c3d4/note.md", "a1b2c3d4"),
+        ("past/a1/a1b2c3d4/note.md", "a1b2c3d4/a1b2c3d4"),
+    ] {
+        assert_eq!(
+            query_opt_str(
+                &conn,
+                &format!(
+                    "SELECT dest_path FROM link WHERE src_path='{src}' AND target_raw='{target}'"
+                )
+            )
+            .as_deref(),
+            Some("live/a1b2c3d4/a1b2c3d4.md"),
+            "link {target} from {src} should resolve to live copy"
+        );
+        assert_eq!(
+            query_opt_str(
+                &conn,
+                &format!(
+                    "SELECT candidates::VARCHAR FROM link WHERE src_path='{src}' AND target_raw='{target}'"
+                )
+            ),
+            None,
+            "link {target} from {src} should be unambiguous (candidates NULL)"
+        );
+    }
+    assert_eq!(
+        query_opt_str(
+            &conn,
+            "SELECT dest_path FROM frontmatter_link WHERE src_path='tasks/t1.md' AND key='owner'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+    assert_eq!(
+        query_opt_str(
+            &conn,
+            "SELECT candidates::VARCHAR FROM frontmatter_link WHERE src_path='tasks/t1.md' AND key='owner'"
+        ),
+        None
+    );
+
+    // 2. Untouched record ONLY in `past/` still resolves cleanly, and an
+    //    explicit full path into `past/` still reaches the older copy.
+    assert_eq!(
+        query_opt_str(
+            &conn,
+            "SELECT dest_path FROM link WHERE src_path='tasks/t1.md' AND target_raw='b2c3d4e5'"
+        )
+        .as_deref(),
+        Some("past/b2/b2c3d4e5/b2c3d4e5.md")
+    );
+    assert_eq!(
+        query_opt_str(
+            &conn,
+            "SELECT dest_path FROM link WHERE src_path='tasks/t1.md' AND target_raw='past/a1/a1b2c3d4/a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+    );
+
+    // 3. Pins on bare `a1b2c3d4` from BOTH `tasks/t1.md` and `past/a1/a1b2c3d4/note.md`
+    //    resolve to the live copy in SQL `lock`, `lock_pin_colors`, and `walk`.
+    assert_eq!(
+        query_pairs(
+            &conn,
+            "SELECT src_path, dest_path FROM lock ORDER BY src_path"
+        ),
+        vec![
+            (
+                "past/a1/a1b2c3d4/note.md".into(),
+                "live/a1b2c3d4/a1b2c3d4.md".into()
+            ),
+            ("tasks/t1.md".into(), "live/a1b2c3d4/a1b2c3d4.md".into()),
+        ]
+    );
+    let corpus = RootedCorpus::ambient(&docs);
+    let colors = lock_pin_colors(&corpus, &MountSet::default());
+    assert_eq!(colors.len(), 2);
+    for pin in &colors {
+        assert_eq!(
+            pin.color,
+            Color::Green,
+            "pin from {} should resolve to live copy and color green",
+            pin.src_path
+        );
+    }
+    let up = walk(
+        &corpus,
+        &MountSet::default(),
+        "past/a1/a1b2c3d4/note.md",
+        Direction::Up,
+        None,
+    )
+    .expect("walk up succeeds");
+    assert_eq!(up.entries.len(), 1);
+    assert_eq!(up.entries[0].color, Color::Green);
+    assert!(
+        up.revs_read
+            .iter()
+            .any(|c| c.path == "live/a1b2c3d4/a1b2c3d4.md"),
+        "walk cites live copy: {:?}",
+        up.revs_read
+    );
+
+    // 4. Backlinks: every [[a1b2c3d4]] edge (body + frontmatter, external +
+    //    sibling) points to `live/a1b2c3d4/a1b2c3d4.md`. Only the explicit
+    //    full-path link points to `past/a1/a1b2c3d4/a1b2c3d4.md`.
+    let live_backlinks = query_pairs(
+        &conn,
+        "SELECT src_path, kind FROM backlink WHERE path='live/a1b2c3d4/a1b2c3d4.md' ORDER BY src_path, kind",
+    );
+    assert_eq!(
+        live_backlinks,
+        vec![
+            ("past/a1/a1b2c3d4/note.md".into(), "wikilink".into()),
+            ("past/a1/a1b2c3d4/note.md".into(), "wikilink".into()),
+            ("tasks/t1.md".into(), "frontmatter".into()),
+            ("tasks/t1.md".into(), "wikilink".into()),
+            ("tasks/t1.md".into(), "wikilink".into()),
+        ]
+    );
+    let older_backlinks = query_pairs(
+        &conn,
+        "SELECT src_path, kind FROM backlink WHERE path='past/a1/a1b2c3d4/a1b2c3d4.md' ORDER BY src_path, kind",
+    );
+    assert_eq!(
+        older_backlinks,
+        vec![("tasks/t1.md".into(), "wikilink".into())]
+    );
+
+    // 5. `record` view still reports every in-domain file on disk (both copies
+    //    while both stand, plus the past-only record).
+    let records = query_pairs(
+        &conn,
+        "SELECT path, status FROM record WHERE type='agent' ORDER BY path",
+    );
+    assert_eq!(
+        records,
+        vec![
+            ("live/a1b2c3d4/a1b2c3d4.md".into(), "In Progress".into()),
+            ("past/a1/a1b2c3d4/a1b2c3d4.md".into(), "Done".into()),
+            ("past/b2/b2c3d4e5/b2c3d4e5.md".into(), "Done".into()),
+        ]
+    );
+}
+
+#[test]
+fn shorter_secondary_prefix_still_yields_to_longer_primary_path() {
+    let mut docs = Docs::new();
+    docs.insert(
+        "active/nested/item1/item1.md".to_owned(),
+        doc("active/nested/item1/item1.md", "# Live\n"),
+    );
+    docs.insert("old/item1.md".to_owned(), doc("old/item1.md", "# Older\n"));
+    docs.insert(
+        "notes/ref.md".to_owned(),
+        doc("notes/ref.md", "See [[item1]].\n"),
+    );
+
+    // Without `secondary:`, shorter `old/item1.md` wins by path length.
+    let conn_before = view::build_memory(&docs, "b3:before", "/tmp/ws", "test").unwrap();
+    assert_eq!(
+        query_opt_str(
+            &conn_before,
+            "SELECT dest_path FROM link WHERE src_path='notes/ref.md'"
+        )
+        .as_deref(),
+        Some("old/item1.md")
+    );
+
+    // With `secondary: ["old/"]`, `old/` yields to the longer path outside it.
+    docs.insert(
+        model::DOMAIN_CONFIG_PATH.to_owned(),
+        doc(
+            model::DOMAIN_CONFIG_PATH,
+            "---\nversion: 2\nsecondary: [\"old/\"]\n---\n# Domain\n",
+        ),
+    );
+    let conn_after = view::build_memory(&docs, "b3:after", "/tmp/ws", "test").unwrap();
+    assert_eq!(
+        query_opt_str(
+            &conn_after,
+            "SELECT dest_path FROM link WHERE src_path='notes/ref.md'"
+        )
+        .as_deref(),
+        Some("active/nested/item1/item1.md")
+    );
+    assert_eq!(
+        query_opt_str(
+            &conn_after,
+            "SELECT candidates::VARCHAR FROM link WHERE src_path='notes/ref.md'"
+        ),
+        None
+    );
+}
+
+#[test]
+fn sql_store_incremental_sync_reprojects_when_secondary_prefix_toggles() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+    let mut store = SqlStore::open(&db_path).unwrap();
+
+    // Gen 1: no `secondary:` declared.
+    let docs_v1 = duplicate_corpus(Some("---\nversion: 2\n---\n# Domain\n"));
+    store
+        .sync(
+            &docs_v1,
+            &RootedCorpus::ambient(&docs_v1),
+            None,
+            None,
+            "b3:v1",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        query_opt_str(
+            store.conn(),
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+    );
+
+    // Gen 2: only `meridian/domain.md` changes to declare `secondary: ["past/"]`.
+    let docs_v2 = duplicate_corpus(Some(
+        "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+    ));
+    store
+        .sync(
+            &docs_v2,
+            &RootedCorpus::ambient(&docs_v2),
+            None,
+            None,
+            "b3:v2",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        query_opt_str(
+            store.conn(),
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+    assert_eq!(
+        query_opt_str(
+            store.conn(),
+            "SELECT candidates::VARCHAR FROM link WHERE src_path='tasks/t1.md' AND target_raw='a1b2c3d4'"
+        ),
+        None
+    );
+    assert_eq!(
+        query_opt_str(
+            store.conn(),
+            "SELECT dest_path FROM lock WHERE src_path='past/a1/a1b2c3d4/note.md'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+
+    // Gen 3: `secondary:` removed again — reverts cleanly on incremental sync.
+    let docs_v3 = duplicate_corpus(Some("---\nversion: 2\n---\n# Domain\n"));
+    store
+        .sync(
+            &docs_v3,
+            &RootedCorpus::ambient(&docs_v3),
+            None,
+            None,
+            "b3:v3",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        query_opt_str(
+            store.conn(),
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("past/a1/a1b2c3d4/a1b2c3d4.md")
+    );
+    assert!(
+        query_opt_str(
+            store.conn(),
+            "SELECT candidates::VARCHAR FROM link WHERE src_path='tasks/t1.md' AND target_raw='a1b2c3d4'"
+        )
+        .is_some()
+    );
+}

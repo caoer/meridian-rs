@@ -4633,6 +4633,38 @@ impl SqlStore {
                 }
             }
         }
+        // When `meridian/domain.md` enters, moves, or leaves and its
+        // `secondary:` prefixes change, any unchanged doc linking to or pinning
+        // a page under a toggled prefix can change its resolution or candidate
+        // list.
+        let domain_moved = added.contains(model::DOMAIN_CONFIG_PATH)
+            || changed.contains(model::DOMAIN_CONFIG_PATH)
+            || removed.iter().any(|p| p == model::DOMAIN_CONFIG_PATH);
+        if domain_moved {
+            let old_secondary = self.committed_secondary_prefixes()?;
+            let new_secondary = docs.index().secondary_prefixes();
+            if old_secondary.as_slice() != new_secondary {
+                let old_set: BTreeSet<&str> = old_secondary.iter().map(String::as_str).collect();
+                let new_set: BTreeSet<&str> = new_secondary.iter().map(String::as_str).collect();
+                let toggled: Vec<&str> = old_set.symmetric_difference(&new_set).copied().collect();
+                for (path, _) in docs.revisions() {
+                    if toggled.iter().any(|p| path.starts_with(p)) {
+                        let key = path.trim_end_matches(".md").to_lowercase();
+                        if let Some(stem) = key.rsplit('/').next() {
+                            names.insert(stem.to_owned());
+                        }
+                        names.insert(key);
+                        if let Some(aliases_map) = doc_aliases_map {
+                            if let Some(aliases) = aliases_map.get(path) {
+                                names.extend(aliases.iter().cloned());
+                            }
+                        } else {
+                            names.extend(with_document(docs, path, model::doc_aliases)?);
+                        }
+                    }
+                }
+            }
+        }
         if names.is_empty() {
             return Ok(BTreeSet::new());
         }
@@ -4651,6 +4683,18 @@ impl SqlStore {
             }
         });
         Ok(affected)
+    }
+
+    fn committed_secondary_prefixes(&self) -> Result<Vec<String>, ViewError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM main.frontmatter WHERE path = ? AND key = 'secondary'")?;
+        let mut rows = stmt.query([model::DOMAIN_CONFIG_PATH])?;
+        let Some(row) = rows.next()? else {
+            return Ok(Vec::new());
+        };
+        let value: String = row.get(0)?;
+        Ok(model::parse_secondary_value(&value))
     }
 
     /// Append one bounded batch of live rows. Every appender is flushed and
