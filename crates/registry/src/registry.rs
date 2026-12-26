@@ -1839,11 +1839,42 @@ pub(crate) fn apply_pending(
     Some(outcome)
 }
 
+/// Maximum dirty paths applied under `.meridian/write.lock` by bounded
+/// non-collapsing vouched probes before deferring to an unlocked refresh.
+const MAX_VOUCH_DIRTY_PATHS: usize = 256;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApplyMode {
     Full,
     SkipOnPendingLoss,
     NonCollapsing,
+    /// Like [`Self::NonCollapsing`], and also refuses unbounded dirty-path
+    /// batches (`> MAX_VOUCH_DIRTY_PATHS`) and `removed_prefixes` expansion
+    /// before off-lock disk reads, requeuing pending state intact (for calls
+    /// under `.meridian/write.lock`). Unlike [`Self::NonCollapsing`] (quiesce),
+    /// bounded non-collapsing updates still fold when `pending_losses() > 0`
+    /// while `vouch()` continues to reject untrusted memos.
+    BoundedNonCollapsing,
+}
+
+fn bounded_refusal_reason(
+    pending: &feed::Pending,
+    refuse_collapse: bool,
+    bounded: bool,
+) -> Option<&'static str> {
+    match pending {
+        feed::Pending::All(_) if refuse_collapse => Some("collapsing feed event"),
+        feed::Pending::Paths(paths) if bounded && paths.len() > MAX_VOUCH_DIRTY_PATHS => {
+            Some("unbounded dirty paths")
+        }
+        feed::Pending::Updates {
+            paths,
+            removed_prefixes,
+        } if bounded && (!removed_prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS) => {
+            Some("unbounded dirty updates or removed prefixes")
+        }
+        _ => None,
+    }
 }
 
 /// Un-droppable, non-`Copy` proof that a published [`fs::DomainCache`] matched
@@ -1983,7 +2014,12 @@ fn apply_pending_and_lock_inner<'a>(
     feed::ApplyCleanup,
 )> {
     let skip_on_pending_loss = mode == ApplyMode::SkipOnPendingLoss;
-    let refuse_collapse = mode == ApplyMode::NonCollapsing;
+    let refuse_pending_loss = mode == ApplyMode::NonCollapsing;
+    let refuse_collapse = matches!(
+        mode,
+        ApplyMode::NonCollapsing | ApplyMode::BoundedNonCollapsing
+    );
+    let bounded = mode == ApplyMode::BoundedNonCollapsing;
     let started = Instant::now();
     let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
     // `_apply_guard` stays live through take, off-lock disk I/O, and
@@ -2001,7 +2037,7 @@ fn apply_pending_and_lock_inner<'a>(
             ));
         }
         if memo.pending_losses() > 0 {
-            if refuse_collapse {
+            if refuse_pending_loss {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "refusing quiesced apply on memo with pending losses",
@@ -2011,15 +2047,16 @@ fn apply_pending_and_lock_inner<'a>(
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
         }
-        // Refuse an already-queued collapsing event before `enter_unlisted` so
-        // `NonCollapsing` does not drain `unwatched.looked` on a fast refusal.
-        if refuse_collapse && let Some(cause) = feed.pending_doubt() {
+        // Refuse an already-queued collapsing or unbounded batch before
+        // `enter_unlisted` so `NonCollapsing`/`BoundedNonCollapsing` neither
+        // drains `unwatched.looked` nor lets `s.insert()` overflow and collapse
+        // `s.dirty` on a fast refusal.
+        if let Some(reason) =
+            feed.pending_bounded_refusal(MAX_VOUCH_DIRTY_PATHS, refuse_collapse, bounded)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!(
-                    "refusing collapsing feed event ({}) under quiesce",
-                    cause.name()
-                ),
+                format!("refusing {reason} under bounded/quiesced apply"),
             ));
         }
         // `enter_unlisted` diffs unwatched directories against `memo` and
@@ -2027,15 +2064,12 @@ fn apply_pending_and_lock_inner<'a>(
         // MUST run before `feed.take()`.
         let looked = feed.enter_unlisted(&mut memo);
         let pending = feed.take();
-        if refuse_collapse && let feed::Pending::All(cause) = pending {
+        if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
             feed.restore_unwatched_looked(looked);
-            feed.requeue_pending(feed::Pending::All(cause));
+            feed.requeue_pending(pending);
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!(
-                    "refusing collapsing feed event ({}) under quiesce",
-                    cause.name()
-                ),
+                format!("refusing {reason} under bounded/quiesced apply"),
             ));
         }
         if pending == feed::Pending::Clean {
@@ -2054,14 +2088,11 @@ fn apply_pending_and_lock_inner<'a>(
         (Some(memo), looked, pending)
     } else {
         let pending = feed.take();
-        if refuse_collapse && let feed::Pending::All(cause) = pending {
-            feed.requeue_pending(feed::Pending::All(cause));
+        if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
+            feed.requeue_pending(pending);
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!(
-                    "refusing collapsing feed event ({}) under quiesce",
-                    cause.name()
-                ),
+                format!("refusing {reason} under bounded/quiesced apply"),
             ));
         }
         if pending == feed::Pending::Clean {
@@ -2074,7 +2105,7 @@ fn apply_pending_and_lock_inner<'a>(
                     "workspace root replaced before empty-pending apply return",
                 ));
             }
-            if refuse_collapse && memo.pending_losses() > 0 {
+            if refuse_pending_loss && memo.pending_losses() > 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "refusing quiesced apply on memo with pending losses",
@@ -2142,7 +2173,7 @@ fn apply_pending_and_lock_inner<'a>(
             Vec::new(),
             looked,
             was_pending_all,
-            skip_on_pending_loss,
+            mode,
             expected_root,
             &left,
             #[cfg(test)]
@@ -2161,7 +2192,7 @@ fn apply_pending_and_lock_inner<'a>(
             feed::dedup_sorted_prefixes(removed_prefixes),
             looked,
             was_pending_all,
-            skip_on_pending_loss,
+            mode,
             expected_root,
             &left,
             #[cfg(test)]
@@ -2255,40 +2286,101 @@ fn apply_rebaseline_unlocked_inner<'a>(
     Ok((memo, Some(outcome), cleanup))
 }
 
-/// Re-diff drained unwatched listings against the updated `memo` before
-/// retrying an unlocked paths apply. Returns `Err(Applied::Sweep(Overflow))`
-/// when merging discovered extras with `paths` + `prefixes` exceeds
-/// `feed::DIRTY_CAP`.
+/// Minimum remaining caller budget required before launching another unlocked
+/// apply retry (`Applied::Requeued` or `CommitPathsOutcome::Retry`). When a
+/// bounded caller has less than this left, keeping the already-held memo and
+/// returning cleanly beats dropping `memo` for an off-lock read whose re-lock
+/// would expire with `WouldBlock`.
+const UNLOCKED_APPLY_RETRY_MIN_BUDGET: Duration = Duration::from_millis(50);
+
+struct AppliedFlush<'a> {
+    feed: &'a feed::WorkspaceFeed,
+    count: u64,
+}
+
+impl AppliedFlush<'_> {
+    fn add(&mut self, n: u64) {
+        self.count = self.count.saturating_add(n);
+    }
+
+    fn take(&mut self) -> u64 {
+        std::mem::take(&mut self.count)
+    }
+}
+
+impl Drop for AppliedFlush<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.feed.note_applied(self.count);
+        }
+    }
+}
+
+enum RetryLookedOutcome {
+    Ready {
+        paths: Vec<PathBuf>,
+        prefixes: Vec<PathBuf>,
+    },
+    OverflowSweep(feed::Applied),
+    RefuseWouldBlock(&'static str),
+}
+
+/// Re-diff drained unwatched listings against the updated `memo` and enforce
+/// `ApplyMode::BoundedNonCollapsing` / `ApplyMode::NonCollapsing` caps before
+/// retrying an unlocked paths apply.
 fn merge_looked_for_retry(
     feed: &feed::WorkspaceFeed,
     memo: &mut fs::DomainCache,
     looked: &mut feed::UnwatchedLooked,
     mut paths: Vec<PathBuf>,
-    prefixes_len: usize,
-) -> Result<Vec<PathBuf>, feed::Applied> {
-    if looked.is_empty() {
-        return Ok(paths);
-    }
-    if memo.overlay_scope().is_err() {
-        if memo.sweep_in_flight() {
-            memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+    prefixes: Vec<PathBuf>,
+    bounded: bool,
+    refuse_collapse: bool,
+) -> RetryLookedOutcome {
+    if !looked.is_empty() {
+        if memo.overlay_scope().is_err() {
+            if memo.sweep_in_flight() {
+                memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+            }
+            *looked = feed::UnwatchedLooked::default();
+        } else {
+            let extra = feed.diff_looked_against_memo(memo, looked);
+            if !extra.is_empty() {
+                feed.bump_unwatched_epoch();
+                let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+                merged.extend(extra);
+                if merged.len().saturating_add(prefixes.len()) > feed::DIRTY_CAP {
+                    if bounded || refuse_collapse {
+                        feed.restore_unwatched_looked(std::mem::take(looked));
+                        feed.requeue_pending(feed::Pending::Updates {
+                            paths: merged.into_iter().collect(),
+                            removed_prefixes: prefixes,
+                        });
+                        return RetryLookedOutcome::RefuseWouldBlock(
+                            "refusing DIRTY_CAP overflow under bounded/quiesced apply",
+                        );
+                    }
+                    memo.feed_gen()
+                        .note_loss(feed::RescanCause::Overflow.name());
+                    return RetryLookedOutcome::OverflowSweep(feed::Applied::Sweep(
+                        feed::RescanCause::Overflow,
+                    ));
+                }
+                paths = merged.into_iter().collect();
+            }
         }
-        *looked = feed::UnwatchedLooked::default();
-        return Ok(paths);
     }
-    let extra = feed.diff_looked_against_memo(memo, looked);
-    if !extra.is_empty() {
-        feed.bump_unwatched_epoch();
-        let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
-        merged.extend(extra);
-        if merged.len().saturating_add(prefixes_len) > feed::DIRTY_CAP {
-            memo.feed_gen()
-                .note_loss(feed::RescanCause::Overflow.name());
-            return Err(feed::Applied::Sweep(feed::RescanCause::Overflow));
-        }
-        paths = merged.into_iter().collect();
+    if bounded && (!prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS) {
+        feed.restore_unwatched_looked(std::mem::take(looked));
+        feed.requeue_pending(feed::Pending::Updates {
+            paths,
+            removed_prefixes: prefixes,
+        });
+        return RetryLookedOutcome::RefuseWouldBlock(
+            "refusing bounded apply retry with unbounded paths or removed prefixes",
+        );
     }
-    Ok(paths)
+    RetryLookedOutcome::Ready { paths, prefixes }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2306,7 +2398,7 @@ fn apply_paths_unlocked_inner<'a>(
     mut cur_prefixes: Vec<PathBuf>,
     mut looked: feed::UnwatchedLooked,
     was_pending_all: bool,
-    skip_on_pending_loss: bool,
+    mode: ApplyMode,
     expected_root: Option<&CheckedRoot>,
     left: &dyn Fn() -> Option<Duration>,
     #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
@@ -2315,7 +2407,13 @@ fn apply_paths_unlocked_inner<'a>(
     Option<feed::Applied>,
     feed::ApplyCleanup,
 )> {
-    let mut total_applied = 0u64;
+    let skip_on_pending_loss = mode == ApplyMode::SkipOnPendingLoss;
+    let refuse_collapse = matches!(
+        mode,
+        ApplyMode::NonCollapsing | ApplyMode::BoundedNonCollapsing
+    );
+    let bounded = mode == ApplyMode::BoundedNonCollapsing;
+    let mut applied_acc = AppliedFlush { feed, count: 0 };
     for attempt in 0..MAX_UNLOCKED_APPLY_ATTEMPTS {
         let mut rollback = PendingRollback {
             feed,
@@ -2340,9 +2438,6 @@ fn apply_paths_unlocked_inner<'a>(
                 ));
             }
             if skip_on_pending_loss && memo.pending_losses() > 0 {
-                if total_applied > 0 {
-                    feed.note_applied(total_applied);
-                }
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
             feed::prepare_paths_apply(&mut memo, cur_paths, cur_prefixes)
@@ -2364,33 +2459,35 @@ fn apply_paths_unlocked_inner<'a>(
         }
         rollback.pending = None;
         looked = std::mem::take(&mut rollback.looked);
+        let can_retry = attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS
+            && left().is_none_or(|rem| rem >= UNLOCKED_APPLY_RETRY_MIN_BUDGET);
         match feed::commit_paths_apply(&mut memo, out) {
             feed::CommitPathsOutcome::Done {
                 applied: feed::Applied::Requeued(n),
                 requeue_dirty,
                 requeue_prefixes,
-            } if attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS
-                && left().is_none_or(|rem| !rem.is_zero()) =>
-            {
-                total_applied = total_applied.saturating_add(n);
+            } if can_retry => {
+                applied_acc.add(n);
                 match merge_looked_for_retry(
                     feed,
                     &mut memo,
                     &mut looked,
                     requeue_dirty,
-                    requeue_prefixes.len(),
+                    requeue_prefixes,
+                    bounded,
+                    refuse_collapse,
                 ) {
-                    Ok(paths) => {
+                    RetryLookedOutcome::Ready { paths, prefixes } => {
                         cur_paths = paths;
-                        cur_prefixes = requeue_prefixes;
+                        cur_prefixes = prefixes;
                         held_memo = Some(memo);
                     }
-                    Err(outcome) => {
-                        if total_applied > 0 {
-                            feed.note_applied(total_applied);
-                        }
+                    RetryLookedOutcome::OverflowSweep(outcome) => {
                         record_apply_outcome(workspace, feed, &outcome, was_pending_all);
                         return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
+                    }
+                    RetryLookedOutcome::RefuseWouldBlock(msg) => {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, msg));
                     }
                 }
             }
@@ -2401,17 +2498,12 @@ fn apply_paths_unlocked_inner<'a>(
             } => {
                 let applied = match applied {
                     feed::Applied::Members(n) => {
-                        feed::Applied::Members(total_applied.saturating_add(n))
+                        feed::Applied::Members(applied_acc.take().saturating_add(n))
                     }
                     feed::Applied::Requeued(n) => {
-                        feed::Applied::Requeued(total_applied.saturating_add(n))
+                        feed::Applied::Requeued(applied_acc.take().saturating_add(n))
                     }
-                    other => {
-                        if total_applied > 0 {
-                            feed.note_applied(total_applied);
-                        }
-                        other
-                    }
+                    other => other,
                 };
                 if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
@@ -2430,25 +2522,27 @@ fn apply_paths_unlocked_inner<'a>(
             feed::CommitPathsOutcome::Retry {
                 paths,
                 kept_prefixes,
-            } if attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS => {
+            } if can_retry => {
                 match merge_looked_for_retry(
                     feed,
                     &mut memo,
                     &mut looked,
                     paths,
-                    kept_prefixes.len(),
+                    kept_prefixes,
+                    bounded,
+                    refuse_collapse,
                 ) {
-                    Ok(paths) => {
+                    RetryLookedOutcome::Ready { paths, prefixes } => {
                         cur_paths = paths;
-                        cur_prefixes = kept_prefixes;
+                        cur_prefixes = prefixes;
                         held_memo = Some(memo);
                     }
-                    Err(outcome) => {
-                        if total_applied > 0 {
-                            feed.note_applied(total_applied);
-                        }
+                    RetryLookedOutcome::OverflowSweep(outcome) => {
                         record_apply_outcome(workspace, feed, &outcome, was_pending_all);
                         return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
+                    }
+                    RetryLookedOutcome::RefuseWouldBlock(msg) => {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, msg));
                     }
                 }
             }
@@ -2456,14 +2550,17 @@ fn apply_paths_unlocked_inner<'a>(
                 paths,
                 kept_prefixes,
             } => {
-                if total_applied > 0 {
-                    feed.note_applied(total_applied);
-                }
                 feed.requeue_pending(feed::Pending::Updates {
                     paths,
                     removed_prefixes: kept_prefixes,
                 });
                 feed.restore_unwatched_looked(looked);
+                if bounded || refuse_collapse {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "refusing apply retry exhaustion under bounded/quiesced apply",
+                    ));
+                }
                 memo.feed_gen()
                     .note_loss(feed::RescanCause::MissedEvent.name());
                 let outcome = feed::Applied::Sweep(feed::RescanCause::MissedEvent);
@@ -5731,8 +5828,9 @@ impl Registry {
     }
 
     /// Mode-parameterized variant of [`Self::apply_pending_and_lock_checked`]
-    /// supporting `SkipOnPendingLoss` (`lock_current`) and `NonCollapsing`
-    /// (`existing_patched_cache_within`).
+    /// supporting `SkipOnPendingLoss` (`lock_current`), `NonCollapsing`
+    /// (`existing_patched_cache_within`), and `BoundedNonCollapsing`
+    /// (`door_observation_probe` / `door_observation_vouched_bounded`).
     pub(crate) fn apply_pending_and_lock_with_mode_checked_ref<'c>(
         &self,
         workspace: &Path,
@@ -9410,8 +9508,15 @@ impl Registry {
         match feed.cookie_probe_outcome(workspace, budget) {
             feed::ProbeOutcome::Seen => {
                 let remaining = budget.saturating_sub(started.elapsed());
-                let Ok((mut memo, applied, cleanup)) =
-                    self.apply_pending_and_lock_checked(workspace, cache, &feed, Some(remaining))
+                let Ok((mut memo, applied, cleanup)) = self
+                    .apply_pending_and_lock_with_mode_checked_ref(
+                        workspace,
+                        cache,
+                        cache,
+                        &feed,
+                        Some(remaining),
+                        ApplyMode::BoundedNonCollapsing,
+                    )
                 else {
                     return VouchedProbe::Unproven;
                 };
@@ -9439,8 +9544,14 @@ impl Registry {
                     return VouchedProbe::Unproven;
                 }
                 let seeded = if let Ok((mut memo, _, cleanup)) = self
-                    .apply_pending_and_lock_checked(workspace, cache, &feed, Some(Duration::ZERO))
-                {
+                    .apply_pending_and_lock_with_mode_checked_ref(
+                        workspace,
+                        cache,
+                        cache,
+                        &feed,
+                        Some(Duration::ZERO),
+                        ApplyMode::BoundedNonCollapsing,
+                    ) {
                     let ok = memo.overlay_root().is_ok() && memo.overlay_scope().is_ok();
                     drop(memo);
                     drop(cleanup);
@@ -9461,6 +9572,78 @@ impl Registry {
         }
     }
 
+    /// Bounded, non-collapsing vouched probe for wide write guards under
+    /// `.meridian/write.lock` (PR #694 R1/R2), sharing
+    /// [`ApplyMode::BoundedNonCollapsing`] with [`Self::door_observation_probe`]:
+    /// - Standing unvouchable states (no ordered live feed, degraded feed such
+    ///   as unwatched directories, `detect_root_lost`, or §6.7 cookie holdoff)
+    ///   return `Ok(VouchWide::NotApplicable)` at entry so the door never runs
+    ///   `cookie_probe_outcome` / `look_at_unwatched` under `.meridian/write.lock`
+    ///   or pays a redundant second full-corpus floor sweep.
+    /// - Caller disconnect (`fs::caller::check()` / `ConnectionAborted`)
+    ///   propagates `Err` immediately so the door never drops the flock to
+    ///   retry a dead caller.
+    /// - `Pending::All`, `removed_prefixes`, or
+    ///   `paths.len() > MAX_VOUCH_DIRTY_PATHS` are requeued intact and return
+    ///   `Ok(VouchWide::Missed)` so the door releases `.meridian/write.lock`
+    ///   and refreshes outside it.
+    pub(crate) fn door_observation_vouched_bounded(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Duration,
+    ) -> io::Result<wire_serve::write::VouchWide> {
+        use wire_serve::write::VouchWide;
+
+        fs::caller::check()?;
+        let started = Instant::now();
+        let left = || budget.saturating_sub(started.elapsed());
+        let Some(feed) = self.feed_of(workspace, cache) else {
+            return Ok(VouchWide::NotApplicable);
+        };
+        if !self.stream_ordered(Some(&feed))
+            || feed.degraded_cause().is_some()
+            || feed.detect_root_lost()
+            || feed.in_cookie_holdoff()
+        {
+            return Ok(VouchWide::NotApplicable);
+        }
+        if self.require_published_cache_root(workspace, cache).is_err() {
+            return Ok(VouchWide::Missed);
+        }
+        if !matches!(
+            feed.cookie_probe_outcome(workspace, left()),
+            feed::ProbeOutcome::Seen
+        ) {
+            fs::caller::check()?;
+            return Ok(VouchWide::Missed);
+        }
+        fs::caller::check()?;
+        let (mut memo, applied, cleanup) = match self.apply_pending_and_lock_with_mode_checked_ref(
+            workspace,
+            cache,
+            cache,
+            &feed,
+            Some(left()),
+            ApplyMode::BoundedNonCollapsing,
+        ) {
+            Ok(res) => res,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => return Err(e),
+            Err(_) => return Ok(VouchWide::Missed),
+        };
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
+        let vouched = feed.degraded_cause().is_none()
+            && !feed.detect_root_lost()
+            && vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo).is_ok();
+        drop(memo);
+        drop(cleanup);
+        if vouched && self.require_published_cache_root(workspace, cache).is_ok() {
+            Ok(VouchWide::Vouched)
+        } else {
+            Ok(VouchWide::Missed)
+        }
+    }
+
     /// Hold-instant strict vouched probe for pre-verified file premises
     /// (merkle-spec §6.7): requires a live, ordered, non-degraded feed
     /// (`degraded_cause().is_none()`), a fresh cookie `Seen` returned by THIS
@@ -9476,7 +9659,6 @@ impl Registry {
         budget: Duration,
         expected: &wire_serve::write::PremiseVouchExpectation<'_>,
     ) -> bool {
-        const MAX_VOUCH_DIRTY_PATHS: usize = 256;
         let started = Instant::now();
         let left = || budget.saturating_sub(started.elapsed());
         let Some(feed) = self.feed_of(workspace, cache) else {
@@ -9547,7 +9729,7 @@ impl Registry {
                     Vec::new(),
                     feed::UnwatchedLooked::default(),
                     false,
-                    true,
+                    ApplyMode::SkipOnPendingLoss,
                     Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
@@ -9581,7 +9763,7 @@ impl Registry {
                     removed_prefixes,
                     feed::UnwatchedLooked::default(),
                     false,
-                    true,
+                    ApplyMode::SkipOnPendingLoss,
                     Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
@@ -19209,6 +19391,150 @@ mod engine_tests {
             ),
             "Pending::All(InstanceChange) must remain requeued for an unlocked pass"
         );
+    }
+
+    /// `door_observation_probe` runs under `.meridian/write.lock` (for
+    /// `flush_detect`, `remove_op`, and `door_observation_vouched`) and must
+    /// never execute `Rung::Rebaseline` (`Pending::All(InstanceChange)`); it
+    /// must requeue the pending rescan intact and return `Unproven`.
+    #[test]
+    fn door_observation_probe_refuses_pending_all_rebaseline_and_requeues() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(dir.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.feed_of(&canonical, &cache).expect("live feed");
+        if !reg.stream_ordered(Some(&feed)) {
+            return;
+        }
+        let instance_id = cache.lock().unwrap().instance_id();
+
+        // Queue `Pending::All(InstanceChange)` in the window AFTER
+        // `cookie_probe_outcome` returns `Seen` and BEFORE `feed.take()` runs.
+        let seen_before = feed.cookie_seen();
+        let apply_guard = feed.lock_apply(None).expect("acquire apply_gate");
+        let probe = std::thread::scope(|s| {
+            let reg_ref = &reg;
+            let ws_ref = &canonical;
+            let cache_ref = &cache;
+            let handle = s.spawn(move || {
+                reg_ref.door_observation_probe(ws_ref, cache_ref, Duration::from_secs(5))
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while feed.cookie_seen() == seen_before && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                feed.cookie_seen() > seen_before,
+                "door_observation_probe must observe ProbeOutcome::Seen"
+            );
+            feed.rescan(feed::RescanCause::InstanceChange);
+            drop(apply_guard);
+            handle.join().unwrap()
+        });
+        assert!(
+            matches!(probe, VouchedProbe::Unproven),
+            "Pending::All(InstanceChange) must never vouch under write.lock (got {probe:?})"
+        );
+        assert_eq!(
+            cache.lock().unwrap().instance_id(),
+            instance_id,
+            "Rung::Rebaseline must not have run under write.lock"
+        );
+        assert!(
+            matches!(
+                feed.take(),
+                feed::Pending::All(feed::RescanCause::InstanceChange)
+            ),
+            "Pending::All(InstanceChange) must remain requeued for an unlocked pass"
+        );
+    }
+
+    /// `door_observation_probe` must refuse unbounded dirty-path batches
+    /// (`> MAX_VOUCH_DIRTY_PATHS`) and `removed_prefixes` expansion under
+    /// `.meridian/write.lock`, requeuing both intact for an unlocked pass.
+    #[test]
+    fn door_observation_probe_refuses_unbounded_paths_and_removed_prefixes_and_requeues() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(dir.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.feed_of(&canonical, &cache).expect("live feed");
+        if !reg.stream_ordered(Some(&feed)) {
+            return;
+        }
+
+        // Case 1: >256 dirty paths must be refused and requeued intact.
+        let many_paths: Vec<PathBuf> = (0..260)
+            .map(|i| PathBuf::from(format!("f{i}.md")))
+            .collect();
+        feed.requeue_pending(feed::Pending::Paths(many_paths));
+        let probe = reg.door_observation_probe(&canonical, &cache, Duration::from_millis(250));
+        assert!(
+            matches!(probe, VouchedProbe::Unproven),
+            "unbounded dirty paths must return Unproven under write.lock (got {probe:?})"
+        );
+        match feed.take() {
+            feed::Pending::Paths(paths) => {
+                assert_eq!(
+                    paths.len(),
+                    260,
+                    "unbounded dirty paths must be requeued intact"
+                );
+            }
+            other => panic!("expected requeued Pending::Paths(260), got {other:?}"),
+        }
+
+        // Case 2: non-empty removed_prefixes must be refused and requeued intact.
+        feed.requeue_pending(feed::Pending::Updates {
+            paths: Vec::new(),
+            removed_prefixes: vec![PathBuf::from("sub")],
+        });
+        let probe = reg.door_observation_probe(&canonical, &cache, Duration::from_millis(250));
+        assert!(
+            matches!(probe, VouchedProbe::Unproven),
+            "removed_prefixes must return Unproven under write.lock (got {probe:?})"
+        );
+        match feed.take() {
+            feed::Pending::Updates {
+                removed_prefixes, ..
+            } => {
+                assert_eq!(
+                    removed_prefixes,
+                    vec![PathBuf::from("sub")],
+                    "removed_prefixes must be requeued intact"
+                );
+            }
+            other => {
+                panic!("expected requeued Pending::Updates with removed_prefixes, got {other:?}")
+            }
+        }
     }
 
     #[test]

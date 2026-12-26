@@ -188,6 +188,11 @@ pub struct WorkspaceRing {
     /// after off-lock `stage` and parks before `state_to_push_with_reader()`. One-shot.
     #[cfg(test)]
     pause_after_settle_stage: Mutex<Option<PauseGate>>,
+    /// Test-only pause gate for quiet `root_id` stamping (`R2-P1-3`): parks
+    /// between reading memo `(root, scope)` and taking `self.state()` to stamp
+    /// `state.root_id`. One-shot.
+    #[cfg(test)]
+    pause_before_quiet_root_id_stamp: Mutex<Option<PauseGate>>,
     /// Test-only pause gate for a write door: the next
     /// [`DoorPlane::observe`] announces itself after its observation and
     /// parks before the settle step. One-shot.
@@ -287,6 +292,56 @@ impl RingState {
         match checked {
             Some(c) => self.matches_checked(c, workspace),
             None => self.disk_matches_root_id(workspace),
+        }
+    }
+
+    /// Root-identity check for `drain_inner` across off-lock spans: when
+    /// `checked` is `None`, additionally requires `pinned.is_some()` and
+    /// `self.root_id == pinned` on Unix so an abandoned `R1` drain never
+    /// matches after `R1 -> R2` adopts `I2` (R2-P1-4).
+    fn drain_root_matches_pinned(
+        &self,
+        checked: Option<&crate::registry::CheckedRoot>,
+        pinned: Option<(u64, u64)>,
+        workspace: &std::path::Path,
+    ) -> bool {
+        if !self.drain_root_matches(checked, workspace) {
+            return false;
+        }
+        #[cfg(unix)]
+        if checked.is_none()
+            && self.watch.root().is_some()
+            && (pinned.is_none() || self.root_id != pinned)
+        {
+            return false;
+        }
+        #[cfg(not(unix))]
+        let _ = pinned;
+        true
+    }
+
+    /// Whether a `WorkspaceRing::record` call carrying `door_root_id` must be
+    /// dropped on Unix: fails closed when primed and `door_root_id` is absent
+    /// or disagrees with `self.root_id`, AND rejects any door whose captured
+    /// `door_root_id` no longer matches live disk identity (R2-P0-1 & R2-P0-2).
+    fn record_root_is_stale(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        door_root_id: Option<(u64, u64)>,
+    ) -> bool {
+        #[cfg(unix)]
+        {
+            if self.watch.root().is_some()
+                && (door_root_id.is_none() || door_root_id != self.root_id)
+            {
+                return true;
+            }
+            door_root_id.is_some_and(|id| crate::feed::dir_identity(&ws_root.0).ok() != Some(id))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (ws_root, door_root_id);
+            false
         }
     }
 
@@ -536,6 +591,8 @@ impl WorkspaceRing {
             pause_before_record_push: Mutex::new(None),
             #[cfg(test)]
             pause_after_settle_stage: Mutex::new(None),
+            #[cfg(test)]
+            pause_before_quiet_root_id_stamp: Mutex::new(None),
             #[cfg(test)]
             pause_after_door_observation: Mutex::new(None),
             #[cfg(test)]
@@ -930,6 +987,32 @@ impl WorkspaceRing {
     /// directory presence).
     fn disk_matches_ring_root(&self, workspace: &std::path::Path) -> bool {
         self.state().disk_matches_root_id(workspace)
+    }
+
+    fn off_lock_drain_root_matches(
+        &self,
+        checked: Option<&crate::registry::CheckedRoot>,
+        pinned: Option<(u64, u64)>,
+        workspace: &std::path::Path,
+    ) -> bool {
+        match checked {
+            Some(c) => c.still_matches(workspace),
+            None => self
+                .state()
+                .drain_root_matches_pinned(None, pinned, workspace),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_root_id(&self) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            self.state().root_id
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     /// Honestly abandon unrecoverable old-root `holes` and `watch.debt` when
@@ -1389,26 +1472,23 @@ impl WorkspaceRing {
         Ok(Some((step, minted)))
     }
 
-    fn baseline_at_published_memo(
+    fn published_memo_root_and_scope(
         &self,
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
         cache: &Arc<Mutex<fs::DomainCache>>,
         expected: &crate::registry::CheckedRoot,
-    ) -> Result<bool, Box<ErrorBody>> {
-        let (root, scope) = {
-            let (mut memo, _) = self.lock_published_memo_for_root(
-                ws_root,
-                registry,
-                cache,
-                expected,
-                "pre-quiesce subscribe baseline check",
-            )?;
-            let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
-            let scope = memo.overlay_scope().map_err(|e| io_error_body(&e))?;
-            (root, scope.clone())
-        };
-        Ok(self.state().watch.stands_at(&root.0, &scope))
+    ) -> Result<(model::MerkleRoot, fs::domain::Scope), Box<ErrorBody>> {
+        let (mut memo, _) = self.lock_published_memo_for_root(
+            ws_root,
+            registry,
+            cache,
+            expected,
+            "pre-quiesce subscribe baseline check",
+        )?;
+        let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
+        let scope = memo.overlay_scope().map_err(|e| io_error_body(&e))?;
+        Ok((root, scope.clone()))
     }
 
     fn published_memo_observation(
@@ -1540,9 +1620,11 @@ impl WorkspaceRing {
                 "pre-quiesce subscribe observation: workspace root replaced during floor sweep",
             ));
         }
-        if !self.has_untold_or_debt()
-            && self.baseline_at_published_memo(ws_root, registry, &cache, &prep_checked)?
-        {
+        if !self.has_untold_or_debt() {
+            let (memo_root, memo_scope) =
+                self.published_memo_root_and_scope(ws_root, registry, &cache, &prep_checked)?;
+            #[cfg(test)]
+            park(&self.pause_before_quiet_root_id_stamp);
             let now = Instant::now();
             let mut state = self.state();
             if !prep_checked.still_matches(&ws_root.0) {
@@ -1552,7 +1634,10 @@ impl WorkspaceRing {
                     "pre-quiesce subscribe observation: workspace root replaced",
                 ));
             }
-            if state.holes.is_empty() && !state.watch.has_debt() {
+            if state.watch.stands_at(&memo_root.0, &memo_scope)
+                && state.holes.is_empty()
+                && !state.watch.has_debt()
+            {
                 #[cfg(unix)]
                 {
                     state.root_id = prep_checked.root_id();
@@ -1634,9 +1719,11 @@ impl WorkspaceRing {
                 return Ok(UnquiescedPrep::Prepared);
             }
         }
-        if !self.has_untold_or_debt()
-            && self.baseline_at_published_memo(ws_root, registry, &cache, &prep_checked)?
-        {
+        if !self.has_untold_or_debt() {
+            let (memo_root, memo_scope) =
+                self.published_memo_root_and_scope(ws_root, registry, &cache, &prep_checked)?;
+            #[cfg(test)]
+            park(&self.pause_before_quiet_root_id_stamp);
             let now = Instant::now();
             let mut state = self.state();
             if !prep_checked.still_matches(&ws_root.0) {
@@ -1647,7 +1734,10 @@ impl WorkspaceRing {
                     "pre-quiesce subscribe reconcile: workspace root replaced",
                 ));
             }
-            if state.holes.is_empty() && !state.watch.has_debt() {
+            if state.watch.stands_at(&memo_root.0, &memo_scope)
+                && state.holes.is_empty()
+                && !state.watch.has_debt()
+            {
                 #[cfg(unix)]
                 {
                     state.root_id = prep_checked.root_id();
@@ -2123,8 +2213,11 @@ impl WorkspaceRing {
                         state.root_id = checked.root_id();
                     }
                 }
+                return Ok(SyncOutcome::Matched(exp.clone()));
             }
-            return Ok(SyncOutcome::Matched(exp.clone()));
+            if self.disk_matches_ring_root(&ws_root.0) {
+                return Ok(SyncOutcome::Matched(exp.clone()));
+            }
         }
         if self.state().watch.root().is_none() {
             return Err(io_error_body(&std::io::Error::other(
@@ -2223,6 +2316,9 @@ impl WorkspaceRing {
     pub fn advance(&self, frame: DeltaFrame) {
         let retired = {
             let mut state = self.state_to_push();
+            if state.ring.seq_at_or_above(frame.delta.seq) {
+                return;
+            }
             let at_before = state.watch.root() == Some(&frame.delta.root_before);
             let retired = at_before.then(|| {
                 state.watch.follow_blind(
@@ -2637,36 +2733,51 @@ impl WorkspaceRing {
         // adopt `checked.root_id()` atomically when holes/debt are empty, or
         // fall through to `cycle_locked(Work::Tell)` under `.meridian/write.lock`
         // when dead old-root holes/debt must be abandoned first.
-        if !was_unprimed
-            && self.baseline_at_memo(&cache)?
-            && let Ok(checked) = registry.require_published_cache_root(&ws_root.0, &cache)
-        {
-            let mut state = self.state();
-            #[cfg(unix)]
-            let root_matches =
-                state.watch.root().is_none() || checked.matches_ring_root(state.root_id);
-            #[cfg(not(unix))]
-            let root_matches = true;
-            let can_adopt_quiet = !root_matches
-                && checked.still_matches(&ws_root.0)
-                && state.holes.is_empty()
-                && !state.watch.has_debt();
-            if root_matches || can_adopt_quiet {
-                #[cfg(unix)]
-                if can_adopt_quiet {
-                    state.root_id = checked.root_id();
+        if !was_unprimed {
+            let quiet_memo = {
+                if let Ok(mut guard) = registry.lock_published_memo(&ws_root.0, &cache, None) {
+                    let pair = guard
+                        .overlay_root()
+                        .and_then(|root| Ok((root, guard.overlay_scope()?.clone())))
+                        .ok();
+                    let checked = guard.into_checked();
+                    pair.map(|(root, scope)| (root, scope, checked))
+                } else {
+                    None
                 }
-                let now = Instant::now();
-                state.last_detect = Some(now);
-                if unlocked_vouched {
-                    state.watch.all_read(rescopes);
+            };
+            if let Some((memo_root, memo_scope, checked)) = quiet_memo {
+                #[cfg(test)]
+                park(&self.pause_before_quiet_root_id_stamp);
+                let mut state = self.state();
+                if state.watch.stands_at(&memo_root.0, &memo_scope) {
+                    #[cfg(unix)]
+                    let root_matches =
+                        state.watch.root().is_none() || checked.matches_ring_root(state.root_id);
+                    #[cfg(not(unix))]
+                    let root_matches = true;
+                    let can_adopt_quiet = !root_matches
+                        && checked.still_matches(&ws_root.0)
+                        && state.holes.is_empty()
+                        && !state.watch.has_debt();
+                    if root_matches || can_adopt_quiet {
+                        #[cfg(unix)]
+                        if can_adopt_quiet {
+                            state.root_id = checked.root_id();
+                        }
+                        let now = Instant::now();
+                        state.last_detect = Some(now);
+                        if unlocked_vouched {
+                            state.watch.all_read(rescopes);
+                        }
+                        if force_floor {
+                            // A true floor pass found nothing — anchor the §6.6
+                            // fallback clock.
+                            state.last_floor = Some(floor_started);
+                        }
+                        return Ok(told);
+                    }
                 }
-                if force_floor {
-                    // A true floor pass found nothing — anchor the §6.6
-                    // fallback clock.
-                    state.last_floor = Some(floor_started);
-                }
-                return Ok(told);
             }
         }
         // Priming takes its members HERE, before the flock: their bytes seed
@@ -2881,11 +2992,15 @@ impl WorkspaceRing {
             ) {
                 return DrainOutcome::RootReplaced;
             }
-            let (seq, step, kept, handed) = {
+            let (seq, step, kept, handed, snapshotted_root_id) = {
                 let mut state = self.state();
                 if !state.drain_root_matches(checked, &ws_root.0) {
                     return DrainOutcome::RootReplaced;
                 }
+                #[cfg(unix)]
+                let snapshotted_root_id = state.root_id;
+                #[cfg(not(unix))]
+                let snapshotted_root_id: Option<(u64, u64)> = None;
                 let Some(hole) = state.holes.front() else {
                     break;
                 };
@@ -2903,14 +3018,11 @@ impl WorkspaceRing {
                     drop(past);
                     continue;
                 }
-                (seq, step, kept, handed)
+                (seq, step, kept, handed, snapshotted_root_id)
             };
             #[cfg(test)]
             park(&self.pause_before_late_read);
-            if checked.map_or_else(
-                || !self.disk_matches_ring_root(&ws_root.0),
-                |c| !c.still_matches(&ws_root.0),
-            ) {
+            if !self.off_lock_drain_root_matches(checked, snapshotted_root_id, &ws_root.0) {
                 return DrainOutcome::RootReplaced;
             }
             let mut minted = match ready.take() {
@@ -2933,6 +3045,15 @@ impl WorkspaceRing {
                     };
                     let since = {
                         let state = self.state();
+                        if !state.drain_root_matches_pinned(
+                            checked,
+                            snapshotted_root_id,
+                            &ws_root.0,
+                        ) {
+                            drop(state);
+                            drop(still);
+                            return DrainOutcome::RootReplaced;
+                        }
                         if let Some(hole) = state.holes.iter().find(|hole| hole.seq == seq) {
                             late.recover(&hole.kept);
                         }
@@ -2949,9 +3070,10 @@ impl WorkspaceRing {
                     if !flocked && late.premature(&since) {
                         #[cfg(test)]
                         park(&self.pause_before_read_again);
-                        if checked.map_or_else(
-                            || !self.disk_matches_ring_root(&ws_root.0),
-                            |c| !c.still_matches(&ws_root.0),
+                        if !self.off_lock_drain_root_matches(
+                            checked,
+                            snapshotted_root_id,
+                            &ws_root.0,
                         ) {
                             return DrainOutcome::RootReplaced;
                         }
@@ -3000,7 +3122,7 @@ impl WorkspaceRing {
                     None
                 };
                 let mut state = self.state();
-                if !state.drain_root_matches(checked, &ws_root.0) {
+                if !state.drain_root_matches_pinned(checked, snapshotted_root_id, &ws_root.0) {
                     drop(state);
                     drop(unfed_flock);
                     return DrainOutcome::RootReplaced;
@@ -3094,28 +3216,32 @@ impl WorkspaceRing {
         ) {
             return DrainOutcome::RootReplaced;
         }
-        let behind = {
+        let (behind, behind_root_id) = {
             let state = self.state();
             if !state.drain_root_matches(checked, &ws_root.0) {
                 return DrainOutcome::RootReplaced;
             }
+            #[cfg(unix)]
+            let behind_root_id = state.root_id;
+            #[cfg(not(unix))]
+            let behind_root_id: Option<(u64, u64)> = None;
             let settled = state.holes.is_empty();
-            settled.then(|| state.watch.behind()).flatten()
+            (
+                settled.then(|| state.watch.behind()).flatten(),
+                behind_root_id,
+            )
         };
         if let Some(behind) = behind {
             let (bodies, read_retryable_fault) = behind.read_with_fault(ws_root);
             retryable_debt_fault |= read_retryable_fault;
-            if checked.map_or_else(
-                || !self.disk_matches_ring_root(&ws_root.0),
-                |c| !c.still_matches(&ws_root.0),
-            ) {
+            if !self.off_lock_drain_root_matches(checked, behind_root_id, &ws_root.0) {
                 return DrainOutcome::RootReplaced;
             }
             // R1 row 1: settle hook debt for any path whose returning bytes are
             // about to be absorbed off disk, running hooks off `ring.state`.
             let debt_handles = if self.has_debt() {
                 let state = self.state();
-                if !state.drain_root_matches(checked, &ws_root.0) {
+                if !state.drain_root_matches_pinned(checked, behind_root_id, &ws_root.0) {
                     return DrainOutcome::RootReplaced;
                 }
                 if state.holes.is_empty() {
@@ -3162,10 +3288,7 @@ impl WorkspaceRing {
                 };
                 debt_pairs.push((path.clone(), before, after));
             }
-            if checked.map_or_else(
-                || !self.disk_matches_ring_root(&ws_root.0),
-                |c| !c.still_matches(&ws_root.0),
-            ) {
+            if !self.off_lock_drain_root_matches(checked, behind_root_id, &ws_root.0) {
                 return DrainOutcome::RootReplaced;
             }
             let per_path_effects =
@@ -3187,7 +3310,7 @@ impl WorkspaceRing {
             }
             let retired = {
                 let mut state = self.state_to_push();
-                if !state.drain_root_matches(checked, &ws_root.0) {
+                if !state.drain_root_matches_pinned(checked, behind_root_id, &ws_root.0) {
                     drop(state);
                     drop(debt_flock);
                     drop(debt_handles);
@@ -3481,7 +3604,15 @@ impl WorkspaceRing {
                         drop(write_lock);
                         return Ok(Locked::StalePair);
                     }
-                    if state.holes.is_empty() && staged.0.still_matches(&state.watch) {
+                    #[cfg(unix)]
+                    let can_adopt_or_same =
+                        staged_checked.matches_ring_root(state.root_id) || !state.watch.has_debt();
+                    #[cfg(not(unix))]
+                    let can_adopt_or_same = true;
+                    if state.holes.is_empty()
+                        && staged.0.still_matches(&state.watch)
+                        && can_adopt_or_same
+                    {
                         let RingState { ring, watch, .. } = &mut *state;
                         let (step, minted) = *staged;
                         let (_, retired) = wire_serve::watch::publish(ring, watch, &step, minted);
@@ -3649,17 +3780,9 @@ impl WorkspaceRing {
     ) {
         {
             let state = self.state();
-            #[cfg(unix)]
-            let stale_root = state.watch.root().is_some()
-                && door_root_id.is_some()
-                && state.root_id.is_some()
-                && door_root_id != state.root_id;
-            #[cfg(not(unix))]
-            let stale_root = {
-                let _ = door_root_id;
-                false
-            };
-            if stale_root || state.ring.seq_at_or_above(frame.delta.seq) {
+            if state.record_root_is_stale(ws_root, door_root_id)
+                || state.ring.seq_at_or_above(frame.delta.seq)
+            {
                 return;
             }
         }
@@ -3725,14 +3848,9 @@ impl WorkspaceRing {
         // debt off `ring.state` and retry before advancing/following.
         let retired = loop {
             let mut state = self.state_to_push();
-            #[cfg(unix)]
-            let stale_root = state.watch.root().is_some()
-                && door_root_id.is_some()
-                && state.root_id.is_some()
-                && door_root_id != state.root_id;
-            #[cfg(not(unix))]
-            let stale_root = false;
-            if stale_root || state.ring.seq_at_or_above(frame.delta.seq) {
+            if state.record_root_is_stale(ws_root, door_root_id)
+                || state.ring.seq_at_or_above(frame.delta.seq)
+            {
                 break (
                     wire_serve::watch::Retired::default(),
                     None,
@@ -3816,19 +3934,37 @@ impl WorkspaceRing {
         seen: &Observation,
         checked: &crate::registry::CheckedRoot,
     ) -> Result<bool, Box<ErrorBody>> {
-        let mut state = self.state_to_push();
-        if !checked.still_matches(&ws_root.0) {
+        let step = {
+            let mut state = self.state_to_push();
+            if state.watch.root().is_none() || !state.matches_checked(checked, &ws_root.0) {
+                return Ok(false);
+            }
+            let Some(step) = state.watch.step(seen) else {
+                let retired = state.watch.take_scope(&seen.scope);
+                drop(state);
+                drop(retired);
+                return Ok(false);
+            };
+            step
+        };
+        let Some(minted) = wire_serve::watch::stage(ws_root, &step)? else {
             return Ok(false);
-        }
-        #[cfg(unix)]
-        let was_unprimed = state.watch.root().is_none();
-        let RingState { ring, watch, .. } = &mut *state;
-        let told = wire_serve::watch::reconcile_delta(ws_root, ring, watch, seen)?.is_some();
-        #[cfg(unix)]
-        if was_unprimed && state.watch.root().is_some() {
-            state.root_id = checked.root_id();
-        }
-        Ok(told)
+        };
+        let retired = {
+            let mut state = self.state_to_push();
+            if state.watch.root().is_none()
+                || !state.matches_checked(checked, &ws_root.0)
+                || !state.holes.is_empty()
+                || !step.still_matches(&state.watch)
+            {
+                return Ok(false);
+            }
+            let RingState { ring, watch, .. } = &mut *state;
+            let (_, retired) = wire_serve::watch::publish(ring, watch, &step, minted);
+            retired
+        };
+        drop(retired);
+        Ok(true)
     }
 
     /// Bring the watch root onto `seen` under the workspace flock. A change
@@ -3858,21 +3994,37 @@ impl WorkspaceRing {
             }
             let Some(step) = state.watch.step(seen) else {
                 let retired = if state.watch.root() == Some(&seen.root) {
-                    let retired = state.watch.take_scope(&seen.scope);
-                    #[cfg(unix)]
-                    if let Some(c) = checked
+                    Some(state.watch.take_scope(&seen.scope))
+                } else {
+                    None
+                };
+                #[cfg(unix)]
+                if let Some(c) = checked
+                    && state.watch.root().is_some()
+                    && !c.matches_ring_root(state.root_id)
+                {
+                    if state.watch.root() == Some(&seen.root)
                         && state.holes.is_empty()
                         && !state.watch.has_debt()
                     {
                         state.root_id = c.root_id();
+                    } else {
+                        drop(state);
+                        drop(retired);
+                        return None;
                     }
-                    Some(retired)
-                } else {
-                    None
-                };
+                }
                 drop(state);
                 return Some((false, retired));
             };
+            #[cfg(unix)]
+            if let Some(c) = checked
+                && state.watch.root().is_some()
+                && !c.matches_ring_root(state.root_id)
+                && (!state.holes.is_empty() || state.watch.has_debt())
+            {
+                return None;
+            }
             if !has_reader {
                 let RingState {
                     ring, watch, holes, ..
@@ -3935,21 +4087,37 @@ impl WorkspaceRing {
             }
             let Some(step) = state.watch.step_moved(root_after, scope, moves) else {
                 let retired = if state.watch.root() == Some(root_after) {
-                    let retired = state.watch.take_scope(scope);
-                    #[cfg(unix)]
-                    if let Some(c) = checked
+                    Some(state.watch.take_scope(scope))
+                } else {
+                    None
+                };
+                #[cfg(unix)]
+                if let Some(c) = checked
+                    && state.watch.root().is_some()
+                    && !c.matches_ring_root(state.root_id)
+                {
+                    if state.watch.root() == Some(root_after)
                         && state.holes.is_empty()
                         && !state.watch.has_debt()
                     {
                         state.root_id = c.root_id();
+                    } else {
+                        drop(state);
+                        drop(retired);
+                        return None;
                     }
-                    Some(retired)
-                } else {
-                    None
-                };
+                }
                 drop(state);
                 return Some((false, retired));
             };
+            #[cfg(unix)]
+            if let Some(c) = checked
+                && state.watch.root().is_some()
+                && !c.matches_ring_root(state.root_id)
+                && (!state.holes.is_empty() || state.watch.has_debt())
+            {
+                return None;
+            }
             if !has_reader {
                 let RingState {
                     ring, watch, holes, ..
@@ -4012,6 +4180,14 @@ impl WorkspaceRing {
         park(&self.pause_after_settle_stage);
         let (mut state, has_reader) = self.state_to_push_with_reader();
         if checked.is_some_and(|c| !c.still_matches(&ws_root.0)) {
+            return None;
+        }
+        #[cfg(unix)]
+        if let Some(c) = checked
+            && state.watch.root().is_some()
+            && !c.matches_ring_root(state.root_id)
+            && (!state.holes.is_empty() || state.watch.has_debt())
+        {
             return None;
         }
         let RingState {
@@ -4160,11 +4336,19 @@ impl WorkspaceRing {
                         ));
                     }
                     #[cfg(unix)]
-                    if state.watch.root().is_some_and(|r| r.0 == head.0)
-                        && state.holes.is_empty()
-                        && !state.watch.has_debt()
-                    {
-                        state.root_id = checked.root_id();
+                    if state.watch.root().is_some() && !checked.matches_ring_root(state.root_id) {
+                        if state.watch.root().is_some_and(|r| r.0 == head.0)
+                            && state.holes.is_empty()
+                            && !state.watch.has_debt()
+                        {
+                            state.root_id = checked.root_id();
+                        } else {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::WouldBlock,
+                                "workspace ring root_id could not adopt replacement root during \
+                                 settle",
+                            ));
+                        }
                     }
                 }
             }
@@ -4177,16 +4361,29 @@ impl WorkspaceRing {
                             "workspace root replaced during settle",
                         ));
                     }
-                    if state.watch.root() == Some(&root) {
-                        let retired = state.watch.take_scope(&scope);
-                        #[cfg(unix)]
-                        if state.holes.is_empty() && !state.watch.has_debt() {
-                            state.root_id = checked.root_id();
-                        }
-                        Some(retired)
+                    let retired = if state.watch.root() == Some(&root) {
+                        Some(state.watch.take_scope(&scope))
                     } else {
                         None
+                    };
+                    #[cfg(unix)]
+                    if state.watch.root().is_some() && !checked.matches_ring_root(state.root_id) {
+                        if state.watch.root() == Some(&root)
+                            && state.holes.is_empty()
+                            && !state.watch.has_debt()
+                        {
+                            state.root_id = checked.root_id();
+                        } else {
+                            drop(state);
+                            drop(retired);
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::WouldBlock,
+                                "workspace ring root_id could not adopt replacement root during \
+                                 scope-only settle",
+                            ));
+                        }
                     }
+                    retired
                 };
                 drop(retired);
             }
@@ -4458,6 +4655,14 @@ impl<'a> DoorPlane<'a> {
         }
     }
 
+    pub(crate) fn with_door_root_id(self, door_root_id: Option<(u64, u64)>) -> Self {
+        *self
+            .door_root_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = door_root_id;
+        self
+    }
+
     fn record_door_root_id(&self, checked: &crate::registry::CheckedRoot) {
         #[cfg(unix)]
         if let Some(id) = checked.root_id() {
@@ -4470,7 +4675,7 @@ impl<'a> DoorPlane<'a> {
         let _ = checked;
     }
 
-    fn captured_door_root_id(&self) -> Option<(u64, u64)> {
+    pub(crate) fn captured_door_root_id(&self) -> Option<(u64, u64)> {
         let captured = *self
             .door_root_id
             .lock()
@@ -4747,6 +4952,26 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
         #[cfg(test)]
         crate::server::run_after_refresh();
         Ok(wide)
+    }
+
+    fn vouch_wide(&self) -> std::io::Result<wire_serve::write::VouchWide> {
+        self.require_published_pair()?;
+        let budget = self.deadline.map_or(DETECT_CADENCE, |end| {
+            DETECT_CADENCE.min(end.saturating_duration_since(Instant::now()))
+        });
+        if budget.is_zero() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let probe = timing::op::phase("door.vouched");
+        let outcome =
+            self.registry
+                .door_observation_vouched_bounded(&self.ws_root.0, self.cache, budget)?;
+        match outcome {
+            wire_serve::write::VouchWide::Vouched => probe.stop(),
+            wire_serve::write::VouchWide::Missed => probe.stop_as("door.unvouched"),
+            wire_serve::write::VouchWide::NotApplicable => drop(probe),
+        }
+        Ok(outcome)
     }
 
     fn lock<'c>(

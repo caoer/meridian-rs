@@ -371,6 +371,9 @@ pub(crate) struct WorkspaceFeed {
     /// Test seam: the serial of the last sentinel write that landed.
     #[cfg(test)]
     cookie_written: AtomicU64,
+    /// Test seam: count of `ProbeOutcome::Seen` returns from `cookie_probe_outcome`.
+    #[cfg(test)]
+    cookie_seen: AtomicU64,
 }
 
 /// Bookkeeping for [`COOKIE_DIR`]'s direct non-recursive watch on
@@ -441,6 +444,27 @@ struct FeedSync {
     /// ([`WorkspaceFeed::park_after_sightings`]).
     #[cfg(test)]
     sighting_gate: Mutex<Option<SightingGate>>,
+    /// Test seam: while true, the watcher blocks before recording any notify
+    /// event ([`WorkspaceFeed::pause_event_delivery`]).
+    #[cfg(test)]
+    pause_events: (Mutex<bool>, Condvar),
+}
+
+/// RAII guard returned by [`WorkspaceFeed::pause_event_delivery`]. Dropping it
+/// resumes watcher event delivery so a panicking test cannot deadlock the
+/// watcher thread.
+#[cfg(test)]
+pub(crate) struct EventDeliveryPause {
+    sync: Arc<FeedSync>,
+}
+
+#[cfg(test)]
+impl Drop for EventDeliveryPause {
+    fn drop(&mut self) {
+        let (lock, cv) = &self.sync.pause_events;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        cv.notify_all();
+    }
 }
 
 /// The watcher's side of [`WorkspaceFeed::park_after_sightings`]: announce
@@ -479,6 +503,14 @@ impl FeedSync {
         sentinel_prefix: &str,
         event: notify::Result<notify::Event>,
     ) {
+        #[cfg(test)]
+        {
+            let (lock, cv) = &self.pause_events;
+            let mut paused = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while *paused {
+                paused = cv.wait(paused).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Coverage, not a change: kept whichever source feeds.
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1278,6 +1310,8 @@ impl WorkspaceFeed {
             drop_root_self: AtomicBool::new(START_SEAM.with(|seam| seam.drop_root_self.get())),
             #[cfg(test)]
             sighting_gate: Mutex::new(None),
+            #[cfg(test)]
+            pause_events: (Mutex::new(false), Condvar::new()),
         });
         let sink = Arc::clone(&sync);
         let root = workspace.to_path_buf();
@@ -1356,6 +1390,8 @@ impl WorkspaceFeed {
             apply_gate: Mutex::new(()),
             #[cfg(test)]
             cookie_written: AtomicU64::new(0),
+            #[cfg(test)]
+            cookie_seen: AtomicU64::new(0),
         };
         if let Some(socket) = helper_socket() {
             feed.link_helper(workspace, socket);
@@ -1616,6 +1652,17 @@ impl WorkspaceFeed {
         (announced, resume)
     }
 
+    /// Test seam: hold every incoming watcher event before `FeedSync` records
+    /// it, until the returned guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn pause_event_delivery(&self) -> EventDeliveryPause {
+        let (lock, _) = &self.sync.pause_events;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        EventDeliveryPause {
+            sync: Arc::clone(&self.sync),
+        }
+    }
+
     /// Test seam: the serial of the last sentinel write that landed.
     #[cfg(test)]
     pub(crate) fn cookie_written(&self) -> u64 {
@@ -1696,8 +1743,19 @@ impl WorkspaceFeed {
         outcome
     }
 
+    /// Test seam: count of `ProbeOutcome::Seen` returns from
+    /// [`Self::cookie_probe_outcome`].
+    #[cfg(test)]
+    pub(crate) fn cookie_seen(&self) -> u64 {
+        self.cookie_seen.load(Ordering::Acquire)
+    }
+
     /// Count an unproven or timed-out probe answer ([`FeedStats::unproven`]).
     fn counted_probe(&self, outcome: ProbeOutcome) -> ProbeOutcome {
+        #[cfg(test)]
+        if outcome == ProbeOutcome::Seen {
+            self.cookie_seen.fetch_add(1, Ordering::Release);
+        }
         if matches!(outcome, ProbeOutcome::Unproven | ProbeOutcome::LookTimedOut) {
             self.unproven.fetch_add(1, Ordering::Relaxed);
         }
@@ -2520,12 +2578,40 @@ impl WorkspaceFeed {
     }
 
     /// The queued rescan cause without draining it, if the feed is in doubt.
+    #[cfg(test)]
     pub(crate) fn pending_doubt(&self) -> Option<RescanCause> {
         self.sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .doubt
+    }
+
+    /// Peek without draining whether queued state already exceeds a
+    /// `NonCollapsing` / `BoundedNonCollapsing` bound (checked BEFORE
+    /// `enter_unlisted` so unwatched-dir diffs cannot overflow or collapse
+    /// `s.dirty` on a fast refusal).
+    pub(crate) fn pending_bounded_refusal(
+        &self,
+        max_dirty: usize,
+        refuse_collapse: bool,
+        bounded: bool,
+    ) -> Option<&'static str> {
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if refuse_collapse && s.doubt.is_some() {
+            return Some("collapsing feed event");
+        }
+        if bounded && !s.removed_prefixes.is_empty() {
+            return Some("removed_prefixes");
+        }
+        if bounded && s.dirty.len() > max_dirty {
+            return Some("dirty batch over bound");
+        }
+        None
     }
 
     /// Whether the feed has an unabsorbed doubt collapse pending.

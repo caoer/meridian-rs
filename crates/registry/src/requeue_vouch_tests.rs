@@ -959,3 +959,68 @@ fn requeue_transient_one_file_overlap_retries_without_floor_sweep() {
         "transient 1-file overlap over {rounds} rounds must retry inside apply_paths_unlocked_inner with 0 full-corpus floor sweeps (got {sweeps_delta})"
     );
 }
+
+/// PR #734 R1 P1 (`registry.rs:2368-2374`): when a bounded caller has less
+/// than `UNLOCKED_APPLY_RETRY_MIN_BUDGET` (50 ms) remaining at `Applied::Requeued`,
+/// `apply_paths_unlocked_inner` must skip the speculative retry, keep the
+/// already-held `memo`, and return `Ok((_, Some(Applied::Requeued(_)), _))`
+/// cleanly instead of dropping `memo` and hitting `WouldBlock` on re-lock.
+#[test]
+fn requeue_near_expiry_budget_skips_speculative_retry_and_keeps_held_memo() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let plan = plan_page("August");
+    let ws = write_two_file_ws(home.path(), "ws-budget-floor", &plan, "# Other\n\nv0\n");
+    let (_r0, cache, feed) = warm_and_vouch(&reg, &ws);
+
+    std::fs::write(ws.join("notes/other.md"), "# Other\n\noutside-v1\n").unwrap();
+    feed.note_dirty([Path::new("notes/other.md")]);
+
+    let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+    let r_bg = Arc::clone(&reg);
+    let ws_bg = ws.clone();
+    let cache_bg = Arc::clone(&cache);
+    let feed_bg = Arc::clone(&feed);
+    let tight_budget = Duration::from_millis(45);
+    let caller = std::thread::spawn(move || {
+        apply_pending_and_lock_inner(
+            &ws_bg,
+            &cache_bg,
+            &feed_bg,
+            Some(tight_budget),
+            ApplyMode::Full,
+            None,
+            Some(&r_bg.pause_in_feed_apply),
+        )
+        .map(|(_memo, applied, _cleanup)| applied)
+    });
+
+    arrived
+        .recv_timeout(WAIT)
+        .expect("attempt 0 must park in apply_paths_unlocked_inner");
+    {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_leaf(
+            Path::new("notes/other.md"),
+            model::leaf_digest(b"# Other\n\ndoor-v2\n"),
+        )
+        .unwrap();
+    }
+    // Re-arming the gate would catch a speculative attempt 1 if it ran.
+    let (attempt1_arrived, mut attempt1_release) = arm(&reg.pause_in_feed_apply, &ws);
+    release.now();
+
+    let applied = caller
+        .join()
+        .unwrap()
+        .expect("near-expiry Applied::Requeued must keep held memo and return Ok, not WouldBlock");
+    assert!(
+        matches!(applied, Some(feed::Applied::Requeued(0))),
+        "expected Applied::Requeued(0) without speculative retry, got {applied:?}"
+    );
+    assert!(
+        attempt1_arrived.try_recv().is_err(),
+        "speculative attempt 1 must NOT run when remaining budget < UNLOCKED_APPLY_RETRY_MIN_BUDGET"
+    );
+    attempt1_release.now();
+}
