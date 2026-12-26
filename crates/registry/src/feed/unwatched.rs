@@ -595,6 +595,18 @@ impl WorkspaceFeed {
         self.lock_state().unwatched.bump_epoch();
     }
 
+    fn restore_looked_into(unwatched: &mut Set, looked: BTreeMap<PathBuf, Arc<Listing>>) {
+        for (rel, listing) in looked {
+            let keep_existing = unwatched
+                .looked
+                .get(&rel)
+                .is_some_and(|existing| existing.started_at >= listing.started_at);
+            if !keep_existing {
+                unwatched.looked.insert(rel, listing);
+            }
+        }
+    }
+
     /// Restore drained unwatched listings back into `unwatched.looked` on
     /// `PendingRollback` (`WouldBlock`, caller departure, or
     /// `skip_on_pending_loss`) without overwriting any newer look already
@@ -604,16 +616,7 @@ impl WorkspaceFeed {
             return;
         }
         let mut s = self.lock_state();
-        for (rel, listing) in looked.0 {
-            let keep_existing = s
-                .unwatched
-                .looked
-                .get(&rel)
-                .is_some_and(|existing| existing.started_at >= listing.started_at);
-            if !keep_existing {
-                s.unwatched.looked.insert(rel, listing);
-            }
-        }
+        Self::restore_looked_into(&mut s.unwatched, looked.0);
     }
 
     /// Compare the latest looks with `memo` and enter every member that
@@ -626,33 +629,115 @@ impl WorkspaceFeed {
     /// `PendingRollback`. On a cold memo with an unlocked sweep in flight,
     /// noting a fresh event loss keeps the first sweep's commit untrusted. The
     /// caller holds the memo lock and takes next in the same hold.
+    #[cfg(test)]
     pub(crate) fn enter_unlisted(&self, memo: &mut fs::DomainCache) -> UnwatchedLooked {
-        let looked = std::mem::take(&mut self.lock_state().unwatched.looked);
+        self.enter_unlisted_bounded(memo, false, None)
+            .expect("unbounded enter_unlisted never refuses")
+    }
+
+    /// Bounded / non-collapsing variant of [`Self::enter_unlisted`]: checks
+    /// `s.doubt`, `s.removed_prefixes`, `max_dirty`, and `DIRTY_CAP` under
+    /// `sync.state` before draining or inserting into `s.dirty`, restoring
+    /// `unwatched.looked` intact and returning `Err(WouldBlock)` on refusal so
+    /// neither `s.dirty` collapses (`Overflow`) nor `looked` is dropped.
+    pub(crate) fn enter_unlisted_bounded(
+        &self,
+        memo: &mut fs::DomainCache,
+        refuse_collapse: bool,
+        max_dirty: Option<usize>,
+    ) -> std::io::Result<UnwatchedLooked> {
+        let looked = {
+            let mut s = self.lock_state();
+            if refuse_collapse && s.doubt.is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "refusing collapsing feed event before unwatched enter under bounded/quiesced apply",
+                ));
+            }
+            if let Some(cap) = max_dirty {
+                if !s.removed_prefixes.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "refusing removed_prefixes before unwatched enter under bounded apply",
+                    ));
+                }
+                if s.dirty.len() > cap {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "refusing dirty batch over bound before unwatched enter under bounded apply",
+                    ));
+                }
+            }
+            std::mem::take(&mut s.unwatched.looked)
+        };
         if looked.is_empty() {
-            return UnwatchedLooked::default();
+            return Ok(UnwatchedLooked::default());
         }
         if memo.overlay_scope().is_err() {
+            if refuse_collapse {
+                let mut s = self.lock_state();
+                Self::restore_looked_into(&mut s.unwatched, looked);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "refusing cold-memo unwatched enter under bounded/quiesced apply",
+                ));
+            }
             if memo.sweep_in_flight() {
                 memo.feed_gen().note_loss("cold-sweep-unwatched-look");
             }
-            return UnwatchedLooked::default();
+            return Ok(UnwatchedLooked::default());
         }
         let differ = self.diff_looked_map(memo, &looked);
         if !differ.is_empty() {
             let mut s = self.lock_state();
+            if refuse_collapse && s.doubt.is_some() {
+                Self::restore_looked_into(&mut s.unwatched, looked);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "refusing collapsing feed event during unwatched enter under bounded/quiesced apply",
+                ));
+            }
+            if refuse_collapse || max_dirty.is_some() {
+                let added = differ
+                    .iter()
+                    .filter(|p| super::member_candidate(p) && !s.dirty.contains(*p))
+                    .count();
+                if let Some(cap) = max_dirty
+                    && (!s.removed_prefixes.is_empty() || s.dirty.len().saturating_add(added) > cap)
+                {
+                    Self::restore_looked_into(&mut s.unwatched, looked);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "refusing unwatched diff over bound under bounded apply",
+                    ));
+                }
+                if refuse_collapse
+                    && s.dirty
+                        .len()
+                        .saturating_add(s.removed_prefixes.len())
+                        .saturating_add(added)
+                        > super::DIRTY_CAP
+                {
+                    Self::restore_looked_into(&mut s.unwatched, looked);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "refusing unwatched diff over DIRTY_CAP under bounded/quiesced apply",
+                    ));
+                }
+            }
             s.unwatched.bump_epoch();
             if s.doubt.is_some() {
-                return UnwatchedLooked::default();
+                return Ok(UnwatchedLooked::default());
             }
             for path in &differ {
                 s.insert(path);
             }
             self.sync.answer_parked(&s);
             if s.doubt.is_some() {
-                return UnwatchedLooked::default();
+                return Ok(UnwatchedLooked::default());
             }
         }
-        UnwatchedLooked(looked)
+        Ok(UnwatchedLooked(looked))
     }
 
     /// Whether the workspace root itself is unwatched: the watch on it was

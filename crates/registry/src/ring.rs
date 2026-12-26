@@ -1225,7 +1225,7 @@ impl WorkspaceRing {
         locked: bool,
         deadline: Instant,
         what: &str,
-    ) -> Result<(bool, bool), Box<ErrorBody>> {
+    ) -> Result<(bool, BTreeSet<String>), Box<ErrorBody>> {
         let fresh = self.require_published_prime_root(ws_root, registry, cache, what)?;
         if !checked.still_matches(&ws_root.0) {
             let _ = registry.require_published_cache_root(&ws_root.0, cache);
@@ -1234,12 +1234,12 @@ impl WorkspaceRing {
         match self.drain_inner(ws_root, None, locked, None, Some(deadline), Some(&fresh)) {
             DrainOutcome::Done {
                 told,
-                retryable_debt_fault,
+                retryable_fault_paths,
             } => {
                 if Instant::now() >= deadline && self.has_untold_or_debt() {
                     return Err(Self::busy_err("pre-handover hole drain exceeded deadline"));
                 }
-                Ok((told, retryable_debt_fault))
+                Ok((told, retryable_fault_paths))
             }
             DrainOutcome::RootReplaced => {
                 let _ = registry.require_published_cache_root(&ws_root.0, cache);
@@ -1801,7 +1801,7 @@ impl WorkspaceRing {
             "flock.hold.handover",
             "pre-handover hole drain",
         )?;
-        let (told, retryable_debt_fault) = self.drain_within_checked_outcome(
+        let (told, retryable_fault_paths) = self.drain_within_checked_outcome(
             ws_root,
             registry,
             &cache,
@@ -1817,8 +1817,11 @@ impl WorkspaceRing {
             "pre-handover hole drain",
         )?;
         let state = self.state();
+        let has_retryable_live_debt = retryable_fault_paths
+            .iter()
+            .any(|path| state.watch.has_live_debt(path));
         if !state.holes.is_empty()
-            || retryable_debt_fault
+            || has_retryable_live_debt
             || (state.watch.has_debt() && Instant::now() >= deadline)
         {
             return Err(Self::busy_err(
@@ -2981,7 +2984,7 @@ impl WorkspaceRing {
         checked: Option<&crate::registry::CheckedRoot>,
     ) -> DrainOutcome {
         let mut told = false;
-        let mut retryable_debt_fault = false;
+        let mut retryable_fault_paths = BTreeSet::new();
         loop {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
@@ -3207,7 +3210,7 @@ impl WorkspaceRing {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return DrainOutcome::Done {
                 told,
-                retryable_debt_fault,
+                retryable_fault_paths,
             };
         }
         if checked.map_or_else(
@@ -3232,8 +3235,8 @@ impl WorkspaceRing {
             )
         };
         if let Some(behind) = behind {
-            let (bodies, read_retryable_fault) = behind.read_with_fault(ws_root);
-            retryable_debt_fault |= read_retryable_fault;
+            let (bodies, read_retryable_faults) = behind.read_with_fault(ws_root);
+            retryable_fault_paths.extend(read_retryable_faults);
             if !self.off_lock_drain_root_matches(checked, behind_root_id, &ws_root.0) {
                 return DrainOutcome::RootReplaced;
             }
@@ -3265,8 +3268,8 @@ impl WorkspaceRing {
                         timing::say!(
                             "registry: drain debt before pin_bytes failed for {path}: {e}"
                         );
-                        if is_retryable_pin_error(&e) {
-                            retryable_debt_fault = true;
+                        if wire_serve::watch::is_retryable_pin_error(&e) {
+                            retryable_fault_paths.insert(path.clone());
                         } else {
                             clear_without_effects.push(path.clone());
                         }
@@ -3278,8 +3281,8 @@ impl WorkspaceRing {
                     Ok(None) => continue,
                     Err(e) => {
                         timing::say!("registry: drain debt after pin_bytes failed for {path}: {e}");
-                        if is_retryable_pin_error(&e) {
-                            retryable_debt_fault = true;
+                        if wire_serve::watch::is_retryable_pin_error(&e) {
+                            retryable_fault_paths.insert(path.clone());
                         } else {
                             clear_without_effects.push(path.clone());
                         }
@@ -3306,7 +3309,11 @@ impl WorkspaceRing {
             };
             let can_emit_frame = flocked || debt_flock.is_some();
             if needs_frame && !can_emit_frame {
-                retryable_debt_fault = true;
+                for (path, envs) in &per_path_effects {
+                    if !envs.is_empty() {
+                        retryable_fault_paths.insert(path.clone());
+                    }
+                }
             }
             let retired = {
                 let mut state = self.state_to_push();
@@ -3370,7 +3377,7 @@ impl WorkspaceRing {
         }
         DrainOutcome::Done {
             told,
-            retryable_debt_fault,
+            retryable_fault_paths,
         }
     }
 
@@ -3838,8 +3845,16 @@ impl WorkspaceRing {
             .iter()
             .map(|(path, _)| path.clone())
             .collect();
-        let (mut per_path_effects, mut clear_without_effects) =
-            evaluate_record_debt(ws_root, &all_debt_handles, pre_commit, &departing_leaves);
+        let EvaluatedRecordDebt {
+            mut per_path_effects,
+            mut clear_without_effects,
+            settled_after: first_settled_after,
+        } = evaluate_record_debt(ws_root, &all_debt_handles, pre_commit, &departing_leaves);
+        let mut settled_after = wire_serve::watch::prepare_bodies(
+            ws_root,
+            self.retention.as_ref(),
+            first_settled_after,
+        );
         #[cfg(test)]
         park(&self.pause_before_record_push);
         // R2 P1 #1: re-check under `state_to_push()` in case a concurrent
@@ -3853,6 +3868,8 @@ impl WorkspaceRing {
             {
                 break (
                     wire_serve::watch::Retired::default(),
+                    wire_serve::watch::Retired::default(),
+                    settled_after,
                     None,
                     all_debt_handles,
                 );
@@ -3870,8 +3887,16 @@ impl WorkspaceRing {
                 );
                 if !newly_surfaced.is_empty() {
                     drop(state);
-                    let (more_effects, more_clear) =
-                        evaluate_record_debt(ws_root, &newly_surfaced, pre_commit, &more_departing);
+                    let EvaluatedRecordDebt {
+                        per_path_effects: more_effects,
+                        clear_without_effects: more_clear,
+                        settled_after: more_after,
+                    } = evaluate_record_debt(ws_root, &newly_surfaced, pre_commit, &more_departing);
+                    settled_after.extend(wire_serve::watch::prepare_bodies(
+                        ws_root,
+                        self.retention.as_ref(),
+                        more_after,
+                    ));
                     for (path, _) in &newly_surfaced {
                         evaluated.insert(path.clone());
                     }
@@ -3881,13 +3906,22 @@ impl WorkspaceRing {
                     continue;
                 }
             }
-            let debt_retired = apply_record_debt(
+            let (debt_retired, cleared_paths) = apply_record_debt(
                 &mut state,
                 at_before,
                 per_path_effects,
                 clear_without_effects,
                 frame,
             );
+            let absorb_retired = if at_before && !cleared_paths.is_empty() {
+                let mut to_absorb = fs::PreparedBaseline::default();
+                for path in &cleared_paths {
+                    to_absorb.share(&settled_after, path);
+                }
+                state.watch.absorb(to_absorb)
+            } else {
+                wire_serve::watch::Retired::default()
+            };
             state.ring.advance(frame.clone());
             let follow_retired = at_before.then(|| match evidence {
                 Some((moved, scope)) => {
@@ -3902,7 +3936,13 @@ impl WorkspaceRing {
                         .follow_blind(&frame.delta.files, frame.rescope.is_some(), &onto)
                 }
             });
-            break (debt_retired, follow_retired, all_debt_handles);
+            break (
+                debt_retired,
+                absorb_retired,
+                settled_after,
+                follow_retired,
+                all_debt_handles,
+            );
         };
         drop(retired);
     }
@@ -5118,17 +5158,14 @@ struct RecordDebtPeek {
     departing: BTreeMap<String, [u8; 32]>,
 }
 
-/// Whether a `pin_bytes` failure is retryable (residency admission refusal or
-/// transient OS I/O error) versus lasting (corrupt/missing backing or
-/// self-blocked lease, which no retry clears).
-fn is_retryable_pin_error(err: &std::io::Error) -> bool {
-    model::catalog::is_transient(err)
-        || matches!(
-            err.kind(),
-            std::io::ErrorKind::Interrupted
-                | std::io::ErrorKind::WouldBlock
-                | std::io::ErrorKind::TimedOut
-        )
+/// Off-lock evaluation result for committing-door hook debt.
+struct EvaluatedRecordDebt {
+    per_path_effects: Vec<(String, Vec<wire::EffectEnvelope>)>,
+    clear_without_effects: Vec<String>,
+    /// Verified `v1` `after` bytes for every evaluated debt path, retained off
+    /// lock so `record()` can absorb cleared paths into `watch.watcher` before
+    /// `follow_written` / `follow_blind` (PR #716 R2 P1 #1, P2 `ring.rs:3120`).
+    settled_after: Vec<(String, Vec<u8>)>,
 }
 
 /// Collect live hook-debt paths that this commit's `follow_written` or
@@ -5235,7 +5272,7 @@ fn evaluate_record_debt(
     debt_handles: &[(String, fs::PreparedBaseline)],
     pre_commit: &BTreeMap<String, Vec<u8>>,
     departing_leaves: &BTreeMap<String, [u8; 32]>,
-) -> (Vec<(String, Vec<wire::EffectEnvelope>)>, Vec<String>) {
+) -> EvaluatedRecordDebt {
     let mut debt_pairs = Vec::with_capacity(debt_handles.len());
     let mut clear_without_effects = Vec::new();
     for (path, before_handle) in debt_handles {
@@ -5278,7 +5315,15 @@ fn evaluate_record_debt(
         }
     }
     let per_path_effects = wire_serve::watch::settle_debt_effects_by_path(ws_root, &debt_pairs);
-    (per_path_effects, clear_without_effects)
+    let settled_after = debt_pairs
+        .into_iter()
+        .map(|(path, _before, after)| (path, after))
+        .collect();
+    EvaluatedRecordDebt {
+        per_path_effects,
+        clear_without_effects,
+        settled_after,
+    }
 }
 
 fn apply_record_debt(
@@ -5287,16 +5332,16 @@ fn apply_record_debt(
     per_path_effects: Vec<(String, Vec<wire::EffectEnvelope>)>,
     clear_without_effects: Vec<String>,
     frame: &mut DeltaFrame,
-) -> wire_serve::watch::Retired {
+) -> (wire_serve::watch::Retired, BTreeSet<String>) {
     if !at_before || (per_path_effects.is_empty() && clear_without_effects.is_empty()) {
-        return wire_serve::watch::Retired::default();
+        return (wire_serve::watch::Retired::default(), BTreeSet::new());
     }
-    let mut owed = Vec::new();
+    let mut owed = BTreeSet::new();
     for (path, envs) in per_path_effects {
         if !state.holes.iter().any(|hole| hole.step.moves_path(&path))
             && state.watch.has_live_debt(&path)
         {
-            owed.push(path);
+            owed.insert(path);
             frame.effects.extend(envs);
         }
     }
@@ -5304,13 +5349,14 @@ fn apply_record_debt(
         if !state.holes.iter().any(|hole| hole.step.moves_path(&path))
             && state.watch.has_live_debt(&path)
         {
-            owed.push(path);
+            owed.insert(path);
         }
     }
     if owed.is_empty() {
-        wire_serve::watch::Retired::default()
+        (wire_serve::watch::Retired::default(), owed)
     } else {
-        state.watch.clear_debt(owed.iter().map(String::as_str))
+        let retired = state.watch.clear_debt(owed.iter().map(String::as_str));
+        (retired, owed)
     }
 }
 
@@ -5398,7 +5444,7 @@ enum Work {
 enum DrainOutcome {
     Done {
         told: bool,
-        retryable_debt_fault: bool,
+        retryable_fault_paths: BTreeSet<String>,
     },
     RootReplaced,
 }

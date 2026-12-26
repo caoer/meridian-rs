@@ -2047,22 +2047,16 @@ fn apply_pending_and_lock_inner<'a>(
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
         }
-        // Refuse an already-queued collapsing or unbounded batch before
-        // `enter_unlisted` so `NonCollapsing`/`BoundedNonCollapsing` neither
-        // drains `unwatched.looked` nor lets `s.insert()` overflow and collapse
-        // `s.dirty` on a fast refusal.
-        if let Some(reason) =
-            feed.pending_bounded_refusal(MAX_VOUCH_DIRTY_PATHS, refuse_collapse, bounded)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("refusing {reason} under bounded/quiesced apply"),
-            ));
-        }
-        // `enter_unlisted` diffs unwatched directories against `memo` and
-        // injects differing paths into `feed` (or overflows `doubt`), so it
-        // MUST run before `feed.take()`.
-        let looked = feed.enter_unlisted(&mut memo);
+        // `enter_unlisted_bounded` checks `s.doubt`, `s.removed_prefixes`,
+        // `MAX_VOUCH_DIRTY_PATHS`, and `DIRTY_CAP` atomically under
+        // `sync.state` before draining `unwatched.looked` or inserting diffs,
+        // restoring `looked` intact on refusal so bounded/non-collapsing modes
+        // never overflow `s.dirty` or lose `looked`.
+        let looked = feed.enter_unlisted_bounded(
+            &mut memo,
+            refuse_collapse,
+            bounded.then_some(MAX_VOUCH_DIRTY_PATHS),
+        )?;
         let pending = feed.take();
         if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
             feed.restore_unwatched_looked(looked);
@@ -2381,6 +2375,17 @@ fn apply_paths_unlocked_inner<'a>(
             } if attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS => {
                 if !looked.is_empty() {
                     if memo.overlay_scope().is_err() {
+                        if bounded || refuse_collapse {
+                            feed.restore_unwatched_looked(looked);
+                            feed.requeue_pending(feed::Pending::Updates {
+                                paths,
+                                removed_prefixes: kept_prefixes,
+                            });
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "refusing cold-memo apply retry under bounded/quiesced apply",
+                            ));
+                        }
                         if memo.sweep_in_flight() {
                             memo.feed_gen().note_loss("cold-sweep-unwatched-look");
                         }
@@ -2388,14 +2393,16 @@ fn apply_paths_unlocked_inner<'a>(
                     } else {
                         let extra = feed.diff_looked_against_memo(&mut memo, &looked);
                         if !extra.is_empty() {
-                            feed.bump_unwatched_epoch();
-                            let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+                            let mut merged: BTreeSet<PathBuf> = paths.iter().cloned().collect();
                             merged.extend(extra);
                             if merged.len().saturating_add(kept_prefixes.len()) > feed::DIRTY_CAP {
                                 if bounded || refuse_collapse {
+                                    // `restore_unwatched_looked` keeps `extra` derivable from
+                                    // `looked`; requeuing only original `paths` + `kept_prefixes`
+                                    // avoids overflowing `DIRTY_CAP` inside `requeue_pending`.
                                     feed.restore_unwatched_looked(looked);
                                     feed.requeue_pending(feed::Pending::Updates {
-                                        paths: merged.into_iter().collect(),
+                                        paths,
                                         removed_prefixes: kept_prefixes,
                                     });
                                     return Err(io::Error::new(
@@ -2403,12 +2410,28 @@ fn apply_paths_unlocked_inner<'a>(
                                         "refusing DIRTY_CAP overflow under bounded/quiesced apply",
                                     ));
                                 }
+                                feed.bump_unwatched_epoch();
                                 memo.feed_gen()
                                     .note_loss(feed::RescanCause::Overflow.name());
                                 let outcome = feed::Applied::Sweep(feed::RescanCause::Overflow);
                                 record_apply_outcome(workspace, feed, &outcome, was_pending_all);
                                 return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
                             }
+                            if bounded
+                                && (!kept_prefixes.is_empty()
+                                    || merged.len() > MAX_VOUCH_DIRTY_PATHS)
+                            {
+                                feed.restore_unwatched_looked(looked);
+                                feed.requeue_pending(feed::Pending::Updates {
+                                    paths,
+                                    removed_prefixes: kept_prefixes,
+                                });
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "refusing bounded apply retry with unbounded paths or removed prefixes",
+                                ));
+                            }
+                            feed.bump_unwatched_epoch();
                             paths = merged.into_iter().collect();
                         }
                     }
@@ -3110,9 +3133,6 @@ pub(crate) struct PreparedRings {
 pub(crate) enum SqlCloseRefused {
     /// At least one open cache is still held by an active query or compaction.
     InUse,
-    /// At least one open cache is retired or has uncheckpointed writes / a
-    /// non-empty WAL and must be checkpointed outside `quiesce`.
-    Dirty,
 }
 
 /// Lock `store` before `deadline`, polling with short sleeps so pre-handover
@@ -4040,11 +4060,11 @@ impl Registry {
 
     /// Quiesced SQL close for succession (`docs/wire-contract.md` §A.3):
     /// close open sql caches ONLY when no open is in flight and every open
-    /// cache is idle (`strong_count == 1`) AND either known clean
-    /// (`is_clean_for_close`) or marked checkpoint-failed (`checkpoint_failed`,
-    /// closed with `PRAGMA disable_checkpoint_on_shutdown` so the intact WAL is
-    /// left for the successor), so closing under `quiesce` never triggers a
-    /// blocking `DuckDB` checkpoint. Closes nothing on `Err`.
+    /// cache is idle (`strong_count == 1`). Any cache that is dirty or marked
+    /// `checkpoint_failed` is closed with `PRAGMA disable_checkpoint_on_shutdown`
+    /// so closing under `quiesce` never triggers a blocking `DuckDB` checkpoint
+    /// and leaves the intact WAL on disk for the successor to replay (the same
+    /// rule [`Self::close_sql_stores_for_stop`] uses). Closes nothing on `Err`.
     pub(crate) fn close_clean_sql_stores(&self) -> Result<(), SqlCloseRefused> {
         let mut stores = self
             .sql_stores
@@ -4061,19 +4081,20 @@ impl Registry {
             if Arc::strong_count(&handle.store) > 1 {
                 return Err(SqlCloseRefused::InUse);
             }
-            let Ok(guard) = handle.store.try_lock() else {
+            if handle.store.try_lock().is_err() {
                 return Err(SqlCloseRefused::InUse);
-            };
-            if !guard.is_clean_for_close() && !guard.checkpoint_failed() {
-                return Err(SqlCloseRefused::Dirty);
             }
         }
-        for handle in stores.values() {
+        for (ws, handle) in &*stores {
             if let Ok(mut guard) = handle.store.try_lock()
-                && !guard.is_clean_for_close()
-                && guard.checkpoint_failed()
+                && (!guard.is_clean_for_close() || guard.checkpoint_failed())
             {
+                let wal_bytes = guard.wal_bytes();
                 guard.prepare_close_without_checkpoint();
+                timing::say!(
+                    "registry: quiesced sql close skipped checkpoint on {} (wal_bytes={wal_bytes})",
+                    ws.display()
+                );
             }
         }
         stores.clear();
@@ -9427,26 +9448,46 @@ impl Registry {
                 if self.require_published_cache_root(workspace, cache).is_err() {
                     return VouchedProbe::Unproven;
                 }
-                let seeded = if let Ok((mut memo, _, cleanup)) = self
-                    .apply_pending_and_lock_with_mode_checked_ref(
-                        workspace,
-                        cache,
-                        cache,
-                        &feed,
-                        Some(Duration::ZERO),
-                        ApplyMode::BoundedNonCollapsing,
-                    ) {
-                    let ok = memo.overlay_root().is_ok() && memo.overlay_scope().is_ok();
-                    drop(memo);
-                    drop(cleanup);
-                    ok
-                } else {
-                    self.lock_published_memo(workspace, cache, Some(Duration::ZERO))
-                        .is_ok_and(|mut memo| {
-                            memo.overlay_root().is_ok() && memo.overlay_scope().is_ok()
-                        })
+                let seeded = match self.apply_pending_and_lock_with_mode_checked_ref(
+                    workspace,
+                    cache,
+                    cache,
+                    &feed,
+                    Some(Duration::ZERO),
+                    ApplyMode::BoundedNonCollapsing,
+                ) {
+                    Ok((memo, _, cleanup)) => {
+                        let ok = memo.overlay_scope().is_ok();
+                        drop(memo);
+                        drop(cleanup);
+                        Some(ok)
+                    }
+                    Err(_) => self
+                        .lock_published_memo(workspace, cache, Some(Duration::ZERO))
+                        .ok()
+                        .map(|memo| memo.overlay_scope().is_ok()),
                 };
-                if !seeded || self.require_published_cache_root(workspace, cache).is_err() {
+                // If both zero-budget locks were contended, fall back to the
+                // lock-free `served_mirrors` snapshot (cleared to `None` by
+                // `invalidate_for_reobserve`) rather than folding contention
+                // `WouldBlock` on an already-seeded memo into `Unproven`.
+                // Clone the `Arc` before reading so `served_mirrors` is never
+                // held across `RwLock::read` (PR #725 R1 P3).
+                let is_seeded = seeded.unwrap_or_else(|| {
+                    let mirror = self
+                        .served_mirrors
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(workspace)
+                        .cloned();
+                    mirror.is_some_and(|mirror| {
+                        mirror
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .is_some()
+                    })
+                });
+                if !is_seeded || self.require_published_cache_root(workspace, cache).is_err() {
                     VouchedProbe::Unproven
                 } else {
                     VouchedProbe::LookTimedOut

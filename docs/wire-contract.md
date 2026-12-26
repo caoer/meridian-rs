@@ -1494,13 +1494,13 @@ it is `mrd daemon`.
   deadline and never running an unbounded floor walk under `quiesce`), and push
   flush; past 5 s the resident abandons the try and serves on. Closing open sql caches under
   `quiesce` (`close_clean_sql_stores`) runs only when every open cache is idle
-  and either known clean (live, no uncheckpointed writes, empty or absent WAL)
-  or marked checkpoint-failed (closed with `checkpoint_on_shutdown = false`),
-  so no `DuckDB` checkpoint runs while callers are held. If a cache is still in
-  use or became dirty between preparation and `quiesce`, the resident refuses
-  (`busy: "a sql cache in use"`), resumes parked callers immediately,
-  checkpoints the dirty cache(s) outside `quiesce`, and lets the successor ask
-  again.
+  (no open in flight and no query holding a handle): any cache that is still
+  dirty (writes or a non-empty WAL added between pre-quiesce preparation and
+  `quiesce`) or marked checkpoint-failed is closed with
+  `PRAGMA disable_checkpoint_on_shutdown`, so no `DuckDB` checkpoint runs while
+  callers are held and the small intact WAL is left on disk for the successor
+  to replay (the same rule daemon stop uses). Only a cache still in use refuses
+  (`busy: "a sql cache in use"`).
 - **The commit.** The successor answers `{"adopted":true}`; the resident
   answers `{"released":true}` and exits 0 without saving and without removing
   the socket, pidfile or pointer. It ends the process without freeing its
@@ -3625,7 +3625,10 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   disclosed limit in `body-projection.md` §4. A retired instance awaiting its
   outstanding handles refuses promptly as `workspace_busy` / `recovery: retry`.
   There is no read/append exclusion lease or preparation-wait loop. The existing
-  bounded store-mutex wait still returns `lock_timeout` / `retry`; actual I/O
+  bounded store-mutex wait still returns `lock_timeout` / `retry`; when an entry
+  read retries after a newer generation supersedes its prepared snapshot, the
+  bounded store open and mutex wait shares one service wait horizon across the
+  call's retries rather than resetting a fresh horizon per retry. Actual I/O
   stays `io_error` / `env`.
 - **A caller that leaves ends its statement**: while the caller's statement
   runs, the daemon watches the connection it arrived on, and once the peer
