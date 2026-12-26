@@ -665,7 +665,10 @@ engine-side.
   memo retries immediately without a wasted floor sweep) and carries that
   pinned `CheckedRoot` across backstop, `door_observation`, `PrimeSnapshot::take*`,
   and `cycle_locked(Work::Prime)`; across all attempts (attempt 0 included),
-  `domain_cache_for_ring` `NotFound`/root-invalid maps to `WorkspaceBusy`,
+  `domain_cache_for_ring` `IoError` maps to `WorkspaceBusy` on root-invalid,
+  mid-prime root change/disappearance (`pre_cache_root` changed), or retry
+  `NotFound` (`attempt > 0`), while an already-deleted workspace on attempt 0
+  preserves `IoError(NotFound)` per PR #634 R4 P1 #3;
   `door_observation` transient busy (`WouldBlock`/`TimedOut`/`ConnectionAborted`)
   maps to `WorkspaceBusy` on an intact pair while root absence/swap/detachment/invalidation
   retires stale state and retries on `R2` while `!wait_remaining.is_zero()`

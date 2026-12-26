@@ -2769,7 +2769,17 @@ impl WorkspaceRing {
                 crate::registry::RingMemo::IoError(err) => {
                     let invalid = registry.retire_if_published_root_invalid(&ws_root.0);
                     let swapped = live_root_id_changed(&ws_root.0, pre_cache_root);
-                    if err.kind() == std::io::ErrorKind::NotFound || invalid || swapped {
+                    // Preserve PR #634 R4 P1 #3: an already-deleted workspace on
+                    // attempt 0 (absent before `domain_cache_for_ring` and still
+                    // absent, with nothing invalidated) returns `IoError` so
+                    // callers do not spin retrying `WorkspaceBusy` on a deleted
+                    // directory. Any mid-prime swap gap (`swapped`, `invalid`,
+                    // or `attempt > 0` `NotFound`) maps to retryable
+                    // `WorkspaceBusy`.
+                    if invalid
+                        || swapped
+                        || (attempt > 0 && err.kind() == std::io::ErrorKind::NotFound)
+                    {
                         return Err(Self::busy_err(format!(
                             "workspace root absent or replaced while priming — no baseline was \
                              observed and nothing was acked; transient, retry: {err}"

@@ -5616,8 +5616,10 @@ fn pr742_r2_p1_prime_snapshot_atomic_swap_retries_on_r2_and_retires_r1() {
 /// any stale published memo/feed), never hard `IoError`.
 #[cfg(unix)]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn pr742_r2_older_p1_prime_attempt0_notfound_and_flock_notfound_return_busy() {
-    // Sub-case A: attempt-0 domain_cache_for_ring on absent root -> WorkspaceBusy (never IoError).
+    // Sub-case A1 (PR #634 R4 P1 #3 preservation): pre-existing deleted workspace
+    // (already absent before `prime()` begins) preserves `IoError` (NotFound).
     {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws-missing");
@@ -5633,12 +5635,67 @@ fn pr742_r2_older_p1_prime_attempt0_notfound_and_flock_notfound_return_busy() {
 
         let err = ring
             .prime(&ws_root, &registry)
-            .expect_err("prime() on absent root must fail");
+            .expect_err("prime() on already-deleted root must fail");
+        assert_eq!(
+            err.code,
+            ErrorCode::IoError,
+            "already-deleted root before prime() begins must preserve IoError (PR #634 R4 P1 #3); \
+             got {err:?}"
+        );
+    }
+
+    // Sub-case A2: mid-prime swap gap during attempt-0 `domain_cache_for_ring`
+    // (root existed when `prime()` started, then disappeared mid-observation)
+    // -> retires stale live feed and returns `WorkspaceBusy` (never `IoError`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws-mid-domain-cache-gap");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+        let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let cache = registry.domain_cache(&ws_root.0);
+        let _ = observe(&registry, &ws_root, &cache);
+        let (_, live_feed) = registry.published_memo(&ws_root.0).unwrap();
+        let live_feed = live_feed.expect("live feed");
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        live_feed.set_drop_root_self(true);
+
+        let ring = registry.ring(&ws_root.0);
+        let _sub = registry.subscribe(&ws_root.0);
+        let (apply_tx, apply_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        *registry.pause_in_feed_apply.lock().unwrap() = Some((ws_root.0.clone(), apply_tx, rel_rx));
+        live_feed.note_dirty([Path::new("a.md")]);
+
+        let err = std::thread::scope(|scope| {
+            let ring_ref = &ring;
+            let ws_ref = &ws_root;
+            let reg_ref = &registry;
+            let handle = scope.spawn(move || ring_ref.prime(ws_ref, reg_ref));
+
+            apply_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("attempt-0 domain_cache_for_ring parked in apply");
+            let moved = ws_ref.0.with_file_name("ws-mid-domain-cache-gap-old");
+            std::fs::rename(&ws_ref.0, &moved).unwrap();
+            rel_tx.send(()).unwrap();
+            handle.join().unwrap()
+        })
+        .expect_err("mid-prime swap gap during attempt-0 domain_cache_for_ring must fail");
+
         assert_eq!(
             err.code,
             ErrorCode::WorkspaceBusy,
-            "attempt-0 domain_cache_for_ring NotFound must return WorkspaceBusy, not IoError; \
-             got {err:?}"
+            "mid-prime swap gap during attempt-0 domain_cache_for_ring must return WorkspaceBusy, \
+             not IoError; got {err:?}"
+        );
+        assert!(
+            live_feed.root_lost(),
+            "mid-prime swap gap during attempt-0 domain_cache_for_ring must collapse stale live feed"
         );
     }
 
