@@ -1847,7 +1847,9 @@ const MAX_VOUCH_DIRTY_PATHS: usize = 256;
 pub(crate) enum ApplyMode {
     Full,
     SkipOnPendingLoss,
-    SkipOnSweepFloor { cookie_unproven: bool },
+    SkipOnSweepFloor {
+        cookie_unproven: bool,
+    },
     NonCollapsing,
     /// Like [`Self::NonCollapsing`], and also refuses unbounded dirty-path
     /// batches (`> MAX_VOUCH_DIRTY_PATHS`) and `removed_prefixes` expansion
@@ -2033,7 +2035,7 @@ fn apply_pending_and_lock_inner<'a>(
                 "workspace root replaced before sweep-floor apply check",
             ));
         }
-        if memo.sweep_in_flight() && (cookie_unproven || memo.pending_losses() > 0) {
+        if memo.floor_sweep_in_flight() && (cookie_unproven || memo.pending_losses() > 0) {
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
         drop(memo);
@@ -8302,91 +8304,105 @@ impl Registry {
             (None, _) | (_, None) => None,
             _ => Some(feed::CookieOutcome::Unproven),
         };
-        let trigger = {
+        const MAX_DEFERRED_FOR_SWEEP_WAITS: usize = 4;
+        let mut defer_waits = 0usize;
+        let trigger = loop {
             let root_check = self.require_published_cache_root(workspace, &cache);
             if root_check.is_err() {
-                FloorTrigger::Collapse
-            } else {
-                let checked = root_check.ok();
-                let applied_res = if let Some(feed) = &cache_feed {
-                    let budget = remaining_budget(deadline)?;
-                    let applying = timing::op::phase("memo.apply");
-                    let res = apply_pending_and_lock_inner(
-                        workspace,
-                        &cache,
-                        feed,
-                        budget,
-                        ApplyMode::SkipOnSweepFloor {
-                            cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
-                        },
-                        checked.as_ref(),
-                        #[cfg(test)]
-                        Some(&self.pause_in_feed_apply),
-                    );
-                    applying.stop();
-                    match res {
-                        Ok(ok) => Some(ok),
-                        Err(e)
-                            if e.kind() == io::ErrorKind::WouldBlock
-                                && checked
-                                    .as_ref()
-                                    .is_some_and(|c| !c.still_matches(workspace)) =>
-                        {
-                            None
-                        }
-                        Err(e) => return Err(e),
-                    }
-                } else {
-                    let memo = match remaining_budget(deadline)? {
-                        Some(rem) => fs::lock_within(&cache, Some(rem))?,
-                        None => fs::lock_memo_for_caller(&cache)?,
-                    };
-                    if checked
-                        .as_ref()
-                        .is_some_and(|c| !c.still_matches(workspace))
+                break FloorTrigger::Collapse;
+            }
+            let checked = root_check.ok();
+            let applied_res = if let Some(feed) = &cache_feed {
+                let budget = remaining_budget(deadline)?;
+                let applying = timing::op::phase("memo.apply");
+                let res = apply_pending_and_lock_inner(
+                    workspace,
+                    &cache,
+                    feed,
+                    budget,
+                    ApplyMode::SkipOnSweepFloor {
+                        cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
+                    },
+                    checked.as_ref(),
+                    #[cfg(test)]
+                    Some(&self.pause_in_feed_apply),
+                );
+                applying.stop();
+                match res {
+                    Ok(ok) => Some(ok),
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && checked
+                                .as_ref()
+                                .is_some_and(|c| !c.still_matches(workspace)) =>
                     {
-                        drop(memo);
                         None
-                    } else {
-                        Some((memo, None, feed::ApplyCleanup::default()))
                     }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let memo = match remaining_budget(deadline)? {
+                    Some(rem) => fs::lock_within(&cache, Some(rem))?,
+                    None => fs::lock_memo_for_caller(&cache)?,
                 };
-                if let Some((mut memo, applied, cleanup)) = applied_res {
-                    Self::bind_memo_stamps(&mut memo, ring);
-                    let root_lost = checked
-                        .as_ref()
-                        .is_some_and(|c| !c.still_matches(workspace))
-                        || cache_feed
-                            .as_ref()
-                            .is_some_and(|feed| feed.detect_root_lost());
-                    let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-                    match if root_lost {
-                        Err(FloorTrigger::Collapse)
-                    } else {
-                        vouch(cookie, collapse, &mut memo)
-                    } {
-                        Ok(root) => {
-                            vouched_span.stop();
-                            let answer = then(&mut memo);
-                            let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
-                            drop(memo);
-                            drop(cleanup);
-                            return Ok(CurrencyPass {
-                                root,
-                                vouched: true,
-                                answer,
-                                cache: Arc::clone(&cache),
-                                observation,
-                            });
-                        }
-                        Err(trigger) => {
-                            drop(memo);
-                            drop(cleanup);
-                            trigger
-                        }
-                    }
+                if checked
+                    .as_ref()
+                    .is_some_and(|c| !c.still_matches(workspace))
+                {
+                    drop(memo);
+                    None
                 } else {
-                    FloorTrigger::Collapse
+                    Some((memo, None, feed::ApplyCleanup::default()))
+                }
+            };
+            let Some((mut memo, applied, cleanup)) = applied_res else {
+                break FloorTrigger::Collapse;
+            };
+            if matches!(applied, Some(feed::Applied::DeferredForSweep)) {
+                let waiter = memo.defer_feed_absorb_waiter();
+                drop(memo);
+                drop(cleanup);
+                if defer_waits >= MAX_DEFERRED_FOR_SWEEP_WAITS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "feed absorb deferred for retrying floor sweep",
+                    ));
+                }
+                defer_waits += 1;
+                waiter.wait_until_resumed(deadline)?;
+                continue;
+            }
+            Self::bind_memo_stamps(&mut memo, ring);
+            let root_lost = checked
+                .as_ref()
+                .is_some_and(|c| !c.still_matches(workspace))
+                || cache_feed
+                    .as_ref()
+                    .is_some_and(|feed| feed.detect_root_lost());
+            let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
+            match if root_lost {
+                Err(FloorTrigger::Collapse)
+            } else {
+                vouch(cookie, collapse, &mut memo)
+            } {
+                Ok(root) => {
+                    vouched_span.stop();
+                    let answer = then(&mut memo);
+                    let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
+                    drop(memo);
+                    drop(cleanup);
+                    return Ok(CurrencyPass {
+                        root,
+                        vouched: true,
+                        answer,
+                        cache: Arc::clone(&cache),
+                        observation,
+                    });
+                }
+                Err(trigger) => {
+                    drop(memo);
+                    drop(cleanup);
+                    break trigger;
                 }
             }
         };
@@ -9149,6 +9165,15 @@ impl Registry {
             }
         };
         let lock_wait_elapsed = lock_wait_started.elapsed();
+        if matches!(applied, Some(feed::Applied::DeferredForSweep)) {
+            drop(memo);
+            drop(cleanup);
+            floor_span.stop_as(DOOR_LOCK_CONTENDED);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "feed absorb deferred for retrying floor sweep",
+            ));
+        }
         let root_lost = feed.as_ref().is_some_and(|feed| feed.detect_root_lost());
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
         let (vouched_root, trigger) = if root_lost {
@@ -20911,6 +20936,72 @@ mod engine_tests {
         assert_eq!(
             final_root, expected_final,
             "deferred external write ({latest_body:?}) must be observed by the next refresh"
+        );
+    }
+
+    #[test]
+    fn r4_p1_deferred_for_sweep_never_cascades_healthy_callers_into_floor_sweeps() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A v1\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let cache = reg.domain_cache(&canonical);
+        let sweeps_before = cache.lock().unwrap().sweeps();
+
+        // Hold DeferFeedAbsorbGuard as a retrying floor sweep does, and write a
+        // dirty path so cookie == Seen callers hit Applied::DeferredForSweep.
+        let defer_guard = cache.lock().unwrap().begin_defer_feed_absorb();
+        fs::write(canonical.join("a.md"), "# A v2\n").unwrap();
+
+        // (1) Healthy door_observation must refuse with WouldBlock without
+        // launching an uncoalesced door_floor_sweep.
+        let door_err = reg
+            .door_observation_as(&canonical, &cache, Duration::from_secs(2), true)
+            .expect_err("door_observation under defer_feed_absorb must return WouldBlock");
+        assert_eq!(door_err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            sweeps_before,
+            "door_observation must not launch a floor sweep on DeferredForSweep"
+        );
+
+        // (2) Bounded deadline currency_pass must return WouldBlock without
+        // launching a floor sweep when the guard stays held past deadline.
+        let deadline_err = reg
+            .currency_pass_until(
+                &canonical,
+                Duration::from_millis(80),
+                Some(Instant::now() + Duration::from_millis(80)),
+                |_| (),
+            )
+            .expect_err("deadline currency_pass must return WouldBlock when guard stays held");
+        assert_eq!(deadline_err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            sweeps_before,
+            "deadline currency_pass must not launch a floor sweep on DeferredForSweep"
+        );
+
+        // (3) Unbounded currency_refresh waits for the guard to drop and then
+        // vouches on the fast path with zero extra sweeps, observing # A v2.
+        let expected_v2 = ::fs::domain_snapshot(&::fs::WorkspaceRoot(canonical.clone()))
+            .unwrap()
+            .1;
+        let r_bg = Arc::clone(&reg);
+        let c_bg = canonical.clone();
+        let handle =
+            std::thread::spawn(move || r_bg.currency_refresh(&c_bg, Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(60));
+        drop(defer_guard);
+
+        let (root_after, vouched) = handle.join().unwrap().unwrap();
+        assert_eq!(root_after, expected_v2);
+        assert!(vouched, "unbounded refresh should vouch once guard drops");
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            sweeps_before,
+            "unbounded refresh must not launch a floor sweep after DeferredForSweep"
         );
     }
 }

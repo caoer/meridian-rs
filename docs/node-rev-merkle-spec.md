@@ -940,12 +940,13 @@ engine-side.
   in-domain listing as `Trusted`). When every directory in `shut` is pruned by
   the active domain scope, no loss is noted and the prefix window is recorded
   normally so custom-ignored unreadable directories never defeat O(1) vouching.
-  Against an in-flight unlocked sweep prepared at
-  `S.started_order`: `S < L.started_at` suppresses the prefix so the older
-  sweep cannot resurrect deleted files or revert edits; `S >= L.finished_at`
-  ignores the prefix so the newer sweep keeps every fresher read as `Trusted`;
-  and an overlapping window `L.started_at <= S < L.finished_at` keeps the
-  sweep's reads while noting `unwatched-look-overlapped-sweep` so guard
+  Against an in-flight unlocked sweep spanning read interval
+  `[S.started_order, S.finished_order]`: `S.finished_order < L.started_at`
+  suppresses the prefix so the older sweep cannot resurrect deleted files or
+  revert edits; `S.started_order >= L.finished_at` ignores the prefix so the
+  newer sweep keeps every fresher read as `Trusted`; and an overlapping window
+  (`S.started_order < L.finished_at && S.finished_order >= L.started_at`) keeps
+  the sweep's reads while noting `unwatched-look-overlapped-sweep` so guard
   currency stays `Untrusted`. Prefix notes track their own sequence separate
   from path overlays (recording `evicted_prefix_seq` before incrementing
   `prefix_seq` for the newly inserted entry on cap eviction), so a

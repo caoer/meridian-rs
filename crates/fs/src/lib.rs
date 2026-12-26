@@ -1471,14 +1471,27 @@ impl ObservationOrder {
     }
 }
 
-/// RAII counter for in-flight unlocked sweeps on a [`DomainCache`].
+/// RAII counter for in-flight unlocked sweeps and applies on a [`DomainCache`].
 #[derive(Debug)]
-struct SweepGuard(Arc<AtomicUsize>);
+struct SweepGuard {
+    active: Arc<AtomicUsize>,
+    floor: Option<Arc<AtomicUsize>>,
+}
 
 impl Drop for SweepGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        if let Some(floor) = &self.floor {
+            floor.fetch_sub(1, Ordering::AcqRel);
+        }
     }
+}
+
+#[derive(Debug, Default)]
+struct DeferFeedAbsorbState {
+    count: AtomicUsize,
+    state: std::sync::Mutex<usize>,
+    cvar: std::sync::Condvar,
 }
 
 /// RAII counter held during a retrying unlocked floor sweep (`attempt >= 1`)
@@ -1486,11 +1499,63 @@ impl Drop for SweepGuard {
 /// the retry sweep commits, bounding convergence to at most two sweeps under
 /// steady external write load while keeping `Mutex<DomainCache>` unlocked.
 #[derive(Debug)]
-pub struct DeferFeedAbsorbGuard(Arc<AtomicUsize>);
+pub struct DeferFeedAbsorbGuard(Arc<DeferFeedAbsorbState>);
 
 impl Drop for DeferFeedAbsorbGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut count = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        let remaining = *count;
+        self.0.count.store(remaining, Ordering::Release);
+        if remaining == 0 {
+            self.0.cvar.notify_all();
+        }
+    }
+}
+
+/// Lock-free wait handle for callers whose unlocked `feed::apply` was deferred
+/// while a retrying floor sweep held [`DeferFeedAbsorbGuard`].
+#[derive(Debug, Clone)]
+pub struct DeferFeedAbsorbWaiter(Arc<DeferFeedAbsorbState>);
+
+impl DeferFeedAbsorbWaiter {
+    /// Wait without holding `Mutex<DomainCache>` until all active
+    /// [`DeferFeedAbsorbGuard`]s drop, respecting caller cancellation and an
+    /// optional `deadline`.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::WouldBlock`] if `deadline` elapses before all
+    /// guards drop, or the caller-cancellation error from [`caller::check`].
+    pub fn wait_until_resumed(&self, deadline: Option<std::time::Instant>) -> io::Result<()> {
+        let mut count = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while *count > 0 {
+            drop(count);
+            caller::check()?;
+            let slice = match deadline {
+                Some(end) => {
+                    let rem = end.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "feed absorb deferred for retrying floor sweep",
+                        ));
+                    }
+                    rem.min(std::time::Duration::from_millis(50))
+                }
+                None => std::time::Duration::from_millis(50),
+            };
+            let guard = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if *guard == 0 {
+                return Ok(());
+            }
+            let (next, _) = self
+                .0
+                .cvar
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(PoisonError::into_inner);
+            count = next;
+        }
+        Ok(())
     }
 }
 
@@ -1851,7 +1916,8 @@ pub struct DomainCache {
     /// sweeps/applies; reset whenever `active_sweeps` transitions from `0` to `1`.
     sweep_window_oldest_order: ObservationOrder,
     active_sweeps: Arc<AtomicUsize>,
-    defer_feed_absorb: Arc<AtomicUsize>,
+    active_floor_sweeps: Arc<AtomicUsize>,
+    defer_feed_absorb: Arc<DeferFeedAbsorbState>,
     recent_overlays: RecentOverlays,
     leaves: cow_map::CowMap<PathBuf, LeafSeen>,
     dirs: DirMemo,
@@ -2395,7 +2461,8 @@ impl Default for DomainCache {
             out_of_scope_seq: 0,
             sweep_window_oldest_order: ObservationOrder::default(),
             active_sweeps: Arc::new(AtomicUsize::new(0)),
-            defer_feed_absorb: Arc::new(AtomicUsize::new(0)),
+            active_floor_sweeps: Arc::new(AtomicUsize::new(0)),
+            defer_feed_absorb: Arc::new(DeferFeedAbsorbState::default()),
             recent_overlays: RecentOverlays::default(),
             leaves: cow_map::CowMap::new(),
             dirs: DirMemo::new(),
@@ -2467,6 +2534,7 @@ impl DomainCache {
             out_of_scope_seq: _,
             sweep_window_oldest_order: _,
             active_sweeps: _,
+            active_floor_sweeps: _,
             defer_feed_absorb: _,
             recent_overlays,
             leaves,
@@ -2795,7 +2863,11 @@ impl DomainCache {
             self.sweep_window_oldest_order = started_order;
         }
         self.active_sweeps.fetch_add(1, Ordering::AcqRel);
-        let guard = SweepGuard(Arc::clone(&self.active_sweeps));
+        self.active_floor_sweeps.fetch_add(1, Ordering::AcqRel);
+        let guard = SweepGuard {
+            active: Arc::clone(&self.active_sweeps),
+            floor: Some(Arc::clone(&self.active_floor_sweeps)),
+        };
         let losses_at_start = self.feed.losses();
         let calibration = self.calibration.clone();
         let dirs = self.dirs.clone();
@@ -2843,7 +2915,10 @@ impl DomainCache {
             mut_seq: self.mut_seq,
             prefix_seq: self.prefix_seq,
             started_order,
-            guard: SweepGuard(Arc::clone(&self.active_sweeps)),
+            guard: SweepGuard {
+                active: Arc::clone(&self.active_sweeps),
+                floor: None,
+            },
         }
     }
 
@@ -3244,10 +3319,18 @@ impl DomainCache {
         }
     }
 
-    /// Whether an unlocked floor sweep is running against this memo.
+    /// Whether an unlocked floor sweep or unlocked feed apply is running
+    /// against this memo.
     #[must_use]
     pub fn sweep_in_flight(&self) -> bool {
         self.active_sweeps.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether an unlocked floor sweep (`prepare_root_sweep`) is running
+    /// against this memo (excludes ordinary unlocked feed applies).
+    #[must_use]
+    pub fn floor_sweep_in_flight(&self) -> bool {
+        self.active_floor_sweeps.load(Ordering::Acquire) > 0
     }
 
     /// Arm deferral of concurrent unlocked `FeedAbsorb` mutations for the
@@ -3256,7 +3339,16 @@ impl DomainCache {
     /// sweeps under steady external write load.
     #[must_use]
     pub fn begin_defer_feed_absorb(&self) -> DeferFeedAbsorbGuard {
-        self.defer_feed_absorb.fetch_add(1, Ordering::AcqRel);
+        let mut count = self
+            .defer_feed_absorb
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *count += 1;
+        self.defer_feed_absorb
+            .count
+            .store(*count, Ordering::Release);
+        drop(count);
         DeferFeedAbsorbGuard(Arc::clone(&self.defer_feed_absorb))
     }
 
@@ -3264,7 +3356,14 @@ impl DomainCache {
     /// concurrent `FeedAbsorb` commits on this memo.
     #[must_use]
     pub fn defer_feed_absorb(&self) -> bool {
-        self.defer_feed_absorb.load(Ordering::Acquire) > 0
+        self.defer_feed_absorb.count.load(Ordering::Acquire) > 0
+    }
+
+    /// Clone a lock-free waiter handle that wakes when active
+    /// [`DeferFeedAbsorbGuard`]s drop.
+    #[must_use]
+    pub fn defer_feed_absorb_waiter(&self) -> DeferFeedAbsorbWaiter {
+        DeferFeedAbsorbWaiter(Arc::clone(&self.defer_feed_absorb))
     }
 
     /// Record that everything under `prefix` has been checked against the disk
@@ -3286,15 +3385,15 @@ impl DomainCache {
     }
 
     /// Record that everything under `prefix` was observed on disk across
-    /// `[started_at, finished_at]` while an unlocked floor sweep is in flight:
-    /// - Sweeps prepared strictly earlier (`started_order < started_at`)
+    /// `[started_at, finished_at]` while an unlocked floor sweep is in flight,
+    /// judged against the sweep's full read interval `[started_order, finished_order]`:
+    /// - Sweeps that finished strictly earlier (`finished_order < started_at`)
     ///   suppress `prefix` on commit.
-    /// - Sweeps prepared inside the overlapping window
-    ///   (`started_at <= started_order < finished_at`) keep their reads (never
-    ///   dropping newer writes the check missed) and note
+    /// - Sweeps that started at or after `finished_at` (`started_order >= finished_at`)
+    ///   ignore this note and commit `Trusted`.
+    /// - Overlapping sweeps (`started_order < finished_at && finished_order >= started_at`)
+    ///   keep their reads (never dropping newer writes the check missed) and note
     ///   `unwatched-look-overlapped-sweep` so guard currency stays `Untrusted`.
-    /// - Sweeps prepared at or after `finished_at` ignore this note and commit
-    ///   `Trusted`.
     ///
     /// Called only after the accompanying take lands whole. No-op when no
     /// unlocked sweep is active, on a memo with no observation, or when
@@ -17508,5 +17607,35 @@ mod stable_trust_tests {
         );
         assert_eq!(retired.0.len(), 3);
         assert_eq!(watcher.heap_bytes(), expected(&watcher));
+    }
+
+    #[test]
+    fn r4_p1_unlocked_apply_does_not_mark_floor_sweep_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        let mut cache = DomainCache::new();
+        cache.root(&root).unwrap();
+
+        assert!(!cache.sweep_in_flight());
+        assert!(!cache.floor_sweep_in_flight());
+
+        let snap = cache.begin_unlocked_apply();
+        assert!(cache.sweep_in_flight());
+        assert!(
+            !cache.floor_sweep_in_flight(),
+            "begin_unlocked_apply must not set floor_sweep_in_flight"
+        );
+        let _ = cache.finish_unlocked_paths_apply(snap);
+        assert!(!cache.sweep_in_flight());
+        assert!(!cache.floor_sweep_in_flight());
+
+        let scope = domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, scope);
+        assert!(cache.sweep_in_flight());
+        assert!(cache.floor_sweep_in_flight());
+        drop(prep);
+        assert!(!cache.sweep_in_flight());
+        assert!(!cache.floor_sweep_in_flight());
     }
 }
