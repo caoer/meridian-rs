@@ -1254,9 +1254,6 @@ impl Late {
                 late.after.insert(path.clone(), body.bytes().to_vec());
             } else if let Some(bytes) = kept.get(path) {
                 late.after.insert(path.clone(), bytes.clone());
-                if !matches!(read_verified(ws_root, path, moved.after), Ok(Some(_))) {
-                    late.overtaken = true;
-                }
             } else if let Ok(Some(bytes)) = read_verified(ws_root, path, moved.after) {
                 late.after.insert(path.clone(), bytes);
             } else {
@@ -2350,6 +2347,40 @@ mod tests {
             Some(model::leaf_digest(v0)),
             "WatchState must keep Commit 1's restored v0 rather than rebasing onto Step 1's v1"
         );
+    }
+
+    /// PR #643 R2 P2: when `kept` already holds a step's exact `after` bytes,
+    /// `Late::read` must not re-read/re-hash disk or mark the step `overtaken`.
+    #[test]
+    fn late_read_kept_hit_does_not_rehash_disk_or_mark_overtaken() {
+        let (_dir, root) = scratch_root();
+        let v0 = b"# A\n\nv0\n";
+        let v1 = b"# A\n\nv1\n";
+        let v2 = b"# A\n\nv2\n";
+        let a_path = root.0.join("a.md");
+        std::fs::write(&a_path, v0).unwrap();
+
+        let mut ring = RootRing::new();
+        let mut watch = WatchState::new(&root);
+        reconcile(&root, &mut ring, &mut watch).unwrap();
+        let scope = watch.scope().unwrap().clone();
+
+        let seen1 = Observation {
+            root: Root("b3:1".into()),
+            leaves: BTreeMap::from([("a.md".into(), model::leaf_digest(v1))]),
+            scope,
+        };
+        let step1 = watch.step(&seen1).unwrap();
+        let kept = Bodies::from([("a.md".into(), v1.to_vec())]);
+
+        // Disk already moved past v1 (to v2) because the door overwrote it.
+        std::fs::write(&a_path, v2).unwrap();
+        let late = Late::read(&root, &step1, &kept, None);
+        assert!(
+            !late.overtaken(),
+            "kept hit already holds exact after bytes and must not mark overtaken"
+        );
+        assert_eq!(late.after.get("a.md").map(Vec::as_slice), Some(&v1[..]));
     }
 
     /// A scratch workspace root for classification tests. Files the disk
