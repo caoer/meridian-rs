@@ -581,6 +581,104 @@ impl WorkspaceEngine {
             .saturating_add(at_fingerprint.0.capacity())
     }
 
+    /// Exact heap this generation's metadata adds beyond `prior` generations of
+    /// the same workspace (merkle-spec §6.4), matching [`Self::heap_bytes`]
+    /// byte-for-byte without a full-corpus `Seen` walk: O(1) when cached and
+    /// O(|touched| log N) after an incremental publish.
+    #[must_use]
+    pub fn heap_bytes_delta(&self, prior: &[&Self]) -> usize {
+        let Self {
+            index,
+            bodies,
+            unserved,
+            at_fingerprint,
+            leaves,
+            delta_chain,
+            generation_seq: _,
+            #[cfg(unix)]
+                root_id: _,
+            sample: _,
+        } = self;
+
+        let mut prior_index_arcs: Vec<&Arc<model::CorpusIndex>> = Vec::with_capacity(prior.len());
+        for entry in prior {
+            if !prior_index_arcs
+                .iter()
+                .any(|pi| Arc::ptr_eq(pi, &entry.index))
+            {
+                prior_index_arcs.push(&entry.index);
+            }
+            if let Bodies::Resident(catalog, _) = &entry.bodies
+                && !prior_index_arcs
+                    .iter()
+                    .any(|pi| Arc::ptr_eq(pi, catalog.index()))
+            {
+                prior_index_arcs.push(catalog.index());
+            }
+        }
+        fn count_index<'a>(
+            idx: &'a Arc<model::CorpusIndex>,
+            seen_arcs: &mut Vec<&'a Arc<model::CorpusIndex>>,
+        ) -> usize {
+            if seen_arcs.iter().any(|pi| Arc::ptr_eq(pi, idx)) {
+                return 0;
+            }
+            let prior_refs: Vec<&model::CorpusIndex> =
+                seen_arcs.iter().map(|pi| pi.as_ref()).collect();
+            let bytes = model::allocation::arc_bytes::<model::CorpusIndex>()
+                .saturating_add(idx.heap_bytes_delta(&prior_refs));
+            seen_arcs.push(idx);
+            bytes
+        }
+
+        let mut index_bytes = count_index(index, &mut prior_index_arcs);
+        let bodies = match bodies {
+            Bodies::Eager(docs, roots) => {
+                let prior_docs: Vec<&model::Docs> = prior
+                    .iter()
+                    .filter_map(|entry| match &entry.bodies {
+                        Bodies::Eager(d, _) => Some(d),
+                        Bodies::Resident(..) => None,
+                    })
+                    .collect();
+                docs.heap_bytes_delta(&prior_docs, String::capacity, |_| 0, |_, _| true)
+                    .saturating_add(root_counts_bytes(roots))
+            }
+            Bodies::Resident(catalog, roots) => {
+                let prior_slots: Vec<&Slots> = prior
+                    .iter()
+                    .filter_map(|entry| match &entry.bodies {
+                        Bodies::Resident(c, _) => Some(c.slots()),
+                        Bodies::Eager(..) => None,
+                    })
+                    .collect();
+                index_bytes =
+                    index_bytes.saturating_add(count_index(catalog.index(), &mut prior_index_arcs));
+                catalog
+                    .slots()
+                    .heap_bytes_delta(&prior_slots)
+                    .saturating_add(root_counts_bytes(roots))
+            }
+        };
+        let unserved = unserved.iter().fold(
+            model::allocation::btree_bytes::<String, String>(unserved.len()),
+            |bytes, (path, condition)| {
+                bytes
+                    .saturating_add(path.capacity())
+                    .saturating_add(condition.capacity())
+            },
+        );
+        let prior_leaves: Vec<&model::Leaves> = prior.iter().map(|entry| &entry.leaves).collect();
+        let leaves = leaves.heap_bytes_delta(&prior_leaves, PathBuf::capacity, |_| 0, |_, _| true);
+        let delta_bytes = delta_chain.heap_bytes();
+        index_bytes
+            .saturating_add(bodies)
+            .saturating_add(unserved)
+            .saturating_add(leaves)
+            .saturating_add(delta_bytes)
+            .saturating_add(at_fingerprint.0.capacity())
+    }
+
     /// The generation a residency pass built
     /// ([`crate::residency::catalog::update`]), its bodies leased under the
     /// load-peak rule ([`crate::residency::load_peak`]).

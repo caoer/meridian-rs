@@ -3133,20 +3133,28 @@ impl Registry {
             let _alone = alone.then(|| host.census_alone());
             let ticket = host.ticket();
             let (held, tracking) = host.live_generations();
-            let engines: Vec<Arc<WorkspaceEngine>> = self
+            let engines: Vec<(PathBuf, Arc<WorkspaceEngine>)> = self
                 .engines
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .values()
-                .cloned()
+                .iter()
+                .map(|(workspace, engine)| (workspace.clone(), Arc::clone(engine)))
                 .collect();
-            let mut seen = crate::residency::census::Seen::default();
+            let mut seen_ptrs: std::collections::HashSet<*const WorkspaceEngine> =
+                std::collections::HashSet::with_capacity(engines.len().saturating_add(held.len()));
+            let mut by_workspace: HashMap<PathBuf, Vec<Arc<WorkspaceEngine>>> = HashMap::new();
+            for (workspace, generation) in engines.into_iter().chain(held) {
+                if seen_ptrs.insert(Arc::as_ptr(&generation)) {
+                    by_workspace.entry(workspace).or_default().push(generation);
+                }
+            }
             let mut bytes = tracking;
-            for generation in engines.iter().chain(&held) {
-                if seen.first(generation) {
+            for group in by_workspace.values() {
+                for (i, generation) in group.iter().enumerate() {
+                    let prior: Vec<&WorkspaceEngine> = group[..i].iter().map(Arc::as_ref).collect();
                     bytes = bytes
                         .saturating_add(arc_bytes::<WorkspaceEngine>())
-                        .saturating_add(generation.heap_bytes(&mut seen));
+                        .saturating_add(generation.heap_bytes_delta(&prior));
                 }
             }
             // Test-only: park here, the generations still held, when the
@@ -4760,7 +4768,7 @@ impl Registry {
                     if let Some(host) = &self.residency {
                         // The host floor reaches this generation for as long
                         // as anything holds it (merkle-spec §6.4).
-                        host.published(&engine);
+                        host.published(canonical.clone(), &engine);
                         self.charge_floor();
                     }
                     releasing.stop();

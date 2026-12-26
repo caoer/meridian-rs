@@ -1282,7 +1282,15 @@ watch state's baseline map (`WatchState::heap_bytes`). The memo's stamp
 clock closure is its own allocation (the registry builds one per binding);
 what the closure captures is its owner's. Owners share `Arc` allocations
 across generations, so these censuses take one `residency::census::Seen` and
-count each shared allocation once. `Seen` keys an allocation by address and
+count each shared allocation once (or, for `GenerationMap` trees inside the
+host floor census, cache each immutable page's isolated subtree byte total on
+the page and diff additional live generations of the same workspace against
+earlier ones by skipping shared `Arc` subtrees via `contains_page` and shared
+value `Arc`s at the same key, producing the exact same total in O(1) when
+unchanged and O(|touched| log N) after an incremental publish; `Watcher`
+likewise maintains its baseline entries' byte sum incrementally across
+`replace` and `advance` so `Watcher::heap_bytes` is O(1)). `Seen` keys an
+allocation by address and
 holds a clone of every `Arc` it counts until the census ends, so a census
 that walks owners one at a time — upgrade, count, drop — cannot meet a freed
 allocation's address reused by a new one and skip it. std does not expose a

@@ -2804,6 +2804,21 @@ impl Candidates {
             Self::Many(_) => 0,
         }
     }
+
+    fn isolated_heap_bytes(&self) -> usize {
+        match self {
+            Self::One(path) => path.capacity(),
+            Self::Many(paths) => allocation::arc_bytes::<Vec<String>>()
+                .saturating_add(allocation::strings_bytes(paths, paths.capacity())),
+        }
+    }
+
+    fn shares_heap_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Many(a), Self::Many(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// The resident corpus name index — derived, disposable model state (law 2).
@@ -2828,7 +2843,37 @@ impl CorpusIndex {
     /// Heap owned by this index in isolation.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
-        self.shared_heap_bytes(&mut allocation::Seen::default())
+        self.by_basename
+            .heap_bytes_isolated(String::capacity, Candidates::isolated_heap_bytes)
+            .saturating_add(
+                self.by_alias
+                    .heap_bytes_isolated(String::capacity, Candidates::isolated_heap_bytes),
+            )
+    }
+
+    /// Heap that this index adds beyond `prior` indexes (merkle-spec §6.4),
+    /// matching [`Self::shared_heap_bytes`] byte-for-byte in O(1) for cached
+    /// subtrees and O(|touched| log N) across incremental generations.
+    #[must_use]
+    pub fn heap_bytes_delta(&self, prior: &[&Self]) -> usize {
+        if prior.is_empty() {
+            return self.heap_bytes();
+        }
+        let prior_basenames: Vec<&NameTable> = prior.iter().map(|idx| &idx.by_basename).collect();
+        let prior_aliases: Vec<&NameTable> = prior.iter().map(|idx| &idx.by_alias).collect();
+        self.by_basename
+            .heap_bytes_delta(
+                &prior_basenames,
+                String::capacity,
+                Candidates::isolated_heap_bytes,
+                Candidates::shares_heap_with,
+            )
+            .saturating_add(self.by_alias.heap_bytes_delta(
+                &prior_aliases,
+                String::capacity,
+                Candidates::isolated_heap_bytes,
+                Candidates::shares_heap_with,
+            ))
     }
 
     /// Heap that this index adds to the generations already counted.
