@@ -6628,6 +6628,12 @@ pub trait SlotMap: Clone {
     /// The aliases `slot`'s document was entered into the name index under
     /// ([`model::doc_aliases`]).
     fn indexed_aliases(slot: &Self::Slot) -> Vec<String>;
+    /// Borrowed view of [`Self::indexed_aliases`] when the slot keeps them as
+    /// a contiguous slice, avoiding per-document allocation during bulk cold
+    /// index builds.
+    fn indexed_aliases_slice(_slot: &Self::Slot) -> Option<&[String]> {
+        None
+    }
     /// The name index over every held member, for a prior that carries none.
     ///
     /// # Errors
@@ -6752,6 +6758,379 @@ pub fn update_corpus(
         PARALLEL_UPDATE_FLOOR,
         |_, doc| Ok(Arc::new(doc)),
     )
+}
+
+enum PublishedBody<Slot> {
+    Absent,
+    Slot(Slot),
+    Unserved(String),
+}
+
+struct PublishedMover<Slot> {
+    digest: Option<[u8; 32]>,
+    diverged: bool,
+    body: PublishedBody<Slot>,
+}
+
+fn load_and_publish_parallel<Slot, F>(
+    root: &WorkspaceRoot,
+    work: &[&LeafMove],
+    publish: F,
+) -> io::Result<Vec<PublishedMover<Slot>>>
+where
+    Slot: Send,
+    F: Fn(&str, model::Document, [u8; 32]) -> io::Result<Slot> + Sync,
+{
+    struct AbortOnDrop<'a> {
+        armed: bool,
+        failed: &'a AtomicBool,
+    }
+    impl Drop for AbortOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.failed.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get().clamp(2, 8))
+        .min(work.len());
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let asker = caller::asker();
+
+    let mut rows: Vec<(usize, io::Result<PublishedMover<Slot>>)> = std::thread::scope(|scope| {
+        let mut spawner_guard = AbortOnDrop {
+            armed: true,
+            failed: &failed,
+        };
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let failed = &failed;
+                let asker = &asker;
+                let publish = &publish;
+                scope.spawn(move || {
+                    let mut worker_guard = AbortOnDrop {
+                        armed: true,
+                        failed,
+                    };
+                    let mut local = Vec::new();
+                    while !failed.load(Ordering::Acquire) {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(entry) = work.get(at) else {
+                            break;
+                        };
+                        if let Err(gone) = asker.check() {
+                            failed.store(true, Ordering::Release);
+                            local.push((at, Err(gone)));
+                            break;
+                        }
+                        let res = load_mover(root, entry).and_then(|loaded| {
+                            let body = match loaded.body {
+                                MoverBody::Absent => PublishedBody::Absent,
+                                MoverBody::Unserved(why) => PublishedBody::Unserved(why),
+                                MoverBody::Doc(doc) => {
+                                    let rel_str = entry.0.to_str().ok_or_else(|| {
+                                        io::Error::other("non-UTF-8 mover produced a document")
+                                    })?;
+                                    let digest = loaded.digest.ok_or_else(|| {
+                                        io::Error::other("parsed mover missing digest")
+                                    })?;
+                                    // Publish slot and drop `doc` immediately on this worker.
+                                    let slot = publish(rel_str, doc, digest)?;
+                                    PublishedBody::Slot(slot)
+                                }
+                            };
+                            Ok(PublishedMover {
+                                digest: loaded.digest,
+                                diverged: loaded.diverged,
+                                body,
+                            })
+                        });
+                        if res.is_err() {
+                            failed.store(true, Ordering::Release);
+                        }
+                        local.push((at, res));
+                    }
+                    worker_guard.armed = false;
+                    local
+                })
+            })
+            .collect();
+        spawner_guard.armed = false;
+        let mut all = Vec::with_capacity(work.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => all.extend(local),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        all
+    });
+    rows.sort_unstable_by_key(|(at, _)| *at);
+    let mut published = Vec::with_capacity(rows.len());
+    for (_, res) in rows {
+        published.push(res?);
+    }
+    Ok(published)
+}
+
+type AssembledCorpus<S> = (
+    S,
+    BTreeMap<String, String>,
+    model::Leaves,
+    Arc<model::CorpusIndex>,
+    usize,
+    usize,
+    bool,
+);
+
+fn assemble_cold_parallel<S>(
+    work: Vec<&LeafMove>,
+    published: Vec<PublishedMover<S::Slot>>,
+) -> AssembledCorpus<S>
+where
+    S: SlotMap + FromIterator<(String, S::Slot)>,
+{
+    let mut slot_rows: Vec<(String, S::Slot)> = Vec::with_capacity(published.len());
+    let mut leaf_rows: Vec<(PathBuf, [u8; 32])> = Vec::with_capacity(published.len());
+    let mut unserved = BTreeMap::new();
+    let mut parsed = 0usize;
+    let mut diverged = false;
+    for ((rel, _), item) in work.into_iter().zip(published) {
+        diverged |= item.diverged;
+        if let Some(digest) = item.digest {
+            leaf_rows.push((rel.clone(), digest));
+        }
+        let Some(rel_str) = rel.to_str() else {
+            continue;
+        };
+        match item.body {
+            PublishedBody::Absent => {}
+            PublishedBody::Slot(slot) => {
+                parsed += 1;
+                slot_rows.push((rel_str.to_owned(), slot));
+            }
+            PublishedBody::Unserved(why) => {
+                unserved.insert(rel_str.to_owned(), why);
+            }
+        }
+    }
+    // `work` is sorted by `PathBuf` (component order), which can differ from
+    // `String` byte order across directories (e.g. `a/b.md` vs `a-b.md`); sort
+    // `slot_rows` by `String` so `GenerationMap::from_iter` always hits its
+    // linear bottom-up `pack` fast path.
+    slot_rows.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let indexed = slot_rows.len();
+    let owned_aliases: Vec<Vec<String>>;
+    let index = if slot_rows
+        .first()
+        .is_some_and(|(_, s)| S::indexed_aliases_slice(s).is_some())
+    {
+        model::CorpusIndex::from_sorted_aliases(
+            slot_rows
+                .iter()
+                .map(|(p, s)| (p.as_str(), S::indexed_aliases_slice(s).unwrap_or(&[]))),
+        )
+    } else {
+        owned_aliases = slot_rows
+            .iter()
+            .map(|(_, s)| S::indexed_aliases(s))
+            .collect();
+        model::CorpusIndex::from_sorted_aliases(
+            slot_rows
+                .iter()
+                .zip(&owned_aliases)
+                .map(|((p, _), aliases)| (p.as_str(), aliases.as_slice())),
+        )
+    };
+    let docs: S = slot_rows.into_iter().collect();
+    let leaves: model::Leaves = leaf_rows.into_iter().collect();
+    (
+        docs,
+        unserved,
+        leaves,
+        Arc::new(index),
+        parsed,
+        indexed,
+        diverged,
+    )
+}
+
+fn apply_incremental_parallel<S: SlotMap>(
+    prior: &CorpusPrior<'_, S>,
+    work: Vec<&LeafMove>,
+    published: Vec<PublishedMover<S::Slot>>,
+) -> io::Result<AssembledCorpus<S>> {
+    let mut docs = prior.docs.clone();
+    let mut unserved = prior.unserved.clone();
+    let mut leaves = prior.leaves.clone();
+    let mut index = prior.index.cloned();
+    let mut parsed = 0usize;
+    let mut indexed = 0usize;
+    let mut diverged = false;
+    for ((rel, _), item) in work.into_iter().zip(published) {
+        let rel_str = rel.to_str();
+        let was = rel_str
+            .and_then(|rel| docs.get(rel))
+            .map(S::indexed_aliases);
+        if let Some(rel) = rel_str {
+            unserved.remove(rel);
+        }
+        diverged |= item.diverged;
+        if let Some(digest) = item.digest {
+            leaves.insert(rel.clone(), digest);
+        } else {
+            leaves.remove(rel);
+        }
+        let Some(rel_str) = rel_str else {
+            continue;
+        };
+        match item.body {
+            PublishedBody::Absent => {
+                if let Some(index) = index.as_mut()
+                    && let Some(was) = was.as_deref()
+                {
+                    Arc::make_mut(index).remove_aliases(rel_str, was);
+                }
+                docs.remove(rel_str);
+            }
+            PublishedBody::Unserved(condition) => {
+                if let Some(index) = index.as_mut()
+                    && let Some(was) = was.as_deref()
+                {
+                    Arc::make_mut(index).remove_aliases(rel_str, was);
+                }
+                unserved.insert(rel_str.to_owned(), condition);
+                docs.remove(rel_str);
+            }
+            PublishedBody::Slot(slot) => {
+                parsed += 1;
+                if let Some(index) = index.as_mut() {
+                    let now_aliases = S::indexed_aliases(&slot);
+                    indexed +=
+                        patch_index_aliases(index, rel_str, was.as_deref(), Some(now_aliases));
+                }
+                docs.insert(rel_str.to_owned(), slot);
+            }
+        }
+    }
+    let index = if let Some(index) = index {
+        index
+    } else {
+        indexed = docs.len();
+        Arc::new(docs.index()?)
+    };
+    Ok((docs, unserved, leaves, index, parsed, indexed, diverged))
+}
+
+/// Parallel bounded-memory form of [`update_corpus_with`] (merkle-spec §6.8):
+/// when `moves` (plus any prior holes) reaches `PARALLEL_UPDATE_FLOOR`, a
+/// bounded worker pool (`2..=8` threads) loads each mover, calls `publish`
+/// on that worker thread with the parsed document and its verified leaf
+/// digest, and drops the document tree before claiming the next mover.
+/// At most one parsed document tree per worker is live at once, avoiding an
+/// eager corpus allocation while utilizing the host's cores.
+///
+/// Preserves deterministic lowest-index error semantics: on any read,
+/// cancellation or `publish` failure, workers stop claiming new indices and
+/// the refusal of the lowest failing index in `work` order is returned.
+///
+/// # Errors
+/// As [`update_corpus_with`].
+pub fn update_corpus_with_parallel<S, F>(
+    root: &WorkspaceRoot,
+    prior: &CorpusPrior<'_, S>,
+    moves: &[LeafMove],
+    fresh_root: Option<&model::MerkleRoot>,
+    publish: F,
+) -> io::Result<CorpusUpdate<S>>
+where
+    S: SlotMap + FromIterator<(String, S::Slot)>,
+    S::Slot: Send + Sync,
+    F: Fn(&str, model::Document, [u8; 32]) -> io::Result<S::Slot> + Sync,
+{
+    let domain = domain::Domain::load(root)?;
+    let holes = if prior.docs.len() + prior.unserved.len() == prior.leaves.len() {
+        Vec::new()
+    } else {
+        let planned: std::collections::BTreeSet<&PathBuf> =
+            moves.iter().map(|(rel, _)| rel).collect();
+        let mut holes = prior_holes(prior);
+        holes.retain(|(rel, _)| !planned.contains(rel));
+        holes
+    };
+    let work: Vec<&LeafMove> = moves.iter().chain(&holes).collect();
+    if work.len() < PARALLEL_UPDATE_FLOOR {
+        return update_corpus_at(root, prior, moves, fresh_root, usize::MAX, |rel, doc| {
+            let digest = model::leaf_digest(doc.raw.as_bytes());
+            publish(rel, doc, digest)
+        });
+    }
+
+    let published = load_and_publish_parallel(root, &work, publish)?;
+    let touched: Vec<String> = work
+        .iter()
+        .filter_map(|(rel, _)| rel.to_str().map(str::to_owned))
+        .collect();
+    let prior_empty = prior.docs.is_empty() && prior.unserved.is_empty() && prior.leaves.is_empty();
+    let strictly_sorted = work.windows(2).all(|w| w[0].0 < w[1].0);
+
+    let (docs, unserved, leaves, index, parsed, indexed, diverged) =
+        if prior_empty && strictly_sorted {
+            assemble_cold_parallel(work, published)
+        } else {
+            apply_incremental_parallel(prior, work, published)?
+        };
+
+    let folded = match fresh_root {
+        Some(root) if !diverged => root.clone(),
+        _ => {
+            let leaf_refs: Vec<(&[u8], [u8; 32])> =
+                leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
+            served_root(&leaf_refs, domain.version())
+        }
+    };
+    Ok(CorpusUpdate {
+        index,
+        docs,
+        unserved,
+        leaves,
+        root: folded,
+        parsed,
+        indexed,
+        touched,
+    })
+}
+
+/// [`patch_index`] driven directly from a slot's recorded aliases so an
+/// incremental parallel pass never re-borrows the dropped document.
+fn patch_index_aliases(
+    index: &mut Arc<model::CorpusIndex>,
+    rel: &str,
+    was: Option<&[String]>,
+    now: Option<Vec<String>>,
+) -> usize {
+    match (was, now) {
+        (Some(was), Some(now)) => {
+            if was == now.as_slice() {
+                return 0;
+            }
+            Arc::make_mut(index).replace_aliases(rel, was, now);
+            1
+        }
+        (None, Some(now)) => {
+            Arc::make_mut(index).insert_ordered_aliases(rel, &now);
+            1
+        }
+        (Some(was), None) => {
+            Arc::make_mut(index).remove_aliases(rel, was);
+            0
+        }
+        (None, None) => 0,
+    }
 }
 
 /// [`update_corpus`] over any [`SlotMap`]: each parsed mover is entered into
@@ -7233,7 +7612,13 @@ impl WriteLock {
         let dir = root.0.join(".meridian");
         match fs::create_dir(&dir) {
             Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                match fs::symlink_metadata(&dir) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => return Err(err),
+                    Err(meta_err) => return Err(meta_err),
+                }
+            }
             Err(err) => return Err(err),
         }
         let file = fs::OpenOptions::new()
@@ -16527,5 +16912,116 @@ mod stable_trust_tests {
         );
         assert_eq!(retired.0.len(), 3);
         assert_eq!(watcher.heap_bytes(), expected(&watcher));
+    }
+
+    #[test]
+    fn update_corpus_with_parallel_matches_serial_and_returns_lowest_error() {
+        use crate::{
+            CorpusPrior, LeafMove, WorkspaceRoot, update_corpus_with, update_corpus_with_parallel,
+        };
+        use std::io;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(tmp.path().to_path_buf());
+        let mut moves: Vec<LeafMove> = Vec::new();
+        for i in 0..48 {
+            let rel = PathBuf::from(format!("dir/page-{i:03}.md"));
+            let full = tmp.path().join(&rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            let text = if i == 15 {
+                // Invalid UTF-8 member
+                std::fs::write(&full, b"\xff\xfeinvalid").unwrap();
+                moves.push((rel, Some(model::leaf_digest(b"\xff\xfeinvalid"))));
+                continue;
+            } else {
+                format!("---\naliases: [al-{}, shared-al]\n---\n# Page {i}\n", i % 5)
+            };
+            std::fs::write(&full, &text).unwrap();
+            moves.push((rel, Some(model::leaf_digest(text.as_bytes()))));
+        }
+        // Vanished mover in the planned list
+        moves.push((PathBuf::from("dir/vanished.md"), Some([0x11; 32])));
+        moves.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let empty_docs = model::Docs::new();
+        let empty_unserved = std::collections::BTreeMap::new();
+        let empty_leaves = model::Leaves::new();
+        let empty_index = Arc::new(model::CorpusIndex::new());
+        let prior = CorpusPrior {
+            docs: &empty_docs,
+            unserved: &empty_unserved,
+            leaves: &empty_leaves,
+            index: Some(&empty_index),
+        };
+
+        let serial = update_corpus_with(&root, &prior, &moves, None, |_, doc| Ok(Arc::new(doc)))
+            .expect("serial cold build");
+        let parallel =
+            update_corpus_with_parallel(&root, &prior, &moves, None, |_, doc, digest| {
+                assert_eq!(model::leaf_digest(doc.raw.as_bytes()), digest);
+                Ok(Arc::new(doc))
+            })
+            .expect("parallel cold build");
+
+        assert_eq!(parallel.root, serial.root);
+        assert_eq!(parallel.leaves, serial.leaves);
+        assert_eq!(parallel.unserved, serial.unserved);
+        assert_eq!(parallel.index, serial.index);
+        assert_eq!(parallel.parsed, serial.parsed);
+        assert_eq!(parallel.touched, serial.touched);
+        assert_eq!(parallel.docs.len(), serial.docs.len());
+
+        // Incremental parallel pass (>= 16 movers) on non-empty prior must match serial too.
+        let mut inc_moves: Vec<LeafMove> = Vec::new();
+        for i in 0..20 {
+            let rel = PathBuf::from(format!("dir/page-{i:03}.md"));
+            if i == 15 {
+                // Remove invalid UTF-8 member
+                std::fs::remove_file(tmp.path().join(&rel)).unwrap();
+                inc_moves.push((rel, None));
+            } else {
+                let text = format!("---\naliases: [updated-{i}]\n---\n# Updated {i}\n");
+                std::fs::write(tmp.path().join(&rel), &text).unwrap();
+                inc_moves.push((rel, Some(model::leaf_digest(text.as_bytes()))));
+            }
+        }
+        let inc_prior = CorpusPrior {
+            docs: &serial.docs,
+            unserved: &serial.unserved,
+            leaves: &serial.leaves,
+            index: Some(&serial.index),
+        };
+        let inc_serial = update_corpus_with(&root, &inc_prior, &inc_moves, None, |_, doc| {
+            Ok(Arc::new(doc))
+        })
+        .expect("serial incremental");
+        let inc_parallel =
+            update_corpus_with_parallel(&root, &inc_prior, &inc_moves, None, |_, doc, digest| {
+                assert_eq!(model::leaf_digest(doc.raw.as_bytes()), digest);
+                Ok(Arc::new(doc))
+            })
+            .expect("parallel incremental");
+        assert_eq!(inc_parallel.root, inc_serial.root);
+        assert_eq!(inc_parallel.leaves, inc_serial.leaves);
+        assert_eq!(inc_parallel.unserved, inc_serial.unserved);
+        assert_eq!(inc_parallel.index, inc_serial.index);
+
+        // Lowest-index publish failure wins deterministically when multiple indices fail.
+        let err = update_corpus_with_parallel(&root, &prior, &moves, None, |rel, doc, _| {
+            if rel == "dir/page-005.md" {
+                return Err(io::Error::other("fail-005"));
+            }
+            if rel == "dir/page-030.md" {
+                return Err(io::Error::other("fail-030"));
+            }
+            Ok(Arc::new(doc))
+        })
+        .expect_err("lowest-index error must be returned");
+        assert!(
+            err.to_string().contains("fail-005"),
+            "expected lowest-index fail-005, got: {err}"
+        );
     }
 }
