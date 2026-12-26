@@ -2232,6 +2232,16 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   the taking still holds the older body and compares with that; any path told
   without reaching a hook keeps its oldest unfed `before` body as hook debt on
   `WatchState`, settled at the next step, commit, or lagging read of that path.
+  A debt entry lives only while `behind` stands at the unfed outside change's
+  leaf: when a committing door moves, removes, rescopes out, or blindly follows
+  that path, `record` settles it against `pre_commit` (or a non-blocking
+  `O_NOFOLLOW` verified read via `fs::read_member_nofollow` for departing
+  rescoped members, under both `Follow::Journal` and `Follow::Whole`) or drops
+  and logs it honestly in one place (`WatchState::move_onto` enforces this
+  infallibly under the state lock) rather than stranding debt or firing on the
+  door's own edit. While a path still stands in `behind`, `drain` preserves debt
+  on retryable `pin_bytes` refusals (`model::catalog::is_transient` or transient
+  I/O) and clears it on lasting backing faults so handover flushes never wedge.
   So while a place is open no lagging body is read ahead, and once one is told,
   the later steps and the watch that lagged on its old body lag on its new one.
   A file off the disk that nobody told a change of, one saved in place, keeps
