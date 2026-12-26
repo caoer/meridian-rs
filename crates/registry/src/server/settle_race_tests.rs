@@ -846,7 +846,7 @@ fn a_wide_guard_vouch_requeues_pending_all_without_rebaselining_under_flock() {
     // across the probe until `cookie_seen()` advances.
     let seen_before = feed.cookie_seen();
     let apply_guard = feed.lock_apply(None).expect("acquire apply_gate");
-    let outcome = std::thread::scope(|s| {
+    let outcome = thread::scope(|s| {
         let reg_ref = &registry;
         let root_ref = &root;
         let ring_ref = &ring;
@@ -857,7 +857,7 @@ fn a_wide_guard_vouch_requeues_pending_all_without_rebaselining_under_flock() {
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while feed.cookie_seen() == seen_before && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1));
         }
         assert!(
             feed.cookie_seen() > seen_before,
