@@ -2249,6 +2249,65 @@ fn r3_p0_noncollapsing_applies_unwatched_edit_and_preserves_looked_on_doubt() {
     b.server.shutdown();
 }
 
+/// `door_observation_probe`'s `ProbeOutcome::LookTimedOut` arm runs under
+/// `.meridian/write.lock` and must never execute `Rung::Rebaseline` on a queued
+/// `Pending::All(InstanceChange)`. It must requeue `Pending::All` intact and
+/// return `LookTimedOut` without bumping `memo.instance_id()`.
+#[test]
+fn door_observation_probe_look_timed_out_refuses_pending_all_rebaseline_and_requeues() {
+    let b = bench();
+    for i in 0..8 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    let cache = b.server.registry.domain_cache(&b.ws);
+    let instance_id = cache.lock().unwrap().instance_id();
+
+    // Park the unwatched look right after the cookie is sighted and BEFORE
+    // `look_at_unwatched` returns; queue `Pending::All(InstanceChange)` while
+    // parked and let the 500 ms probe budget expire so `cookie_probe_outcome`
+    // returns `ProbeOutcome::LookTimedOut` with `Pending::All(InstanceChange)`
+    // queued for `door_observation_probe`'s `LookTimedOut` arm.
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    b.feed.set_pause_before_read_dir(arrived_tx, release_rx);
+
+    let probe = std::thread::scope(|s| {
+        let reg_ref = &b.server.registry;
+        let ws_ref = &b.ws;
+        let cache_ref = &cache;
+        let handle = s.spawn(move || {
+            reg_ref.door_observation_probe(ws_ref, cache_ref, Duration::from_millis(500))
+        });
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("unwatched look must park after cookie sighting");
+        b.feed.rescan(crate::feed::RescanCause::InstanceChange);
+        std::thread::sleep(Duration::from_millis(600));
+        let _ = release_tx.send(());
+        handle.join().unwrap()
+    });
+
+    assert!(
+        matches!(probe, crate::registry::VouchedProbe::LookTimedOut),
+        "expected LookTimedOut on slow unwatched look (got {probe:?})"
+    );
+    assert_eq!(
+        cache.lock().unwrap().instance_id(),
+        instance_id,
+        "LookTimedOut arm must not run Rung::Rebaseline under write.lock"
+    );
+    assert!(
+        matches!(
+            b.feed.take(),
+            crate::feed::Pending::All(crate::feed::RescanCause::InstanceChange)
+        ),
+        "Pending::All(InstanceChange) must stay requeued after LookTimedOut"
+    );
+
+    b.server.shutdown();
+}
+
 /// Round 11 Row 5 guard: when `apply_pending_and_lock_inner` runs
 /// `enter_unlisted` and drops `Mutex<DomainCache>` before `commit_paths_apply`,
 /// an in-flight floor sweep committing during that off-lock window must NOT

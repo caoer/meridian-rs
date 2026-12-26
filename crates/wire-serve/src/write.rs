@@ -110,6 +110,21 @@ pub struct PremiseVouchExpectation<'a> {
     pub scope: &'a fs::domain::Scope,
 }
 
+/// Outcome of vouching an ordered live feed under the write lock for a wide
+/// guard (`if_root` or folder premise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VouchWide {
+    /// No ordered live feed is active (dead or unordered stream): stay
+    /// admitted with the stated gap rather than refusing forever.
+    NotApplicable,
+    /// Every event emitted before the write lock was taken has landed in the
+    /// memo.
+    Vouched,
+    /// The ordered live feed did not vouch within its bounded budget
+    /// (`DETECT_CADENCE`): release the write lock and refresh outside it.
+    Missed,
+}
+
 /// What a write door asks of the feed behind its memo (merkle-spec §6.1).
 pub trait DoorFeed {
     /// Bring the memo up to date with the disk for guards wider than one
@@ -123,6 +138,17 @@ pub trait DoorFeed {
         if_root: Option<&Root>,
         premises: &[crate::guard::Premise],
     ) -> std::io::Result<bool>;
+
+    /// On an ordered live feed, vouch under the write lock that events emitted
+    /// after [`Self::refresh`] have landed in the memo (capped at
+    /// `DETECT_CADENCE`). Default: [`VouchWide::NotApplicable`].
+    ///
+    /// # Errors
+    /// `WouldBlock` when the daemon is stopping, the workspace pair was
+    /// replaced, or the admission deadline has elapsed.
+    fn vouch_wide(&self) -> std::io::Result<VouchWide> {
+        Ok(VouchWide::NotApplicable)
+    }
 
     /// Lock the memo within `budget`, with the events delivered since
     /// [`Self::refresh`] applied when that call was needed.
@@ -273,6 +299,7 @@ impl<'a> WriteCacheHandle<'a> {
 
     /// [`DoorFeed::refresh`] plus unlocked file-premise pre-verification,
     /// called right before `.meridian/write.lock` is acquired.
+    #[cfg(test)]
     fn refresh(&self, root: &fs::WorkspaceRoot, guards: Guards<'_>) -> Result<(), Box<ErrorBody>> {
         self.refresh_with_sql(root, guards, false)
     }
@@ -294,6 +321,51 @@ impl<'a> WriteCacheHandle<'a> {
         let pre = preverify_file_premises(root, self, guards.premises)?;
         self.preverified.replace(pre);
         Ok(())
+    }
+
+    /// Refresh wide guards outside the flock, acquire `.meridian/write.lock`,
+    /// and — when a wide guard runs on an ordered live feed — vouch once under
+    /// the lock so events emitted after `refresh` have landed before the commit
+    /// hold. On a first miss, drop the write lock and refresh once more outside
+    /// it; on a second miss (or without an ordered live feed), stay admitted
+    /// with the stated gap rather than refusing forever.
+    fn acquire_and_vouch(
+        &self,
+        root: &fs::WorkspaceRoot,
+        guards: Guards<'_>,
+    ) -> Result<fs::WriteLock, Box<ErrorBody>> {
+        self.acquire_and_vouch_with_sql(root, guards, false)
+    }
+
+    /// [`Self::acquire_and_vouch`], preserving [`Self::refresh_with_sql`]'s
+    /// `used_sql` flag across the initial refresh and any vouch-miss retry.
+    fn acquire_and_vouch_with_sql(
+        &self,
+        root: &fs::WorkspaceRoot,
+        guards: Guards<'_>,
+        used_sql: bool,
+    ) -> Result<fs::WriteLock, Box<ErrorBody>> {
+        for attempt in 0..2 {
+            self.refresh_with_sql(root, guards, used_sql)?;
+            let flock = acquire_write_lock(root)?;
+            if !self.wide.get() {
+                return Ok(flock);
+            }
+            let Some(feed) = self.feed else {
+                return Ok(flock);
+            };
+            self.check_deadline()?;
+            match feed.vouch_wide().map_err(|e| door_memo_refusal(&e))? {
+                VouchWide::Missed if attempt == 0 => {
+                    drop(flock);
+                    fs::caller::check().map_err(|e| door_memo_refusal(&e))?;
+                }
+                VouchWide::Vouched | VouchWide::NotApplicable | VouchWide::Missed => {
+                    return Ok(flock);
+                }
+            }
+        }
+        unreachable!("two-attempt bounded vouch loop returns on attempt 1")
     }
 
     /// Refuse a stale `if_root` before preparation, off the flock. The memo's
@@ -975,8 +1047,7 @@ fn check_guards_precedence(
     if guards.is_empty() {
         return Ok(());
     }
-    door.refresh(root, guards)?;
-    let _flock = acquire_write_lock(root)?;
+    let _flock = door.acquire_and_vouch(root, guards)?;
     let root_before = settled_root(root, seq, door, targets.iter().copied())?;
     world_guard(guards.if_root, &root_before)?;
     drop(door.hold(root, guards, targets)?);
@@ -1241,8 +1312,7 @@ pub fn splice_until(
     };
     #[cfg(test)]
     run_before_commit_lock();
-    door.refresh(root, guards)?;
-    let flock = acquire_write_lock(root)?;
+    let flock = door.acquire_and_vouch(root, guards)?;
     // Round 3 row 6: re-verify the pre-flock armed-law snapshot under
     // `.meridian/write.lock` so a rule armed (or pinned page edited) between
     // entry resolution and flock still judges this pin splice. If middleware
@@ -2251,9 +2321,8 @@ fn splice_commit_only_lock(
         #[cfg(test)]
         run_before_commit_lock();
 
-        door.refresh_with_sql(root, guards, mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
-        let flock = acquire_write_lock(root)?;
+        let flock = door.acquire_and_vouch_with_sql(root, guards, mw.used_sql)?;
         let receipt = args.receipt.as_ref().map(|addr| &addr.path);
         let targets: Vec<&Path> = std::iter::once(&args.path)
             .chain(mw_entries.iter().map(|entry| &entry.path))
@@ -3502,10 +3571,8 @@ fn splice_pin_commit_only_lock(
         run_before_commit_lock();
 
         door.check_deadline()?;
-        door.refresh_with_sql(root, guards, mw.used_sql)?;
-
         // ── Commit instant (tree flock held only from here to return/retry) ──
-        let flock = acquire_write_lock(root)?;
+        let flock = door.acquire_and_vouch_with_sql(root, guards, mw.used_sql)?;
         door.check_deadline()?;
 
         let promo_target_in_root: Option<Path> = pin
@@ -4000,8 +4067,7 @@ pub fn splice_set_until(
         .map(|file| &file.path)
         .chain(receipt)
         .collect();
-    door.refresh(root, guards)?;
-    let flock = acquire_write_lock(root)?;
+    let flock = door.acquire_and_vouch(root, guards)?;
 
     let root_before = settled_root(root, seq, &door, targets.iter().copied())?;
     // §5.1 order: the world guard and the §5.4 premises first, once for the
@@ -5258,9 +5324,8 @@ pub fn create_until(
 
         #[cfg(test)]
         run_before_commit_lock();
-        door.refresh_with_sql(root, guards, birth_mw.used_sql)?;
         // ── Commit instant (tree flock held only from here to return/retry) ──
-        let flock = acquire_write_lock(root)?;
+        let flock = door.acquire_and_vouch_with_sql(root, guards, birth_mw.used_sql)?;
         let root_before = settled_root(root, seq, &door, [&args.path])?;
         world_guard(args.if_root.as_ref(), &root_before)?;
         if !args.dry {
@@ -6013,8 +6078,7 @@ pub fn lock_write_with_cache(
 
     // Commit instant: acquire the tree flock, read chain head, verify world
     // guard and pre-image, atomic rename, overlay + fold, emit Delta.
-    door.refresh(root, guards)?;
-    let flock = acquire_write_lock(root)?;
+    let flock = door.acquire_and_vouch(root, guards)?;
     let root_before = settled_root(root, seq, &door, [&args.path])?;
     world_guard(args.if_root.as_ref(), &root_before)?;
     let pending_syncs;
