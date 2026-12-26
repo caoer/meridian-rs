@@ -2091,9 +2091,14 @@ guarded put):**
   already separates from the heading is body content and is replaced like any
   other. Removing the heading's id is a `replace`. Those lines are the
   heading's address, not its content: a section holding only them is empty to
-  the def check (`required-before-terminal`). The `check_write` candidate
-  applies the same rule, with the first-line heading echo, so the pre-flight
-  judges the bytes the splice commits.
+  the def check (`required-before-terminal`).
+- **One lowering for both doors:** the `check_write` candidate lowers
+  `replace_section` on a heading through the same code as the splice
+  (`crates/model/src/replace_section.rs`): containment, the first-line echo,
+  the heading's ids and the hygiene boundaries. The candidate's bytes are the
+  bytes the splice commits, and a payload that escapes refuses there too,
+  `class: "rebuild"`, code `E_PAYLOAD_ESCAPES_SECTION`, with the same
+  `payload_escapes_section` teaching.
 - **One refusal carries both facts:** the gate runs at plan lowering, before
   the §5.1 CAS comparison, against the same flocked pre-image CAS reads. A
   payload that escapes and a stale `rev` produce one refusal, carrying the

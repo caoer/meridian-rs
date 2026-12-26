@@ -8,12 +8,15 @@
 //! the `replace_section` lowering, the `check_write` candidate rebuild, and the
 //! def check's emptiness test.
 
-/// The id an own-line block anchor line carries: the line, trimmed, is `^id`
+/// The id an own-line block anchor line carries: the line, with ASCII blanks
+/// (space, tab, CR, LF — the set the anchor scan accepts) trimmed, is `^id`
 /// with `id` non-empty ASCII alphanumerics and `-`. `line` may carry its
 /// terminator.
 #[must_use]
 pub fn own_line_anchor_id(line: &str) -> Option<&str> {
-    let rest = line.trim().strip_prefix('^')?;
+    let rest = line
+        .trim_matches([' ', '\t', '\r', '\n'])
+        .strip_prefix('^')?;
     (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .then_some(rest)
 }
