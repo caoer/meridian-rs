@@ -747,6 +747,20 @@ impl WatchState {
         Retired(retired)
     }
 
+    /// Clear every pending hook-debt entry (used when the workspace root
+    /// directory itself was replaced on disk so old-root debt can never be
+    /// settled off the new root), returning retired handles to drop off lock
+    /// and bumping `debt_epoch`. Preserves `debt ⊆ behind` (`debt` is empty)
+    /// while leaving `behind` accurate for `watch.step` against `self.root`.
+    pub fn clear_all_debt(&mut self) -> Retired {
+        if self.debt.is_empty() {
+            return Retired::default();
+        }
+        let retired = std::mem::take(&mut self.debt).into_values().collect();
+        self.debt_epoch = self.debt_epoch.wrapping_add(1);
+        Retired(retired)
+    }
+
     /// `told` reached the hooks with `bodies` (stamped at `new_ver`). A member
     /// that still lags at the exact body version `told` started from advances
     /// onto `bodies` at `new_ver`.

@@ -217,6 +217,13 @@ struct HandoverTiming {
 struct RingState {
     ring: RootRing,
     watch: WatchState,
+    /// Unix `(dev, ino)` of the workspace root directory that primed `watch`
+    /// and owns any open `holes` or `watch.debt`. `None` while unprimed
+    /// (`watch.root().is_none()`). Checked against `CheckedRoot` on every
+    /// handover drain/flush so a concurrent warm on a replacement root `R2`
+    /// can never pair `R1`'s ring/holes/debt with `CheckedRoot(R2)`.
+    #[cfg(unix)]
+    root_id: Option<(u64, u64)>,
     /// When a detection cycle last completed (coalescing window). `None` until
     /// first cycle so the first subscriber detects immediately.
     last_detect: Option<Instant>,
@@ -245,6 +252,21 @@ struct Hole {
 }
 
 impl RingState {
+    /// Whether `checked` still matches disk AND (when this ring is primed)
+    /// matches this ring's recorded root identity.
+    fn matches_checked(&self, checked: &crate::registry::CheckedRoot, workspace: &Path) -> bool {
+        if !checked.still_matches(workspace) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            if self.watch.root().is_some() && !checked.matches_ring_root(self.root_id) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The numbered changes behind `seq`, in order.
     fn steps_after(&self, seq: u64) -> Vec<Arc<Step>> {
         let later = self.holes.iter().filter(|hole| hole.seq > seq);
@@ -426,6 +448,8 @@ impl WorkspaceRing {
             state: Mutex::new(RingState {
                 ring,
                 watch,
+                #[cfg(unix)]
+                root_id: None,
                 last_detect: None,
                 last_floor: None,
                 holes: VecDeque::new(),
@@ -781,7 +805,7 @@ impl WorkspaceRing {
         Box::new(busy)
     }
 
-    fn require_published_prime_root(
+    fn require_published_pair_root(
         &self,
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
@@ -800,11 +824,87 @@ impl WorkspaceRing {
             })
     }
 
+    fn require_published_prime_root(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        what: &str,
+    ) -> Result<crate::registry::CheckedRoot, Box<ErrorBody>> {
+        let checked = self.require_published_pair_root(ws_root, registry, cache, what)?;
+        #[cfg(unix)]
+        {
+            let state = self.state();
+            if state.watch.root().is_some() && !checked.matches_ring_root(state.root_id) {
+                return Err(Self::busy_err(format!(
+                    "{what}: workspace ring root identity does not match published cache root"
+                )));
+            }
+        }
+        Ok(checked)
+    }
+
+    /// Whether the workspace directory currently on disk matches this primed
+    /// ring's recorded root identity (Unix `(dev, ino)` equality; non-Unix
+    /// directory presence).
+    fn disk_matches_ring_root(&self, workspace: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            let state = self.state();
+            if state.watch.root().is_none() {
+                return workspace.is_dir();
+            }
+            state.root_id.is_some() && crate::feed::dir_identity(workspace).ok() == state.root_id
+        }
+        #[cfg(not(unix))]
+        {
+            workspace.is_dir()
+        }
+    }
+
+    /// Honestly abandon unrecoverable old-root `holes` and `watch.debt` when
+    /// the workspace root directory on disk no longer matches this ring's
+    /// recorded `root_id`: calls `RootRing::skip_unread` when any open hole
+    /// existed so subscribers see a clean `OutsideHistory` resync gap, clears
+    /// `state.holes`, calls `WatchState::clear_all_debt` (preserving
+    /// `debt ⊆ behind` and bumping `debt_epoch`), and drops retired handles
+    /// strictly outside `ring.state`.
+    fn abandon_replaced_root_pending(&self, ws_root: &fs::WorkspaceRoot) {
+        let (dropped_holes, retired_debt) = {
+            let mut state = self.state_to_push();
+            let replaced = {
+                #[cfg(unix)]
+                {
+                    state.watch.root().is_some()
+                        && (state.root_id.is_none()
+                            || crate::feed::dir_identity(&ws_root.0).ok() != state.root_id)
+                }
+                #[cfg(not(unix))]
+                {
+                    !ws_root.0.is_dir()
+                }
+            };
+            if !replaced {
+                return;
+            }
+            let dropped_holes = if !state.holes.is_empty() || state.ring.first_open().is_some() {
+                let _ = state.ring.skip_unread();
+                std::mem::take(&mut state.holes)
+            } else {
+                VecDeque::new()
+            };
+            let retired_debt = state.watch.clear_all_debt();
+            (dropped_holes, retired_debt)
+        };
+        drop(dropped_holes);
+        drop(retired_debt);
+    }
+
     /// Borrow-and-lock choke point for ring handover/flush reads of a
     /// published memo: verifies `is_published_prime_pair` +
-    /// `require_published_cache_root`, locks `cache` (bounded by `deadline`
-    /// when `Some`), and re-verifies `CheckedRoot::still_matches` under
-    /// `Mutex<DomainCache>`.
+    /// `require_published_cache_root` + ring root identity, locks `cache`
+    /// (bounded by `deadline` when `Some`), and re-verifies
+    /// `CheckedRoot::still_matches` under `Mutex<DomainCache>`.
     fn lock_published_memo<'c>(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -824,6 +924,41 @@ impl WorkspaceRing {
             Some(end) => lock_memo_within(cache, end)?,
             None => cache.lock().unwrap_or_else(PoisonError::into_inner),
         };
+        if !checked.still_matches(&ws_root.0) {
+            drop(memo);
+            let _ = registry.require_published_cache_root(&ws_root.0, cache);
+            return Err(Self::busy_err(format!(
+                "{what}: workspace root replaced while waiting for memo lock"
+            )));
+        }
+        Ok((memo, checked))
+    }
+
+    /// Unquiesced prep variant of [`Self::lock_published_memo`]: verifies
+    /// `require_published_pair_root` matches `expected` (allowing an
+    /// `R1 -> R2` root transition after `holes`/`debt` are empty while still
+    /// refusing any mid-prep `R2 -> R3` replacement).
+    fn lock_published_memo_for_root<'c>(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        cache: &'c Arc<Mutex<fs::DomainCache>>,
+        expected: &crate::registry::CheckedRoot,
+        what: &str,
+    ) -> Result<
+        (
+            MutexGuard<'c, fs::DomainCache>,
+            crate::registry::CheckedRoot,
+        ),
+        Box<ErrorBody>,
+    > {
+        let checked = self.require_published_pair_root(ws_root, registry, cache, what)?;
+        if checked != *expected {
+            return Err(Self::busy_err(format!(
+                "{what}: workspace root replaced during pre-quiesce prep"
+            )));
+        }
+        let memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
         if !checked.still_matches(&ws_root.0) {
             drop(memo);
             let _ = registry.require_published_cache_root(&ws_root.0, cache);
@@ -908,6 +1043,7 @@ impl WorkspaceRing {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_staged_checked(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -916,21 +1052,34 @@ impl WorkspaceRing {
         checked: &crate::registry::CheckedRoot,
         step: &Step,
         minted: Minted,
+        allow_root_transition: bool,
     ) -> Result<Option<(wire_serve::watch::Retired, bool)>, Box<ErrorBody>> {
         let published = {
             let mut state = self.state_to_push();
-            if !checked.still_matches(&ws_root.0) {
+            let root_ok = state.matches_checked(checked, &ws_root.0)
+                || (allow_root_transition
+                    && checked.still_matches(&ws_root.0)
+                    && state.holes.is_empty()
+                    && !state.watch.has_debt());
+            if !root_ok {
                 drop(state);
                 let _ = registry.require_published_cache_root(&ws_root.0, cache);
                 return Err(Self::busy_err(
                     "workspace root replaced before staged handover publish",
                 ));
             }
-            if state.holes.is_empty() && step.still_matches(&state.watch) {
+            if state.holes.is_empty()
+                && (!allow_root_transition || !state.watch.has_debt())
+                && step.still_matches(&state.watch)
+            {
                 let RingState { ring, watch, .. } = &mut *state;
                 let (_, retired) = wire_serve::watch::publish(ring, watch, step, minted);
                 let settled = !watch.has_debt();
                 if settled {
+                    #[cfg(unix)]
+                    if allow_root_transition {
+                        state.root_id = checked.root_id();
+                    }
                     let now = Instant::now();
                     state.last_detect = Some(now);
                     state.last_floor = Some(now);
@@ -958,10 +1107,16 @@ impl WorkspaceRing {
         cache: &Arc<Mutex<fs::DomainCache>>,
         checked: &crate::registry::CheckedRoot,
         seen: &Observation,
+        allow_root_transition: bool,
     ) -> Result<bool, Box<ErrorBody>> {
         let step = {
             let mut state = self.state_to_push();
-            if !checked.still_matches(&ws_root.0) {
+            let root_ok = state.matches_checked(checked, &ws_root.0)
+                || (allow_root_transition
+                    && checked.still_matches(&ws_root.0)
+                    && state.holes.is_empty()
+                    && !state.watch.has_debt());
+            if !root_ok {
                 drop(state);
                 let _ = registry.require_published_cache_root(&ws_root.0, cache);
                 return Err(Self::busy_err(
@@ -975,6 +1130,10 @@ impl WorkspaceRing {
             }
             let Some(step) = state.watch.step(seen) else {
                 state.watch.take_scope(&seen.scope);
+                #[cfg(unix)]
+                if allow_root_transition && state.holes.is_empty() && !state.watch.has_debt() {
+                    state.root_id = checked.root_id();
+                }
                 drop(state);
                 let _ = self.require_published_prime_root(
                     ws_root,
@@ -991,7 +1150,12 @@ impl WorkspaceRing {
         };
         let retired = {
             let mut state = self.state_to_push();
-            if !checked.still_matches(&ws_root.0) {
+            let root_ok = state.matches_checked(checked, &ws_root.0)
+                || (allow_root_transition
+                    && checked.still_matches(&ws_root.0)
+                    && state.holes.is_empty()
+                    && !state.watch.has_debt());
+            if !root_ok {
                 drop(state);
                 let _ = registry.require_published_cache_root(&ws_root.0, cache);
                 return Err(Self::busy_err(
@@ -1003,6 +1167,10 @@ impl WorkspaceRing {
             }
             let RingState { ring, watch, .. } = &mut *state;
             let (_, retired) = wire_serve::watch::publish(ring, watch, &step, minted);
+            #[cfg(unix)]
+            if allow_root_transition && !watch.has_debt() {
+                state.root_id = checked.root_id();
+            }
             retired
         };
         drop(retired);
@@ -1019,25 +1187,26 @@ impl WorkspaceRing {
         &self,
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
-    ) -> Result<Arc<Mutex<fs::DomainCache>>, Box<ErrorBody>> {
+    ) -> Result<(Arc<Mutex<fs::DomainCache>>, crate::registry::CheckedRoot), Box<ErrorBody>> {
         let mut cache = registry.domain_cache(&ws_root.0);
-        if self
-            .require_published_prime_root(ws_root, registry, &cache, "pre-quiesce subscribe prep")
-            .is_err()
+        match self.require_published_pair_root(ws_root, registry, &cache, "pre-quiesce subscribe prep")
         {
-            // `domain_cache` retires a `root_lost` feed (or a feed just
-            // collapsed by `require_published_cache_root`) and returns the
-            // detached cache; re-borrow once outside quiesce so `enter_cold`
-            // arms a fresh feed and publishes a cache we can populate.
-            cache = registry.domain_cache(&ws_root.0);
-            let _ = self.require_published_prime_root(
-                ws_root,
-                registry,
-                &cache,
-                "pre-quiesce subscribe prep",
-            )?;
+            Ok(checked) => Ok((cache, checked)),
+            Err(_) => {
+                // `domain_cache` retires a `root_lost` feed (or a feed just
+                // collapsed by `require_published_cache_root`) and returns the
+                // detached cache; re-borrow once outside quiesce so `enter_cold`
+                // arms a fresh feed and publishes a cache we can populate.
+                cache = registry.domain_cache(&ws_root.0);
+                let checked = self.require_published_pair_root(
+                    ws_root,
+                    registry,
+                    &cache,
+                    "pre-quiesce subscribe prep",
+                )?;
+                Ok((cache, checked))
+            }
         }
-        Ok(cache)
     }
 
     fn staged_matches_memo(
@@ -1045,14 +1214,15 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
         cache: &Arc<Mutex<fs::DomainCache>>,
+        expected: &crate::registry::CheckedRoot,
         step: &Step,
     ) -> Result<Option<crate::registry::CheckedRoot>, Box<ErrorBody>> {
         let (at_memo, checked) = {
-            let (mut memo, checked) = self.lock_published_memo(
+            let (mut memo, checked) = self.lock_published_memo_for_root(
                 ws_root,
                 registry,
                 cache,
-                None,
+                expected,
                 "pre-quiesce subscribe staged check",
             )?;
             let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
@@ -1074,11 +1244,12 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
         cache: &Arc<Mutex<fs::DomainCache>>,
+        expected: &crate::registry::CheckedRoot,
     ) -> Result<Option<(Step, Minted)>, Box<ErrorBody>> {
         if self.has_untold_or_debt() {
             return Ok(None);
         }
-        let (seen, _) = self.published_memo_observation(ws_root, registry, cache)?;
+        let (seen, _) = self.published_memo_observation(ws_root, registry, cache, expected)?;
         let Some(step) = self.state().watch.step(&seen) else {
             return Ok(None);
         };
@@ -1095,13 +1266,14 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
         cache: &Arc<Mutex<fs::DomainCache>>,
+        expected: &crate::registry::CheckedRoot,
     ) -> Result<bool, Box<ErrorBody>> {
         let (root, scope) = {
-            let (mut memo, _) = self.lock_published_memo(
+            let (mut memo, _) = self.lock_published_memo_for_root(
                 ws_root,
                 registry,
                 cache,
-                None,
+                expected,
                 "pre-quiesce subscribe baseline check",
             )?;
             let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
@@ -1116,13 +1288,14 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
         cache: &Arc<Mutex<fs::DomainCache>>,
+        expected: &crate::registry::CheckedRoot,
     ) -> Result<(Observation, crate::registry::CheckedRoot), Box<ErrorBody>> {
         let (raw, checked) = {
-            let (mut memo, checked) = self.lock_published_memo(
+            let (mut memo, checked) = self.lock_published_memo_for_root(
                 ws_root,
                 registry,
                 cache,
-                None,
+                expected,
                 "pre-quiesce subscribe memo observation",
             )?;
             let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
@@ -1160,6 +1333,14 @@ impl WorkspaceRing {
             return Ok(UnquiescedPrep::Unprimed);
         }
         if self.has_untold_or_debt() {
+            if !self.disk_matches_ring_root(&ws_root.0) {
+                let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+                self.abandon_replaced_root_pending(ws_root);
+                return Err(Self::busy_err(
+                    "pre-quiesce subscribe drain: workspace root replaced; abandoned stale root \
+                     holes and debt",
+                ));
+            }
             let (existing, checked) = match self.require_published_cache(
                 ws_root,
                 registry,
@@ -1167,8 +1348,28 @@ impl WorkspaceRing {
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
-                    return Err(err);
+                    // If the root is still the ring's own root and the memo was
+                    // merely budget-evicted (no published memo), re-borrow
+                    // outside quiesce and verify strict same-root before drain.
+                    if self.disk_matches_ring_root(&ws_root.0)
+                        && registry.existing_domain_cache(&ws_root.0).is_none()
+                        && let Ok((reborrowed, _)) =
+                            self.borrow_published_unquiesced(ws_root, registry)
+                        && let Ok(rechecked) = self.require_published_prime_root(
+                            ws_root,
+                            registry,
+                            &reborrowed,
+                            "pre-quiesce subscribe drain",
+                        )
+                    {
+                        (reborrowed, rechecked)
+                    } else {
+                        let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+                        if !self.disk_matches_ring_root(&ws_root.0) {
+                            self.abandon_replaced_root_pending(ws_root);
+                        }
+                        return Err(err);
+                    }
                 }
             };
             if let Err(err) = self.drain_checked(
@@ -1181,10 +1382,13 @@ impl WorkspaceRing {
                 "pre-quiesce subscribe drain",
             ) {
                 let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+                if !self.disk_matches_ring_root(&ws_root.0) {
+                    self.abandon_replaced_root_pending(ws_root);
+                }
                 return Err(err);
             }
         }
-        let cache = self.borrow_published_unquiesced(ws_root, registry)?;
+        let (cache, prep_checked) = self.borrow_published_unquiesced(ws_root, registry)?;
         registry
             .door_observation_as(
                 &ws_root.0,
@@ -1193,38 +1397,63 @@ impl WorkspaceRing {
                 false,
             )
             .map_err(|e| Self::map_prep_obs_err(&e))?;
-        let _ = self.require_published_prime_root(
+        let post_obs = self.require_published_pair_root(
             ws_root,
             registry,
             &cache,
             "pre-quiesce subscribe observation",
         )?;
+        if post_obs != prep_checked {
+            return Err(Self::busy_err(
+                "pre-quiesce subscribe observation: workspace root replaced during floor sweep",
+            ));
+        }
         if !self.has_untold_or_debt()
-            && self.baseline_at_published_memo(ws_root, registry, &cache)?
+            && self.baseline_at_published_memo(ws_root, registry, &cache, &prep_checked)?
         {
             let now = Instant::now();
             let mut state = self.state();
-            state.last_detect = Some(now);
-            state.last_floor = Some(now);
-            return Ok(UnquiescedPrep::Prepared);
+            if !prep_checked.still_matches(&ws_root.0) {
+                drop(state);
+                let _ = registry.require_published_cache_root(&ws_root.0, &cache);
+                return Err(Self::busy_err(
+                    "pre-quiesce subscribe observation: workspace root replaced",
+                ));
+            }
+            if state.holes.is_empty() && !state.watch.has_debt() {
+                #[cfg(unix)]
+                {
+                    state.root_id = prep_checked.root_id();
+                }
+                state.last_detect = Some(now);
+                state.last_floor = Some(now);
+                return Ok(UnquiescedPrep::Prepared);
+            }
         }
         // Stage movers unlocked before acquiring `.meridian/write.lock` (matching
         // `WorkspaceRing::cycle`) only when no untold hole is open: staging
         // while `state.holes` is non-empty would mint against pre-drain state.
-        let staged = self.stage_unquiesced_if_settled(ws_root, registry, &cache)?;
+        let staged =
+            self.stage_unquiesced_if_settled(ws_root, registry, &cache, &prep_checked)?;
         let write_lock = Self::acquire_handover_write_lock(
             ws_root,
             crate::registry::DOOR_COOKIE_TIMEOUT,
             "flock.hold.handover_prep",
             "pre-quiesce subscribe prep",
         )?;
-        let locked_checked = match self.require_published_prime_root(
+        let locked_checked = match self.require_published_pair_root(
             ws_root,
             registry,
             &cache,
             "pre-quiesce subscribe reconcile",
         ) {
-            Ok(checked) => checked,
+            Ok(checked) if checked == prep_checked => checked,
+            Ok(_) => {
+                drop(write_lock);
+                return Err(Self::busy_err(
+                    "pre-quiesce subscribe reconcile: workspace root replaced before write.lock",
+                ));
+            }
             Err(err) => {
                 drop(write_lock);
                 return Err(err);
@@ -1248,9 +1477,17 @@ impl WorkspaceRing {
             staged
         };
         if let Some((step, minted)) = staged
-            && let Some(checked) = self.staged_matches_memo(ws_root, registry, &cache, &step)?
-            && let Some((retired, settled)) =
-                self.publish_staged_checked(ws_root, registry, &cache, &checked, &step, minted)?
+            && let Some(checked) =
+                self.staged_matches_memo(ws_root, registry, &cache, &prep_checked, &step)?
+            && let Some((retired, settled)) = self.publish_staged_checked(
+                ws_root,
+                registry,
+                &cache,
+                &checked,
+                &step,
+                minted,
+                true,
+            )?
         {
             drop(retired);
             if settled {
@@ -1259,17 +1496,34 @@ impl WorkspaceRing {
             }
         }
         if !self.has_untold_or_debt()
-            && self.baseline_at_published_memo(ws_root, registry, &cache)?
+            && self.baseline_at_published_memo(ws_root, registry, &cache, &prep_checked)?
         {
             let now = Instant::now();
             let mut state = self.state();
-            state.last_detect = Some(now);
-            state.last_floor = Some(now);
-            drop(write_lock);
-            return Ok(UnquiescedPrep::Prepared);
+            if !prep_checked.still_matches(&ws_root.0) {
+                drop(state);
+                drop(write_lock);
+                let _ = registry.require_published_cache_root(&ws_root.0, &cache);
+                return Err(Self::busy_err(
+                    "pre-quiesce subscribe reconcile: workspace root replaced",
+                ));
+            }
+            if state.holes.is_empty() && !state.watch.has_debt() {
+                #[cfg(unix)]
+                {
+                    state.root_id = prep_checked.root_id();
+                }
+                state.last_detect = Some(now);
+                state.last_floor = Some(now);
+                drop(state);
+                drop(write_lock);
+                return Ok(UnquiescedPrep::Prepared);
+            }
         }
-        let (seen, checked) = self.published_memo_observation(ws_root, registry, &cache)?;
-        let _ = self.reconcile_seen_checked(ws_root, registry, &cache, &checked, &seen)?;
+        let (seen, checked) =
+            self.published_memo_observation(ws_root, registry, &cache, &prep_checked)?;
+        let _ =
+            self.reconcile_seen_checked(ws_root, registry, &cache, &checked, &seen, true)?;
         let mut state = self.state();
         if !state.watch.stands_at(&seen.root.0, &seen.scope)
             || !state.holes.is_empty()
@@ -1427,7 +1681,7 @@ impl WorkspaceRing {
             return Ok(told);
         }
         let (seen, checked) = memo_observation_within(ws_root, registry, self, &cache, deadline)?;
-        told |= self.reconcile_seen_checked(ws_root, registry, &cache, &checked, &seen)?;
+        told |= self.reconcile_seen_checked(ws_root, registry, &cache, &checked, &seen, false)?;
         let mut state = self.state();
         if !state.watch.stands_at(&seen.root.0, &seen.scope)
             || !state.holes.is_empty()
@@ -1540,7 +1794,8 @@ impl WorkspaceRing {
             }
             let (seen, checked) =
                 memo_observation_within(ws_root, registry, self, &cache, deadline)?;
-            told |= self.reconcile_seen_checked(ws_root, registry, &cache, &checked, &seen)?;
+            told |=
+                self.reconcile_seen_checked(ws_root, registry, &cache, &checked, &seen, false)?;
             let mut state = self.state();
             if state.watch.stands_at(&seen.root.0, &seen.scope)
                 && state.holes.is_empty()
@@ -1596,11 +1851,22 @@ impl WorkspaceRing {
             // The generation lends its members' bytes; what the baseline stands
             // on is the memo's observation, which holds the scope beside its
             // leaves. A member the two differ on is re-read.
-            if let Ok(seen) = memo_observation(&registry.domain_cache(&ws_root.0)) {
+            let cache = registry.domain_cache(&ws_root.0);
+            #[cfg(unix)]
+            let prime_root_id = registry
+                .memo_root_id_of(&ws_root.0, &cache)
+                .or_else(|| crate::feed::dir_identity(&ws_root.0).ok());
+            if let Ok(seen) = memo_observation(&cache) {
                 let snapshot = PrimeSnapshot::held(engine.baseline(), self.retention.clone());
                 let primed = {
                     let mut state = self.state();
-                    wire_serve::watch::prime(ws_root, &mut state.watch, snapshot, &seen)?
+                    let primed =
+                        wire_serve::watch::prime(ws_root, &mut state.watch, snapshot, &seen)?;
+                    #[cfg(unix)]
+                    if primed {
+                        state.root_id = prime_root_id;
+                    }
+                    primed
                 };
                 if primed {
                     self.state().last_detect = Some(Instant::now());
@@ -2277,6 +2543,9 @@ impl WorkspaceRing {
             }
             let (seq, step, kept, handed) = {
                 let mut state = self.state();
+                if checked.is_some_and(|c| !state.matches_checked(c, &ws_root.0)) {
+                    return DrainOutcome::RootReplaced;
+                }
                 let Some(hole) = state.holes.front() else {
                     break;
                 };
@@ -2385,7 +2654,7 @@ impl WorkspaceRing {
                     None
                 };
                 let mut state = self.state();
-                if checked.is_some_and(|c| !c.still_matches(&ws_root.0)) {
+                if checked.is_some_and(|c| !state.matches_checked(c, &ws_root.0)) {
                     drop(state);
                     drop(unfed_flock);
                     return DrainOutcome::RootReplaced;
@@ -2475,6 +2744,9 @@ impl WorkspaceRing {
         }
         let behind = {
             let state = self.state();
+            if checked.is_some_and(|c| !state.matches_checked(c, &ws_root.0)) {
+                return DrainOutcome::RootReplaced;
+            }
             let settled = state.holes.is_empty();
             settled.then(|| state.watch.behind()).flatten()
         };
@@ -2546,7 +2818,7 @@ impl WorkspaceRing {
             let can_emit_frame = flocked || debt_flock.is_some();
             let retired = {
                 let mut state = self.state_to_push();
-                if checked.is_some_and(|c| !c.still_matches(&ws_root.0)) {
+                if checked.is_some_and(|c| !state.matches_checked(c, &ws_root.0)) {
                     drop(state);
                     drop(debt_flock);
                     drop(debt_handles);
@@ -2750,12 +3022,22 @@ impl WorkspaceRing {
                 if !registry.is_published_prime_pair(&ws_root.0, self, cache) {
                     return Ok(Locked::StalePair);
                 }
+                #[cfg(unix)]
+                let prime_root_id = registry
+                    .memo_root_id_of(&ws_root.0, cache)
+                    .or_else(|| crate::feed::dir_identity(&ws_root.0).ok());
                 let seen = memo_observation(cache)?;
                 #[cfg(test)]
                 park(&self.pause_after_memo_observation);
                 let primed = {
                     let mut state = self.state();
-                    wire_serve::watch::prime(ws_root, &mut state.watch, snapshot, &seen)?
+                    let primed =
+                        wire_serve::watch::prime(ws_root, &mut state.watch, snapshot, &seen)?;
+                    #[cfg(unix)]
+                    if primed {
+                        state.root_id = prime_root_id;
+                    }
+                    primed
                 };
                 let told = !primed && self.reconcile_seen(ws_root, &seen)?;
                 converged(&mut self.state(), &seen.root, &seen.scope);
@@ -3058,8 +3340,15 @@ impl WorkspaceRing {
         seen: &Observation,
     ) -> Result<bool, Box<ErrorBody>> {
         let mut state = self.state_to_push();
+        #[cfg(unix)]
+        let was_unprimed = state.watch.root().is_none();
         let RingState { ring, watch, .. } = &mut *state;
-        Ok(wire_serve::watch::reconcile_delta(ws_root, ring, watch, seen)?.is_some())
+        let told = wire_serve::watch::reconcile_delta(ws_root, ring, watch, seen)?.is_some();
+        #[cfg(unix)]
+        if was_unprimed && state.watch.root().is_some() {
+            state.root_id = crate::feed::dir_identity(&ws_root.0).ok();
+        }
+        Ok(told)
     }
 
     /// Bring the watch root onto `seen` under the workspace flock. A change

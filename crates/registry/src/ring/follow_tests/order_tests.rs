@@ -1663,10 +1663,14 @@ fn r2_p1_5a_staged_matches_memo_rejects_stale_step_after_debt_settles() {
         read(&world);
         let seen = memo_observation(&cache).unwrap();
         let step = world.ring.state().watch.step(&seen).unwrap();
+        let expected = world
+            .registry
+            .require_published_cache_root(&world.root.0, &cache)
+            .unwrap();
         assert!(
             world
                 .ring
-                .staged_matches_memo(&world.root, &world.registry, &cache, &step)
+                .staged_matches_memo(&world.root, &world.registry, &cache, &expected, &step)
                 .unwrap()
                 .is_some(),
             "step matches before debt settles"
@@ -1682,7 +1686,7 @@ fn r2_p1_5a_staged_matches_memo_rejects_stale_step_after_debt_settles() {
         assert!(
             world
                 .ring
-                .staged_matches_memo(&world.root, &world.registry, &cache, &step)
+                .staged_matches_memo(&world.root, &world.registry, &cache, &expected, &step)
                 .unwrap()
                 .is_none(),
             "staged_matches_memo must reject stale step after watch.debt/body_ver changed"
@@ -1753,14 +1757,32 @@ fn handover_replaced_root_r1_p1_1_refuses_before_draining_debt() {
             _ => unreachable!(),
         };
         assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{mode}: {err:?}");
+        let frames = world.ring.frames_after(seq_before);
         assert!(
-            world.ring.has_debt(),
-            "{mode}: must not drain/clear R1 hook debt using R2 disk bytes"
-        );
-        assert!(
-            world.ring.frames_after(seq_before).is_empty(),
+            frames.is_empty(),
             "{mode}: must not emit cross-root frames from R2 onto R1 ring"
         );
+        assert_eq!(
+            intents(&frames),
+            0,
+            "{mode}: must not fire R1 hooks off R2 disk bytes"
+        );
+        if mode == "prepare_unvouchable" {
+            assert!(
+                !world.ring.has_debt(),
+                "prepare_unvouchable must honestly abandon dead R1 debt without draining R2 so retries do not wedge"
+            );
+            let prep2 = world
+                .ring
+                .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                .expect("direct retry of prepare_unvouchable_unquiesced must recover onto R2");
+            assert_eq!(prep2, UnquiescedPrep::Prepared);
+        } else {
+            assert!(
+                world.ring.has_debt(),
+                "{mode}: must not drain/clear R1 hook debt using R2 disk bytes"
+            );
+        }
     }
 }
 
@@ -2749,4 +2771,218 @@ fn pr692_r1_flush_drain_only_refuses_busy_when_debt_remains_unsettled() {
         .expect_err("flush_drain_only must refuse WorkspaceBusy when debt remains unsettled");
     assert_eq!(err.code, ErrorCode::WorkspaceBusy);
     assert!(world.ring.has_debt(), "retryable debt preserved");
+}
+
+// ---------------------------------------------------------------------------
+// PR #696 R3 P1 #2 red-first gates (`prepare_unvouchable_unquiesced` retry
+// wedge + `CheckedRoot` bound to `WorkspaceRing` root identity)
+// ---------------------------------------------------------------------------
+
+/// Replace `world.root` (`R1 -> R2`) while placing armed hook files and
+/// returning `THEIRS` bytes on `R2` so any illicit cross-root drain off `R2`
+/// would match `R1`'s `behind`/`debt` and fire `task.review-notify`.
+#[cfg(unix)]
+fn replace_root_with_r2_returning_theirs(world: &World, suffix: &str, numbered: &str) {
+    if let Some(feed) = world.registry.live_feed(&world.root.0) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        feed.set_drop_root_self(true);
+    }
+    let armed_rules =
+        std::fs::read_to_string(world.root.0.join(policy::armed::ARMED_RULES_PATH)).unwrap();
+    let old_id = crate::feed::dir_identity(&world.root.0).unwrap();
+    let moved = world.root.0.with_file_name(format!("ws-r3-{suffix}-old"));
+    std::fs::rename(&world.root.0, &moved).unwrap();
+    std::fs::create_dir_all(&world.root.0).unwrap();
+    assert_ne!(crate::feed::dir_identity(&world.root.0).unwrap(), old_id);
+    for (rel, text) in [
+        ("review-notify.md", HOOK_PAGE),
+        (THEIRS, numbered),
+        (policy::armed::ARMED_RULES_PATH, armed_rules.as_str()),
+        (fs::domain::ATTESTED_MARKER_PATH, ""),
+    ] {
+        let path = world.root.0.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+/// R3 P1 #2a: after `prepare_unvouchable_unquiesced` refuses a replaced root
+/// with pending `R1` debt or open `R1` holes (retiring the stale memo), a
+/// direct handover retry MUST NOT wedge on `existing_domain_cache == None` and
+/// MUST NOT drain `R1`'s debt/holes off `R2`'s disk (zero `R1` hook intents).
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r3_p1_2a_direct_retry_after_retire_does_not_wedge_on_debt_or_holes() {
+    // Part 1: pending R1 hook debt.
+    let mut world = World::new(false);
+    let _ = numbered_review(&mut world);
+    let theirs = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&theirs).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "precondition: R1 debt pending");
+    let seq_before = world.ring.seq();
+
+    replace_root_with_r2_returning_theirs(&world, "retry-debt", &numbered);
+
+    let err1 = world
+        .ring
+        .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+        .expect_err("first prepare_unvouchable_unquiesced must refuse replaced root");
+    assert_eq!(err1.code, ErrorCode::WorkspaceBusy, "{err1:?}");
+    let frames_after_1 = world.ring.frames_after(seq_before);
+    assert!(
+        frames_after_1.is_empty(),
+        "first prep must emit zero cross-root frames (got {frames_after_1:?})"
+    );
+    assert_eq!(
+        intents(&frames_after_1),
+        0,
+        "first prep must fire zero hooks on R2 bytes"
+    );
+
+    // Direct handover retry (no external warm in between) must recover onto R2
+    // without wedging on `existing_domain_cache == None`.
+    let prep2 = world
+        .ring
+        .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+        .expect("direct retry of prepare_unvouchable_unquiesced must not wedge on R2");
+    assert_eq!(prep2, UnquiescedPrep::Prepared);
+    assert!(!world.ring.has_debt(), "dead R1 debt must be cleared");
+    assert!(!world.ring.has_untold(), "no open holes after R2 prep");
+    assert_eq!(
+        world.ring.watch_root(),
+        Some(disk(&world)),
+        "ring watch baseline must stand on R2 disk root after retry"
+    );
+    world
+        .ring
+        .flush_detect_prewalked(&world.root, &world.registry, Duration::from_secs(2))
+        .expect("quiesced flush_detect_prewalked must succeed after R2 prep");
+
+    // Part 2: open R1 hole (`state.holes` non-empty).
+    let mut world_h = World::new(false);
+    let _ = numbered_review(&mut world_h);
+    let theirs_h = world_h.root.0.join(THEIRS);
+    let numbered_h = std::fs::read_to_string(&theirs_h).unwrap();
+    assert!(world_h.ring.has_untold(), "precondition: R1 hole open");
+    let seq_h_before = world_h.ring.seq();
+
+    replace_root_with_r2_returning_theirs(&world_h, "retry-hole", &numbered_h);
+
+    let err_h1 = world_h
+        .ring
+        .prepare_unvouchable_unquiesced(&world_h.root, &world_h.registry)
+        .expect_err("first prepare_unvouchable_unquiesced must refuse replaced root with open hole");
+    assert_eq!(err_h1.code, ErrorCode::WorkspaceBusy, "{err_h1:?}");
+    assert!(
+        world_h.ring.frames_after(seq_h_before).is_empty(),
+        "first prep with open hole must emit zero cross-root frames"
+    );
+
+    let prep_h2 = world_h
+        .ring
+        .prepare_unvouchable_unquiesced(&world_h.root, &world_h.registry)
+        .expect("direct retry of prepare_unvouchable_unquiesced with open hole must not wedge");
+    assert_eq!(prep_h2, UnquiescedPrep::Prepared);
+    assert!(!world_h.ring.has_untold(), "dead R1 hole must be cleared");
+    assert!(!world_h.ring.has_debt(), "no R1 debt after R2 prep");
+    assert_eq!(
+        world_h.ring.watch_root(),
+        Some(disk(&world_h)),
+        "ring watch baseline must stand on R2 disk root after hole retry"
+    );
+}
+
+/// R3 P1 #2b: after `R1 -> R2` replacement and a concurrent `R2` warm (so
+/// `domain_caches` holds a valid `Cache(R2)` with `memo_root_ids == Some(I2)`),
+/// `CheckedRoot(R2)` must NEVER pair with the `R1` `WorkspaceRing` and drain
+/// `R1`'s hook debt off `R2`'s disk on any handover path.
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r3_p1_2b_concurrent_r2_warm_never_drains_r1_debt_off_r2_disk() {
+    for mode in [
+        "flush_detect",
+        "flush_detect_prewalked",
+        "flush_drain_only",
+        "prepare_unvouchable",
+    ] {
+        let mut world = World::new(false);
+        let _ = numbered_review(&mut world);
+        let theirs = world.root.0.join(THEIRS);
+        let numbered = std::fs::read_to_string(&theirs).unwrap();
+        std::fs::write(&theirs, "").unwrap();
+        for _ in 0..=LATE_WAITS {
+            world.ring.drain(&world.root, None, false);
+        }
+        assert!(world.ring.has_debt(), "{mode}: precondition R1 debt pending");
+        let seq_before = world.ring.seq();
+
+        replace_root_with_r2_returning_theirs(&world, &format!("warm-{mode}"), &numbered);
+
+        // Retire R1's stale memo, then simulate a concurrent reader warming R2
+        // so `domain_caches` now publishes a valid `Cache(R2)` matching disk.
+        assert!(
+            world.registry.retire_if_published_root_invalid(&world.root.0),
+            "{mode}: stale R1 memo must retire"
+        );
+        let cache_r2 = world.registry.domain_cache(&world.root.0);
+        let _ = observe(&world.registry, &world.root, &cache_r2);
+        assert!(
+            world
+                .registry
+                .require_published_cache_root(&world.root.0, &cache_r2)
+                .is_ok(),
+            "{mode}: precondition Cache(R2) is published and valid for R2"
+        );
+
+        let err = match mode {
+            "flush_detect" => world
+                .ring
+                .flush_detect(&world.root, &world.registry, Duration::from_secs(2))
+                .expect_err("flush_detect must refuse R1 ring paired with Cache(R2)"),
+            "flush_detect_prewalked" => world
+                .ring
+                .flush_detect_prewalked(&world.root, &world.registry, Duration::from_secs(2))
+                .expect_err("flush_detect_prewalked must refuse R1 ring paired with Cache(R2)"),
+            "flush_drain_only" => world
+                .ring
+                .flush_drain_only(&world.root, &world.registry, Duration::from_secs(2))
+                .expect_err("flush_drain_only must refuse R1 ring paired with Cache(R2)"),
+            "prepare_unvouchable" => world
+                .ring
+                .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                .expect_err("prepare_unvouchable must refuse draining R1 debt with Cache(R2)"),
+            _ => unreachable!(),
+        };
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{mode}: {err:?}");
+        let frames = world.ring.frames_after(seq_before);
+        assert!(
+            frames.is_empty(),
+            "{mode}: must emit ZERO cross-root debt frames onto R1 ring (got {frames:?})"
+        );
+        assert_eq!(
+            intents(&frames),
+            0,
+            "{mode}: must fire ZERO R1 hook intents off R2 disk"
+        );
+        if mode == "prepare_unvouchable" {
+            assert!(
+                !world.ring.has_debt(),
+                "prepare_unvouchable must abandon dead R1 debt without draining R2"
+            );
+            let prep2 = world
+                .ring
+                .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                .expect("retry after abandoning R1 debt must succeed with existing Cache(R2)");
+            assert_eq!(prep2, UnquiescedPrep::Prepared);
+        } else {
+            assert!(
+                world.ring.has_debt(),
+                "{mode}: quiesced path must not clear R1 debt against Cache(R2)"
+            );
+        }
+    }
 }

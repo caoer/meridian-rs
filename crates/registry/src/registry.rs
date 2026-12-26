@@ -715,6 +715,10 @@ pub struct Registry {
     /// lock, while holding `feed.apply_gate` and with `Mutex<DomainCache>` free.
     #[cfg(test)]
     pub(crate) pause_in_feed_apply: WorkspaceGate,
+    /// Test-only gate: `cache_within` parks immediately after
+    /// `resolve_memo_and_ring` and before `require_published_cache_root`.
+    #[cfg(test)]
+    pub(crate) pause_after_resolve_memo: WorkspaceGate,
     /// Test-only: what [`Self::stream_ordered`] answers. It starts at the
     /// platform's [`feed::STREAM_ORDERED`].
     #[cfg(test)]
@@ -1694,6 +1698,19 @@ pub(crate) enum ApplyMode {
 pub(crate) struct CheckedRoot(Option<(u64, u64)>);
 
 impl CheckedRoot {
+    /// Recorded Unix `(dev, ino)` identity of the checked workspace root.
+    #[cfg(unix)]
+    pub(crate) fn root_id(&self) -> Option<(u64, u64)> {
+        self.0
+    }
+
+    /// Whether `ring_root_id` (a primed `WorkspaceRing`'s recorded Unix
+    /// `(dev, ino)`) matches this proof's root identity.
+    #[cfg(unix)]
+    pub(crate) fn matches_ring_root(&self, ring_root_id: Option<(u64, u64)>) -> bool {
+        self.0.is_some() && self.0 == ring_root_id
+    }
+
     /// Lock-free check that `workspace` on disk still matches the root identity
     /// captured when this proof was minted (Unix `(dev, ino)` equality;
     /// non-Unix directory presence).
@@ -3013,6 +3030,8 @@ impl Registry {
             pause_in_floor_sweep: Mutex::new(None),
             #[cfg(test)]
             pause_in_feed_apply: Mutex::new(None),
+            #[cfg(test)]
+            pause_after_resolve_memo: Mutex::new(None),
             #[cfg(test)]
             stream_ordered: AtomicBool::new(feed::STREAM_ORDERED),
             #[cfg(any(test, feature = "test-support"))]
@@ -5068,7 +5087,7 @@ impl Registry {
     /// Unix `(dev, ino)` recorded for `cache` when it is still the workspace's
     /// published memo (`Arc::ptr_eq` in `memo_root_ids`), or `None` otherwise.
     #[cfg(unix)]
-    fn memo_root_id_of(
+    pub(crate) fn memo_root_id_of(
         &self,
         workspace: &Path,
         cache: &Arc<Mutex<fs::DomainCache>>,
@@ -6436,11 +6455,12 @@ impl Registry {
     fn mark_retired_cache_untrusted(
         cache: &Arc<Mutex<fs::DomainCache>>,
         left: &dyn Fn() -> Option<Duration>,
-    ) {
-        if let Ok(memo) = fs::lock_within(cache, left()) {
-            memo.feed_gen()
-                .note_loss(feed::RescanCause::MissedEvent.name());
-        }
+    ) -> io::Result<()> {
+        let mut memo = fs::lock_within(cache, left())?;
+        memo.feed_gen()
+            .note_loss(feed::RescanCause::MissedEvent.name());
+        Self::bind_memo_stamps(&mut memo, None);
+        Ok(())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6456,12 +6476,14 @@ impl Registry {
         let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
         for attempt in 0..2 {
             let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
+            #[cfg(test)]
+            park_at(&self.pause_after_resolve_memo, workspace);
             if !apply_feed {
                 if self.retire_if_root_invalid(workspace, &cache, feed.as_ref()) {
                     if attempt == 0 && workspace.is_dir() {
                         continue;
                     }
-                    Self::mark_retired_cache_untrusted(&cache, &left);
+                    Self::mark_retired_cache_untrusted(&cache, &left)?;
                     return Ok((
                         cache,
                         Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
@@ -6474,7 +6496,7 @@ impl Registry {
                     if attempt == 0 && workspace.is_dir() {
                         continue;
                     }
-                    Self::mark_retired_cache_untrusted(&cache, &left);
+                    Self::mark_retired_cache_untrusted(&cache, &left)?;
                     return Ok((
                         cache,
                         Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
@@ -6483,20 +6505,19 @@ impl Registry {
                 return Ok((cache, None));
             }
             let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
-                if self.retire_if_root_invalid(workspace, &cache, feed.as_ref()) {
-                    Self::mark_retired_cache_untrusted(&cache, &left);
-                    return Ok((
-                        cache,
-                        Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
-                    ));
-                }
-                // Concurrent budget eviction or unregister (not root
-                // replacement): keep the detached private handle without
-                // ever returning WouldBlock out of an unbounded borrow.
-                let mut memo = fs::lock_within(&cache, left())?;
-                Self::bind_memo_stamps(&mut memo, ring);
-                drop(memo);
-                return Ok((cache, None));
+                let _ = self.retire_if_root_invalid(workspace, &cache, feed.as_ref());
+                // Whether retired here, already retired by a rival thread
+                // (including `FeedSlot::Failed` root replacement), or detached
+                // by concurrent eviction/unregister: `feed` was NOT applied and
+                // `cache` is no longer published. Mark it untrusted, unbind
+                // stamps, and report a collapsing sweep so `vouched_quiet*`
+                // never vouches a dirty or replaced detached handle (and never
+                // returns `WouldBlock` on an unbounded borrow).
+                Self::mark_retired_cache_untrusted(&cache, &left)?;
+                return Ok((
+                    cache,
+                    Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                ));
             };
             // Take-and-apply is ATOMIC to concurrent vouchers via `feed.apply_gate`
             // while keeping `Mutex<DomainCache>` free across all off-lock disk I/O.
@@ -6524,22 +6545,18 @@ impl Registry {
                     Err(e) => {
                         drop(applying);
                         if e.kind() == io::ErrorKind::WouldBlock {
-                            if self.retire_if_root_invalid(workspace, &cache, Some(feed)) {
-                                Self::mark_retired_cache_untrusted(&cache, &left);
-                                return Ok((
-                                    Arc::clone(&cache),
-                                    Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
-                                ));
-                            }
-                            if budget.is_none()
+                            if self.retire_if_root_invalid(workspace, &cache, Some(feed))
+                                || !checked.still_matches(workspace)
+                                || budget.is_none()
                                 || self
                                     .published_memo(workspace)
                                     .is_none_or(|(p, _)| !Arc::ptr_eq(&p, &cache))
                             {
-                                let mut memo = fs::lock_within(&cache, left())?;
-                                Self::bind_memo_stamps(&mut memo, ring);
-                                drop(memo);
-                                return Ok((Arc::clone(&cache), None));
+                                Self::mark_retired_cache_untrusted(&cache, &left)?;
+                                return Ok((
+                                    Arc::clone(&cache),
+                                    Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                                ));
                             }
                         }
                         return Err(e);
@@ -6548,9 +6565,11 @@ impl Registry {
             } else {
                 let mut memo = fs::lock_within(&cache, left())?;
                 if !checked.still_matches(workspace) {
+                    memo.feed_gen()
+                        .note_loss(feed::RescanCause::MissedEvent.name());
+                    Self::bind_memo_stamps(&mut memo, None);
                     drop(memo);
                     let _ = self.retire_if_root_invalid(workspace, &cache, None);
-                    Self::mark_retired_cache_untrusted(&cache, &left);
                     return Ok((
                         cache,
                         Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
@@ -6560,8 +6579,10 @@ impl Registry {
                 (None, feed::ApplyCleanup::default())
             };
             drop(cleanup);
-            if self.retire_if_root_invalid(workspace, &cache, feed.as_ref()) {
-                Self::mark_retired_cache_untrusted(&cache, &left);
+            if self.retire_if_root_invalid(workspace, &cache, feed.as_ref())
+                || !checked.still_matches(workspace)
+            {
+                Self::mark_retired_cache_untrusted(&cache, &left)?;
                 return Ok((
                     cache,
                     Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
@@ -8244,13 +8265,23 @@ impl Registry {
             }
         }
         let (cache, applied) = self.patched_cache_within(workspace, budget)?;
+        if !matches!(applied, None | Some(feed::Applied::Members(0))) {
+            return Ok(false);
+        }
         let rem = deadline.map(|end| end.saturating_duration_since(Instant::now()));
         if rem.is_some_and(|d| d.is_zero()) {
             return Err(deadline_would_block());
         }
+        let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
+            return Ok(false);
+        };
         let memo = fs::lock_within(&cache, rem)?;
-        Ok(matches!(applied, None | Some(feed::Applied::Members(0)))
-            && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
+        if !checked.still_matches(workspace) {
+            drop(memo);
+            let _ = self.require_published_cache_root(workspace, &cache);
+            return Ok(false);
+        }
+        Ok(matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
             && memo.served_cached() == Some(at))
     }
 
@@ -8293,12 +8324,13 @@ impl Registry {
         let Ok((cache, applied)) = self.patched_cache_within(workspace, None) else {
             return false;
         };
-        let Ok(memo) = fs::lock_memo_for_caller(&cache) else {
+        if !matches!(applied, None | Some(feed::Applied::Members(0))) {
+            return false;
+        }
+        let Ok(memo) = self.lock_published_memo(workspace, &cache, None) else {
             return false;
         };
-        matches!(applied, None | Some(feed::Applied::Members(0)))
-            && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
-            && stands(&memo)
+        matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) && stands(&memo)
     }
 
     /// The read plane's named-document check (merkle-spec §6.7): where the
