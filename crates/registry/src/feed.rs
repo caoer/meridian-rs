@@ -1357,6 +1357,13 @@ impl WorkspaceFeed {
         }
     }
 
+    /// Test seam: drop the root's own `DELETE_SELF` / `MOVE_SELF` events on
+    /// this feed, simulating a lost kernel event or macOS `FSEvents` path match.
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn set_drop_root_self(&self, drop: bool) {
+        self.sync.drop_root_self.store(drop, Ordering::Release);
+    }
+
     /// Whether this feed lost its root ([`FeedSync::root_lost`]): the
     /// registry retires such a feed so the next borrow arms a fresh watch on
     /// whatever root stands at the path now. Always `false` off Unix.
@@ -1409,6 +1416,22 @@ impl WorkspaceFeed {
             return true;
         }
         false
+    }
+
+    /// Unconditionally mark this feed's watched root as lost on Unix so the
+    /// next borrow retires and re-arms it even when `self.root_id` was `None`
+    /// or still matched disk while `memo_root_ids` disagreed.
+    #[cfg(unix)]
+    pub(crate) fn force_lose_root(&self) {
+        if self.root_lost() {
+            return;
+        }
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.sync.lose_root(&mut s);
     }
 
     /// Kernel watch descriptors currently held by this feed (`Some(n)` on
@@ -1664,29 +1687,46 @@ impl WorkspaceFeed {
     /// Snapshot this feed's vouchability under a single `sync.state` lock so
     /// callers never observe a TOCTOU split between `in_cookie_holdoff()` and
     /// `in_doubt()` / `root_lost()`.
+    ///
+    /// `root_lost` is checked before `cookie_timeout_at`: a replaced root can
+    /// never recover by waiting out a 60 s cookie holdoff and must retire via
+    /// the unquiesced floor path immediately.
     pub(crate) fn vouch_state(&self) -> VouchProbe {
+        match self.barrier_entry_or_probe() {
+            Ok(_) => VouchProbe::Vouched,
+            Err(probe) => probe,
+        }
+    }
+
+    /// Single-lock pre-attempt gate for [`Self::probe_vouch_status`] and
+    /// [`Self::vouch_state`]: avoids any TOCTOU split between checking
+    /// `cookie_timeout_at` and reading `s.doubt` / `s.losses`.
+    fn barrier_entry_or_probe(&self) -> Result<u64, VouchProbe> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.root_unwatched() {
-            return VouchProbe::NeedsUnquiescedFloor;
+            return Err(VouchProbe::NeedsUnquiescedFloor);
         }
-        #[cfg(unix)]
-        if self.sync.root_lost.load(Ordering::Acquire) {
-            return VouchProbe::NeedsUnquiescedFloor;
+        if self.detect_root_lost() {
+            return Err(VouchProbe::NeedsUnquiescedFloor);
         }
         let s = self
             .sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(unix)]
+        if self.sync.root_lost.load(Ordering::Acquire) {
+            return Err(VouchProbe::NeedsUnquiescedFloor);
+        }
         if s.cookie_timeout_at
             .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
         {
-            return VouchProbe::TransientHoldoff;
+            return Err(VouchProbe::TransientHoldoff);
         }
         if s.doubt.is_some() {
-            return VouchProbe::NeedsUnquiescedFloor;
+            return Err(VouchProbe::NeedsUnquiescedFloor);
         }
-        VouchProbe::Vouched
+        Ok(s.losses)
     }
 
     /// Pre-quiesce non-collapsing probe (`doubt_on_timeout = false`): classifies
@@ -1696,14 +1736,9 @@ impl WorkspaceFeed {
     /// non-holdoff standing doubt, unwritable `.meridian/cookies`, or helper
     /// refusal). Never starts a §6.7 cookie holdoff.
     pub(crate) fn probe_vouch_status(&self, workspace: &Path, timeout: Duration) -> VouchProbe {
-        // Check transient §6.7 holdoff FIRST: a `CookieTimeout` collapse sets
-        // both `s.doubt` and `s.cookie_timeout_at`, so holdoff must win over
-        // standing doubt.
-        if self.in_cookie_holdoff() {
-            return VouchProbe::TransientHoldoff;
-        }
-        let Some(losses) = self.barrier_entry_losses() else {
-            return VouchProbe::NeedsUnquiescedFloor;
+        let losses = match self.barrier_entry_or_probe() {
+            Ok(losses) => losses,
+            Err(probe) => return probe,
         };
         let deadline = Instant::now() + timeout;
         let mut vouch_serial = None;
@@ -1718,19 +1753,29 @@ impl WorkspaceFeed {
             BarrierAttempt::Seen => VouchProbe::Vouched,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             BarrierAttempt::LookTimedOut => {
+                // The kernel cookie arrived; only the unwatched-directory look
+                // exceeded `timeout` (a persistent cost on large unwatched
+                // subtrees, distinct from a transient kernel cookie stall).
+                // Route through the unquiesced floor walk + `prewalked` settle
+                // rather than refusing every handover retry as transient.
                 self.unproven.fetch_add(1, Ordering::Relaxed);
-                VouchProbe::TransientHoldoff
+                VouchProbe::NeedsUnquiescedFloor
             }
             BarrierAttempt::TimedOut => {
                 self.unproven.fetch_add(1, Ordering::Relaxed);
-                VouchProbe::TransientHoldoff
+                if self.detect_root_lost() {
+                    VouchProbe::NeedsUnquiescedFloor
+                } else {
+                    VouchProbe::TransientHoldoff
+                }
             }
             BarrierAttempt::Unproven => {
                 self.unproven.fetch_add(1, Ordering::Relaxed);
-                if self.in_cookie_holdoff() {
-                    VouchProbe::TransientHoldoff
-                } else {
-                    VouchProbe::NeedsUnquiescedFloor
+                match self.vouch_state() {
+                    VouchProbe::TransientHoldoff => VouchProbe::TransientHoldoff,
+                    VouchProbe::NeedsUnquiescedFloor | VouchProbe::Vouched => {
+                        VouchProbe::NeedsUnquiescedFloor
+                    }
                 }
             }
         }
@@ -2407,15 +2452,19 @@ impl WorkspaceFeed {
         s.doubt.is_none() && (s.dirty.len() + s.removed_prefixes.len()) >= min_paths
     }
 
-    /// Whether the feed has an unabsorbed doubt collapse pending.
-    #[cfg(test)]
-    pub(crate) fn in_doubt(&self) -> bool {
+    /// The queued rescan cause without draining it, if the feed is in doubt.
+    pub(crate) fn pending_doubt(&self) -> Option<RescanCause> {
         self.sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .doubt
-            .is_some()
+    }
+
+    /// Whether the feed has an unabsorbed doubt collapse pending.
+    #[cfg(test)]
+    pub(crate) fn in_doubt(&self) -> bool {
+        self.pending_doubt().is_some()
     }
 
     /// The published counters.

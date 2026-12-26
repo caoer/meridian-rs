@@ -8101,6 +8101,22 @@ impl StagedCommit {
         self.into_set(replaces, creates).commit_defer_dir_sync()
     }
 
+    /// [`Self::commit_with_defer_dir_sync`], routing intermediate durability
+    /// barriers and pre-rollback hooks to `on_event` so callers holding
+    /// `Mutex<DomainCache>` release it before every `fsync(2)`.
+    ///
+    /// # Errors
+    /// As [`StagedSet::commit_defer_dir_sync_with_hook`].
+    pub fn commit_with_defer_dir_sync_with_hook(
+        self,
+        replaces: Vec<StagedReplace>,
+        creates: Vec<StagedCreate>,
+        on_event: impl FnMut(SetCommitEvent),
+    ) -> io::Result<PendingDirSyncs> {
+        self.into_set(replaces, creates)
+            .commit_defer_dir_sync_with_hook(on_event)
+    }
+
     /// [`Self::commit_with`] with `leading` replacements placed BEFORE the
     /// primary content file in rename order (e.g. a pin anchor promotion that
     /// must land before the pinning page's `meridian-lock` block references
@@ -8131,6 +8147,24 @@ impl StagedCommit {
     ) -> io::Result<PendingDirSyncs> {
         self.into_set_with_leading(leading, replaces, creates)
             .commit_defer_dir_sync()
+    }
+
+    /// [`Self::commit_with_leading_defer_dir_sync`], routing leading promotion
+    /// (G3), cross-mount receipt barriers, and pre-rollback hooks to `on_event`
+    /// so callers holding `Mutex<DomainCache>` release it before every
+    /// `fsync(2)`.
+    ///
+    /// # Errors
+    /// As [`StagedSet::commit_defer_dir_sync_with_hook`].
+    pub fn commit_with_leading_defer_dir_sync_with_hook(
+        self,
+        leading: Vec<StagedReplace>,
+        replaces: Vec<StagedReplace>,
+        creates: Vec<StagedCreate>,
+        on_event: impl FnMut(SetCommitEvent),
+    ) -> io::Result<PendingDirSyncs> {
+        self.into_set_with_leading(leading, replaces, creates)
+            .commit_defer_dir_sync_with_hook(on_event)
     }
 
     fn into_set(self, replaces: Vec<StagedReplace>, creates: Vec<StagedCreate>) -> StagedSet {
@@ -8384,6 +8418,20 @@ pub struct PendingDirSyncs {
     dirs: Vec<PathBuf>,
 }
 
+/// Mid-commit event delivered to a caller-supplied hook by
+/// [`StagedSet::commit_defer_dir_sync_with_hook`] so write doors holding
+/// `Mutex<DomainCache>` keep every `fsync(2)` off the shared memo lock.
+#[derive(Debug)]
+pub enum SetCommitEvent {
+    /// An ordering barrier (G3 leading anchor promotion or cross-mount receipt)
+    /// must flush prerequisite parent directories before renaming dependent
+    /// members.
+    Barrier(PendingDirSyncs),
+    /// A mid-commit rename or receipt verify failed; the set is about to run
+    /// `restore_renamed` (which fsyncs restored files and parent dirs).
+    BeforeRollback,
+}
+
 impl PendingDirSyncs {
     fn push_parent(&mut self, dst: &Path) {
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
@@ -8414,6 +8462,10 @@ impl PendingDirSyncs {
         if self.dirs.is_empty() {
             return false;
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if FORCE_CROSS_MOUNT_RECEIPT.with(std::cell::Cell::get) {
+            return true;
+        }
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
         let Ok(dst_dev) = fs::metadata(parent).map(|m| m.dev()) else {
             return true;
@@ -8425,6 +8477,13 @@ impl PendingDirSyncs {
 
     #[cfg(not(unix))]
     fn has_other_device(&self, dst: &Path) -> bool {
+        if self.dirs.is_empty() {
+            return false;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if FORCE_CROSS_MOUNT_RECEIPT.with(std::cell::Cell::get) {
+            return true;
+        }
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
         self.dirs.iter().any(|dir| dir != parent)
     }
@@ -8452,7 +8511,7 @@ impl Drop for PendingDirSyncs {
 /// syncing the parent directory yet.
 fn rename_only(staged: &StagedFile) -> io::Result<()> {
     caller::landed();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     run_before_rename(&staged.dst);
     fs::rename(&staged.tmp, &staged.dst)
 }
@@ -8462,7 +8521,7 @@ fn rename_only(staged: &StagedFile) -> io::Result<()> {
 /// already there) without syncing the parent directory yet.
 fn rename_new_only(staged: &StagedFile) -> io::Result<()> {
     caller::landed();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     run_before_rename(&staged.dst);
     rename_new(&staged.tmp, &staged.dst)
 }
@@ -8535,9 +8594,34 @@ pub fn honest_sync_path(path: &Path) -> io::Result<()> {
 type DirFsyncHook = Box<dyn FnMut(&Path)>;
 
 #[cfg(any(test, feature = "test-hooks"))]
+type BeforeRenameHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static ON_FSYNC_DIR: std::cell::RefCell<Option<DirFsyncHook>> =
         const { std::cell::RefCell::new(None) };
+    static FORCE_CROSS_MOUNT_RECEIPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook run inside `rename_only` / `rename_new_only` right before the
+    /// OS rename, so birth-race and mid-commit rollback tests run without
+    /// timing sleeps.
+    static BEFORE_RENAME: std::cell::RefCell<Option<BeforeRenameHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `body` with [`PendingDirSyncs::has_other_device`] forced true whenever
+/// prerequisite content directories are pending, so single-mount unit tests
+/// exercise the cross-mount receipt durability barrier deterministically.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_force_cross_mount_receipt<T>(body: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_CROSS_MOUNT_RECEIPT.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = FORCE_CROSS_MOUNT_RECEIPT.with(|cell| cell.replace(true));
+    let _reset = Reset(prev);
+    body()
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -8565,8 +8649,30 @@ pub fn with_on_fsync_dir<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce
     body()
 }
 
-#[cfg(test)]
-type BeforeRenameHook = Box<dyn FnMut(&Path)>;
+#[cfg(any(test, feature = "test-hooks"))]
+fn run_before_rename(dst: &Path) {
+    BEFORE_RENAME.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook(dst);
+        }
+    });
+}
+
+/// Run `body` with `hook` invoked right before each OS rename on this thread,
+/// clearing the slot even on panic. Available only under `test` or the opt-in
+/// `test-hooks` dev-dependency feature.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_before_rename<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_RENAME.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    BEFORE_RENAME.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    body()
+}
 
 #[cfg(test)]
 thread_local! {
@@ -8575,20 +8681,6 @@ thread_local! {
     /// with an injected I/O error.
     static INJECT_SYNC_PATH_ERR: std::cell::Cell<Option<(usize, usize)>> =
         const { std::cell::Cell::new(None) };
-    /// Test hook run inside `commit_rename` / `commit_rename_new` right before
-    /// the OS rename, so birth-race tests exercise the kernel guard without
-    /// timing sleeps.
-    static BEFORE_RENAME: std::cell::RefCell<Option<BeforeRenameHook>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn run_before_rename(dst: &Path) {
-    BEFORE_RENAME.with(|cell| {
-        if let Some(hook) = cell.borrow_mut().as_mut() {
-            hook(dst);
-        }
-    });
 }
 
 #[cfg(test)]
@@ -9066,7 +9158,29 @@ impl StagedSet {
     /// # Errors
     /// As [`Self::commit`].
     pub fn commit_defer_dir_sync(self) -> io::Result<PendingDirSyncs> {
-        self.commit_stepped_defer_dir_sync(|_| {})
+        self.commit_stepped_with_hook(
+            |_| {},
+            |event| {
+                if let SetCommitEvent::Barrier(syncs) = event {
+                    syncs.flush();
+                }
+            },
+        )
+    }
+
+    /// [`Self::commit_defer_dir_sync`], routing intermediate durability
+    /// barriers and pre-rollback hooks to `on_event` so callers holding
+    /// `Mutex<DomainCache>` drop the memo lock around every `fsync(2)` and
+    /// unconditionally re-acquire the raw mutex afterwards without aborting an
+    /// in-flight commit.
+    ///
+    /// # Errors
+    /// As [`Self::commit`].
+    pub fn commit_defer_dir_sync_with_hook(
+        self,
+        on_event: impl FnMut(SetCommitEvent),
+    ) -> io::Result<PendingDirSyncs> {
+        self.commit_stepped_with_hook(|_| {}, on_event)
     }
 
     /// [`Self::commit`] with `before_step` called ahead of each step: step `i`
@@ -9074,13 +9188,19 @@ impl StagedSet {
     /// The tests put another writer's save between two renames through it.
     #[cfg(test)]
     fn commit_stepped(self, before_step: impl FnMut(usize)) -> io::Result<()> {
-        self.commit_stepped_defer_dir_sync(before_step)?.flush();
+        self.commit_stepped_with_hook(before_step, |event| {
+            if let SetCommitEvent::Barrier(syncs) = event {
+                syncs.flush();
+            }
+        })?
+        .flush();
         Ok(())
     }
 
-    fn commit_stepped_defer_dir_sync(
+    fn commit_stepped_with_hook(
         mut self,
         mut before_step: impl FnMut(usize),
+        mut on_event: impl FnMut(SetCommitEvent),
     ) -> io::Result<PendingDirSyncs> {
         if let Err(conflict) = self.verify_pre_images() {
             self.discard();
@@ -9092,7 +9212,8 @@ impl StagedSet {
             if i == self.leading_count && self.leading_count > 0 && !syncs.dirs.is_empty() {
                 // Leading anchor promotion barrier (G3): make promoted target
                 // directories durable before renaming the dependent pinning page.
-                syncs.flush_inner();
+                let barrier_syncs = std::mem::take(&mut syncs);
+                on_event(SetCommitEvent::Barrier(barrier_syncs));
             }
             before_step(i);
             let member = &self.contents[i];
@@ -9101,6 +9222,9 @@ impl StagedSet {
                 Ok(None) => {}
                 Err(e) => {
                     syncs.dirs.clear();
+                    if i > 0 {
+                        on_event(SetCommitEvent::BeforeRollback);
+                    }
                     let restore = self.restore_renamed(i);
                     self.discard();
                     return Err(rollback_error(
@@ -9118,10 +9242,14 @@ impl StagedSet {
         before_step(self.contents.len());
         if let Some((staged, _)) = &self.receipt {
             if syncs.has_other_device(&staged.dst) {
-                syncs.flush_inner();
+                let barrier_syncs = std::mem::take(&mut syncs);
+                on_event(SetCommitEvent::Barrier(barrier_syncs));
             }
             if let Err(e) = self.verify_receipt().and_then(|()| rename_only(staged)) {
                 syncs.dirs.clear();
+                if !self.contents.is_empty() {
+                    on_event(SetCommitEvent::BeforeRollback);
+                }
                 let restore = self.restore_renamed(self.contents.len());
                 self.discard();
                 return Err(rollback_error(&e, &staged.dst, "receipt rename", &restore));
@@ -9189,6 +9317,7 @@ impl StagedSet {
                     new_bytes: std::mem::take(&mut replace.new_bytes),
                 },
             );
+            self.leading_count += 1;
         }
     }
 
@@ -10912,18 +11041,173 @@ mod tests {
         );
     }
 
+    /// PR #678 R1 P1 (a): `StagedSet::prepend_replace` must increment
+    /// `leading_count` so a standalone anchor promotion in `commit_set` fires
+    /// the G3 barrier and fsyncs the promoted target dir BEFORE renaming the
+    /// dependent pinning page (`a_pin` < `z_target`).
+    #[test]
+    fn prepend_replace_flushes_leading_promotion_dir_before_pinning_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_pin")).unwrap();
+        fs::create_dir_all(dir.path().join("b_peer")).unwrap();
+        fs::create_dir_all(dir.path().join("z_target")).unwrap();
+        fs::write(dir.path().join("a_pin/card.md"), SET_S0).unwrap();
+        fs::write(dir.path().join("b_peer/peer.md"), SET_S0).unwrap();
+        fs::write(dir.path().join("z_target/spec.md"), SET_S0).unwrap();
+
+        let rels = vec![
+            PathBuf::from("a_pin/card.md"),
+            PathBuf::from("b_peer/peer.md"),
+        ];
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let mut staged = stage_set(&root, &members, None).unwrap();
+
+        let promo_cand = model::candidate_of_batch("z_target/spec.md", &set_validated("promoted"));
+        let staged_promo = stage_replace(
+            &root,
+            Path::new("z_target/spec.md"),
+            SET_S0.as_bytes(),
+            &promo_cand,
+        )
+        .unwrap();
+        staged.prepend_replace(staged_promo);
+
+        let events =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, PathBuf)>::new()));
+        let rename_events = std::sync::Arc::clone(&events);
+        let sync_events = std::sync::Arc::clone(&events);
+        super::with_on_fsync_dir(
+            move |p| {
+                sync_events
+                    .lock()
+                    .unwrap()
+                    .push(("fsync_dir", p.to_path_buf()));
+            },
+            || {
+                with_before_rename(
+                    move |p| {
+                        rename_events
+                            .lock()
+                            .unwrap()
+                            .push(("rename", p.to_path_buf()));
+                    },
+                    || {
+                        let pending = staged.commit_defer_dir_sync().unwrap();
+                        pending.flush();
+                    },
+                );
+            },
+        );
+
+        let log = events.lock().unwrap();
+        let target_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("z_target"))
+            .expect("z_target dir must be fsync'd");
+        let pin_rename = log
+            .iter()
+            .position(|(kind, p)| *kind == "rename" && *p == dir.path().join("a_pin/card.md"))
+            .expect("a_pin/card.md must be renamed");
+        let pin_sync = log
+            .iter()
+            .position(|(kind, p)| *kind == "fsync_dir" && *p == dir.path().join("a_pin"))
+            .expect("a_pin dir must be fsync'd");
+        assert!(
+            target_sync < pin_rename,
+            "prepended leading promotion dir z_target must fsync BEFORE pinning page rename; log={log:?}"
+        );
+        assert!(
+            pin_rename < pin_sync,
+            "pinning page dir a_pin must fsync after its rename; log={log:?}"
+        );
+    }
+
+    /// When a post-barrier member conflicts, `before_rollback` must fire
+    /// strictly BEFORE `restore_renamed` runs `fsync_dir`, restoring the
+    /// already-renamed leading member cleanly with zero `.tmp` litter.
+    #[test]
+    fn before_rollback_runs_before_restore_on_post_barrier_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a_pin")).unwrap();
+        fs::create_dir_all(dir.path().join("b_peer")).unwrap();
+        fs::create_dir_all(dir.path().join("z_target")).unwrap();
+        fs::write(dir.path().join("a_pin/card.md"), SET_S0).unwrap();
+        fs::write(dir.path().join("b_peer/peer.md"), SET_S0).unwrap();
+        fs::write(dir.path().join("z_target/spec.md"), SET_S0).unwrap();
+
+        let rels = vec![
+            PathBuf::from("a_pin/card.md"),
+            PathBuf::from("b_peer/peer.md"),
+        ];
+        let owned = set_batches(&rels);
+        let members = set_members(&rels, &owned);
+        let mut staged = stage_set(&root, &members, None).unwrap();
+
+        let promo_cand = model::candidate_of_batch("z_target/spec.md", &set_validated("promoted"));
+        let staged_promo = stage_replace(
+            &root,
+            Path::new("z_target/spec.md"),
+            SET_S0.as_bytes(),
+            &promo_cand,
+        )
+        .unwrap();
+        staged.prepend_replace(staged_promo);
+
+        let card_path = dir.path().join("a_pin/card.md");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let sync_events = std::sync::Arc::clone(&events);
+        let rollback_events = std::sync::Arc::clone(&events);
+        let err = super::with_on_fsync_dir(
+            move |_| sync_events.lock().unwrap().push("fsync_dir"),
+            || {
+                staged
+                    .commit_defer_dir_sync_with_hook(|event| match event {
+                        super::SetCommitEvent::Barrier(syncs) => {
+                            syncs.flush();
+                            // External edit lands during the barrier before a_pin/card.md renames.
+                            fs::write(&card_path, "# Card\n\nexternal edit.\n").unwrap();
+                        }
+                        super::SetCommitEvent::BeforeRollback => {
+                            rollback_events.lock().unwrap().push("before_rollback");
+                        }
+                    })
+                    .expect_err("post-barrier drift must fail and roll back")
+            },
+        );
+        assert!(is_write_conflict(&err), "expected write_conflict: {err}");
+        let log = events.lock().unwrap();
+        assert_eq!(
+            log.as_slice(),
+            &["fsync_dir", "before_rollback", "fsync_dir"],
+            "before_rollback must fire between barrier fsync and restore fsync: {log:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("z_target/spec.md")).unwrap(),
+            SET_S0,
+            "z_target/spec.md must hold its pre-image after rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a_pin/card.md")).unwrap(),
+            "# Card\n\nexternal edit.\n",
+            "external writer's edit on a_pin/card.md must survive"
+        );
+        for sub in ["z_target", "a_pin", "b_peer"] {
+            let tmps: Vec<_> = fs::read_dir(dir.path().join(sub))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(tmps.is_empty(), "{sub} must have no .tmp litter: {tmps:?}");
+        }
+    }
+
     /// Run `body` with `hook` invoked right before each OS rename on this
     /// thread, clearing the slot even on panic.
     fn with_before_rename<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                super::BEFORE_RENAME.with(|cell| *cell.borrow_mut() = None);
-            }
-        }
-        let _reset = Reset;
-        super::BEFORE_RENAME.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
-        body()
+        super::with_before_rename(hook, body)
     }
 
     /// `create_file` lands via `rename_new`: a file another writer creates
