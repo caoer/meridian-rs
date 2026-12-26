@@ -713,11 +713,14 @@ impl SqlStore {
     /// `SqlEscalation::run_capped` observe the real error (preserving
     /// `is_memory_limit()` for escalation + recovery) instead of converting an
     /// OOM retirement into non-escalatable `ViewError::Busy`.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn try_cluster_frontmatter_best_effort(&mut self) -> Result<(), ViewError> {
         let _pause = self.pause_snapshot_reader();
         if Arc::strong_count(&self.policy) != 1 {
             return Ok(());
         }
+        self.policy.check()?;
+        let _file_op = self.begin_file_op("sql cache frontmatter cluster")?;
         let multi_rg_sql = format!(
             "SELECT EXISTS(SELECT 1 FROM hist.frontmatter LIMIT 1 OFFSET {SQL_ROW_GROUP_SIZE})"
         );
@@ -741,6 +744,8 @@ impl SqlStore {
         if !spans_multiple_rgs {
             return Ok(());
         }
+        self.verify_file_op_still_valid("sql cache frontmatter cluster")?;
+        self.policy.check()?;
         if let Err(err) = self.conn.execute_batch("CHECKPOINT") {
             timing::say!(
                 "sql-cache: {} frontmatter clustering skipped (pre-sort CHECKPOINT: {err})",
@@ -772,6 +777,13 @@ impl SqlStore {
         );
         match res {
             Ok(()) => {
+                if let Err(err) = self
+                    .verify_file_op_still_valid("sql cache frontmatter cluster")
+                    .and_then(|()| self.policy.check())
+                {
+                    self.rollback_or_retire("sql cache frontmatter cluster rollback failed");
+                    return Err(err);
+                }
                 self.uncheckpointed = true;
                 if let Err(err) = self.conn.execute_batch("COMMIT") {
                     self.rollback_or_retire("sql cache frontmatter cluster rollback failed");
@@ -782,6 +794,8 @@ impl SqlStore {
                     self.retire_invalidated("sql cache frontmatter cluster commit failed");
                     return Err(ViewError::Duckdb(err));
                 }
+                self.verify_file_op_still_valid("sql cache frontmatter cluster")?;
+                self.policy.check()?;
                 if let Err(err) = self.conn.execute_batch("CHECKPOINT") {
                     timing::say!(
                         "sql-cache: {} post-cluster CHECKPOINT failed ({err})",
@@ -1640,18 +1654,43 @@ impl SqlFileIdentity {
 #[derive(Debug)]
 struct SqlFencerState {
     fenced: Option<String>,
+    detached: bool,
+    active_file_ops: usize,
     policy: std::sync::Weak<InstancePolicy>,
     read_gate: std::sync::Weak<ReadGate>,
 }
 
-/// Lock-free fence and read-drain handle for a [`SqlStore`]: allows the
-/// registry to retire a detached handle and interrupt its active reads, or
-/// begin a read drain without acquiring `Mutex<SqlStore>` or holding a strong
-/// `Arc<Mutex<SqlStore>>` on the quiesce thread, and prevents
-/// `recover_retired` / `recreate` / `swap_in` from touching `&self.file` after
-/// the handle has been fenced.
+/// RAII scope tracking an active path-mutating or path-checkpointing operation
+/// on a [`SqlStore`] so `unregister` can wait off-lock for in-flight file
+/// mutations to finish before returning to drawer removal.
+struct SqlFileOpGuard {
+    fencer: SqlFencer,
+}
+
+impl Drop for SqlFileOpGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .fencer
+            .0
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active_file_ops = state.active_file_ops.saturating_sub(1);
+        if state.active_file_ops == 0 {
+            self.fencer.0.2.notify_all();
+        }
+    }
+}
+
+/// Lock-free fence, detach-serialization, and read-drain handle for a
+/// [`SqlStore`]: allows the registry to retire a detached handle and interrupt
+/// its active reads, serialize `unregister` drawer removal against in-flight
+/// file mutations without holding map locks, begin a read drain without
+/// acquiring `Mutex<SqlStore>` or holding a strong `Arc<Mutex<SqlStore>>` on
+/// the quiesce thread, and prevent `recover_retired` / `recreate` / `swap_in` /
+/// `checkpoint` / `COMMIT` from touching `&self.file` after detach or fence.
 #[derive(Clone, Debug)]
-pub struct SqlFencer(Arc<(AtomicBool, Mutex<SqlFencerState>)>);
+pub struct SqlFencer(Arc<(AtomicBool, Mutex<SqlFencerState>, Condvar)>);
 
 impl SqlFencer {
     fn new(policy: &Arc<InstancePolicy>) -> Self {
@@ -1659,17 +1698,20 @@ impl SqlFencer {
             AtomicBool::new(false),
             Mutex::new(SqlFencerState {
                 fenced: None,
+                detached: false,
+                active_file_ops: 0,
                 policy: Arc::downgrade(policy),
                 read_gate: Arc::downgrade(&policy.read_gate),
             }),
+            Condvar::new(),
         )))
     }
 
     /// Atomically install `policy` (and its `read_gate`) if this fencer has
-    /// not been fenced. If already fenced, retires `policy` and returns `Err`
-    /// without overwriting the fencer's state.
+    /// neither been fenced nor detached. If already fenced or detached, retires
+    /// `policy` and returns `Err` without overwriting the fencer's state.
     fn try_update_policy(&self, policy: &Arc<InstancePolicy>) -> Result<(), ViewError> {
-        let fenced_reason = {
+        let reject_reason = {
             let mut state = self
                 .0
                 .1
@@ -1677,13 +1719,15 @@ impl SqlFencer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(reason) = &state.fenced {
                 Some(reason.clone())
+            } else if state.detached {
+                Some("sql cache handle detached from registry".to_owned())
             } else {
                 state.policy = Arc::downgrade(policy);
                 state.read_gate = Arc::downgrade(&policy.read_gate);
                 None
             }
         };
-        if let Some(reason) = fenced_reason {
+        if let Some(reason) = reject_reason {
             InstancePolicy::retire(policy, &reason);
             return Err(policy_error(reason));
         }
@@ -1694,6 +1738,104 @@ impl SqlFencer {
     #[must_use]
     pub fn is_fenced(&self) -> bool {
         self.0.0.load(Ordering::Acquire)
+    }
+
+    /// Whether this store is currently detached from `sql_stores` in
+    /// `sql_closing` (e.g. after `unregister` while held).
+    #[must_use]
+    pub fn is_detached(&self) -> bool {
+        self.0
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .detached
+    }
+
+    /// Mark this handle detached from `sql_stores` (called under `sql_closing`
+    /// when `unregister` parks a live handle). Prevents any new path-mutating
+    /// or `CHECKPOINT` op from starting until re-promoted.
+    pub fn set_detached(&self) {
+        let mut state = self
+            .0
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.detached = true;
+    }
+
+    /// Atomically clear `detached` ONLY when not fenced (Branch-2 same-inode
+    /// re-promotion into `sql_stores`) and wake any `wait_file_ops` waiter.
+    /// Returns `false` if a concurrent `fence()` already tripped this handle.
+    #[must_use]
+    pub fn try_clear_detached(&self) -> bool {
+        let mut state = self
+            .0
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.fenced.is_some() {
+            return false;
+        }
+        state.detached = false;
+        self.0.2.notify_all();
+        true
+    }
+
+    /// Wait off-lock until every path-mutating or `CHECKPOINT` operation that
+    /// entered before `set_detached()` has finished (or the handle was
+    /// re-promoted into `sql_stores`). Never call while holding registry map
+    /// locks or `persistence_gate`.
+    pub fn wait_file_ops(&self) {
+        let mut state = self
+            .0
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.detached && state.active_file_ops > 0 {
+            state = self
+                .0
+                .2
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn begin_file_op(&self, op: &str) -> Result<SqlFileOpGuard, ViewError> {
+        let mut state = self
+            .0
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(reason) = &state.fenced {
+            return Err(policy_error(format!("{op}: {reason}")));
+        }
+        if state.detached {
+            return Err(policy_error(format!(
+                "{op}: sql cache handle detached from registry"
+            )));
+        }
+        state.active_file_ops = state.active_file_ops.saturating_add(1);
+        drop(state);
+        Ok(SqlFileOpGuard {
+            fencer: self.clone(),
+        })
+    }
+
+    fn check_not_fenced_or_detached(&self, op: &str) -> Result<(), ViewError> {
+        let state = self
+            .0
+            .1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(reason) = &state.fenced {
+            return Err(policy_error(format!("{op}: {reason}")));
+        }
+        if state.detached {
+            return Err(policy_error(format!(
+                "{op}: sql cache handle detached from registry"
+            )));
+        }
+        Ok(())
     }
 
     /// Fence this store and retire/interrupt its active `InstancePolicy`.
@@ -1885,22 +2027,10 @@ impl Drop for SqlStore {
         slot.source = None;
         drop(slot);
 
-        // If the drawer file was unlinked or replaced on disk (or its inode
-        // could not be captured, or the handle was fenced), disable DuckDB's
+        // If the handle was fenced or detached (all targets), or the drawer
+        // file was unlinked or replaced on disk (Unix), disable `DuckDB`'s
         // implicit shutdown checkpoint as defense-in-depth.
-        #[cfg(unix)]
-        {
-            let opened = self.opened_file_id.get();
-            if self.fencer.is_fenced()
-                || opened.is_none()
-                || sql_file_identity(&self.file) != opened
-            {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                let _ = self
-                    .conn
-                    .execute_batch("PRAGMA disable_checkpoint_on_shutdown");
-            }
-        }
+        self.disable_checkpoint_if_unowned();
 
         if let Some(hook) = self.before_close.take() {
             drop(hook);
@@ -3032,17 +3162,73 @@ impl SqlStore {
         Ok(())
     }
 
+    fn file_identity_matches_disk(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let opened = self.opened_file_id.get();
+            opened.is_some() && sql_file_identity(&self.file) == opened
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    fn disable_checkpoint_if_unowned(&mut self) {
+        if self.fencer.is_fenced()
+            || self.fencer.is_detached()
+            || !self.file_identity_matches_disk()
+        {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.prepare_close_without_checkpoint();
+        }
+    }
+
+    fn begin_file_op(&mut self, op: &str) -> Result<SqlFileOpGuard, ViewError> {
+        let guard = match self.fencer.begin_file_op(op) {
+            Ok(guard) => guard,
+            Err(err) => {
+                self.prepare_close_without_checkpoint();
+                return Err(err);
+            }
+        };
+        if !self.file_identity_matches_disk() {
+            self.prepare_close_without_checkpoint();
+            return Err(policy_error(format!(
+                "{op}: sql cache file unlinked or replaced on disk"
+            )));
+        }
+        Ok(guard)
+    }
+
+    fn verify_file_op_still_valid(&mut self, op: &str) -> Result<(), ViewError> {
+        if let Err(err) = self.fencer.check_not_fenced_or_detached(op) {
+            self.prepare_close_without_checkpoint();
+            return Err(err);
+        }
+        if !self.file_identity_matches_disk() {
+            self.prepare_close_without_checkpoint();
+            return Err(policy_error(format!(
+                "{op}: sql cache file unlinked or replaced on disk"
+            )));
+        }
+        Ok(())
+    }
+
     fn replace_instance(&mut self, mut next: Self) -> Result<(), ViewError> {
         // Preserve the shared `ReadGate` across instance replacement so any
         // active `ReadDrainGuard` obtained via `SqlFencer::begin_read_drain`
         // (or `SqlStore::begin_read_drain`) stays attached to the live gate.
+        // Drop `next`'s temporary `SqlFencer` first so its `Weak<InstancePolicy>`
+        // is released and `Arc::get_mut(&mut next.policy)` succeeds uniquely.
         let next_limit = next.policy.read_gate.limit();
-        if let Some(next_policy) = Arc::get_mut(&mut next.policy) {
-            next_policy.read_gate = Arc::clone(&self.policy.read_gate);
-        }
+        next.fencer = self.fencer.clone();
+        Arc::get_mut(&mut next.policy)
+            .expect("replacement InstancePolicy must have unique ownership before publish")
+            .read_gate = Arc::clone(&self.policy.read_gate);
         if let Err(err) = self.fencer.try_update_policy(&next.policy) {
-            // Fenced concurrently during reopen/recreate/swap: skip implicit
-            // shutdown checkpoint on the unpublished replacement before drop.
+            // Fenced or detached concurrently during reopen/recreate/swap: skip
+            // implicit shutdown checkpoint on the unpublished replacement before drop.
             next.opened_file_id = SqlFileIdentity::new(None);
             next.prepare_close_without_checkpoint();
             return Err(err);
@@ -3060,7 +3246,6 @@ impl SqlStore {
         self.opened_file_id = SqlFileIdentity::new(None);
         shared_file_id.set(next_file_id);
         next.opened_file_id = shared_file_id;
-        next.fencer = self.fencer.clone();
         next.on_closed = self.on_closed.take();
         next.before_close = self.before_close.take();
         *self = next;
@@ -3501,6 +3686,7 @@ impl SqlStore {
     /// / I/O failure if reopening the file fails.
     pub fn recover_retired(&mut self) -> Result<(), ViewError> {
         if self.fencer.is_fenced() {
+            self.prepare_close_without_checkpoint();
             return Err(policy_error(
                 "sql cache handle detached from registry; refusing reopen",
             ));
@@ -3508,6 +3694,7 @@ impl SqlStore {
         if self.policy.check().is_ok() {
             return Ok(());
         }
+        let _file_op = self.begin_file_op("sql cache reopen")?;
         InstancePolicy::retire(&self.policy, "instance retired");
         self.snapshots
             .0
@@ -3523,10 +3710,12 @@ impl SqlStore {
                 "sql cache instance retired with outstanding reads; retry after they finish",
             ));
         }
+        self.disable_checkpoint_if_unowned();
         drop(std::mem::replace(
             &mut self.conn,
             Connection::open_in_memory()?,
         ));
+        self.verify_file_op_still_valid("sql cache reopen")?;
         self.replace_instance(Self::open_limited_with_max_threads(
             &self.file,
             self.memory_limit,
@@ -3664,11 +3853,7 @@ impl SqlStore {
         if let Some(p) = &pin
             && fingerprint_version(&p.fingerprint) != fingerprint_version(fingerprint)
         {
-            if self.fencer.is_fenced() {
-                return Err(policy_error(
-                    "sql cache handle detached from registry; refusing domain recreate",
-                ));
-            }
+            let _file_op = self.begin_file_op("sql cache domain recreate")?;
             self.detach_reader("sql cache domain change awaits outstanding reads")?;
             // Retire and close the old disk connection BEFORE `Self::recreate`
             // unlinks/replaces `&self.file`, so old and new inodes are never
@@ -3680,6 +3865,7 @@ impl SqlStore {
                 &mut self.conn,
                 Connection::open_in_memory()?,
             ));
+            self.verify_file_op_still_valid("sql cache domain recreate")?;
             self.replace_instance(Self::recreate(
                 &self.file,
                 self.memory_limit,
@@ -3935,6 +4121,7 @@ impl SqlStore {
     ///
     /// Mutates `manifest` in place per flushed batch; on any error or rollback
     /// the caller drops `manifest`, leaving `self.manifest = None`.
+    #[allow(clippy::too_many_lines)]
     fn append_batched(
         &mut self,
         plan: AppendPlan<'_>,
@@ -4028,6 +4215,19 @@ impl SqlStore {
         })();
         let final_rg = match appended {
             Ok(rg) => {
+                let _file_op =
+                    match self
+                        .begin_file_op("sql cache append commit")
+                        .and_then(|guard| {
+                            self.policy.check()?;
+                            Ok(guard)
+                        }) {
+                        Ok(guard) => guard,
+                        Err(err) => {
+                            self.rollback_or_retire("sql cache append rollback failed");
+                            return Err(err);
+                        }
+                    };
                 if let Err(err) = self.conn.execute_batch("COMMIT") {
                     // A failed `COMMIT` (e.g. `DuckDB` autocheckpoint OOM after
                     // writing the transaction durably to the WAL) can still
@@ -4826,11 +5026,7 @@ impl SqlStore {
     /// next sync reopens whatever file stands at its path — the old one, with
     /// that WAL, in all but a failed reopen.
     pub fn swap_in(&mut self, built: &Path) -> Result<(), ViewError> {
-        if self.fencer.is_fenced() {
-            return Err(policy_error(
-                "sql cache handle detached from registry; refusing compaction swap",
-            ));
-        }
+        let _file_op = self.begin_file_op("sql cache compaction swap")?;
         if wal_path(built).exists() {
             return Err(policy_error(format!(
                 "the rebuilt cache {} has a WAL beside it; its writer has not closed it",
@@ -4841,10 +5037,12 @@ impl SqlStore {
         // next sync reopens ([`SqlStore::recover_retired`]).
         self.detach_reader("a read on the sql cache is still open; the swap waits for it to end")?;
         InstancePolicy::retire(&self.policy, "history compaction swap");
+        self.disable_checkpoint_if_unowned();
         drop(std::mem::replace(
             &mut self.conn,
             Connection::open_in_memory()?,
         ));
+        self.verify_file_op_still_valid("sql cache compaction swap")?;
         // A checkpoint that fails on close is swallowed and leaves the WAL's
         // entries. `DuckDB` refuses them beside another file, and the reopen
         // would answer by recreating an empty cache.
@@ -4855,11 +5053,18 @@ impl SqlStore {
             )));
         }
         std::fs::rename(built, &self.file).map_err(ViewError::Io)?;
-        self.replace_instance(Self::open_limited_with_max_threads(
-            &self.file,
-            self.memory_limit,
-            self.max_threads,
-        )?)
+        match Self::open_limited_with_max_threads(&self.file, self.memory_limit, self.max_threads) {
+            Ok(next) => self.replace_instance(next),
+            Err(err) => {
+                // `rename` already installed `built` at `&self.file`; update
+                // `opened_file_id` while still owned so a subsequent
+                // `recover_retired()` recognizes the renamed file.
+                if !self.fencer.is_fenced() && !self.fencer.is_detached() {
+                    self.opened_file_id.set(sql_file_identity(&self.file));
+                }
+                Err(err)
+            }
+        }
     }
 
     /// The cache file this store holds open.
@@ -4951,6 +5156,8 @@ impl SqlStore {
     /// # Errors
     /// `DuckDB` checkpoint failure (including memory-limit refusals).
     pub fn checkpoint(&mut self) -> Result<(), ViewError> {
+        self.policy.check()?;
+        let _file_op = self.begin_file_op("sql cache checkpoint")?;
         if self.body_text_rg_state == BodyTextRgState::MeasuredUnpersisted {
             let pin = match self.raw_pin() {
                 Ok(pin) => pin,
@@ -4976,6 +5183,13 @@ impl SqlStore {
                     }
                     return Err(err.into());
                 }
+                if let Err(err) = self
+                    .verify_file_op_still_valid("sql cache checkpoint")
+                    .and_then(|()| self.policy.check())
+                {
+                    self.rollback_or_retire("sql cache checkpoint rollback failed");
+                    return Err(err);
+                }
                 if let Err(err) = self.conn.execute_batch("COMMIT") {
                     self.rollback_or_retire("sql cache checkpoint commit rollback failed");
                     self.retire_invalidated("sql cache checkpoint commit failed");
@@ -4985,6 +5199,8 @@ impl SqlStore {
                 self.uncheckpointed = true;
             }
         }
+        self.verify_file_op_still_valid("sql cache checkpoint")?;
+        self.policy.check()?;
         if let Err(err) = self.conn.execute_batch("CHECKPOINT") {
             self.retire_invalidated("sql cache checkpoint failed");
             return Err(err.into());
@@ -5022,7 +5238,11 @@ impl SqlStore {
     /// implicit `DuckDB` checkpoint.
     #[must_use]
     pub fn is_clean_for_close(&self) -> bool {
-        !self.is_retired() && !self.uncheckpointed && !wal_nonempty(&self.file)
+        !self.is_retired()
+            && !self.fencer.is_fenced()
+            && !self.fencer.is_detached()
+            && !self.uncheckpointed
+            && !wal_nonempty(&self.file)
     }
 
     /// The steady `threads` count currently enforced on this store.
@@ -7708,6 +7928,290 @@ pub(crate) mod tests {
                 |r| r.get::<_, String>(0),
             )
             .unwrap_or_else(|e| panic!("setting {name}: {e}"))
+    }
+
+    /// PR #701 R4 P1 #1 (`store.rs:3021`): `replace_instance` must preserve the
+    /// shared `ReadGate` across `recover_retired`, domain-version `recreate`,
+    /// and `swap_in` so any `ReadDrainGuard` acquired beforehand continues to
+    /// drain queued reads on the replaced bloated store.
+    #[test]
+    fn replace_instance_preserves_shared_read_gate_for_existing_drain_guards() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let docs = fixture_v1();
+        let mut store = SqlStore::open_limited(&file, Some(256 << 20)).expect("open");
+        sync_ambient(&mut store, &docs, "b3a:v1");
+        store.body_text_rg.max_rg_bytes = 72 << 20;
+        store.tighten_threads_if_needed(0).expect("tighten");
+        assert!(store.serializes_reads());
+
+        let gate_before = Arc::clone(&store.policy.read_gate);
+        let drain_guard = store
+            .fencer()
+            .begin_read_drain()
+            .expect("live fencer must yield ReadDrainGuard");
+
+        // 1. recover_retired
+        InstancePolicy::retire(&store.policy, "test retire before recover");
+        store.recover_retired().expect("recover_retired");
+        assert!(
+            Arc::ptr_eq(&gate_before, &store.policy.read_gate),
+            "recover_retired must preserve the shared ReadGate"
+        );
+        // Re-apply bloated serialization on the reopened instance and prove the
+        // pre-existing ReadDrainGuard still aborts queued reads immediately.
+        store.body_text_rg.max_rg_bytes = 72 << 20;
+        store.tighten_threads_if_needed(0).expect("re-tighten");
+        assert!(store.serializes_reads());
+        let read = store.begin_read().expect("begin_read on reopened store");
+        let err = read
+            .run("SELECT 1")
+            .expect_err("existing ReadDrainGuard must abort read on replaced bloated store");
+        assert!(
+            matches!(err, ViewError::Busy(_)),
+            "expected Busy(draining), got {err}"
+        );
+
+        // 2. domain-version recreate
+        sync_ambient(&mut store, &docs, "b3b:v2");
+        assert!(
+            Arc::ptr_eq(&gate_before, &store.policy.read_gate),
+            "domain-version recreate must preserve the shared ReadGate"
+        );
+
+        // 3. swap_in
+        let built = rebuilt(&dir, &docs, "b3b:v2");
+        store.swap_in(&built).expect("swap_in");
+        assert!(
+            Arc::ptr_eq(&gate_before, &store.policy.read_gate),
+            "swap_in must preserve the shared ReadGate"
+        );
+
+        drop(drain_guard);
+    }
+
+    /// PR #701 R4 P1 #2 (`store.rs:4888-4890`): a fenced or replaced-inode
+    /// `SqlStore` must refuse `checkpoint()` without touching or unlinking a
+    /// replacement file's WAL by path.
+    #[test]
+    fn fenced_or_replaced_inode_store_refuses_checkpoint_without_unlinking_replacement_wal() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let docs = fixture_v1();
+
+        let mut s1 = SqlStore::open(&file).expect("open s1");
+        sync_ambient(&mut s1, &docs, "b3b:v1");
+        assert!(!s1.is_clean_for_close());
+
+        // Replace the file on disk with a fresh inode I2 + intact WAL carrying sentinel 99.
+        std::fs::remove_file(&file).expect("unlink I1");
+        let _ = std::fs::remove_file(wal_path(&file));
+        {
+            let mut s2 = SqlStore::open(&file).expect("open s2");
+            s2.connection()
+                .execute_batch(
+                    "CREATE TABLE s2_wal_check (v BIGINT); INSERT INTO s2_wal_check VALUES (99);",
+                )
+                .expect("write s2 sentinel");
+            s2.prepare_close_without_checkpoint();
+        }
+        assert!(
+            wal_nonempty(&file),
+            "replacement I2 must have non-empty WAL"
+        );
+
+        // Case A: unfenced s1 whose on-disk inode was replaced must refuse checkpoint.
+        assert!(
+            matches!(s1.checkpoint(), Err(ViewError::Busy(_))),
+            "replaced-inode store must refuse checkpoint"
+        );
+        assert!(
+            wal_nonempty(&file),
+            "refused checkpoint on replaced-inode store must preserve I2 WAL"
+        );
+
+        // Case B: fenced s1 must also refuse checkpoint and preserve I2 WAL.
+        s1.fencer().fence("drawer replaced");
+        assert!(
+            matches!(s1.checkpoint(), Err(ViewError::Busy(_))),
+            "fenced store must refuse checkpoint"
+        );
+        assert!(
+            wal_nonempty(&file),
+            "refused checkpoint on fenced store must preserve I2 WAL"
+        );
+
+        drop(s1);
+        let reopened = SqlStore::open(&file).expect("reopen replacement I2");
+        let val: i64 = reopened
+            .connection()
+            .query_row("SELECT v FROM s2_wal_check", [], |r| r.get(0))
+            .expect("replacement WAL sentinel must survive");
+        assert_eq!(val, 99);
+    }
+
+    /// PR #701 R4 P1 #3 + P2 #3 (`store.rs:3470,3493,3635,4781`) + §8 neighbours:
+    /// an unfenced store whose on-disk inode was replaced must refuse
+    /// `recover_retired` (without running shutdown CHECKPOINT on old
+    /// `self.conn`), domain-version `recreate`, `swap_in`,
+    /// `try_cluster_frontmatter_best_effort`, and `append_batched` `COMMIT`,
+    /// leaving the replacement file and WAL intact.
+    #[test]
+    fn replaced_inode_store_refuses_recover_retired_recreate_and_swap_in() {
+        let docs = fixture_v1();
+        let ambient = RootedCorpus::ambient(&docs);
+
+        // Subcase A: recover_retired on retired unfenced store after inode replacement.
+        {
+            let dir = tempfile::tempdir().expect("tmpdir");
+            let file = tmp_store(&dir);
+            let mut s1 = SqlStore::open(&file).expect("open s1");
+            sync_ambient(&mut s1, &docs, "b3b:v1");
+            // Retire without `prepare_close_without_checkpoint()` (mirrors Raised::drop / restore_read).
+            InstancePolicy::retire(&s1.policy, "test retire");
+
+            std::fs::remove_file(&file).expect("unlink I1");
+            let _ = std::fs::remove_file(wal_path(&file));
+            {
+                let mut s2 = SqlStore::open(&file).expect("open s2");
+                s2.connection()
+                    .execute_batch(
+                        "CREATE TABLE s2_recover_check (v BIGINT); INSERT INTO s2_recover_check VALUES (77);",
+                    )
+                    .expect("write s2 sentinel");
+                s2.prepare_close_without_checkpoint();
+            }
+            assert!(wal_nonempty(&file));
+
+            assert!(
+                matches!(s1.recover_retired(), Err(ViewError::Busy(_))),
+                "recover_retired must refuse when on-disk inode changed"
+            );
+            drop(s1);
+
+            let reopened = SqlStore::open(&file).expect("reopen I2 after refused recover_retired");
+            let val: i64 = reopened
+                .connection()
+                .query_row("SELECT v FROM s2_recover_check", [], |r| r.get(0))
+                .expect("I2 WAL sentinel must survive refused recover_retired");
+            assert_eq!(val, 77);
+        }
+
+        // Subcase B: domain-version recreate on unfenced store after inode replacement.
+        {
+            let dir = tempfile::tempdir().expect("tmpdir");
+            let file = tmp_store(&dir);
+            let mut s1 = SqlStore::open(&file).expect("open s1");
+            sync_ambient(&mut s1, &docs, "b3a:v1");
+
+            std::fs::remove_file(&file).expect("unlink I1");
+            let _ = std::fs::remove_file(wal_path(&file));
+            {
+                let s2 = SqlStore::open(&file).expect("open s2");
+                s2.connection()
+                    .execute_batch(
+                        "CREATE TABLE s2_recreate_check (v BIGINT); INSERT INTO s2_recreate_check VALUES (88);",
+                    )
+                    .expect("write s2 sentinel");
+            }
+
+            let err = s1
+                .sync(&docs, &ambient, None, None, "b3b:v2", None)
+                .expect_err("domain-version recreate must refuse when on-disk inode changed");
+            assert!(
+                matches!(err, ViewError::Busy(_)),
+                "expected Busy, got {err}"
+            );
+            drop(s1);
+
+            let reopened = SqlStore::open(&file).expect("reopen I2 after refused recreate");
+            let val: i64 = reopened
+                .connection()
+                .query_row("SELECT v FROM s2_recreate_check", [], |r| r.get(0))
+                .expect("I2 must survive refused domain-version recreate");
+            assert_eq!(val, 88);
+        }
+
+        // Subcase C: swap_in on unfenced store after inode replacement.
+        {
+            let dir = tempfile::tempdir().expect("tmpdir");
+            let file = tmp_store(&dir);
+            let mut s1 = SqlStore::open(&file).expect("open s1");
+            sync_ambient(&mut s1, &docs, "b3b:v1");
+            let built = rebuilt(&dir, &docs, "b3b:v1");
+
+            std::fs::remove_file(&file).expect("unlink I1");
+            let _ = std::fs::remove_file(wal_path(&file));
+            {
+                let s2 = SqlStore::open(&file).expect("open s2");
+                s2.connection()
+                    .execute_batch(
+                        "CREATE TABLE s2_swap_check (v BIGINT); INSERT INTO s2_swap_check VALUES (99);",
+                    )
+                    .expect("write s2 sentinel");
+            }
+
+            assert!(
+                matches!(s1.swap_in(&built), Err(ViewError::Busy(_))),
+                "swap_in must refuse when on-disk inode changed"
+            );
+            drop(s1);
+
+            let reopened = SqlStore::open(&file).expect("reopen I2 after refused swap_in");
+            let val: i64 = reopened
+                .connection()
+                .query_row("SELECT v FROM s2_swap_check", [], |r| r.get(0))
+                .expect("I2 must survive refused swap_in");
+            assert_eq!(val, 99);
+        }
+    }
+
+    /// §8 neighbours: `try_cluster_frontmatter_best_effort` and
+    /// `append_batched` `COMMIT` refuse when the on-disk inode changed,
+    /// preserving the replacement file and WAL.
+    #[test]
+    fn replaced_inode_store_refuses_frontmatter_cluster_and_append_commit() {
+        let docs = fixture_v1();
+        let ambient = RootedCorpus::ambient(&docs);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let mut s1 = SqlStore::open(&file).expect("open s1");
+        sync_ambient(&mut s1, &docs, "b3b:v1");
+
+        std::fs::remove_file(&file).expect("unlink I1");
+        let _ = std::fs::remove_file(wal_path(&file));
+        {
+            let mut s2 = SqlStore::open(&file).expect("open s2");
+            s2.connection()
+                .execute_batch(
+                    "CREATE TABLE s2_neighbour_check (v BIGINT); INSERT INTO s2_neighbour_check VALUES (55);",
+                )
+                .expect("write s2 sentinel");
+            s2.prepare_close_without_checkpoint();
+        }
+
+        assert!(
+            matches!(
+                s1.try_cluster_frontmatter_best_effort(),
+                Err(ViewError::Busy(_))
+            ),
+            "try_cluster_frontmatter_best_effort must refuse on replaced inode"
+        );
+        assert!(
+            matches!(
+                s1.sync(&docs, &ambient, None, None, "b3b:v2", None),
+                Err(ViewError::Busy(_))
+            ),
+            "append_batched COMMIT must refuse on replaced inode"
+        );
+        drop(s1);
+
+        let reopened = SqlStore::open(&file).expect("reopen I2 after refused neighbours");
+        let val: i64 = reopened
+            .connection()
+            .query_row("SELECT v FROM s2_neighbour_check", [], |r| r.get(0))
+            .expect("I2 WAL sentinel must survive refused neighbours");
+        assert_eq!(val, 55);
     }
 }
 
