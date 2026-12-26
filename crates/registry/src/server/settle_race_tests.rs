@@ -1529,13 +1529,13 @@ fn pr743_r1_p1_2_applied_requeued_must_not_requeue_synthetic_unwatched_paths() {
                 )
                 .map(|(_memo, applied, _cleanup)| applied)
         });
+
+        // Exhaust all 4 unlocked apply attempts so attempt 3 hits the terminal
+        // `CommitPathsOutcome::Done { applied: Applied::Requeued(_), requeue_dirty }`
+        // arm without relying on wall-clock budget jitter.
         arrived_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("apply_paths_unlocked_inner must park at pause_in_feed_apply");
-
-        // Concurrent write-door overlay on the 4 synthetic unwatched paths causes
-        // `commit_paths_apply` to skip them into `requeue_dirty` and return
-        // `CommitPathsOutcome::Done { applied: Applied::Requeued(_), requeue_dirty }`.
         {
             let mut memo = cache.lock().unwrap();
             for i in 0..4 {
@@ -1544,13 +1544,37 @@ fn pr743_r1_p1_2_applied_requeued_must_not_requeue_synthetic_unwatched_paths() {
                     .unwrap();
             }
         }
+        // Re-arm for attempts 1..3 before releasing attempt 0.
+        let mut next_release = release_tx;
+        for attempt in 1..4 {
+            let (arrived_tx, next_arrived) = std::sync::mpsc::channel();
+            let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+            *registry.pause_in_feed_apply.lock().unwrap() =
+                Some((root.0.clone(), arrived_tx, rel_rx));
+            let _ = next_release.send(());
+            next_arrived
+                .recv_timeout(Duration::from_secs(5))
+                .expect("retry attempt must park at pause_in_feed_apply");
+            {
+                let mut memo = cache.lock().unwrap();
+                for i in 0..4 {
+                    let rel = PathBuf::from(format!("late/u{i:02}.md"));
+                    memo.overlay_leaf(
+                        &rel,
+                        model::leaf_digest(format!("# Overlaid-{attempt}\n").as_bytes()),
+                    )
+                    .unwrap();
+                }
+            }
+            next_release = rel_tx;
+        }
         // Fill `s.dirty` to `DIRTY_CAP - 2` with live watcher paths (room for 1
         // watcher path, NO room for 4 synthetic unwatched paths).
         let live: Vec<PathBuf> = (0..(crate::feed::DIRTY_CAP - 2))
             .map(|i| PathBuf::from(format!("requeued_live_{i:04}.md")))
             .collect();
         feed.note_dirty(live.iter().map(PathBuf::as_path));
-        let _ = release_tx.send(());
+        let _ = next_release.send(());
         h.join().unwrap()
     })
     .expect("Done(Applied::Requeued) must return Ok");
