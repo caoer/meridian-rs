@@ -449,3 +449,38 @@ fn daemon_honors_secondary_toggle_when_domain_md_self_ignored_or_legacy_mdfs_con
         drop(server);
     }
 }
+
+#[test]
+fn op_resolve_honors_secondary_prefixes_from_mdfs_config_yaml() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    write(&ws, "live/a1b2c3d4/a1b2c3d4.md", "# Live\n");
+    write(&ws, "past/a1/a1b2c3d4/a1b2c3d4.md", "# Older\n");
+    write(&ws, "past/a1/a1b2c3d4/note.md", "See [[a1b2c3d4]].\n");
+    write(
+        &ws,
+        "mdfs_config.yaml",
+        "version: 2\nignore: []\nsecondary:\n  - \"past/\"\n",
+    );
+
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let mut conn = Conn::open(server.socket_path());
+    let hello = conn.hello_v3(&ws);
+    assert!(hello["ok"].as_bool().unwrap(), "hello: {hello}");
+
+    let res = conn.call(&json!({
+        "op": "resolve",
+        "from": "past/a1/a1b2c3d4/note.md",
+        "ref": "a1b2c3d4"
+    }));
+    assert!(res["ok"].as_bool().unwrap(), "resolve: {res}");
+    assert_eq!(
+        res["body"]["dest"], "live/a1b2c3d4/a1b2c3d4.md",
+        "op: resolve must honor secondary: in mdfs_config.yaml: {res}"
+    );
+
+    drop(conn);
+    drop(server);
+}

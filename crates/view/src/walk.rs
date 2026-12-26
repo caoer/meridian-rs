@@ -110,9 +110,7 @@ pub fn walk(
 
 fn corpus_index_for(corpus: &model::RootedCorpus<'_>) -> model::CorpusIndex {
     let mut index = corpus_index(corpus.ambient_docs());
-    if let Some(domain) = corpus.hash_domain()
-        && !domain.secondary_prefixes().is_empty()
-    {
+    if let Some(domain) = corpus.hash_domain() {
         index.set_secondary_prefixes(domain.secondary_prefixes());
     }
     index
@@ -246,6 +244,19 @@ pub fn reachable_up_lock_roots(
 /// `root` and its reachable ambient [`Direction::Up`] ancestors.
 #[must_use]
 pub fn reachable_up_lock_roots_eager(docs: &model::Docs, root: &str) -> BTreeSet<addr::MountName> {
+    reachable_up_lock_roots_eager_with_domain(docs, None, root)
+}
+
+/// [`reachable_up_lock_roots_eager`] carrying the workspace's loaded
+/// [`model::HashDomain`] so `secondary:` prefixes declared outside `docs`
+/// (self-ignored `meridian/domain.md` or `mdfs_config.yaml`) govern ambient
+/// lock-target traversal.
+#[must_use]
+pub fn reachable_up_lock_roots_eager_with_domain(
+    docs: &model::Docs,
+    domain: Option<&dyn model::HashDomain>,
+    root: &str,
+) -> BTreeSet<addr::MountName> {
     #[derive(Debug)]
     struct EagerLocks<'a>(&'a model::Docs);
 
@@ -266,7 +277,10 @@ pub fn reachable_up_lock_roots_eager(docs: &model::Docs, root: &str) -> BTreeSet
         }
     }
 
-    let catalog = model::catalog::EagerCatalog::new(docs);
+    let mut catalog = model::catalog::EagerCatalog::new(docs);
+    if let Some(domain) = domain {
+        catalog = catalog.with_secondary_prefixes(domain.secondary_prefixes());
+    }
     let locks = EagerLocks(docs);
     reachable_up_lock_roots(&catalog, &locks, root).unwrap_or_else(|_| lock_addressed_roots(docs))
 }

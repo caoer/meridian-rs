@@ -3285,8 +3285,10 @@ impl CorpusIndex {
         }
 
         // Three rules on the target root only (C-2: no ambient fallback). Miss ⇒
-        // file_not_found scoped to that root, not grey.
-        match index.three_rules(addr.path(), from, |path| corpus.contains(Some(&root), path)) {
+        // file_not_found scoped to that root, not grey. Pass `""` (vault root)
+        // instead of ambient `from` — a foreign root shares no sibling directory
+        // hierarchy with the calling workspace.
+        match index.three_rules(addr.path(), "", |path| corpus.contains(Some(&root), path)) {
             Some(path) => RefResolution::Rooted { root, path },
             None => RefResolution::NotFound {
                 root: Some(root),
@@ -3482,13 +3484,33 @@ impl<'a> RootedCorpus<'a> {
     }
 
     /// Bind one mounted root's corpus under its canonical name, building that
-    /// root's own name index. Chainable.
+    /// root's own name index (honoring any in-domain `meridian/domain.md`
+    /// `secondary:` declaration). Chainable.
     #[must_use]
     pub fn with_root(mut self, name: MountName, docs: &'a Docs) -> Self {
         let mut index = CorpusIndex::new();
         for (path, doc) in docs {
             index.insert(path, doc);
         }
+        self.mounted.insert(name, MountedRoot { index, docs });
+        self
+    }
+
+    /// [`Self::with_root`] with explicit normalized `secondary:` prefixes from
+    /// that mounted root's loaded domain config (required when its
+    /// `meridian/domain.md` is self-ignored or `mdfs_config.yaml` is in use).
+    #[must_use]
+    pub fn with_root_secondary(
+        mut self,
+        name: MountName,
+        docs: &'a Docs,
+        secondary_prefixes: &[String],
+    ) -> Self {
+        let mut index = CorpusIndex::new();
+        for (path, doc) in docs {
+            index.insert(path, doc);
+        }
+        index.set_secondary_prefixes(secondary_prefixes);
         self.mounted.insert(name, MountedRoot { index, docs });
         self
     }
@@ -4162,20 +4184,30 @@ fn fm_uncomment(remainder: &str) -> &str {
     }
 }
 
-/// Join a flow sequence that spans lines (`key: [a,` / `  b]`): continue
-/// until the bracket closes — inside the block only. Continuation is indented
-/// by construction; a column-0 line is the next key or the closing fence, and
-/// an unclosed sequence serves what it opened rather than swallowing the rest
-/// of the frontmatter. A value that is not an unclosed `[` passes through.
-fn fm_flow_join(lines: &[&str], at: usize, mut value: String) -> String {
-    if value.starts_with('[') && !value.contains(']') {
+/// Join a flow sequence that spans lines (`key: [a,` / `  b]`): strip
+/// unquoted `#` comments per line before joining and accept either an indented
+/// or column-0 closing `]`. Continuation is indented by construction (except a
+/// column-0 closing `]`); any other column-0 line is the next key or closing
+/// fence, and an unclosed sequence serves what it opened rather than swallowing
+/// the rest of the frontmatter. A value that is not a flow sequence passes
+/// through.
+fn fm_flow_join(lines: &[&str], at: usize, value: String) -> String {
+    if !value.starts_with('[') {
+        return value;
+    }
+    let mut value = strip_unquoted_comment(&value).trim().to_string();
+    if !has_unquoted_byte(&value, b']') {
         for line in &lines[at + 1..] {
-            if !line.starts_with([' ', '\t']) {
+            let uncommented = strip_unquoted_comment(line).trim();
+            if uncommented.is_empty() {
+                continue;
+            }
+            if !line.starts_with([' ', '\t']) && !uncommented.starts_with(']') {
                 break;
             }
             value.push(' ');
-            value.push_str(line.trim());
-            if value.contains(']') {
+            value.push_str(uncommented);
+            if has_unquoted_byte(uncommented, b']') {
                 break;
             }
         }
@@ -4185,11 +4217,12 @@ fn fm_flow_join(lines: &[&str], at: usize, mut value: String) -> String {
 
 /// The items of the YAML block sequence that follows the key line at `at`,
 /// each the text after its `-` marker, trimmed, spelling kept (quotes and all
-/// — the item lanes decide what to strip). Items may be indented or sit at
-/// column 0 ([`fm_is_col0_item`]). Blank and comment lines do not end a
-/// sequence; any other column-0 line (the next key, or the closing fence)
-/// does, and so does an indented shape that is not an item — stop, never
-/// guess.
+/// — the item lanes decide what to strip), with any trailing unquoted YAML `#`
+/// comment (preceded by whitespace) removed so rendered flow text stays valid.
+/// Items may be indented or sit at column 0 ([`fm_is_col0_item`]). Blank and
+/// comment lines do not end a sequence; any other column-0 line (the next key,
+/// or the closing fence) does, and so does an indented shape that is not an
+/// item — stop, never guess.
 fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
     let mut items = Vec::new();
     let mut next = at + 1;
@@ -4206,7 +4239,10 @@ fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
             break;
         };
         if !item.is_empty() {
-            items.push(item.to_string());
+            let cleaned = strip_trailing_unquoted_comment(item).trim();
+            if !cleaned.is_empty() {
+                items.push(cleaned.to_string());
+            }
             continue;
         }
         // A bare `-` carries its value on the lines indented past the dash,
@@ -4220,7 +4256,10 @@ fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
             if text.is_empty() || text.starts_with('#') || indent <= dash_indent {
                 break;
             }
-            parts.push(text);
+            let cleaned = strip_trailing_unquoted_comment(text).trim();
+            if !cleaned.is_empty() {
+                parts.push(cleaned);
+            }
             next += 1;
         }
         if !parts.is_empty() {
@@ -4425,6 +4464,35 @@ fn fm_key_line<'a>(lines: &[&'a str], key: &str) -> Option<(usize, &'a str)> {
 /// `model`, `fs`, and `view` speak one spelling.
 pub const DOMAIN_CONFIG_PATH: &str = "meridian/domain.md";
 
+/// Normalize already-decoded secondary-place prefix text (no comment stripping
+/// or quote peeling — callers decode YAML syntax first so quoted `#` stays).
+fn normalize_secondary_prefix_decoded(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() || segs.iter().any(|s| *s == "." || *s == "..") {
+        return None;
+    }
+    let mut prefix = segs.join("/");
+    prefix.push('/');
+    Some(prefix)
+}
+
+/// Decode one YAML item (strip unquoted `#` comment, then `scalar::decode`)
+/// and normalize it as a secondary-place prefix.
+fn parse_secondary_item(raw: &str) -> Option<String> {
+    let uncommented = strip_unquoted_comment(raw).trim();
+    if uncommented.is_empty() {
+        return None;
+    }
+    match scalar::decode(uncommented) {
+        scalar::Scalar::Quoted(decoded) => normalize_secondary_prefix_decoded(&decoded),
+        scalar::Scalar::Plain(plain) => normalize_secondary_prefix_decoded(plain),
+    }
+}
+
 /// Normalize declared secondary-place prefixes: trim whitespace and leading or
 /// trailing `/`, drop empty or `.`/`..`-bearing entries, append a single `/`
 /// for whole-segment prefix matching, sort and deduplicate.
@@ -4436,23 +4504,7 @@ where
 {
     let mut out: Vec<String> = prefixes
         .into_iter()
-        .filter_map(|raw| {
-            let trimmed = strip_unquoted_comment(raw.as_ref())
-                .trim()
-                .trim_matches(['"', '\''])
-                .trim()
-                .trim_matches('/');
-            if trimmed.is_empty() {
-                return None;
-            }
-            let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
-            if segs.is_empty() || segs.iter().any(|s| *s == "." || *s == "..") {
-                return None;
-            }
-            let mut prefix = segs.join("/");
-            prefix.push('/');
-            Some(prefix)
-        })
+        .filter_map(|raw| parse_secondary_item(raw.as_ref()))
         .collect();
     out.sort();
     out.dedup();
@@ -4460,8 +4512,9 @@ where
 }
 
 /// Parse `secondary:` from a frontmatter block or bare YAML config text into
-/// normalized secondary-place prefixes. One reader shared by `model`,
-/// `fs::domain`, and `view::store`.
+/// normalized secondary-place prefixes. Shares [`fm_flow_join`],
+/// [`fm_flow_below`], and [`fm_block_items`] with [`fm_value`] so SQL
+/// `frontmatter.value`, `model`, `fs::domain`, and `view::store` never diverge.
 #[must_use]
 pub fn parse_secondary_prefixes_yaml(yaml: &str) -> Vec<String> {
     let lines: Vec<&str> = yaml.lines().collect();
@@ -4472,60 +4525,24 @@ pub fn parse_secondary_prefixes_yaml(yaml: &str) -> Vec<String> {
     if let scalar::Scalar::Quoted(one) = scalar::decode(remainder)
         && !is_flow_list(&one)
     {
-        return normalize_secondary_prefixes([one]);
+        return normalize_secondary_prefix_decoded(&one)
+            .into_iter()
+            .collect();
     }
-    let value = fm_flow_join_uncommented(&lines, at, &scalar::text(remainder));
+    let value = fm_flow_join(&lines, at, scalar::text(remainder));
     if !value.trim().is_empty() {
         return parse_secondary_value(&value);
     }
-    if let Some(flow) = fm_flow_below_uncommented(&lines, at) {
+    if let Some(flow) = fm_flow_below(&lines, at) {
         return parse_secondary_value(&flow);
     }
     normalize_secondary_prefixes(fm_block_items(&lines, at))
 }
 
-/// Join a multiline flow sequence for `secondary:`, stripping unquoted `#`
-/// comments per line before joining and accepting either an indented or
-/// column-0 closing `]`.
-fn fm_flow_join_uncommented(lines: &[&str], at: usize, initial: &str) -> String {
-    let mut value = strip_unquoted_comment(initial).trim().to_string();
-    if value.starts_with('[') && !has_unquoted_byte(&value, b']') {
-        for line in &lines[at + 1..] {
-            let uncommented = strip_unquoted_comment(line).trim();
-            if uncommented.is_empty() {
-                continue;
-            }
-            if !line.starts_with([' ', '\t']) && !uncommented.starts_with(']') {
-                break;
-            }
-            value.push(' ');
-            value.push_str(uncommented);
-            if has_unquoted_byte(uncommented, b']') {
-                break;
-            }
-        }
-    }
-    value
-}
-
-/// A flow sequence opening on the first content line below `secondary:`,
-/// joined with per-line comment stripping.
-fn fm_flow_below_uncommented(lines: &[&str], at: usize) -> Option<String> {
-    let (index, line) = lines
-        .iter()
-        .enumerate()
-        .skip(at + 1)
-        .find(|(_, l)| !l.trim().is_empty() && !l.trim().starts_with('#'))?;
-    if !line.starts_with([' ', '\t']) || !line.trim().starts_with('[') {
-        return None;
-    }
-    Some(fm_flow_join_uncommented(lines, index, line))
-}
-
-/// Whether `line` contains `needle` outside single or double quotes.
-fn has_unquoted_byte(line: &str, needle: u8) -> bool {
+/// Index of the first `needle` byte outside single or double quotes.
+fn find_unquoted_byte(line: &str, needle: u8) -> Option<usize> {
     let mut quote = 0u8;
-    for &c in line.as_bytes() {
+    for (i, &c) in line.as_bytes().iter().enumerate() {
         if quote != 0 {
             if c == quote {
                 quote = 0;
@@ -4533,10 +4550,15 @@ fn has_unquoted_byte(line: &str, needle: u8) -> bool {
         } else if c == b'"' || c == b'\'' {
             quote = c;
         } else if c == needle {
-            return true;
+            return Some(i);
         }
     }
-    false
+    None
+}
+
+/// Whether `line` contains `needle` outside single or double quotes.
+fn has_unquoted_byte(line: &str, needle: u8) -> bool {
+    find_unquoted_byte(line, needle).is_some()
 }
 
 /// Parse a `secondary:` value string (bare scalar or flow list `[a/, b/]`) into
@@ -4545,26 +4567,32 @@ fn has_unquoted_byte(line: &str, needle: u8) -> bool {
 #[must_use]
 pub fn parse_secondary_value(value: &str) -> Vec<String> {
     let trimmed = value.trim();
-    // Prefer a flow list whose closing `]` precedes any trailing `#` comment
-    // (`["a/", "b/"] # note [x]`). When an unquoted `#` appears inside `[...]`
-    // (block items joined by `fm_value` as `["past/"  # note, "archive/"]`),
-    // strip the outer `[...]` first so per-item comments do not truncate the
-    // remaining items.
-    let uncommented = strip_unquoted_comment(trimmed).trim();
-    let inner = uncommented
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .or_else(|| trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
-        .unwrap_or(uncommented);
-    let mut quote = None;
-    let items = inner.split(|c: char| {
-        match quote {
-            Some(q) if c == q => quote = None,
-            None if c == '"' || c == '\'' => quote = Some(c),
-            _ => {}
+    let inner = if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(close) = find_unquoted_byte(rest, b']') {
+            &rest[..close]
+        } else {
+            strip_unquoted_comment(rest).trim()
         }
-        c == ',' && quote.is_none()
-    });
+    } else {
+        strip_unquoted_comment(trimmed).trim()
+    };
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut quote = 0u8;
+    let bytes = inner.as_bytes();
+    for (i, &c) in bytes.iter().enumerate() {
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b',' {
+            items.push(&inner[start..i]);
+            start = i + 1;
+        }
+    }
+    items.push(&inner[start..]);
     normalize_secondary_prefixes(items)
 }
 
@@ -4578,7 +4606,8 @@ pub fn secondary_prefixes_from_doc(doc: &Document) -> Vec<String> {
     parse_secondary_prefixes_yaml(&doc.raw[fm.span.clone()])
 }
 
-/// Return the slice of `line` before an unquoted `#`.
+/// Return the slice of `line` before an unquoted YAML `#` comment (a `#` at
+/// index 0 or preceded by ASCII space/tab, outside single/double quotes).
 fn strip_unquoted_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut quote = 0u8;
@@ -4589,7 +4618,27 @@ fn strip_unquoted_comment(line: &str) -> &str {
             }
         } else if c == b'"' || c == b'\'' {
             quote = c;
-        } else if c == b'#' {
+        } else if c == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+/// Like [`strip_unquoted_comment`], but preserves a leading `#` at index 0
+/// (e.g. `- #mytag` in YAML block lists) while stripping trailing ` # ...`
+/// comments preceded by whitespace.
+fn strip_trailing_unquoted_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote = 0u8;
+    for (i, &c) in bytes.iter().enumerate() {
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'#' && i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
             return &line[..i];
         }
     }
@@ -7061,6 +7110,83 @@ mod node_layout_tests {
         assert_eq!(
             crate::parse_secondary_prefixes_yaml(flow_below),
             vec!["archive/", "past/"]
+        );
+    }
+
+    #[test]
+    fn secondary_prefixes_parser_and_fm_value_agree_on_comments_commas_apostrophes_and_quoted_hash()
+    {
+        // 1. Block list with inline comments containing commas and apostrophes.
+        let block_comments = "---\nversion: 2\nsecondary:\n  - \"past/\"  # older, legacy copy\n  - \"archive/\"  # don't touch\n---\n";
+        assert_eq!(
+            crate::parse_secondary_prefixes_yaml(block_comments),
+            vec!["archive/", "past/"],
+            "parse_secondary_prefixes_yaml must not invent phantom prefixes from block comment commas/apostrophes"
+        );
+        let fm_block = crate::fm_value(block_comments, "secondary").expect("fm_value");
+        assert_eq!(
+            crate::parse_secondary_value(&fm_block),
+            vec!["archive/", "past/"],
+            "fm_value -> parse_secondary_value parity on block comments (got fm_block={fm_block:?})"
+        );
+
+        // 2. Multiline flow list with inline comments, commas/apostrophes, and col-0 `]`.
+        let multiline_flow = "---\nversion: 2\nsecondary: [\n  \"past/\", # older, legacy copy\n  # full-line comment\n  \"archive/\" # don't touch\n] # trailing\n---\n";
+        assert_eq!(
+            crate::parse_secondary_prefixes_yaml(multiline_flow),
+            vec!["archive/", "past/"]
+        );
+        let fm_flow = crate::fm_value(multiline_flow, "secondary").expect("fm_value");
+        assert_eq!(
+            crate::parse_secondary_value(&fm_flow),
+            vec!["archive/", "past/"],
+            "fm_value -> parse_secondary_value parity on multiline flow with col-0 `]` (got fm_flow={fm_flow:?})"
+        );
+
+        // 3. Quoted scalar containing `#` must not truncate at `#`.
+        let quoted_hash = "---\nsecondary: \"dir#1/\"\n---\n";
+        assert_eq!(
+            crate::parse_secondary_prefixes_yaml(quoted_hash),
+            vec!["dir#1/"],
+            "quoted scalar with # must keep #1"
+        );
+        let flow_hash = "---\nsecondary: [\"dir#1/\", \"past/\"] # trailing\n---\n";
+        assert_eq!(
+            crate::parse_secondary_prefixes_yaml(flow_hash),
+            vec!["dir#1/", "past/"]
+        );
+    }
+
+    #[test]
+    fn resolve_ref_does_not_leak_ambient_from_dir_into_mounted_root() {
+        let empty = std::sync::Arc::new(crate::build(String::new(), syntax::parse("")));
+        let mut ambient = crate::Docs::new();
+        ambient.insert(
+            "past/a1/id1/caller.md".to_owned(),
+            std::sync::Arc::clone(&empty),
+        );
+
+        let mut remote = crate::Docs::new();
+        remote.insert("live/id1.md".to_owned(), std::sync::Arc::clone(&empty));
+        remote.insert(
+            "past/a1/id1/id1.md".to_owned(),
+            std::sync::Arc::clone(&empty),
+        );
+
+        let mount = addr::MountName::parse("remote").unwrap();
+        let mounts = addr::MountSet::new([mount.clone()]);
+        let corpus = crate::RootedCorpus::ambient(&ambient).with_root(mount.clone(), &remote);
+        let ambient_idx = crate::CorpusIndex::new();
+
+        // Ambient caller sits in `past/a1/id1/`, which happens to match a folder
+        // inside `remote`, but `remote` shares no sibling directory hierarchy with
+        // ambient: shortest path `live/id1.md` must win identically from any ambient `from`.
+        let from_top = ambient_idx.resolve_ref("remote:id1", "top.md", &corpus, &mounts);
+        let from_matching_dir =
+            ambient_idx.resolve_ref("remote:id1", "past/a1/id1/caller.md", &corpus, &mounts);
+        assert_eq!(
+            from_matching_dir, from_top,
+            "ambient caller directory must not affect resolution inside a foreign mounted root"
         );
     }
     /// Every node of every resident tree carries this layout, so a variant that

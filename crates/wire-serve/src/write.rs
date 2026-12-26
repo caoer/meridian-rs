@@ -5448,7 +5448,7 @@ pub fn remove_with_guard_until(
             ReferrerCheck::Ready(referrers) => referrers,
             ReferrerCheck::DriftRetry => return Ok(RemoveGuardOutcome::DriftRetry),
         },
-        None => inbound_referrers(&args.path.0, referential_files(root)?),
+        None => inbound_referrers_in_root(&args.path.0, root)?,
     };
     if !referrers.is_empty() {
         return Err(remove_refused(&args.path, referrers));
@@ -5511,7 +5511,7 @@ pub fn remove_with_guard_until(
             return Ok(RemoveGuardOutcome::DriftRetry);
         }
         drop(memo);
-        let fresh_referrers = inbound_referrers(&args.path.0, referential_files(root)?);
+        let fresh_referrers = inbound_referrers_in_root(&args.path.0, root)?;
         if !fresh_referrers.is_empty() {
             return Err(remove_refused(&args.path, fresh_referrers));
         }
@@ -5611,13 +5611,19 @@ pub(crate) fn referential_files(
 /// stated limit, § A.3), and wikilinks inside frontmatter values via
 /// [`query::frontmatter_referrers`] (the move door's scanner and call, one row
 /// per key). Self-edges are excluded: a record cannot hold itself alive.
-fn inbound_referrers(target: &str, files: fs::DomainFiles) -> Vec<Referrer> {
-    let (index, docs, _unserved) = fs::build_corpus(files);
+fn inbound_referrers_in_root(
+    target: &str,
+    root: &fs::WorkspaceRoot,
+) -> Result<Vec<Referrer>, Box<ErrorBody>> {
+    let domain = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
+    let files = referential_files(root)?;
+    let (mut index, docs, _unserved) = fs::build_corpus(files);
+    index.set_secondary_prefixes(domain.secondary_prefixes());
     let mut counts = ReferrerCounts::new();
     for (src, doc) in &docs {
         add_doc_referrers(&index, src, doc, target, &mut counts);
     }
-    into_referrers(counts)
+    Ok(into_referrers(counts))
 }
 
 /// The `remove_refused` refusal (§ A.3): the record still has inbound
