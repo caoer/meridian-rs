@@ -1157,7 +1157,6 @@ impl Behind {
     /// or `prepare_snapshot` / `retention.retain` failure (PR #716 R1 #2) so
     /// `flush_drain_only` distinguishes retryable faults (`WorkspaceBusy`) from
     /// final unreadable / disk-moved state (`IoError`).
-    #[must_use]
     pub fn read_with_fault(&self, ws_root: &fs::WorkspaceRoot) -> (fs::PreparedBaseline, bool) {
         let mut bodies = Vec::new();
         let mut retryable_fault = false;
@@ -1166,7 +1165,6 @@ impl Behind {
                 Ok(bytes) if model::leaf_digest(&bytes) == *leaf => {
                     bodies.push((path.clone(), bytes));
                 }
-                Ok(_) => {}
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -1178,7 +1176,7 @@ impl Behind {
                     timing::say!("watch: transient read error for lagging {path}: {e}");
                     retryable_fault = true;
                 }
-                Err(_) => {}
+                Ok(_) | Err(_) => {}
             }
         }
         match preparer(ws_root, self.retention.as_ref()).prepare_snapshot(bodies) {
