@@ -3625,7 +3625,10 @@ one borrow; per-row `rev` and `revs_read` carry falsifiability.
   disclosed limit in `body-projection.md` §4. A retired instance awaiting its
   outstanding handles refuses promptly as `workspace_busy` / `recovery: retry`.
   There is no read/append exclusion lease or preparation-wait loop. The existing
-  bounded store-mutex wait still returns `lock_timeout` / `retry`; actual I/O
+  bounded store-mutex wait still returns `lock_timeout` / `retry`; when an entry
+  read retries after a newer generation supersedes its prepared snapshot, the
+  bounded store open and mutex wait shares one service wait horizon across the
+  call's retries rather than resetting a fresh horizon per retry. Actual I/O
   stays `io_error` / `env`.
 - **A caller that leaves ends its statement**: while the caller's statement
   runs, the daemon watches the connection it arrived on, and once the peer
