@@ -933,6 +933,15 @@ engine-side.
   (`scope-change-sweep-concurrent-out-of-scope`) so one same-scope warm sweep
   absorbs newly admitted creates and removes before any caller vouches the
   tree as `Trusted`.
+- **Unlocked feed apply against a newer floor sweep.** `begin_unlocked_apply`
+  records the memo's `next_sweep_start_seq` before releasing
+  `Mutex<DomainCache>`. When `commit_paths_apply` finishes through
+  `finish_unlocked_paths_apply` and `self.next_sweep_start_seq` has advanced
+  (a newer unlocked floor sweep started after this apply's off-lock reads
+  opened), `finish_unlocked_paths_apply` returns `Invalidated` so the apply
+  retries its disk reads strictly after the newer sweep started instead of
+  stamping pre-sweep reads into `recent_overlays` and causing the newer sweep
+  to skip fresher disk bytes.
 - **Take-and-apply lock grain.** Taking the feed's pending set and committing
   its result into the resident memo stay atomic to every §6.7 voucher through
   a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding
@@ -944,12 +953,25 @@ engine-side.
   `fresh.root` rebuild; any write door that lands concurrently updates the
   memo without blocking on the apply gate. Before dropping `Mutex<DomainCache>`,
   prepare arms the memo's concurrent-overlay tracker (`active_sweeps` /
-  `recent_overlay_paths`) and records the memo's identity and sequence numbers;
+  `recent_overlay_paths`) and records the memo's identity, sequence numbers,
+  and cross-thread `ObservationOrder`;
   commit skips any path concurrently overlaid by a write door (preserving the
-  newer overlay and re-queuing the path for verification on the next pass),
+  newer overlay and re-queuing the path for verification on the next pass, on
+  both `Pending::Paths` and `Rung::Rebaseline`),
   retries on a concurrent floor sweep or membership change, and rolls any
   uncommitted taken pending set back into the feed before releasing the apply
   gate if a bounded commit lock expires.
+  On `Rung::Rebaseline`, `adopt_from_rebaseline` transfers the overlay journal
+  and the shared `served_mirror` handle onto the replacement memo (immediately
+  publishing the replacement's folded root so lock-free `mirrored_head` and
+  named-read fast paths stay current), and bounds `committed_sweep_order` by
+  the rebaseline's `ObservationOrder` (clearing it whenever concurrent
+  write-door overlays were preserved and re-queued). An unlocked floor sweep
+  committing across an `instance_id` change yields only when the replacement
+  memo's `committed_sweep_order` is strictly later than the sweep's
+  `started_order` and its `acked_losses >= out.losses_at_start`; otherwise the
+  sweep returns `Retry` so an older off-lock rebaseline can never discard a
+  newer floor sweep's reads or `losses_at_start`.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
