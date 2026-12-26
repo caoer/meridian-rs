@@ -2316,6 +2316,21 @@ fn offlock_r11_row5_enter_unlisted_dropped_lock_does_not_hide_file_from_inflight
     b.server.shutdown();
 }
 
+fn flock_hold_door_stats(ledger: &timing::op::Ledger) -> (u64, u32) {
+    for token in ledger.render().split_whitespace() {
+        if let Some(val) = token.strip_prefix("flock.hold.door=") {
+            return match val.split_once('x') {
+                Some((us, count)) => (
+                    us.parse::<u64>().unwrap_or(0),
+                    count.parse::<u32>().unwrap_or(0),
+                ),
+                None => (val.parse::<u64>().unwrap_or(0), 1),
+            };
+        }
+    }
+    (0, 0)
+}
+
 /// PR #714 R1 P1 #1 (`registry.rs:8978-8995`): when `feed.cookie_probe_outcome`
 /// hits `ProbeOutcome::LookTimedOut` while a concurrent reader/writer briefly
 /// holds `Mutex<DomainCache>`, `door_observation_probe` must NOT fold
@@ -2346,7 +2361,10 @@ fn remove_look_timeout_under_memo_contention_switches_off_vouching_after_one_sta
         if_file_rev: Some(wire::NodeRev(toc_rev)),
         dry: false,
     };
+    let ledger = timing::op::begin();
     let attempts = Arc::new(AtomicUsize::new(0));
+    let mut prev_hold_us = 0u64;
+    let mut holds_ms: Vec<(usize, u64)> = Vec::new();
     let mut holder: Option<std::thread::JoinHandle<()>> = None;
 
     let res = crate::remove_op::serve_inner_until(
@@ -2356,19 +2374,34 @@ fn remove_look_timeout_under_memo_contention_switches_off_vouching_after_one_sta
         Some(Instant::now() + Duration::from_secs(12)),
         |attempt, _| {
             attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt > 0 {
+                let (cur_us, _) = flock_hold_door_stats(&ledger);
+                holds_ms.push((attempt - 1, cur_us.saturating_sub(prev_hold_us) / 1000));
+                prev_hold_us = cur_us;
+            }
             if let Some(h) = holder.take() {
                 h.join().unwrap();
             }
             if attempt == 0 {
+                let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                b.feed.set_pause_before_read_dir(arrived_tx, release_rx);
+                let ws_root = fs::WorkspaceRoot(b.ws.clone());
                 let cache_clone = Arc::clone(&cache);
                 holder = Some(std::thread::spawn(move || {
-                    // Let `write_door_pair`, `follow_feed`, and `WriteLock::acquire`
-                    // enter the 250 ms delayed look without stealing `.meridian/write.lock`,
-                    // then hold `Mutex<DomainCache>` across the `LookTimedOut` return so
-                    // zero-budget lock attempts in `door_observation_probe` hit `WouldBlock`.
-                    std::thread::sleep(Duration::from_millis(80));
+                    arrived_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("attempt 0 must enter look_at_unwatched under write.lock");
+                    // Hold `Mutex<DomainCache>` across the `LookTimedOut` return so
+                    // zero-budget lock attempts hit `WouldBlock`. Poll `WriteLock::holder`
+                    // (in-memory table; never calls `flock`) until attempt 0 releases
+                    // `write.lock` on `DriftRetry`.
                     let _guard = cache_clone.lock().unwrap();
-                    std::thread::sleep(Duration::from_millis(280));
+                    let _ = release_tx.send(());
+                    let wait_until = Instant::now() + Duration::from_secs(3);
+                    while fs::WriteLock::holder(&ws_root).is_some() && Instant::now() < wait_until {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }));
             }
         },
@@ -2379,12 +2412,29 @@ fn remove_look_timeout_under_memo_contention_switches_off_vouching_after_one_sta
     b.feed.set_look_dir_delay(None);
 
     let total_attempts = attempts.load(Ordering::SeqCst);
-    eprintln!("MEASURE remove_look_timeout_under_memo_contention: attempts={total_attempts}");
+    let (total_hold_us, hold_count) = flock_hold_door_stats(&ledger);
+    if total_attempts > 0 {
+        holds_ms.push((
+            total_attempts - 1,
+            total_hold_us.saturating_sub(prev_hold_us) / 1000,
+        ));
+    }
+    let total_hold_ms = total_hold_us / 1000;
+    eprintln!(
+        "MEASURE remove_look_timeout_under_memo_contention: attempts={total_attempts} \
+         hold_count={hold_count} holds_ms={holds_ms:?} total_hold_ms={total_hold_ms}"
+    );
     res.expect("remove should succeed once attempt 1 switches off vouching");
     assert!(
         total_attempts <= 2,
         "LookTimedOut under Mutex<DomainCache> contention must set saw_look_timeout on attempt 0 \
-         so attempt 1 switches to off-lock refreshed() (got attempts={total_attempts})"
+         so attempt 1 switches to off-lock refreshed() (got attempts={total_attempts}, \
+         hold_count={hold_count}, holds_ms={holds_ms:?}, total_hold_ms={total_hold_ms}ms)"
+    );
+    assert!(
+        hold_count <= 2,
+        "expected at most 2 write.lock holds (got hold_count={hold_count}, \
+         holds_ms={holds_ms:?}, total_hold_ms={total_hold_ms}ms)"
     );
     b.server.shutdown();
 }
