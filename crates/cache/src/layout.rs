@@ -239,31 +239,30 @@ mod tests {
         assert_eq!(crate::probe(&current), crate::Probe::Miss);
     }
 
-    /// A drawer built by a pre-U27 binary (`RESOLVE_REV = 1`, `-r1`) must cold
-    /// start under U27 (`RESOLVE_REV >= 2`) so a workspace whose
-    /// `meridian/domain.md` already declared `secondary:` never serves stale
-    /// pre-U27 `link.dest_path` rows.
+    /// A drawer built under `RESOLVE_REV = 1` (`-r1`) stays warm under U27
+    /// (`RESOLVE_REV == 1`): workspaces declaring no `secondary:` keep their
+    /// existing `sql.duckdb` without a cold rebuild, while workspaces with
+    /// `secondary:` reproject incrementally via `hist.secondary_prefixes`.
     #[test]
-    fn a_drawer_under_pre_u27_r1_segment_cold_starts() {
-        const {
-            assert!(
-                model::RESOLVE_REV >= 2,
-                "U27 secondary-prefix yielding must bump model::RESOLVE_REV past 1"
-            );
-        }
+    fn a_drawer_under_r1_segment_stays_warm() {
+        assert_eq!(
+            model::RESOLVE_REV,
+            1,
+            "U27 must keep model::RESOLVE_REV at 1 so -r1 drawers stay warm"
+        );
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let workspace = Path::new("/home/zt/wiki");
         let version = sanitize_segment(env!("CARGO_PKG_VERSION"));
-        let pre_u27 = root
+        let r1 = root
             .join(drawer_key(workspace))
             .join(format!("{version}-{SCHEMA_SALT}-r1"));
-        crate::register(&pre_u27, workspace).unwrap();
-        assert!(matches!(crate::probe(&pre_u27), crate::Probe::Hit(_)));
+        crate::register(&r1, workspace).unwrap();
+        assert!(matches!(crate::probe(&r1), crate::Probe::Hit(_)));
 
         let current = drawer_dir(root, workspace);
-        assert_ne!(current, pre_u27, "pre-U27 -r1 drawer must not be reopened");
-        assert_eq!(crate::probe(&current), crate::Probe::Miss);
+        assert_eq!(current, r1, "existing -r1 drawer must be reopened warm");
+        assert!(matches!(crate::probe(&current), crate::Probe::Hit(_)));
     }
 
     #[test]

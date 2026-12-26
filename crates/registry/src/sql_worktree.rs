@@ -1096,17 +1096,15 @@ impl Difference {
         let base_secondary = engine.index.secondary_prefixes();
         let live_secondary = reading.domain.secondary_prefixes();
         if base_secondary != live_secondary {
-            let old_set: BTreeSet<&str> = base_secondary.iter().map(String::as_str).collect();
-            let new_set: BTreeSet<&str> = live_secondary.iter().map(String::as_str).collect();
-            let toggled: Vec<&str> = old_set.symmetric_difference(&new_set).copied().collect();
-            for (path, _) in engine.revisions() {
-                if toggled.iter().any(|p| path.starts_with(p)) {
-                    out.names.extend(name_keys(path));
-                    if let Some(aliases) = engine.aliases_of(path) {
-                        out.names.extend(aliases.iter().cloned());
-                    }
-                }
-            }
+            out.names.extend(
+                out.index
+                    .secondary_toggle_affected_keys(base_secondary, live_secondary),
+            );
+            out.names.extend(
+                engine
+                    .index
+                    .secondary_toggle_affected_keys(base_secondary, live_secondary),
+            );
         }
         if out.index.secondary_prefixes() != live_secondary {
             out.index.set_secondary_prefixes(live_secondary);

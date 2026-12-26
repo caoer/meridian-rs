@@ -319,3 +319,133 @@ fn sql_worktree_invalidates_when_worktree_newly_adds_domain_md_with_secondary() 
     drop(conn);
     drop(server);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn daemon_honors_secondary_toggle_when_domain_md_self_ignored_or_legacy_mdfs_config() {
+    let active_body = "---\ntype: agent\nstatus: In Progress\n---\n# Card\n\nLive bytes. ^n1\n";
+    let older_body = "---\ntype: agent\nstatus: Done\n---\n# Card\n\nOlder bytes. ^n1\n";
+    let active_doc = model::build(active_body.to_owned(), syntax::parse(active_body));
+    let target = model::resolve(&active_doc, &model::Ref::anchor("n1".to_owned()).unwrap())
+        .expect("anchor resolves");
+    let active_fp = model::fingerprint::fingerprint_span(
+        &active_doc,
+        &target.span,
+        model::fingerprint::removals_slice(&active_doc),
+    )
+    .expect("non-empty span")
+    .into_string();
+
+    let mut lock_file = lock::Lock::new();
+    lock_file.upsert_pin(lock::PinEntry::new(
+        "a1b2c3d4",
+        "0123456789abcdef0123456789abcdef01234567",
+        lock::Selector::Path(vec!["^n1".to_owned()]),
+        &active_fp,
+    ));
+    let sibling_body = format!(
+        "---\ntype: memo\n---\n# Sibling\n\nSee [[a1b2c3d4]].\n\n{}\n",
+        lock::render(&lock_file)
+    );
+    let task_body = "---\ntype: task\nowner: \"[[a1b2c3d4]]\"\n---\n# T1\n\nRef [[a1b2c3d4]].\n";
+
+    for (case_name, config_path, initial_cfg, with_secondary_cfg) in [
+        (
+            "self-ignored meridian/domain.md",
+            "meridian/domain.md",
+            "---\nversion: 2\nignore:\n  - \"meridian/**\"\n---\n# Domain\n",
+            "---\nversion: 2\nignore:\n  - \"meridian/**\"\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+        ),
+        (
+            "legacy mdfs_config.yaml",
+            "mdfs_config.yaml",
+            "version: 2\nignore: []\n",
+            "version: 2\nignore: []\nsecondary:\n  - \"past/\"\n",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        write(&ws, "live/a1b2c3d4/a1b2c3d4.md", active_body);
+        write(&ws, "past/a1/a1b2c3d4/a1b2c3d4.md", older_body);
+        write(&ws, "past/a1/a1b2c3d4/note.md", &sibling_body);
+        write(&ws, "tasks/t1.md", task_body);
+        write(&ws, config_path, initial_cfg);
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let mut conn = Conn::open(server.socket_path());
+        let hello = conn.hello_v3(&ws);
+        assert!(hello["ok"].as_bool().unwrap(), "{case_name} hello: {hello}");
+
+        // Initial: no `secondary:`, sibling link/pin resolve to older copy.
+        let sql_before = conn.call(&json!({
+            "op": "sql",
+            "query": "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'"
+        }));
+        assert!(
+            sql_before["ok"].as_bool().unwrap(),
+            "{case_name} sql_before: {sql_before}"
+        );
+        assert_eq!(
+            sql_before["body"]["rows"][0][0], "past/a1/a1b2c3d4/a1b2c3d4.md",
+            "{case_name}: initial link must hit older copy"
+        );
+
+        // Toggle `secondary: ["past/"]` on while config stays out of hash domain.
+        write(&ws, config_path, with_secondary_cfg);
+
+        let pins_on = conn.call(&json!({ "op": "pins" }));
+        assert!(
+            pins_on["ok"].as_bool().unwrap(),
+            "{case_name} pins_on: {pins_on}"
+        );
+        assert_eq!(
+            pins_on["body"]["pins"][0]["color"], "green",
+            "{case_name}: pins must reflect live secondary: even when config is out of domain"
+        );
+
+        let sql_on = conn.call(&json!({
+            "op": "sql",
+            "query": "SELECT dest_path, candidates::VARCHAR FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'"
+        }));
+        assert!(
+            sql_on["ok"].as_bool().unwrap(),
+            "{case_name} sql_on: {sql_on}"
+        );
+        assert_eq!(
+            sql_on["body"]["rows"][0][0], "live/a1b2c3d4/a1b2c3d4.md",
+            "{case_name}: SQL link must reproject to live copy"
+        );
+        assert!(sql_on["body"]["rows"][0][1].is_null());
+
+        let lock_on = conn.call(&json!({
+            "op": "sql",
+            "query": "SELECT dest_path FROM lock WHERE src_path='past/a1/a1b2c3d4/note.md'"
+        }));
+        assert!(
+            lock_on["ok"].as_bool().unwrap(),
+            "{case_name} lock_on: {lock_on}"
+        );
+        assert_eq!(lock_on["body"]["rows"][0][0], "live/a1b2c3d4/a1b2c3d4.md");
+
+        // Toggle `secondary:` back off while config stays out of hash domain.
+        write(&ws, config_path, initial_cfg);
+
+        let sql_off = conn.call(&json!({
+            "op": "sql",
+            "query": "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'"
+        }));
+        assert!(
+            sql_off["ok"].as_bool().unwrap(),
+            "{case_name} sql_off: {sql_off}"
+        );
+        assert_eq!(
+            sql_off["body"]["rows"][0][0], "past/a1/a1b2c3d4/a1b2c3d4.md",
+            "{case_name}: SQL link must revert when secondary: is removed"
+        );
+
+        drop(conn);
+        drop(server);
+    }
+}

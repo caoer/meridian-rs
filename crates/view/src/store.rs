@@ -368,6 +368,7 @@ CREATE TABLE IF NOT EXISTS hist.pin_meta (
     sampled_utc_ms BIGINT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS hist.secondary_prefixes (
+    gen BIGINT NOT NULL,
     prefixes TEXT NOT NULL
 );
 ";
@@ -548,24 +549,44 @@ fn is_missing_body_text_rg_table(err: &duckdb::Error) -> bool {
 
 const CREATE_SECONDARY_PREFIXES_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS hist.secondary_prefixes (\
+    gen BIGINT NOT NULL, \
     prefixes TEXT NOT NULL\
 )";
 
-fn write_secondary_prefixes(conn: &Connection, prefixes: &[String]) -> Result<(), duckdb::Error> {
-    conn.execute_batch(CREATE_SECONDARY_PREFIXES_SQL)?;
-    conn.execute("DELETE FROM hist.secondary_prefixes", [])?;
+fn append_secondary_prefixes(
+    conn: &Connection,
+    generation: i64,
+    prefixes: &[String],
+) -> Result<(), duckdb::Error> {
+    let has_gen: i64 = conn.query_row(
+        "SELECT count(*) FROM duckdb_columns() \
+         WHERE schema_name = 'hist' AND table_name = 'secondary_prefixes' AND column_name = 'gen'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_gen == 0 {
+        conn.execute_batch("DROP TABLE IF EXISTS hist.secondary_prefixes")?;
+        conn.execute_batch(CREATE_SECONDARY_PREFIXES_SQL)?;
+    }
     let encoded = serde_json::to_string(prefixes).unwrap_or_else(|_| "[]".to_owned());
     conn.execute(
-        "INSERT INTO hist.secondary_prefixes (prefixes) VALUES (?)",
-        [encoded],
+        "INSERT INTO hist.secondary_prefixes (gen, prefixes) VALUES (?, ?)",
+        duckdb::params![generation, &encoded],
     )?;
     Ok(())
 }
 
-fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<String>>, ViewError> {
-    let mut stmt = match conn.prepare("SELECT prefixes FROM hist.secondary_prefixes") {
+pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<String>>, ViewError> {
+    let mut stmt = match conn
+        .prepare("SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1")
+    {
         Ok(stmt) => stmt,
-        Err(ref err) if is_missing_secondary_prefixes_table(err) => return Ok(None),
+        Err(ref err)
+            if is_missing_secondary_prefixes_table(err)
+                || is_legacy_secondary_prefixes_schema(err) =>
+        {
+            return Ok(None);
+        }
         Err(err) => return Err(err.into()),
     };
     let mut rows = stmt.query([])?;
@@ -581,6 +602,11 @@ fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<String>>, Vie
 fn is_missing_secondary_prefixes_table(err: &duckdb::Error) -> bool {
     let msg = err.to_string();
     msg.contains("secondary_prefixes") && msg.contains("does not exist")
+}
+
+fn is_legacy_secondary_prefixes_schema(err: &duckdb::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("secondary_prefixes") && msg.contains("gen")
 }
 
 fn body_tables_present(conn: &Connection) -> Result<bool, ViewError> {
@@ -643,7 +669,6 @@ fn init_cache_schema(conn: &Connection) -> Result<(), duckdb::Error> {
             duckdb::params![env!("CARGO_PKG_VERSION"), CACHE_SCHEMA_VERSION],
         )?;
         write_body_text_rg(conn, 0, BodyTextRg::default())?;
-        write_secondary_prefixes(conn, &[])?;
         Ok(())
     })();
     match res {
@@ -724,6 +749,7 @@ fn migrate_v17_to_v18(
         if let Some(rg) = body_text_rg {
             write_body_text_rg(conn, pin.generation + 1, rg)?;
         }
+        conn.execute_batch(CREATE_SECONDARY_PREFIXES_SQL)?;
         Ok(())
     })();
     match res {
@@ -935,6 +961,7 @@ struct AppendPlan<'a> {
     fingerprint: &'a str,
     base_fold: Option<&'a str>,
     sampled_utc_ms: Option<i64>,
+    secondary_changed: bool,
 }
 
 /// Membership is decided before BEGIN; a load fault never removes a row.
@@ -3898,6 +3925,19 @@ impl SqlStore {
     /// The file's current committed pin (`gen > 0`), `None` for a fresh
     /// (never-appended) file carrying only the `gen = 0` schema sentinel.
     ///
+    /// Committed `secondary:` prefixes recorded in this store (empty when the
+    /// file predates `hist.secondary_prefixes`). Uses the in-memory manifest
+    /// when warm, avoiding any SQL query on steady checks.
+    ///
+    /// # Errors
+    /// Propagates any unexpected `DuckDB` or decoding error.
+    pub fn committed_secondary_prefixes(&self) -> Result<Vec<String>, ViewError> {
+        if let Some(manifest) = &self.manifest {
+            return Ok(manifest.secondary_prefixes.clone());
+        }
+        Ok(read_secondary_prefixes(&self.conn)?.unwrap_or_default())
+    }
+
     /// # Errors
     /// The pin ledger cannot be read (treated by [`SqlStore::open`] as a
     /// delete-and-recreate condition).
@@ -3958,14 +3998,13 @@ impl SqlStore {
         fingerprint: &str,
         base: Option<&BaseWalk<'_>>,
     ) -> Result<Option<AppendCounts>, ViewError> {
-        self.sync_catalog(
-            &model::catalog::EagerCatalog::new(docs),
-            corpus,
-            mounts,
-            exclusion,
-            fingerprint,
-            base,
-        )
+        let mut catalog = model::catalog::EagerCatalog::new(docs);
+        if let Some(domain) = corpus.hash_domain()
+            && !domain.secondary_prefixes().is_empty()
+        {
+            catalog = catalog.with_secondary_prefixes(domain.secondary_prefixes());
+        }
+        self.sync_catalog(&catalog, corpus, mounts, exclusion, fingerprint, base)
     }
 
     /// Project one complete immutable generation with at most one body lease
@@ -4073,14 +4112,17 @@ impl SqlStore {
         } else {
             (BTreeSet::new(), Vec::new())
         };
+        let live_secondary = docs.secondary_prefixes();
+        let secondary_changed = manifest.secondary_prefixes.as_slice() != live_secondary.as_ref();
         if let Some(p) = &pin {
-            // THREE witnesses, one no-op check: base motion (`base-projection.md`
-            // §7) and rooted-row motion append even when the fingerprint did
-            // not move, so a pinned fingerprint alone does not prove the file
-            // is current.
+            // FOUR witnesses, one no-op check: base motion (`base-projection.md`
+            // §7), rooted-row motion, and `secondary:` prefix changes append
+            // even when the fingerprint did not move, so a pinned fingerprint
+            // alone does not prove the file is current.
             if p.fingerprint == fingerprint
                 && p.base_fold.as_deref() == base_fold
                 && rooted.is_empty()
+                && !secondary_changed
             {
                 manifest.rooted.record_witnesses(checked_witnesses);
                 self.manifest = Some(manifest);
@@ -4149,6 +4191,7 @@ impl SqlStore {
                 fingerprint,
                 base_fold,
                 sampled_utc_ms,
+                secondary_changed,
             },
             &mut manifest,
         )?;
@@ -4172,6 +4215,7 @@ impl SqlStore {
         );
         manifest.remove_docs(&removed);
         manifest.rooted.refresh_all_witnesses(corpus, mounts);
+        manifest.secondary_prefixes = live_secondary.into_owned();
         manifest.generation = counts.generation;
         self.manifest = Some(manifest);
         self.tighten_threads_if_needed(prev_max_rg_bytes)?;
@@ -4668,37 +4712,17 @@ impl SqlStore {
                 }
             }
         }
-        // When `meridian/domain.md` enters, moves, or leaves and its
-        // `secondary:` prefixes change, any unchanged doc linking to or pinning
-        // a page under a toggled prefix can change its resolution or candidate
-        // list.
-        let domain_moved = added.contains(model::DOMAIN_CONFIG_PATH)
-            || changed.contains(model::DOMAIN_CONFIG_PATH)
-            || removed.iter().any(|p| p == model::DOMAIN_CONFIG_PATH);
-        if domain_moved {
-            let old_secondary = self.committed_secondary_prefixes()?;
-            let new_secondary = docs.index().secondary_prefixes();
-            if old_secondary.as_slice() != new_secondary {
-                let old_set: BTreeSet<&str> = old_secondary.iter().map(String::as_str).collect();
-                let new_set: BTreeSet<&str> = new_secondary.iter().map(String::as_str).collect();
-                let toggled: Vec<&str> = old_set.symmetric_difference(&new_set).copied().collect();
-                for (path, _) in docs.revisions() {
-                    if toggled.iter().any(|p| path.starts_with(p)) {
-                        let key = path.trim_end_matches(".md").to_lowercase();
-                        if let Some(stem) = key.rsplit('/').next() {
-                            names.insert(stem.to_owned());
-                        }
-                        names.insert(key);
-                        if let Some(aliases_map) = doc_aliases_map {
-                            if let Some(aliases) = aliases_map.get(path) {
-                                names.extend(aliases.iter().cloned());
-                            }
-                        } else {
-                            names.extend(with_document(docs, path, model::doc_aliases)?);
-                        }
-                    }
-                }
-            }
+        // When `secondary:` prefixes change — whether via `meridian/domain.md`,
+        // a self-ignored config, `mdfs_config.yaml`, or opening a pre-U27 v18
+        // cache that lacked `hist.secondary_prefixes` — reproject only unchanged
+        // docs naming colliding keys whose stage-1 candidate set moved.
+        let old_secondary = manifest.secondary_prefixes.as_slice();
+        let new_secondary = docs.index().secondary_prefixes();
+        if old_secondary != new_secondary {
+            names.extend(
+                docs.index()
+                    .secondary_toggle_affected_keys(old_secondary, new_secondary),
+            );
         }
         if names.is_empty() {
             return Ok(BTreeSet::new());
@@ -4718,21 +4742,6 @@ impl SqlStore {
             }
         });
         Ok(affected)
-    }
-
-    fn committed_secondary_prefixes(&self) -> Result<Vec<String>, ViewError> {
-        if let Some(prefixes) = read_secondary_prefixes(&self.conn)? {
-            return Ok(prefixes);
-        }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT value FROM main.frontmatter WHERE path = ? AND key = 'secondary'")?;
-        let mut rows = stmt.query([model::DOMAIN_CONFIG_PATH])?;
-        let Some(row) = rows.next()? else {
-            return Ok(Vec::new());
-        };
-        let value: String = row.get(0)?;
-        Ok(model::parse_secondary_value(&value))
     }
 
     /// Append one bounded batch of live rows. Every appender is flushed and
@@ -4943,11 +4952,12 @@ impl SqlStore {
         if self.body_text_rg_state != BodyTextRgState::TransientFallback {
             write_body_text_rg(&self.conn, plan.counts.generation, body_text_rg)?;
         }
-        if plan.counts.generation == 1
-            || plan.reproject.contains(model::DOMAIN_CONFIG_PATH)
-            || plan.removed.iter().any(|p| p == model::DOMAIN_CONFIG_PATH)
-        {
-            write_secondary_prefixes(&self.conn, plan.index.secondary_prefixes())?;
+        if plan.counts.generation == 1 || plan.secondary_changed {
+            append_secondary_prefixes(
+                &self.conn,
+                plan.counts.generation,
+                plan.index.secondary_prefixes(),
+            )?;
         }
         Ok(())
     }
