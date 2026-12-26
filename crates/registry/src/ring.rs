@@ -6690,6 +6690,9 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
 
+        const DET_RUNS: usize = 20;
+        const LIVE_RUNS: usize = 200;
+
         let tmp = tempfile::tempdir().unwrap();
         let ws = workspace(
             tmp.path(),
@@ -6708,23 +6711,21 @@ mod tests {
         let feed = reg.live_feed(&ws.0).expect("live feed");
         let _ = reg.domain_cache(&ws.0);
 
-        // Part 1 (deterministic parked): 20 runs where an ordinary watcher event
-        // on `area/b.md` arrives while `lock_current` is off-lock applying `area/a.md`.
-        const DET_RUNS: usize = 20;
-        let mut det_busy = 0usize;
-        let mut det_ok = 0usize;
+        // Part 1 (deterministic parked): ordinary watcher event on `area/b.md`
+        // arrives while `lock_current` is off-lock applying `area/a.md`.
+        let (mut det_busy, mut det_ok) = (0usize, 0usize);
         for i in 0..DET_RUNS {
             write(&ws.0, "area/a.md", &format!("# A\n\ndet-{i}\n"));
             feed.note_dirty([Path::new("area/a.md")]);
-
             let (arrived_tx, arrived_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             *reg.pause_in_feed_apply.lock().unwrap() = Some((ws.0.clone(), arrived_tx, release_rx));
-
-            let reg_bg = Arc::clone(&reg);
-            let ws_bg = ws.clone();
-            let cache_bg = Arc::clone(&cache);
-            let feed_bg = Arc::clone(&feed);
+            let (reg_bg, ws_bg, cache_bg, feed_bg) = (
+                Arc::clone(&reg),
+                ws.clone(),
+                Arc::clone(&cache),
+                Arc::clone(&feed),
+            );
             let h = std::thread::spawn(move || {
                 lock_current(
                     &reg_bg,
@@ -6736,15 +6737,12 @@ mod tests {
                 )
                 .map(|_| ())
             });
-
             arrived_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("lock_current must park in apply_paths_unlocked_inner");
-            // Ordinary watcher event on an unrelated member while off-lock.
             write(&ws.0, "area/b.md", &format!("# B\n\ndet-bg-{i}\n"));
             feed.note_dirty([Path::new("area/b.md")]);
             let _ = release_tx.send(());
-
             match h.join().unwrap() {
                 Ok(()) => det_ok += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => det_busy += 1,
@@ -6753,13 +6751,10 @@ mod tests {
             let _ = reg.domain_cache(&ws.0);
         }
 
-        // Part 2 (unpaused live concurrent load): 200 `lock_current` calls while a
-        // background thread continuously writes `area/b.md` and feeds ordinary dirty events.
-        const LIVE_RUNS: usize = 200;
+        // Part 2 (unpaused live concurrent load): `lock_current` calls while a
+        // background thread continuously writes `area/b.md` + `feed.note_dirty`.
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let ws_bg = ws.clone();
-        let feed_bg = Arc::clone(&feed);
+        let (stop_bg, ws_bg, feed_bg) = (Arc::clone(&stop), ws.clone(), Arc::clone(&feed));
         let bg_writer = std::thread::spawn(move || {
             let mut n = 0u64;
             while !stop_bg.load(Ordering::Relaxed) {
@@ -6768,9 +6763,7 @@ mod tests {
                 feed_bg.note_dirty([Path::new("area/b.md")]);
             }
         });
-
-        let mut live_busy = 0usize;
-        let mut live_ok = 0usize;
+        let (mut live_busy, mut live_ok) = (0usize, 0usize);
         for i in 0..LIVE_RUNS {
             write(&ws.0, "area/a.md", &format!("# A\n\nlive-{i}\n"));
             feed.note_dirty([Path::new("area/a.md")]);
@@ -6797,14 +6790,8 @@ mod tests {
         eprintln!(
             "lock_current WorkspaceBusy rate: det={det_busy}/{DET_RUNS} (ok={det_ok}), live={live_busy}/{LIVE_RUNS} (ok={live_ok})"
         );
-        assert_eq!(
-            det_busy, 0,
-            "ordinary watcher event during apply caused {det_busy}/{DET_RUNS} spurious WorkspaceBusy in lock_current"
-        );
-        assert_eq!(
-            live_busy, 0,
-            "concurrent ordinary watcher load caused {live_busy}/{LIVE_RUNS} spurious WorkspaceBusy in lock_current"
-        );
+        assert_eq!(det_busy, 0, "spurious det WorkspaceBusy in lock_current");
+        assert_eq!(live_busy, 0, "spurious live WorkspaceBusy in lock_current");
     }
 }
 
