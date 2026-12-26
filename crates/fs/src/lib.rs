@@ -11204,6 +11204,74 @@ mod tests {
         }
     }
 
+    /// Rollback contract Row 1 (`any_renamed` guard): when every content member
+    /// in a set was unchanged (`land_without_dir_sync` returned `Ok(None)`) and
+    /// receipt verification fails afterwards, nothing was renamed on disk so
+    /// `SetCommitEvent::BeforeRollback` must NOT be emitted.
+    #[test]
+    fn unchanged_member_receipt_failure_skips_before_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        fs::create_dir_all(dir.path().join("a")).unwrap();
+        fs::create_dir_all(dir.path().join("r")).unwrap();
+
+        let cand1 = model::candidate_of_batch("a/one.md", &set_validated("unchanged"));
+        let cand2 = model::candidate_of_batch("a/two.md", &set_validated("unchanged"));
+        fs::write(dir.path().join("a/one.md"), cand1.raw()).unwrap();
+        fs::write(dir.path().join("a/two.md"), cand2.raw()).unwrap();
+        fs::write(dir.path().join("r/log.md"), "# Log\n").unwrap();
+
+        let members = vec![
+            SetMember {
+                content_path: Path::new("a/one.md"),
+                payload: SetPayload::Replace {
+                    expected_content: cand1.raw().as_bytes(),
+                    candidate: &cand1,
+                },
+            },
+            SetMember {
+                content_path: Path::new("a/two.md"),
+                payload: SetPayload::Replace {
+                    expected_content: cand2.raw().as_bytes(),
+                    candidate: &cand2,
+                },
+            },
+        ];
+        let append = model::ReceiptAppend {
+            span: model::ByteSpan { start: 6, end: 6 },
+            text: "- r-1\n".into(),
+        };
+        let staged = super::stage_set_expected(
+            &root,
+            &members,
+            Some((Path::new("r/log.md"), &append, b"# Log\n")),
+        )
+        .unwrap();
+
+        let receipt_path = dir.path().join("r/log.md");
+        let before_rollback_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let br_h = std::sync::Arc::clone(&before_rollback_fired);
+        let err = staged
+            .commit_stepped_with_hook(
+                |step| {
+                    if step == 2 {
+                        fs::write(&receipt_path, "# Log\n- outsider\n").unwrap();
+                    }
+                },
+                |event| {
+                    if matches!(event, super::SetCommitEvent::BeforeRollback) {
+                        br_h.store(true, Ordering::SeqCst);
+                    }
+                },
+            )
+            .expect_err("receipt drift must fail");
+        assert!(is_write_conflict(&err), "expected write_conflict: {err}");
+        assert!(
+            !before_rollback_fired.load(Ordering::SeqCst),
+            "BeforeRollback must not fire when no content member was renamed"
+        );
+    }
+
     /// Run `body` with `hook` invoked right before each OS rename on this
     /// thread, clearing the slot even on panic.
     fn with_before_rename<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
