@@ -2529,6 +2529,14 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   `watch.behind` faults or lasting retain faults), returning `Ok` when no holes
   or debt remain and `IoError` only on final unreadable or disk-moved debt so
   one broken workspace never blocks succession for healthy ones.
+  `flush_subscribed_rings` returns the degraded workspace set
+  (`prepared.skipped_io` union any workspace whose quiesced flush logged a
+  non-`WorkspaceBusy` `may LOSS` error), and `grant_with_quiesce_bound` passes
+  that set into `subscribed_wire` so degraded workspaces emit `root: None` and
+  empty `pending_frames` in `pass()` — preventing `adopt_subscribed_baselines`
+  from wedging in `SyncOutcome::DiskMoved` against a stale predecessor root and
+  preventing `finish_adopted_rings` from seeding stale old-root `pending_frames`
+  onto a replacement root.
   So while a place is open no lagging body is read ahead, and once one is told,
   the later steps and the watch that lagged on its old body lag on its new one.
   A file off the disk that nobody told a change of, one saved in place, keeps

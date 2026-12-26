@@ -11915,4 +11915,284 @@ mod push_loop_floor_tests {
             "non-flock workspace_busy must not fabricate lock_holder=door: {matched}"
         );
     }
+
+    /// Older P1 `succession-skipped-io-stale-r1-root-adopt-wedge P1`
+    /// (`succession.rs:971`, `server.rs:1443-1497`):
+    /// When a subscribed workspace primed on `R1` is replaced `R1 -> R2` with
+    /// a persistently broken `R2/.meridian` (regular file), phase-1 puts it in
+    /// `prepared.skipped_io` and phase-2 `flush_drain_only` logs `may LOSS`
+    /// while `ring.watch_root()` stays at stale `R1_root`. `grant()` MUST emit
+    /// `root: None` and empty `pending_frames` for degraded (`skipped_io` /
+    /// failed-flush) workspaces so:
+    /// (1) when `R2_root != R1_root`, the successor's `adopt_subscribed_baselines`
+    ///     does not hit `SyncOutcome::DiskMoved(R2_root)` and wedge succession;
+    /// (2) when `R2_root == R1_root`, `finish_adopted_rings` does not seed
+    ///     stale `R1` `pending_frames` onto `R2`.
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn succession_skipped_io_replaced_broken_meridian_does_not_wedge_adopt() {
+        use crate::Registry;
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        // Sub-case 1: R2_root != R1_root with broken R2/.meridian -> grant + ask +
+        // adopt_subscribed_baselines must succeed (Granted::Handed, root == None,
+        // pending_frames empty) instead of declining with DiskMoved.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let res_dir = tmp.path().join("resident");
+            let succ_dir = tmp.path().join("successor");
+            std::fs::create_dir_all(&res_dir).unwrap();
+            std::fs::create_dir_all(&succ_dir).unwrap();
+            let ws = tmp.path().join("ws_r1_r2_diff");
+            let healthy = tmp.path().join("ws_healthy_sibling");
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::create_dir_all(&healthy).unwrap();
+            std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+            std::fs::write(healthy.join("h.md"), "# H\n\nsteady\n").unwrap();
+            let canonical = workspace::canonicalize(&ws).unwrap();
+            let healthy_canonical = workspace::canonicalize(&healthy).unwrap();
+
+            let socket = res_dir.join("daemon.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let resident_listener = listener.try_clone().unwrap();
+            let lock = cache::DrawerLock::try_acquire(&res_dir).unwrap().unwrap();
+            let succession = Arc::new(crate::succession::Succession::new(listener, lock));
+            let resident = Registry::new(
+                crate::state::StateStore::new(res_dir.join("state.json")),
+                res_dir.clone(),
+                Vec::new(),
+            );
+            resident.warm_or_build(&canonical).unwrap();
+            resident.warm_or_build(&healthy_canonical).unwrap();
+            let _sub = resident.subscribe(&canonical);
+            let _sub_h = resident.subscribe(&healthy_canonical);
+            let ws_root = fs::WorkspaceRoot(canonical.clone());
+            let healthy_root = fs::WorkspaceRoot(healthy_canonical.clone());
+            resident
+                .ring(&canonical)
+                .prime(&ws_root, &resident)
+                .unwrap();
+            resident
+                .ring(&healthy_canonical)
+                .prime(&healthy_root, &resident)
+                .unwrap();
+
+            // Replace R1 -> R2 with DIFFERENT content and persistently broken R2/.meridian.
+            let moved = tmp.path().join("ws_r1_r2_diff_old");
+            std::fs::rename(&canonical, &moved).unwrap();
+            std::fs::create_dir_all(&canonical).unwrap();
+            std::fs::write(canonical.join("b.md"), "# B\n\nreplacement\n").unwrap();
+            std::fs::write(canonical.join(".meridian"), b"not-a-dir").unwrap();
+
+            // Successor warms and primes readable R2 cleanly at R2_root (never opens write.lock)
+            // alongside the healthy sibling workspace.
+            let successor = Registry::new(
+                crate::state::StateStore::new(succ_dir.join("state.json")),
+                succ_dir.clone(),
+                Vec::new(),
+            );
+            successor.warm_or_build(&canonical).unwrap();
+            successor.warm_or_build(&healthy_canonical).unwrap();
+            successor
+                .ring(&canonical)
+                .prime_beside(&ws_root, &successor)
+                .unwrap();
+            successor
+                .ring(&healthy_canonical)
+                .prime_beside(&healthy_root, &successor)
+                .unwrap();
+
+            let stop = AtomicBool::new(false);
+            let (grant_res, offer_res) = std::thread::scope(|scope| {
+                let succ_ref = &successor;
+                let ws_list = vec![canonical.clone(), healthy_canonical.clone()];
+                let stop_ref = &stop;
+                let asking = scope.spawn(move || {
+                    crate::succession::ask(
+                        &socket,
+                        &ws_list,
+                        &ws_list,
+                        stop_ref,
+                        |subscribed, adopt_timeout| {
+                            super::adopt_subscribed_baselines(
+                                succ_ref,
+                                subscribed,
+                                &[],
+                                false,
+                                adopt_timeout,
+                                stop_ref,
+                            )
+                        },
+                    )
+                });
+                let (conn, _) = resident_listener.accept().unwrap();
+                let mut req = String::new();
+                BufReader::new(&conn).read_line(&mut req).unwrap();
+                let g =
+                    crate::succession::grant(&succession, &resident, &conn, req.trim(), &|_| {});
+                drop(conn);
+                (g, asking.join().unwrap())
+            });
+
+            assert!(
+                matches!(grant_res, Ok(crate::succession::Granted::Handed)),
+                "succession.rs:971 P1 (Sub-case 1): grant must hand over instead of wedging on \
+                 DiskMoved for skipped_io replaced root; got {grant_res:?}, offer={offer_res:?}"
+            );
+            match offer_res.expect("ask ok") {
+                crate::succession::Offer::Granted { subscribed, .. } => {
+                    let entry = subscribed
+                        .iter()
+                        .find(|e| e.workspace == canonical)
+                        .expect("degraded subscribed workspace entry present");
+                    assert!(
+                        entry.root.is_none(),
+                        "degraded skipped_io workspace must emit root: None; got {entry:?}"
+                    );
+                    assert!(
+                        entry.pending_frames.is_empty(),
+                        "degraded skipped_io workspace must emit empty pending_frames; got {entry:?}"
+                    );
+                    let healthy_entry = subscribed
+                        .iter()
+                        .find(|e| e.workspace == healthy_canonical)
+                        .expect("healthy sibling subscribed entry present");
+                    assert!(
+                        healthy_entry.root.is_some(),
+                        "healthy sibling workspace must keep its verified root: Some(...); got \
+                         {healthy_entry:?}"
+                    );
+                }
+                other => panic!("expected Offer::Granted, got {other:?}"),
+            }
+        }
+
+        // Sub-case 2: R2_root == R1_root (identical content) with un-redialed R1 pending
+        // frame and broken R2/.meridian -> resident must emit root: None and empty
+        // pending_frames so finish_adopted_rings never seeds stale R1 frames onto R2.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let res_dir = tmp.path().join("resident2");
+            let succ_dir = tmp.path().join("successor2");
+            std::fs::create_dir_all(&res_dir).unwrap();
+            std::fs::create_dir_all(&succ_dir).unwrap();
+            let ws = tmp.path().join("ws_r1_r2_same");
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+            let canonical = workspace::canonicalize(&ws).unwrap();
+
+            let socket = res_dir.join("daemon.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let resident_listener = listener.try_clone().unwrap();
+            let lock = cache::DrawerLock::try_acquire(&res_dir).unwrap().unwrap();
+            let succession = Arc::new(crate::succession::Succession::new(listener, lock));
+            let resident = Registry::new(
+                crate::state::StateStore::new(res_dir.join("state.json")),
+                res_dir.clone(),
+                Vec::new(),
+            );
+            resident.warm_or_build(&canonical).unwrap();
+            let ws_root = fs::WorkspaceRoot(canonical.clone());
+            let ring = resident.ring(&canonical);
+            ring.prime(&ws_root, &resident).unwrap();
+            // Seed a stale R1 pending frame on an un-redialed handover-pending ring.
+            ring.mark_handover_pending();
+            let stale_frame = wire::DeltaFrame {
+                delta: wire::Delta {
+                    seq: 1,
+                    root_before: wire::Root(format!("b3:{:064x}", 1)),
+                    root_after: wire::Root(format!("b3:{:064x}", 2)),
+                    actor: None,
+                    now: None,
+                    files: Vec::new(),
+                },
+                effects: Vec::new(),
+                rescope: None,
+                overflow: None,
+                replicated: false,
+            };
+            ring.seed_pending_frames(&[stale_frame]);
+
+            // Replace R1 -> R2 with IDENTICAL bytes (R2_root == R1_root) and broken R2/.meridian.
+            let moved = tmp.path().join("ws_r1_r2_same_old");
+            std::fs::rename(&canonical, &moved).unwrap();
+            std::fs::create_dir_all(&canonical).unwrap();
+            std::fs::write(canonical.join("a.md"), "# A\n\nv1\n").unwrap();
+            std::fs::write(canonical.join(".meridian"), b"not-a-dir").unwrap();
+
+            let successor = Registry::new(
+                crate::state::StateStore::new(succ_dir.join("state.json")),
+                succ_dir.clone(),
+                Vec::new(),
+            );
+            successor.warm_or_build(&canonical).unwrap();
+            successor
+                .ring(&canonical)
+                .prime_beside(&ws_root, &successor)
+                .unwrap();
+
+            let stop = AtomicBool::new(false);
+            let (grant_res, offer_res) = std::thread::scope(|scope| {
+                let succ_ref = &successor;
+                let ws_list = vec![canonical.clone()];
+                let stop_ref = &stop;
+                let asking = scope.spawn(move || {
+                    crate::succession::ask(
+                        &socket,
+                        &ws_list,
+                        &ws_list,
+                        stop_ref,
+                        |subscribed, adopt_timeout| {
+                            super::adopt_subscribed_baselines(
+                                succ_ref,
+                                subscribed,
+                                &[],
+                                false,
+                                adopt_timeout,
+                                stop_ref,
+                            )
+                        },
+                    )
+                });
+                let (conn, _) = resident_listener.accept().unwrap();
+                let mut req = String::new();
+                BufReader::new(&conn).read_line(&mut req).unwrap();
+                let g =
+                    crate::succession::grant(&succession, &resident, &conn, req.trim(), &|_| {});
+                drop(conn);
+                (g, asking.join().unwrap())
+            });
+
+            assert!(
+                matches!(grant_res, Ok(crate::succession::Granted::Handed)),
+                "Sub-case 2 grant must hand over; got {grant_res:?}"
+            );
+            match offer_res.expect("ask ok") {
+                crate::succession::Offer::Granted { subscribed, .. } => {
+                    let entry = subscribed
+                        .iter()
+                        .find(|e| e.workspace == canonical)
+                        .expect("degraded subscribed workspace entry present");
+                    assert!(
+                        entry.root.is_none(),
+                        "Sub-case 2: degraded workspace must emit root: None; got {entry:?}"
+                    );
+                    assert!(
+                        entry.pending_frames.is_empty(),
+                        "Sub-case 2: degraded workspace must emit empty pending_frames so stale \
+                         R1 frames are never seeded onto R2; got {entry:?}"
+                    );
+                    super::finish_adopted_rings(&successor, &subscribed, &[]);
+                    assert!(
+                        successor.ring(&canonical).frames_after(0).is_empty(),
+                        "Sub-case 2: successor ring must contain zero stale R1 frames"
+                    );
+                }
+                other => panic!("expected Offer::Granted, got {other:?}"),
+            }
+        }
+    }
 }

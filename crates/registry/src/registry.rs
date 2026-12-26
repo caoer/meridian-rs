@@ -11982,11 +11982,18 @@ impl Registry {
     /// their unvouchable floor walk and reconcile outside `quiesce` and settle
     /// from their memo + ring without walking disk again; all other workspaces
     /// run strictly bounded `flush_detect` with `doubt_on_timeout: false`.
+    ///
+    /// Returns the set of degraded workspaces (`prepared.skipped_io` union any
+    /// workspace whose quiesced flush logged a non-`WorkspaceBusy` `may LOSS`
+    /// error) so `grant` emits `root: None` and empty `pending_frames` for them
+    /// instead of sending a stale predecessor root or old-root frames to the
+    /// successor.
     pub(crate) fn flush_subscribed_rings(
         &self,
         deadline: Instant,
         prepared: &PreparedRings,
-    ) -> Result<(), String> {
+    ) -> Result<std::collections::HashSet<PathBuf>, String> {
+        let mut degraded = prepared.skipped_io.clone();
         let live: Vec<(PathBuf, Arc<crate::ring::WorkspaceRing>)> = {
             let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
             rings
@@ -12024,6 +12031,7 @@ impl Registry {
                     "registry: pre-handover flush failed for {} ({e:?}); continuing without flush (may LOSS)",
                     ws.display()
                 );
+                degraded.insert(ws.clone());
             }
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -12032,7 +12040,7 @@ impl Registry {
                 ));
             }
         }
-        Ok(())
+        Ok(degraded)
     }
 
     /// How many client requests this daemon has served since it started.

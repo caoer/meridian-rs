@@ -1693,9 +1693,14 @@ impl WorkspaceRing {
                     "pre-quiesce subscribe observation: workspace root replaced",
                 ));
             }
+            #[cfg(unix)]
+            let same_root = prep_checked.matches_ring_root(state.root_id);
+            #[cfg(not(unix))]
+            let same_root = true;
             if state.watch.stands_at(&memo_root.0, &memo_scope)
                 && state.holes.is_empty()
                 && !state.watch.has_debt()
+                && (same_root || state.ring.oldest_seq().is_none())
             {
                 #[cfg(unix)]
                 {
@@ -1801,6 +1806,11 @@ impl WorkspaceRing {
             {
                 #[cfg(unix)]
                 {
+                    if !prep_checked.matches_ring_root(state.root_id)
+                        && state.ring.oldest_seq().is_some()
+                    {
+                        let _ = state.ring.skip_unread();
+                    }
                     state.root_id = prep_checked.root_id();
                 }
                 state.last_detect = Some(now);
@@ -1831,9 +1841,6 @@ impl WorkspaceRing {
         Ok(UnquiescedPrep::Prepared)
     }
 
-    /// Quiesced hole-only drain for a subscribed workspace whose pre-quiesce
-    /// floor walk hit a persistent environmental I/O error (`skipped_io`):
-    /// drains any untold door holes committed in the unquiesced gap under
     /// Quiesced hole drain for a `skipped_io` workspace: drains open holes and
     /// hook debt under `.meridian/write.lock` without walking disk or touching
     /// the memo.
