@@ -929,28 +929,40 @@ engine-side.
   echo), `recent_overlays.paths` records independent sequence stamps per kind
   (`write_door_seq` for governed write-door overlays written under
   `.meridian/write.lock`, `feed_absorb_seq` for feed absorbs, and
-  `feed_echo_seq` for same-digest feed echoes) so a pre-sweep `WriteDoor` or
-  `FeedAbsorb` retained across overlapping sweeps never bleeds onto a
-  post-sweep `FeedEcho`. `PrefixOverlay` records `(start_mut_seq, at_mut_seq)`
-  for the mutations performed by that prefix apply (preserving the earliest
-  `started_at` on window merge and never spanning an intervening standalone
-  mutation) and `RootSweepOutput` stamps `finished_order` after all off-lock
-  disk reads complete: a prefix suppresses a sweep only when
-  `finished_order < started_at` (§6.4 prefix-removal ladder), while any sweep
-  whose read interval overlaps `[started_at, finished_at)` records
-  `OverlappedLook`. `try_commit_root_sweep_deferred` keeps post-sweep
-  `WriteDoor` overlays without retry, checks every post-sweep non-`WriteDoor`
-  `FeedAbsorb` and `FeedEcho` not produced within a strictly post-sweep
-  suppressed prefix's `(start_mut_seq, at_mut_seq]` span (evaluated
-  independently, so an earlier standalone absorb or a later post-prefix echo is
-  never masked) and returns `SweepCommit::Retry` on any digest disagreement in
-  `moved`/`vanished` or any uncovered unseen/ABA `FeedAbsorb`, and on any
-  non-`None` `SweepPrefixLoss` clears `served` and `served_mirror` and holds
-  `committed_sweep_*`. `DomainCache::served_fold` never populates `served` or
-  `served_mirror` while the memo lacks a verified loss-free observation
-  (`scope_seen.is_none() || restored_unobserved || pending_losses() > 0`), so
-  subsequent `overlay_root()` calls cannot republish an unverified root into
-  fast-path named reads until a clean observation restores it.
+  `feed_echo_seq` for same-digest feed echoes, together with pre-read
+  `ObservationOrder` stamps on `FeedAbsorb` and `FeedEcho`) so a pre-sweep
+  `WriteDoor` or `FeedAbsorb` retained across overlapping sweeps never bleeds
+  onto a post-sweep `FeedEcho`. `RecentOverlays::prefixes` stores each
+  `PrefixOverlay` window independently per prefix (never convex-hull merged
+  across disjoint observations, capped across all windows at
+  `RECENT_OVERLAY_CAP`), recording `(start_mut_seq, at_mut_seq]` for the
+  mutations performed by that prefix apply (or an empty span `(m, m]` for
+  mutation-free prefix observations so no earlier standalone absorb is
+  retroactively covered), and `RootSweepOutput` stamps `finished_order` after
+  all off-lock disk reads complete: a prefix suppresses a sweep if any relevant
+  window has `finished_order < started_at` (§6.4 prefix-removal ladder), while
+  any relevant window overlapping `[started_order, finished_order]` records
+  `OverlappedLook` without demoting a strictly post-sweep suppression.
+  `try_commit_root_sweep_deferred` keeps post-sweep `WriteDoor` overlays and
+  strictly post-sweep (`finished_order < started_at`) `FeedAbsorb`/`FeedEcho`
+  overlays without retry, checks every overlapped non-`WriteDoor` `FeedAbsorb`
+  and `FeedEcho` not produced within a strictly post-sweep suppressed prefix's
+  `(start_mut_seq, at_mut_seq]` span (evaluated independently) and returns
+  `SweepCommit::Retry` on any digest disagreement in `moved`/`vanished` or any
+  uncovered unseen/ABA `FeedAbsorb`, and on any non-`None` `SweepPrefixLoss`
+  clears `served` and `served_mirror` and holds `committed_sweep_*`. To bound
+  retries under steady external writes without blocking `Mutex<DomainCache>`,
+  arriving floor waiters skip `ApplyMode::Full` while a sweep is in flight and
+  vouch cannot succeed, and retrying unlocked sweeps (`attempt >= 1`, in both
+  `run_unlocked_floor_sweep_until` and `door_floor_sweep`) hold a
+  `DeferFeedAbsorbGuard` that defers concurrent unlocked `FeedAbsorb` commits
+  (leaving their paths, prefixes, and unwatched looks queued in the feed) so
+  convergence is bounded to at most two sweeps. `DomainCache::served_fold`
+  never populates `served` or `served_mirror` while the memo lacks a verified
+  loss-free observation (`scope_seen.is_none() || restored_unobserved ||
+  pending_losses() > 0`), so subsequent `overlay_root()` calls cannot republish
+  an unverified root into fast-path named reads until a clean observation
+  restores it.
 - **Rebaseline concurrent overlays.** When `commit_rebaseline` hits
   `ConcurrentPaths` and preserves a concurrent overlay onto `fresh` for
   re-queued verification, it notes `rebaseline-preserved-concurrent-overlay` so

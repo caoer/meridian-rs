@@ -1808,6 +1808,7 @@ pub(crate) fn apply_pending(
 pub(crate) enum ApplyMode {
     Full,
     SkipOnPendingLoss,
+    SkipOnSweepFloor { cookie_unproven: bool },
     NonCollapsing,
 }
 
@@ -1938,6 +1939,21 @@ fn apply_pending_and_lock_inner<'a>(
     let refuse_collapse = mode == ApplyMode::NonCollapsing;
     let started = Instant::now();
     let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
+    if let ApplyMode::SkipOnSweepFloor { cookie_unproven } = mode {
+        let memo = fs::lock_within(cache, left())?;
+        if !check_apply_root(workspace, expected_root) {
+            drop(memo);
+            Registry::collapse_feed_root(feed);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace root replaced before sweep-floor apply check",
+            ));
+        }
+        if memo.sweep_in_flight() && (cookie_unproven || memo.pending_losses() > 0) {
+            return Ok((memo, None, feed::ApplyCleanup::default()));
+        }
+        drop(memo);
+    }
     // `_apply_guard` stays live through take, off-lock disk I/O, and
     // commit so no concurrent voucher sees `Pending::Clean` and vouches an
     // older root before this apply commits.
@@ -2257,6 +2273,13 @@ fn apply_paths_unlocked_inner<'a>(
             if skip_on_pending_loss && memo.pending_losses() > 0 {
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
+            if memo.defer_feed_absorb() {
+                return Ok((
+                    memo,
+                    Some(feed::Applied::DeferredForSweep),
+                    feed::ApplyCleanup::default(),
+                ));
+            }
             feed::prepare_paths_apply(&mut memo, cur_paths, cur_prefixes)
         };
         let out = feed::read_paths_off_lock(root, prep);
@@ -2272,6 +2295,14 @@ fn apply_paths_unlocked_inner<'a>(
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "workspace root replaced before paths apply commit",
+            ));
+        }
+        if memo.defer_feed_absorb() {
+            feed::abort_paths_apply(&mut memo, out);
+            return Ok((
+                memo,
+                Some(feed::Applied::DeferredForSweep),
+                feed::ApplyCleanup::default(),
             ));
         }
         rollback.pending = None;
@@ -2349,7 +2380,7 @@ fn record_apply_outcome(
     was_pending_all: bool,
 ) {
     match outcome {
-        feed::Applied::Members(0) => {}
+        feed::Applied::Members(0) | feed::Applied::DeferredForSweep => {}
         feed::Applied::Members(n) => {
             feed.note_applied(*n);
             timing::say!(
@@ -7960,7 +7991,7 @@ impl Registry {
         // never fall back to holding `Mutex<DomainCache>` across a full-corpus
         // `memo.root(ws_root)` walk, which stalls concurrent readers, write
         // doors, and seat lookups behind `memo.wait`.
-        for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+        for attempt in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
             let checked = self.published_sweep_root(&ws_root.0, cache)?;
             let lock_memo = || -> io::Result<fs::MemoGuard<'_, fs::DomainCache>> {
                 if let Some(end) = deadline {
@@ -7974,7 +8005,7 @@ impl Registry {
                 }
             };
             let scope = fs::domain::Scope::load(ws_root)?;
-            let prep = {
+            let (prep, _defer_absorb) = {
                 let mut memo = lock_memo()?;
                 if let Some(expected) = checked.as_ref()
                     && !expected.still_matches(&ws_root.0)
@@ -7986,7 +8017,8 @@ impl Registry {
                         "workspace root replaced before floor sweep prepare",
                     ));
                 }
-                memo.prepare_root_sweep(ws_root, scope)
+                let defer_absorb = (attempt >= 1).then(|| memo.begin_defer_feed_absorb());
+                (memo.prepare_root_sweep(ws_root, scope), defer_absorb)
             };
             let output = match prep.run_retaining(ws_root) {
                 Ok(output) => output,
@@ -8165,7 +8197,9 @@ impl Registry {
                         &cache,
                         feed,
                         budget,
-                        ApplyMode::Full,
+                        ApplyMode::SkipOnSweepFloor {
+                            cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
+                        },
                         checked.as_ref(),
                         #[cfg(test)]
                         Some(&self.pause_in_feed_apply),
@@ -8923,7 +8957,9 @@ impl Registry {
                 cache,
                 feed,
                 Some(timeout),
-                ApplyMode::Full,
+                ApplyMode::SkipOnSweepFloor {
+                    cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
+                },
                 checked_root.as_ref(),
                 #[cfg(test)]
                 Some(&self.pause_in_feed_apply),
@@ -9024,7 +9060,7 @@ impl Registry {
         let (completed, refused) = trigger.door();
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
         let mut remaining = commit_budget;
-        for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+        for attempt in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
             let checked = match self.published_sweep_root(&ws_root.0, cache) {
                 Ok(checked) => checked,
                 Err(e) => {
@@ -9059,6 +9095,7 @@ impl Registry {
                     "workspace root replaced before door floor sweep prepare",
                 ));
             }
+            let _defer_absorb = (attempt >= 1).then(|| memo.begin_defer_feed_absorb());
             let prep = memo.prepare_root_sweep(&ws_root, scope);
             drop(memo);
             let output = match prep.run_retaining(&ws_root) {
@@ -16986,17 +17023,10 @@ mod engine_tests {
         );
 
         let sweeps_ran = cache.lock().unwrap().sweeps() - sweeps_before;
-        if r1_root == expected_v1 {
-            assert_eq!(
-                sweeps_ran, 2,
-                "6 concurrent cookie_unproven callers with no Wave-1 concurrent absorb must coalesce into 2 sweeps, ran {sweeps_ran}"
-            );
-        } else {
-            assert!(
-                sweeps_ran == 2 || sweeps_ran == 3,
-                "6 concurrent cookie_unproven callers with a Wave-1 concurrent FeedAbsorb retry must coalesce into 2 or 3 sweeps, ran {sweeps_ran}"
-            );
-        }
+        assert_eq!(
+            sweeps_ran, 2,
+            "6 concurrent cookie_unproven callers must coalesce into 2 sweeps, ran {sweeps_ran}"
+        );
     }
 
     /// Regression for `base.snapshot` fan-out during `cookie_unproven`.
@@ -19930,6 +19960,119 @@ mod engine_tests {
         assert!(
             reg.rings.lock().unwrap()[&ws_pinned].is_eviction_pinned(),
             "eviction-pinned ring must keep its pin"
+        );
+    }
+
+    /// R3 P1 (`fs/src/lib.rs:3498-3525`): steady external writes absorbed by
+    /// concurrent callers during an unlocked floor sweep must converge within
+    /// at most 2 sweeps and never exhaust `MAX_UNLOCKED_SWEEP_ATTEMPTS` into
+    /// `WouldBlock`, while retaining the deferred external write for the next
+    /// observation.
+    #[test]
+    fn r3_p1_steady_external_writes_converge_within_two_sweeps_without_wouldblock() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", "# A v1\n"), ("b.md", "# B v1\n")]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let cache = reg.domain_cache(&canonical);
+        // Trigger a floor sweep via a pending loss (as on a desk recovering from
+        // an overflow / domain-config / restart).
+        cache
+            .lock()
+            .unwrap()
+            .feed_gen()
+            .note_loss("r3-steady-writer-test");
+        let sweeps_before = cache.lock().unwrap().sweeps();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+
+        let sweeper_done = Arc::new(AtomicBool::new(false));
+        let r_sw = Arc::clone(&reg);
+        let c_sw = canonical.clone();
+        let done_flag = Arc::clone(&sweeper_done);
+        let sweeper = std::thread::spawn(move || {
+            let res = r_sw.currency_refresh(&c_sw, Duration::from_secs(10));
+            done_flag.store(true, Ordering::Release);
+            res
+        });
+
+        // Attempt 0 parks after scanning v1; inject an overlapped FeedAbsorb so
+        // Attempt 0 deterministically returns SweepCommit::Retry.
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Attempt 0 parked in floor sweep");
+        fs::write(canonical.join("a.md"), "# A v2\n").unwrap();
+        cache
+            .lock()
+            .unwrap()
+            .absorb_leaf(Path::new("a.md"), model::leaf_digest(b"# A v2\n"))
+            .unwrap();
+
+        // Arm pause for Attempt 1 (and any further retries if unmended) before
+        // releasing Attempt 0.
+        let mut latest_body = "# A v2\n".to_owned();
+        let mut next_release = Some(release_tx);
+        for attempt in 1..=Registry::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+            let (a_tx, a_rx) = std::sync::mpsc::channel();
+            let (r_tx, r_rx) = std::sync::mpsc::channel();
+            *reg.pause_in_floor_sweep.lock().unwrap() = Some((canonical.clone(), a_tx, r_rx));
+            if let Some(tx) = next_release.take() {
+                let _ = tx.send(());
+            }
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut parked = false;
+            while Instant::now() < deadline {
+                if a_rx.recv_timeout(Duration::from_millis(25)).is_ok() {
+                    parked = true;
+                    break;
+                }
+                if sweeper_done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            if !parked {
+                *reg.pause_in_floor_sweep.lock().unwrap() = None;
+                break;
+            }
+            // Simulate a steady external writer + concurrent caller calling
+            // `domain_cache` (which runs `apply_pending_and_lock_checked`) while
+            // the retry sweep is in flight.
+            latest_body = format!("# A v{}\n", attempt + 2);
+            fs::write(canonical.join("a.md"), &latest_body).unwrap();
+            let feed = reg.live_feed(&canonical).expect("live feed");
+            let _ = feed.cookie_barrier(&canonical, Duration::from_secs(5));
+            let _ = reg.domain_cache(&canonical);
+            next_release = Some(r_tx);
+        }
+        if let Some(tx) = next_release.take() {
+            let _ = tx.send(());
+        }
+
+        let res = sweeper.join().unwrap();
+        let sweeps_ran = cache.lock().unwrap().sweeps() - sweeps_before;
+        assert!(
+            res.is_ok(),
+            "floor sweep under steady external writes must not fail with WouldBlock (sweeps_ran={sweeps_ran}): {res:?}"
+        );
+        assert!(
+            sweeps_ran <= 2,
+            "floor sweep under steady external writes must converge in <= 2 sweeps, ran {sweeps_ran}"
+        );
+
+        // The external write deferred during Attempt 1 must not be lost.
+        let expected_final = ::fs::domain_snapshot(&::fs::WorkspaceRoot(canonical.clone()))
+            .unwrap()
+            .1;
+        let (final_root, _) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(
+            final_root, expected_final,
+            "deferred external write ({latest_body:?}) must be observed by the next refresh"
         );
     }
 }

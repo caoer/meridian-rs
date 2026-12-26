@@ -8191,21 +8191,24 @@ pub fn take_in_live<'a>(
         {
             continue;
         }
+        let read_started = fs::ObservationOrder::now();
         let live = match fs::read_member_nofollow(&root.0, rel) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::IsADirectory => None,
             Err(e) => return Err(e),
         };
-        match live.as_deref() {
-            Some(bytes) => {
-                let digest = model::leaf_digest(bytes);
-                if known != Some(digest) {
-                    memo.absorb_leaf(rel, digest)?;
+        if !memo.defer_feed_absorb() {
+            match live.as_deref() {
+                Some(bytes) => {
+                    let digest = model::leaf_digest(bytes);
+                    if known != Some(digest) {
+                        memo.absorb_leaf_at(rel, digest, read_started)?;
+                    }
                 }
-            }
-            None => {
-                if known.is_some() {
-                    memo.absorb_remove(rel)?;
+                None => {
+                    if known.is_some() {
+                        memo.absorb_remove_at(rel, read_started)?;
+                    }
                 }
             }
         }
@@ -8235,6 +8238,7 @@ fn absorb_live_leaf(
         memo.invalidate_for_reobserve(&[rel]);
         return Err(door_memo_refusal(&domain_config_moved_err()));
     }
+    let read_started = fs::ObservationOrder::now();
     let live = match fs::read_member_nofollow(&root.0, rel) {
         Ok(Some(bytes)) => {
             let digest = model::leaf_digest(&bytes);
@@ -8246,10 +8250,10 @@ fn absorb_live_leaf(
     };
     let live_digest = live.as_ref().map(|leaf| leaf.digest);
     let recorded = memo.leaf_digest(rel);
-    if live_digest != recorded && memo.overlay_scope().is_ok() {
+    if live_digest != recorded && memo.overlay_scope().is_ok() && !memo.defer_feed_absorb() {
         match live_digest {
-            Some(digest) => memo.absorb_leaf(rel, digest),
-            None => memo.absorb_remove(rel),
+            Some(digest) => memo.absorb_leaf_at(rel, digest, read_started),
+            None => memo.absorb_remove_at(rel, read_started),
         }
         .map_err(|e| io_to_wire(&e))?;
     }

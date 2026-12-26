@@ -1153,6 +1153,11 @@ pub(crate) enum Applied {
     /// skipped for a concurrent write-door overlay and re-queued into the feed;
     /// this apply did not bring the root current.
     Requeued(u64),
+    /// A retrying unlocked floor sweep (`attempt >= 1`) is in flight and
+    /// deferring concurrent `FeedAbsorb` commits; all pending paths, prefixes,
+    /// and unwatched looks remain queued in the feed and the caller does not
+    /// vouch this pass.
+    DeferredForSweep,
     /// Rescan, sweep rung: the memo is kept; the next observation is the
     /// full stat sweep and absorbs the noted loss.
     Sweep(RescanCause),
@@ -1167,7 +1172,9 @@ impl Applied {
     pub(crate) fn collapses_doubt(&self) -> bool {
         match self {
             Self::Members(_) => false,
-            Self::Requeued(_) | Self::Sweep(_) | Self::Rebaselined(_) => true,
+            Self::Requeued(_) | Self::DeferredForSweep | Self::Sweep(_) | Self::Rebaselined(_) => {
+                true
+            }
         }
     }
 }
@@ -3607,28 +3614,7 @@ pub(crate) fn apply(
                 cache.feed_gen().note_loss(cause.name());
                 return Applied::Sweep(cause);
             }
-            Rung::Rebaseline => {
-                // The fresh memo adopts the SAME generation cell, so the
-                // fence and the loss ledger survive the swap.
-                let mut fresh = fs::DomainCache::with_feed(cache.feed_gen());
-                return match fresh.root(root) {
-                    Ok(_) => {
-                        let started = fresh.committed_sweep_order();
-                        fresh.adopt_from_rebaseline(cache, started, false);
-                        *cache = fresh;
-                        Applied::Rebaselined(cause)
-                    }
-                    Err(e) => {
-                        cache.feed_gen().note_loss(cause.name());
-                        timing::say!(
-                            "feed: re-baseline for {} failed ({e}) — old memo kept, guard \
-                             currency stays untrusted until a full observation lands",
-                            root.0.display()
-                        );
-                        Applied::Sweep(cause)
-                    }
-                };
-            }
+            Rung::Rebaseline => return apply_rebaseline_sync(root, cache, cause),
         },
         Pending::Paths(paths) => (paths, Vec::new()),
         Pending::Updates {
@@ -3684,7 +3670,14 @@ pub(crate) fn apply(
     let apply_started = fs::ObservationOrder::now();
     let mut_seq_before = cache.mutation_seqs().2;
     let mut applied = 0u64;
-    let paths = match apply_removed_prefixes(root, cache, paths, &kept_prefixes, &mut applied) {
+    let paths = match apply_removed_prefixes(
+        root,
+        cache,
+        paths,
+        &kept_prefixes,
+        apply_started,
+        &mut applied,
+    ) {
         Ok(paths) => paths,
         Err(early) => return early,
     };
@@ -3693,17 +3686,17 @@ pub(crate) fn apply(
             Ok(Some(bytes)) => {
                 let digest = model::leaf_digest(&bytes);
                 if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
-                    cache.note_concurrent_path(&rel);
+                    cache.note_concurrent_path_at(&rel, apply_started);
                     continue; // unchanged — the engine's own write echoing back
                 }
-                match cache.absorb_leaf(&rel, digest) {
+                match cache.absorb_leaf_at(&rel, digest, apply_started) {
                     Ok(_) => applied += 1,
                     // No baseline: the memo is cold and the first observation
                     // reads everything — the rest of the take is moot.
                     Err(_) => return Applied::Members(applied),
                 }
             }
-            Ok(None) => match cache.absorb_remove(&rel) {
+            Ok(None) => match cache.absorb_remove_at(&rel, apply_started) {
                 Ok(_) => applied += 1,
                 Err(_) => return Applied::Members(applied),
             },
@@ -3721,18 +3714,50 @@ pub(crate) fn apply(
     }
     // Only a take applied whole speaks for a directory: on every return above,
     // a sweep that runs now keeps what it read there.
-    if !kept_prefixes.is_empty() {
-        let finished_at = fs::ObservationOrder::now();
-        for prefix in &kept_prefixes {
-            cache.note_concurrent_prefix_window_since(
-                prefix,
-                apply_started,
-                finished_at,
-                mut_seq_before,
+    note_applied_prefixes(cache, &kept_prefixes, apply_started, mut_seq_before);
+    Applied::Members(applied)
+}
+
+fn apply_rebaseline_sync(
+    root: &fs::WorkspaceRoot,
+    cache: &mut fs::DomainCache,
+    cause: RescanCause,
+) -> Applied {
+    // The fresh memo adopts the SAME generation cell, so the fence and the
+    // loss ledger survive the swap.
+    let mut fresh = fs::DomainCache::with_feed(cache.feed_gen());
+    match fresh.root(root) {
+        Ok(_) => {
+            let started = fresh.committed_sweep_order();
+            fresh.adopt_from_rebaseline(cache, started, false);
+            *cache = fresh;
+            Applied::Rebaselined(cause)
+        }
+        Err(e) => {
+            cache.feed_gen().note_loss(cause.name());
+            timing::say!(
+                "feed: re-baseline for {} failed ({e}) — old memo kept, guard \
+                 currency stays untrusted until a full observation lands",
+                root.0.display()
             );
+            Applied::Sweep(cause)
         }
     }
-    Applied::Members(applied)
+}
+
+fn note_applied_prefixes(
+    cache: &mut fs::DomainCache,
+    prefixes: &[PathBuf],
+    started_at: fs::ObservationOrder,
+    mut_seq_before: u64,
+) {
+    if prefixes.is_empty() {
+        return;
+    }
+    let finished_at = fs::ObservationOrder::now();
+    for prefix in prefixes {
+        cache.note_concurrent_prefix_window_since(prefix, started_at, finished_at, mut_seq_before);
+    }
 }
 
 /// Heavy objects superseded during an unlocked `feed::apply` commit (e.g. a
@@ -4144,6 +4169,12 @@ pub(crate) enum CommitPathsOutcome {
     },
 }
 
+/// Release an unlocked paths-apply snapshot without mutating `cache` when the
+/// apply is deferred for a retrying floor sweep.
+pub(crate) fn abort_paths_apply(cache: &mut fs::DomainCache, out: OffLockPathsResult) {
+    let _ = cache.finish_unlocked_paths_apply(out.snap);
+}
+
 /// Commit off-lock read results under `Mutex<DomainCache>` (zero disk I/O).
 pub(crate) fn commit_paths_apply(
     cache: &mut fs::DomainCache,
@@ -4168,28 +4199,17 @@ pub(crate) fn commit_paths_apply(
         fs::UnlockedApplyDiff::Clean => None,
         fs::UnlockedApplyDiff::ConcurrentPaths(paths) => Some(paths),
         fs::UnlockedApplyDiff::Invalidated { .. } => {
-            return CommitPathsOutcome::Retry {
-                paths: out.original_paths,
-                kept_prefixes: out.original_prefixes,
-            };
+            return retry_paths_outcome(out.original_paths, out.original_prefixes);
         }
     };
 
-    // Cold memo (no observation baseline yet): mirror `apply()` (PR #607) so
-    // member overlays cannot land, and if an unlocked first sweep is in flight
-    // we note a fresh event loss instead of bumping `membership_seq` — the
-    // first sweep still commits and warms the memo while staying `Untrusted`
-    // for one warm follow-up sweep.
     if cache.overlay_scope().is_err() {
         if cache.sweep_in_flight()
             && (!out.original_paths.is_empty() || !out.original_prefixes.is_empty())
         {
             cache.feed_gen().note_loss("cold-sweep-concurrent-update");
         }
-        return CommitPathsOutcome::Done {
-            applied: Applied::Members(0),
-            requeue_dirty: Vec::new(),
-        };
+        return done_paths_outcome(0, Vec::new());
     }
 
     if let Some(cause) = out.prefix_escalation {
@@ -4200,43 +4220,27 @@ pub(crate) fn commit_paths_apply(
         };
     }
 
-    // A floor sweep started after prepare while a surviving removed prefix was
-    // present; retry so the off-lock phase enumerates every file in that dir.
-    if !out.enumerated_surviving && cache.sweep_in_flight() {
-        return CommitPathsOutcome::Retry {
-            paths: out.original_paths,
-            kept_prefixes: out.original_prefixes,
-        };
-    }
-
-    // `read_paths_off_lock` breaks at the first unreadable path, leaving
-    // trailing `expanded_paths` unread. If a concurrent write door overlaid
-    // that unreadable path (`skip` contains it), retry the whole batch before
-    // mutating the memo or noting `original_prefixes` so no trailing dirty
-    // path is silently dropped.
-    if out
-        .unreadable_path
-        .as_ref()
-        .is_some_and(|p| skip.as_ref().is_some_and(|s| s.contains(p)))
+    if (!out.enumerated_surviving && cache.sweep_in_flight())
+        || out
+            .unreadable_path
+            .as_ref()
+            .is_some_and(|p| skip.as_ref().is_some_and(|s| s.contains(p)))
     {
-        return CommitPathsOutcome::Retry {
-            paths: out.original_paths,
-            kept_prefixes: out.original_prefixes,
-        };
+        return retry_paths_outcome(out.original_paths, out.original_prefixes);
     }
 
     let mut_seq_before = cache.mutation_seqs().2;
     let mut applied = 0u64;
     let mut requeue_dirty = Vec::new();
-    let complete = apply_commit_entries(
+    if !apply_commit_entries(
         cache,
         out.direct_removes,
         out.reads,
         skip.as_ref(),
+        snap_order,
         &mut applied,
         &mut requeue_dirty,
-    );
-    if !complete {
+    ) {
         return done_paths_outcome(applied, requeue_dirty);
     }
 
@@ -4262,21 +4266,17 @@ pub(crate) fn commit_paths_apply(
 
     // Only a take applied whole speaks for a directory: on every return above,
     // a sweep that runs now keeps what it read there.
-    if !out.original_prefixes.is_empty() {
-        let finished_at = fs::ObservationOrder::now();
-        for prefix in &out.original_prefixes {
-            cache.note_concurrent_prefix_window_since(
-                prefix,
-                snap_order,
-                finished_at,
-                mut_seq_before,
-            );
-        }
-    }
-
+    note_applied_prefixes(cache, &out.original_prefixes, snap_order, mut_seq_before);
     CommitPathsOutcome::Done {
         applied: Applied::Members(applied),
         requeue_dirty,
+    }
+}
+
+fn retry_paths_outcome(paths: Vec<PathBuf>, kept_prefixes: Vec<PathBuf>) -> CommitPathsOutcome {
+    CommitPathsOutcome::Retry {
+        paths,
+        kept_prefixes,
     }
 }
 
@@ -4299,6 +4299,7 @@ fn apply_commit_entries(
     direct_removes: Vec<PathBuf>,
     reads: Vec<(PathBuf, OffLockMemberRead)>,
     skip: Option<&BTreeSet<PathBuf>>,
+    started_at: fs::ObservationOrder,
     applied: &mut u64,
     requeue_dirty: &mut Vec<PathBuf>,
 ) -> bool {
@@ -4308,7 +4309,7 @@ fn apply_commit_entries(
             requeue_dirty.push(rel);
             continue;
         }
-        if cache.absorb_remove(&rel).is_err() {
+        if cache.absorb_remove_at(&rel, started_at).is_err() {
             return false;
         }
         *applied += 1;
@@ -4329,16 +4330,16 @@ fn apply_commit_entries(
             OffLockMemberRead::Echo(_) if fast_echo_skip => {}
             OffLockMemberRead::Echo(digest) | OffLockMemberRead::Present(digest) => {
                 if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
-                    cache.note_concurrent_path(&rel);
+                    cache.note_concurrent_path_at(&rel, started_at);
                     continue;
                 }
-                if cache.absorb_leaf(&rel, digest).is_err() {
+                if cache.absorb_leaf_at(&rel, digest, started_at).is_err() {
                     return false;
                 }
                 *applied += 1;
             }
             OffLockMemberRead::Absent => {
-                if cache.absorb_remove(&rel).is_err() {
+                if cache.absorb_remove_at(&rel, started_at).is_err() {
                     return false;
                 }
                 *applied += 1;
@@ -4512,6 +4513,7 @@ fn apply_removed_prefixes(
     cache: &mut fs::DomainCache,
     paths: Vec<PathBuf>,
     kept_prefixes: &[PathBuf],
+    started_at: fs::ObservationOrder,
     applied: &mut u64,
 ) -> Result<Vec<PathBuf>, Applied> {
     if kept_prefixes.is_empty() {
@@ -4564,7 +4566,7 @@ fn apply_removed_prefixes(
         }
     }
     for rel in direct_removes {
-        match cache.absorb_remove(&rel) {
+        match cache.absorb_remove_at(&rel, started_at) {
             Ok(_) => *applied += 1,
             Err(_) => return Err(Applied::Members(*applied)),
         }
