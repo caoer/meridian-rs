@@ -2248,3 +2248,70 @@ fn r3_p0_noncollapsing_applies_unwatched_edit_and_preserves_looked_on_doubt() {
 
     b.server.shutdown();
 }
+
+/// Round 11 Row 5 guard: when `apply_pending_and_lock_inner` runs
+/// `enter_unlisted` and drops `Mutex<DomainCache>` before `commit_paths_apply`,
+/// an in-flight floor sweep committing during that off-lock window must NOT
+/// skip unseen files under the unwatched prefix and commit `Trusted` omitting them.
+#[test]
+fn offlock_r11_row5_enter_unlisted_dropped_lock_does_not_hide_file_from_inflight_sweep() {
+    let mut b = bench();
+    write(&b.ws, "late/new.md", "# T\n\nbrand new unwatched\n");
+    b.feed.rescan(crate::feed::RescanCause::MissedEvent);
+
+    let (sw_arrived_tx, sw_arrived) = std::sync::mpsc::channel();
+    let (sw_release_tx, sw_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_floor_sweep.lock().unwrap() =
+        Some((b.ws.clone(), sw_arrived_tx, sw_release_rx));
+    let reg = Arc::clone(&b.server.registry);
+    let ws = b.ws.clone();
+    let sweep = std::thread::spawn(move || {
+        reg.currency_refresh(&ws, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .unwrap()
+    });
+    sw_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("floor sweep parked after reading late/new.md");
+
+    // Populate unwatched.looked while the floor sweep is parked (doubt is now clear).
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    assert!(b.feed.has_unwatched_looked());
+
+    // Park apply_pending_and_lock_inner AFTER enter_unlisted dropped Mutex<DomainCache>
+    // and BEFORE commit_paths_apply.
+    let (ap_arrived_tx, ap_arrived) = std::sync::mpsc::channel();
+    let (ap_release_tx, ap_release_rx) = std::sync::mpsc::channel();
+    *b.server.registry.pause_in_feed_apply.lock().unwrap() =
+        Some((b.ws.clone(), ap_arrived_tx, ap_release_rx));
+    let reg2 = Arc::clone(&b.server.registry);
+    let ws2 = b.ws.clone();
+    let apply_thread = std::thread::spawn(move || {
+        let _ = reg2.domain_cache(&ws2);
+    });
+    ap_arrived
+        .recv_timeout(Duration::from_secs(5))
+        .expect("apply_paths_unlocked_inner parked after enter_unlisted dropped memo lock");
+
+    // Release the in-flight floor sweep WHILE apply is still off-lock.
+    let _ = sw_release_tx.send(());
+    let (sweep_root, _) = sweep.join().unwrap();
+    let disk = fs::domain_snapshot(&fs::WorkspaceRoot(b.ws.clone()))
+        .unwrap()
+        .1;
+    let _ = ap_release_tx.send(());
+    apply_thread.join().unwrap();
+
+    assert_eq!(
+        sweep_root, disk,
+        "in-flight floor sweep must not omit late/new.md while apply is off-lock after enter_unlisted"
+    );
+    assert_eq!(
+        b.conn.docs(),
+        json!([["a/one.md"], ["late/new.md"], ["late/x.md"]])
+    );
+    b.server.shutdown();
+}

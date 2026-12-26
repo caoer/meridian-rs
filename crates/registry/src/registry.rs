@@ -36,6 +36,10 @@ mod durable_cache_tests;
 #[path = "cold_entry_tests.rs"]
 mod cold_entry_tests;
 
+#[cfg(test)]
+#[path = "replaced_root_handover_tests.rs"]
+mod replaced_root_handover_tests;
+
 /// The outcome of a [`Registry::register`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisterOutcome {
@@ -1674,15 +1678,79 @@ pub(crate) fn apply_pending(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ApplyMode {
+pub(crate) enum ApplyMode {
     Full,
     SkipOnPendingLoss,
     NonCollapsing,
 }
 
-/// Standalone unlocked take-and-apply + memo lock for callers without
-/// `&Registry` (e.g. `ring.rs` settle / `lock_current`). Takes
-/// `feed.apply_gate -> Mutex<DomainCache>` with all disk I/O off
+/// Un-droppable, non-`Copy` proof that a published [`fs::DomainCache`] matched
+/// `workspace`'s recorded root identity at the borrow point, carrying the Unix
+/// `(dev, ino)` so every lock and commit point can re-verify
+/// [`feed::dir_identity`] (lock-free) under `Mutex<DomainCache>` or
+/// `Mutex<RingState>` without taking registry map locks.
+#[must_use = "CheckedRoot must be held across or threaded into the mutation it guards"]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CheckedRoot(Option<(u64, u64)>);
+
+impl CheckedRoot {
+    /// Lock-free check that `workspace` on disk still matches the root identity
+    /// captured when this proof was minted (Unix `(dev, ino)` equality;
+    /// non-Unix directory presence).
+    pub(crate) fn still_matches(&self, workspace: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            self.0
+                .is_some_and(|expected| feed::dir_identity(workspace).ok() == Some(expected))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.0;
+            std::fs::metadata(workspace).is_ok_and(|meta| meta.is_dir())
+        }
+    }
+}
+
+/// A `Mutex<fs::DomainCache>` guard paired with the [`CheckedRoot`] verified
+/// under that exact lock hold. Derefs to [`fs::DomainCache`] and exposes
+/// [`Self::checked_root`] while the lock is held.
+pub(crate) struct PublishedMemoGuard<'a> {
+    memo: fs::MemoGuard<'a, fs::DomainCache>,
+    checked: CheckedRoot,
+}
+
+impl<'a> PublishedMemoGuard<'a> {
+    #[allow(dead_code)]
+    pub(crate) fn checked_root(&self) -> &CheckedRoot {
+        &self.checked
+    }
+
+    pub(crate) fn into_memo(self) -> fs::MemoGuard<'a, fs::DomainCache> {
+        self.memo
+    }
+
+    pub(crate) fn into_checked(self) -> CheckedRoot {
+        drop(self.memo);
+        self.checked
+    }
+}
+
+impl std::ops::Deref for PublishedMemoGuard<'_> {
+    type Target = fs::DomainCache;
+
+    fn deref(&self) -> &Self::Target {
+        &self.memo
+    }
+}
+
+impl std::ops::DerefMut for PublishedMemoGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.memo
+    }
+}
+
+/// Standalone unlocked take-and-apply + memo lock for tests without `&Registry`.
+/// Takes `feed.apply_gate -> Mutex<DomainCache>` with all disk I/O off
 /// `Mutex<DomainCache>`. Caller must drop the returned [`feed::ApplyCleanup`]
 /// AFTER releasing the returned [`fs::MemoGuard`].
 ///
@@ -1694,7 +1762,7 @@ enum ApplyMode {
     not(test),
     expect(
         dead_code,
-        reason = "ring.rs lock_current adopts this once PR #558 lands"
+        reason = "standalone unlocked apply helper retained for registry unit tests"
     )
 )]
 pub(crate) fn apply_pending_and_lock_memo<'a>(
@@ -1713,37 +1781,17 @@ pub(crate) fn apply_pending_and_lock_memo<'a>(
         feed,
         budget,
         ApplyMode::Full,
-        #[cfg(test)]
         None,
-    )
-}
-
-/// Like [`apply_pending_and_lock_memo`], but skips feed consumption and disk
-/// I/O if `memo.pending_losses() > 0` already (for write-door `lock_current`
-/// under `.meridian/write.lock`, where a loss refuses `WouldBlock` for a fresh
-/// pass outside the flock).
-pub(crate) fn apply_pending_if_no_losses_and_lock_memo<'a>(
-    workspace: &Path,
-    cache: &'a Mutex<fs::DomainCache>,
-    feed: &feed::WorkspaceFeed,
-    budget: Option<Duration>,
-) -> io::Result<(
-    fs::MemoGuard<'a, fs::DomainCache>,
-    Option<feed::Applied>,
-    feed::ApplyCleanup,
-)> {
-    apply_pending_and_lock_inner(
-        workspace,
-        cache,
-        feed,
-        budget,
-        ApplyMode::SkipOnPendingLoss,
         #[cfg(test)]
         None,
     )
 }
 
 const MAX_UNLOCKED_APPLY_ATTEMPTS: usize = 4;
+
+fn check_apply_root(workspace: &Path, expected_root: Option<&CheckedRoot>) -> bool {
+    expected_root.is_none_or(|expected| expected.still_matches(workspace))
+}
 
 #[allow(clippy::too_many_lines)]
 fn apply_pending_and_lock_inner<'a>(
@@ -1752,6 +1800,7 @@ fn apply_pending_and_lock_inner<'a>(
     feed: &feed::WorkspaceFeed,
     budget: Option<Duration>,
     mode: ApplyMode,
+    expected_root: Option<&CheckedRoot>,
     #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
 ) -> io::Result<(
     fs::MemoGuard<'a, fs::DomainCache>,
@@ -1768,6 +1817,14 @@ fn apply_pending_and_lock_inner<'a>(
     let _apply_guard = feed.lock_apply(left())?;
     let (mut held_memo, looked, pending) = if feed.has_unwatched_looked() {
         let mut memo = fs::lock_within(cache, left())?;
+        if !check_apply_root(workspace, expected_root) {
+            drop(memo);
+            Registry::collapse_feed_root(feed);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace root replaced before unwatched apply",
+            ));
+        }
         if memo.pending_losses() > 0 {
             if refuse_collapse {
                 return Err(io::Error::new(
@@ -1807,6 +1864,15 @@ fn apply_pending_and_lock_inner<'a>(
             ));
         }
         if pending == feed::Pending::Clean {
+            if !check_apply_root(workspace, expected_root) {
+                feed.restore_unwatched_looked(looked);
+                drop(memo);
+                Registry::collapse_feed_root(feed);
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced during unwatched apply",
+                ));
+            }
             looked.note_prefixes(&mut memo);
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
@@ -1825,6 +1891,14 @@ fn apply_pending_and_lock_inner<'a>(
         }
         if pending == feed::Pending::Clean {
             let memo = fs::lock_within(cache, left())?;
+            if !check_apply_root(workspace, expected_root) {
+                drop(memo);
+                Registry::collapse_feed_root(feed);
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced before empty-pending apply return",
+                ));
+            }
             if refuse_collapse && memo.pending_losses() > 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -1850,6 +1924,15 @@ fn apply_pending_and_lock_inner<'a>(
                     Some(m) => m,
                     None => fs::lock_within(cache, left())?,
                 };
+                if !check_apply_root(workspace, expected_root) {
+                    drop(memo);
+                    drop(rollback);
+                    Registry::collapse_feed_root(feed);
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "workspace root replaced before sweep-rung apply",
+                    ));
+                }
                 if skip_on_pending_loss && memo.pending_losses() > 0 {
                     return Ok((memo, None, feed::ApplyCleanup::default()));
                 }
@@ -1868,6 +1951,7 @@ fn apply_pending_and_lock_inner<'a>(
                 cause,
                 was_pending_all,
                 skip_on_pending_loss,
+                expected_root,
                 &left,
                 #[cfg(test)]
                 pause_gate,
@@ -1884,6 +1968,7 @@ fn apply_pending_and_lock_inner<'a>(
             looked,
             was_pending_all,
             skip_on_pending_loss,
+            expected_root,
             &left,
             #[cfg(test)]
             pause_gate,
@@ -1902,6 +1987,7 @@ fn apply_pending_and_lock_inner<'a>(
             looked,
             was_pending_all,
             skip_on_pending_loss,
+            expected_root,
             &left,
             #[cfg(test)]
             pause_gate,
@@ -1922,6 +2008,7 @@ fn apply_rebaseline_unlocked_inner<'a>(
     cause: feed::RescanCause,
     was_pending_all: bool,
     skip_on_pending_loss: bool,
+    expected_root: Option<&CheckedRoot>,
     left: &dyn Fn() -> Option<Duration>,
     #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
 ) -> io::Result<(
@@ -1939,6 +2026,15 @@ fn apply_rebaseline_unlocked_inner<'a>(
             Some(m) => m,
             None => fs::lock_within(cache, left())?,
         };
+        if !check_apply_root(workspace, expected_root) {
+            drop(memo);
+            drop(rollback);
+            Registry::collapse_feed_root(feed);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace root replaced before rebaseline prepare",
+            ));
+        }
         if skip_on_pending_loss && memo.pending_losses() > 0 {
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
@@ -1951,8 +2047,18 @@ fn apply_rebaseline_unlocked_inner<'a>(
     }
     let commit_wait = left().map(|rem| rem.max(DOOR_SWEEP_COMMIT_MIN_BUDGET));
     let mut memo = fs::lock_within(cache, commit_wait)?;
+    if !check_apply_root(workspace, expected_root) {
+        feed::abort_rebaseline(&mut memo, prep.snap);
+        drop(memo);
+        drop(rollback);
+        Registry::collapse_feed_root(feed);
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "workspace root replaced before rebaseline commit",
+        ));
+    }
     rollback.pending = None;
-    let (outcome, cleanup) = match rebuilt {
+    let (outcome, requeue_dirty, cleanup) = match rebuilt {
         Ok(fresh) => feed::commit_rebaseline(&mut memo, prep.snap, fresh, cause),
         Err(e) => {
             feed::abort_rebaseline(&mut memo, prep.snap);
@@ -1962,13 +2068,19 @@ fn apply_rebaseline_unlocked_inner<'a>(
                  currency stays untrusted until a full observation lands",
                 root.0.display()
             );
-            (feed::Applied::Sweep(cause), feed::ApplyCleanup::default())
+            (
+                feed::Applied::Sweep(cause),
+                Vec::new(),
+                feed::ApplyCleanup::default(),
+            )
         }
     };
+    feed.requeue_dirty(requeue_dirty);
     record_apply_outcome(workspace, feed, &outcome, was_pending_all);
     Ok((memo, Some(outcome), cleanup))
 }
 
+#[allow(clippy::too_many_lines)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal unlocked paths apply leg"
@@ -1984,6 +2096,7 @@ fn apply_paths_unlocked_inner<'a>(
     mut looked: feed::UnwatchedLooked,
     was_pending_all: bool,
     skip_on_pending_loss: bool,
+    expected_root: Option<&CheckedRoot>,
     left: &dyn Fn() -> Option<Duration>,
     #[cfg(test)] pause_gate: Option<&WorkspaceGate>,
 ) -> io::Result<(
@@ -2005,6 +2118,15 @@ fn apply_paths_unlocked_inner<'a>(
                 Some(m) => m,
                 None => fs::lock_within(cache, left())?,
             };
+            if !check_apply_root(workspace, expected_root) {
+                drop(memo);
+                drop(rollback);
+                Registry::collapse_feed_root(feed);
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced before paths apply prepare",
+                ));
+            }
             if skip_on_pending_loss && memo.pending_losses() > 0 {
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
@@ -2016,6 +2138,15 @@ fn apply_paths_unlocked_inner<'a>(
             park_at(gate, workspace);
         }
         let mut memo = fs::lock_within(cache, left())?;
+        if !check_apply_root(workspace, expected_root) {
+            drop(memo);
+            drop(rollback);
+            Registry::collapse_feed_root(feed);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace root replaced before paths apply commit",
+            ));
+        }
         rollback.pending = None;
         looked = std::mem::take(&mut rollback.looked);
         match feed::commit_paths_apply(&mut memo, out) {
@@ -3929,15 +4060,148 @@ impl Registry {
         }
     }
 
-    /// Take in registrations another daemon wrote to the state file since
-    /// this one loaded it: a successor does this when it takes over.
-    pub(crate) fn adopt_entries(&self, entries: Vec<WorkspaceEntry>) {
+    fn collect_resident_keys_outside(
+        &self,
+        is_kept: impl Fn(&PathBuf) -> bool,
+        out: &mut std::collections::HashSet<PathBuf>,
+    ) {
+        fn extend_outside<V>(
+            map: &HashMap<PathBuf, V>,
+            is_kept: &impl Fn(&PathBuf) -> bool,
+            out: &mut std::collections::HashSet<PathBuf>,
+        ) {
+            for key in map.keys() {
+                if !is_kept(key) {
+                    out.insert(key.clone());
+                }
+            }
+        }
+        extend_outside(
+            &self.engines.read().unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self.feeds.lock().unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .domain_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .served_mirrors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        #[cfg(unix)]
+        extend_outside(
+            &self
+                .memo_root_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self.modules.lock().unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .prewarm_signatures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .sql_stores
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+    }
+
+    /// Reconcile this successor's registration table with the outgoing daemon's
+    /// flushed state file at handover commit: prune workspaces unregistered
+    /// mid-handover (including workspaces warmed via `Offer::Warm` that never
+    /// entered `self.inner`, while preserving carried subscribed and
+    /// eviction-pinned rings), release their resident in-memory state, update
+    /// `last_use` and `registered_at` for surviving workspaces, and insert any
+    /// workspaces registered since this successor booted.
+    pub(crate) fn adopt_entries(
+        &self,
+        entries: Vec<WorkspaceEntry>,
+        protected_subscribed: &std::collections::HashSet<PathBuf>,
+    ) {
+        let incoming: HashMap<PathBuf, WorkspaceEntry> = entries
+            .into_iter()
+            .map(|entry| (entry.workspace.clone(), entry))
+            .collect();
+        let is_kept =
+            |key: &PathBuf| incoming.contains_key(key) || protected_subscribed.contains(key);
+        let mut candidate_removed: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
         {
             let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-            for entry in entries {
-                map.entry(entry.workspace.clone())
-                    .or_insert_with(|| Slot::new(entry));
+            map.retain(|key, _| {
+                if is_kept(key) {
+                    true
+                } else {
+                    candidate_removed.insert(key.clone());
+                    false
+                }
+            });
+            for (key, entry) in &incoming {
+                if let Some(slot) = map.get_mut(key) {
+                    slot.registered_at = entry.registered_at;
+                    slot.touch(entry.last_use);
+                } else {
+                    map.insert(key.clone(), Slot::new(entry.clone()));
+                }
             }
+        }
+        // Also prune workspaces warmed or primed during `Offer::Warm` /
+        // `refresh_subscribed_beside` that never entered `self.inner` and were
+        // unregistered before `Offer::Granted`.
+        self.collect_resident_keys_outside(is_kept, &mut candidate_removed);
+        let evicted = {
+            let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_ring_protected =
+                |ring: &crate::ring::WorkspaceRing| ring.is_eviction_pinned() || ring.awaited();
+            for (key, ring) in rings.iter() {
+                if !is_kept(key) && !is_ring_protected(ring) {
+                    candidate_removed.insert(key.clone());
+                }
+            }
+            let removed: Vec<PathBuf> = candidate_removed
+                .into_iter()
+                .filter(|key| !rings.get(key).is_some_and(|ring| is_ring_protected(ring)))
+                .collect();
+            if removed.is_empty() {
+                None
+            } else {
+                for key in &removed {
+                    rings.remove(key);
+                }
+                let (feeds, caches) = self.end_resident(&removed, true);
+                Some((removed, feeds, caches))
+            }
+        };
+        if let Some((removed, feeds, caches)) = evicted {
+            self.evict_with_resident(&removed, feeds, caches, false);
         }
         self.persist();
     }
@@ -4958,13 +5222,13 @@ impl Registry {
     }
 
     /// True iff `cache` is STILL the workspace's published memo (`Arc::ptr_eq`
-    /// in `memo_root_ids`) AND its recorded Unix `(dev, ino)` no longer matches
-    /// `workspace` on disk (failing closed when either side is `None`).
+    /// in `domain_caches`) AND its recorded Unix `(dev, ino)` in
+    /// `memo_root_ids` is missing, `None`, or no longer matches `workspace` on
+    /// disk.
     ///
     /// Returns `false` when `cache` is an evicted/private memo (another `Arc`
     /// is now published, or none is published): callers holding an evicted
-    /// handle never retire the newly published memo and `door_observation_as`
-    /// walks live disk on the private handle.
+    /// handle never retire the newly published memo.
     fn published_memo_root_replaced(
         &self,
         workspace: &Path,
@@ -4973,13 +5237,20 @@ impl Registry {
         #[cfg(unix)]
         {
             let recorded = {
+                let caches = self
+                    .domain_caches
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache)) {
+                    return false;
+                }
                 let root_ids = self
                     .memo_root_ids
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 match root_ids.get(workspace) {
                     Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
-                    _ => return false,
+                    _ => None,
                 }
             };
             let current = feed::dir_identity(workspace).ok();
@@ -4995,25 +5266,33 @@ impl Registry {
         }
     }
 
+    fn collapse_feed_root(feed: &feed::WorkspaceFeed) {
+        #[cfg(unix)]
+        feed.force_lose_root();
+        #[cfg(not(unix))]
+        let _ = feed;
+    }
+
     /// Verify that `cache` is still the workspace's published memo and that
     /// `workspace` on disk still matches its recorded root `(dev, ino)` (and
-    /// any live feed's watched root).
+    /// any live feed's watched root; on non-Unix, that `workspace` is still a
+    /// directory).
     ///
     /// Fails closed (`Err(())`) whenever `cache` is no longer the published
     /// memo (e.g. concurrently retired by [`Self::retire_lost_feed`] or
     /// [`Self::retire_replaced_memo`], or evicted), its recorded `(dev, ino)`
     /// is missing, or `dir_identity(workspace)` no longer matches — collapsing
-    /// any live feed via [`feed::WorkspaceFeed::detect_root_lost`].
+    /// any live feed via [`feed::WorkspaceFeed::detect_root_lost`] or
+    /// [`feed::WorkspaceFeed::force_lose_root`].
     ///
-    /// Returns `Ok(Some(id))` on Unix so callers can re-verify
-    /// [`feed::dir_identity`] after acquiring `Mutex<DomainCache>` without
-    /// taking any registry map lock inside the memo lock, and `Ok(None)` on
-    /// non-Unix once published membership and live-feed status pass.
+    /// Returns [`CheckedRoot`] so lock and commit choke points can re-verify
+    /// [`CheckedRoot::still_matches`] under `Mutex<DomainCache>` or
+    /// `Mutex<RingState>` without taking any registry map lock.
     pub(crate) fn require_published_cache_root(
         &self,
         workspace: &Path,
         cache: &Arc<Mutex<fs::DomainCache>>,
-    ) -> Result<Option<(u64, u64)>, ()> {
+    ) -> Result<CheckedRoot, ()> {
         let Some((published, feed)) = self.published_memo(workspace) else {
             return Err(());
         };
@@ -5032,12 +5311,12 @@ impl Registry {
                     .unwrap_or_else(PoisonError::into_inner);
                 match root_ids.get(workspace) {
                     Some((published, id)) if Arc::ptr_eq(published, cache) => *id,
-                    _ => return Err(()),
+                    _ => None,
                 }
             };
             let current = feed::dir_identity(workspace).ok();
             match (recorded, current) {
-                (Some(expected), Some(now)) if expected == now => Ok(Some(expected)),
+                (Some(expected), Some(now)) if expected == now => Ok(CheckedRoot(Some(expected))),
                 _ => {
                     if let Some(feed) = feed {
                         feed.force_lose_root();
@@ -5049,8 +5328,203 @@ impl Registry {
         #[cfg(not(unix))]
         {
             let _ = feed;
-            Ok(None)
+            if std::fs::metadata(workspace).is_ok_and(|meta| meta.is_dir()) {
+                Ok(CheckedRoot(None))
+            } else {
+                Err(())
+            }
         }
+    }
+
+    /// Borrow-and-lock choke point for any published [`fs::DomainCache`]:
+    /// verifies [`Self::require_published_cache_root`] before taking
+    /// `Mutex<DomainCache>`, locks `cache` within `budget`, and re-verifies
+    /// [`CheckedRoot::still_matches`] under that same `Mutex<DomainCache>` hold.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] if the workspace root was replaced, the
+    /// memo was retired/evicted, or `budget` elapsed; or `fs::caller::check`.
+    pub(crate) fn lock_published_memo<'a>(
+        &self,
+        workspace: &Path,
+        cache: &'a Arc<Mutex<fs::DomainCache>>,
+        budget: Option<Duration>,
+    ) -> io::Result<PublishedMemoGuard<'a>> {
+        self.lock_published_memo_ref(workspace, cache, cache, budget)
+    }
+
+    /// Lifetime-decoupled variant of [`Self::lock_published_memo`] for
+    /// `DoorFeed::lock<'c>` where the returned guard's lifetime is tied to
+    /// `cache: &'c Mutex<fs::DomainCache>`.
+    pub(crate) fn lock_published_memo_ref<'c>(
+        &self,
+        workspace: &Path,
+        published_cache: &Arc<Mutex<fs::DomainCache>>,
+        cache: &'c Mutex<fs::DomainCache>,
+        budget: Option<Duration>,
+    ) -> io::Result<PublishedMemoGuard<'c>> {
+        let checked = self
+            .require_published_cache_root(workspace, published_cache)
+            .map_err(|()| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced or memo retired before memo lock",
+                )
+            })?;
+        let memo = fs::lock_within(cache, budget)?;
+        if !checked.still_matches(workspace) {
+            drop(memo);
+            let _ = self.require_published_cache_root(workspace, published_cache);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace root replaced while waiting for memo lock",
+            ));
+        }
+        Ok(PublishedMemoGuard { memo, checked })
+    }
+
+    /// Borrow-and-apply choke point for any live-feed published
+    /// [`fs::DomainCache`] (`ApplyMode::Full`): verifies
+    /// [`Self::require_published_cache_root`] before taking `feed.apply_gate`
+    /// and verifies [`CheckedRoot::still_matches`] under `Mutex<DomainCache>`
+    /// before every commit in `apply_pending_and_lock_inner`.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] on replaced/retired root or budget expiry,
+    /// or `fs::caller::check`.
+    pub(crate) fn apply_pending_and_lock_checked<'a>(
+        &self,
+        workspace: &Path,
+        cache: &'a Arc<Mutex<fs::DomainCache>>,
+        feed: &feed::WorkspaceFeed,
+        budget: Option<Duration>,
+    ) -> io::Result<(
+        PublishedMemoGuard<'a>,
+        Option<feed::Applied>,
+        feed::ApplyCleanup,
+    )> {
+        self.apply_pending_and_lock_with_mode_checked_ref(
+            workspace,
+            cache,
+            cache,
+            feed,
+            budget,
+            ApplyMode::Full,
+        )
+    }
+
+    /// Mode-parameterized variant of [`Self::apply_pending_and_lock_checked`]
+    /// supporting `SkipOnPendingLoss` (`lock_current`) and `NonCollapsing`
+    /// (`existing_patched_cache_within`).
+    pub(crate) fn apply_pending_and_lock_with_mode_checked_ref<'c>(
+        &self,
+        workspace: &Path,
+        published_cache: &Arc<Mutex<fs::DomainCache>>,
+        cache: &'c Mutex<fs::DomainCache>,
+        feed: &feed::WorkspaceFeed,
+        budget: Option<Duration>,
+        mode: ApplyMode,
+    ) -> io::Result<(
+        PublishedMemoGuard<'c>,
+        Option<feed::Applied>,
+        feed::ApplyCleanup,
+    )> {
+        let checked = self
+            .require_published_cache_root(workspace, published_cache)
+            .map_err(|()| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced or memo retired before feed apply",
+                )
+            })?;
+        let (memo, applied, cleanup) = apply_pending_and_lock_inner(
+            workspace,
+            cache,
+            feed,
+            budget,
+            mode,
+            Some(&checked),
+            #[cfg(test)]
+            Some(&self.pause_in_feed_apply),
+        )?;
+        Ok((PublishedMemoGuard { memo, checked }, applied, cleanup))
+    }
+
+    /// Retire whichever memo is currently published for `workspace` if it fails
+    /// [`Self::require_published_cache_root`]. Used when a handover pre-check
+    /// refuses `WorkspaceBusy` so retries do not wedge on a stale published
+    /// entry.
+    pub(crate) fn retire_if_published_root_invalid(&self, workspace: &Path) -> bool {
+        let Some((cache, feed)) = self.published_memo(workspace) else {
+            return false;
+        };
+        self.retire_if_root_invalid(workspace, &cache, feed.as_ref())
+    }
+
+    /// Retire `cache` if it is still the workspace's published memo and fails
+    /// [`Self::require_published_cache_root`], or if `feed` already observed
+    /// `detect_root_lost()`. Returns `true` when retired (or already lost).
+    fn retire_if_root_invalid(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        feed: Option<&Arc<feed::WorkspaceFeed>>,
+    ) -> bool {
+        if let Some((published, live_feed)) = self
+            .published_memo(workspace)
+            .filter(|(published, _)| Arc::ptr_eq(published, cache))
+        {
+            if self
+                .require_published_cache_root(workspace, &published)
+                .is_err()
+            {
+                if let Some(live) = live_feed.as_ref().or(feed) {
+                    self.retire_lost_feed(workspace, live, cache);
+                } else {
+                    self.retire_replaced_memo(workspace, cache);
+                }
+                return true;
+            }
+            return false;
+        }
+        if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
+            self.retire_lost_feed(workspace, feed, cache);
+            return true;
+        }
+        false
+    }
+
+    /// Distinguish a still-published cache whose root must match before a
+    /// floor sweep commits (`Ok(Some(checked))`, or retire + `Err(WouldBlock | NotFound)`
+    /// if already replaced) from an already-evicted private cache (`Ok(None)`,
+    /// which walks live disk privately per merkle-spec §6.4).
+    fn published_sweep_root(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+    ) -> io::Result<Option<CheckedRoot>> {
+        let Some((published, live_feed)) = self
+            .published_memo(workspace)
+            .filter(|(published, _)| Arc::ptr_eq(published, cache))
+        else {
+            return Ok(None);
+        };
+        let Ok(checked) = self.require_published_cache_root(workspace, &published) else {
+            if let Some(live) = live_feed.as_ref() {
+                self.retire_lost_feed(workspace, live, cache);
+            } else {
+                self.retire_replaced_memo(workspace, cache);
+            }
+            return Err(if workspace.is_dir() {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced; retry floor sweep on fresh memo",
+                )
+            } else {
+                io::Error::new(io::ErrorKind::NotFound, "workspace root removed")
+            });
+        };
+        Ok(Some(checked))
     }
 
     /// Return the resident engine and the chain's current head root for a
@@ -5868,48 +6342,38 @@ impl Registry {
             rings.get(workspace).cloned()
         };
         if let Some(feed) = &feed {
-            if feed.detect_root_lost() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "workspace feed lost root under quiesce",
-                ));
-            }
             let applying = timing::op::phase("memo.apply");
-            let (mut memo, applied, cleanup) = apply_pending_and_lock_inner(
+            let (mut memo, applied, cleanup) = self.apply_pending_and_lock_with_mode_checked_ref(
                 workspace,
+                &cache,
                 &cache,
                 feed,
                 Some(left()),
                 ApplyMode::NonCollapsing,
-                #[cfg(test)]
-                Some(&self.pause_in_feed_apply),
             )?;
             applying.stop();
+            let root_lost = feed.detect_root_lost();
             let collapsed = applied.as_ref().is_some_and(feed::Applied::collapses_doubt)
                 || memo.pending_losses() > 0;
-            Self::bind_memo_stamps(&mut memo, live_ring);
+            if !root_lost {
+                Self::bind_memo_stamps(&mut memo, live_ring);
+            }
             drop(memo);
             drop(cleanup);
+            if root_lost {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace feed lost root during quiesced apply",
+                ));
+            }
             if collapsed {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "workspace memo collapsed or has pending losses under quiesce",
                 ));
             }
-            if feed.detect_root_lost() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "workspace feed lost root during quiesced apply",
-                ));
-            }
         } else {
-            if self.published_memo_root_replaced(workspace, &cache) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "workspace root replaced under quiesce",
-                ));
-            }
-            let mut memo = fs::lock_within(&cache, Some(left()))?;
+            let mut memo = self.lock_published_memo(workspace, &cache, Some(left()))?;
             let has_losses = memo.pending_losses() > 0;
             Self::bind_memo_stamps(&mut memo, live_ring);
             drop(memo);
@@ -5919,17 +6383,15 @@ impl Registry {
                     "workspace memo has pending losses under quiesce",
                 ));
             }
-            if self.published_memo_root_replaced(workspace, &cache) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "workspace root replaced during quiesced settle",
-                ));
-            }
         }
-        if !self.is_published_prime_pair(workspace, ring, &cache) {
+        if self
+            .require_published_cache_root(workspace, &cache)
+            .is_err()
+            || !self.is_published_prime_pair(workspace, ring, &cache)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "workspace cache or ring detached during quiesced apply",
+                "workspace cache, ring, or root invalidated during quiesced apply",
             ));
         }
         Ok(cache)
@@ -6103,11 +6565,23 @@ impl Registry {
             feed,
             budget,
             ApplyMode::Full,
+            None,
             #[cfg(test)]
             Some(&self.pause_in_feed_apply),
         )
     }
 
+    fn mark_retired_cache_untrusted(
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        left: &dyn Fn() -> Option<Duration>,
+    ) {
+        if let Ok(memo) = fs::lock_within(cache, left()) {
+            memo.feed_gen()
+                .note_loss(feed::RescanCause::MissedEvent.name());
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn cache_within(
         &self,
         workspace: &Path,
@@ -6121,48 +6595,115 @@ impl Registry {
         for attempt in 0..2 {
             let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
             if !apply_feed {
-                if let Some(feed) = feed.as_ref().filter(|feed| feed.detect_root_lost()) {
-                    self.retire_lost_feed(workspace, feed, &cache);
+                if self.retire_if_root_invalid(workspace, &cache, feed.as_ref()) {
                     if attempt == 0 && workspace.is_dir() {
                         continue;
                     }
-                } else if feed.is_none() && self.published_memo_root_replaced(workspace, &cache) {
-                    self.retire_replaced_memo(workspace, &cache);
-                    if attempt == 0 && workspace.is_dir() {
-                        continue;
-                    }
+                    Self::mark_retired_cache_untrusted(&cache, &left);
+                    return Ok((
+                        cache,
+                        Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                    ));
                 }
-            } else if let Some(feed) = &feed {
-                let _ = feed.detect_root_lost();
+                let mut memo = fs::lock_within(&cache, left())?;
+                Self::bind_memo_stamps(&mut memo, ring);
+                drop(memo);
+                if self.retire_if_root_invalid(workspace, &cache, feed.as_ref()) {
+                    if attempt == 0 && workspace.is_dir() {
+                        continue;
+                    }
+                    Self::mark_retired_cache_untrusted(&cache, &left);
+                    return Ok((
+                        cache,
+                        Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                    ));
+                }
+                return Ok((cache, None));
             }
+            let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
+                if self.retire_if_root_invalid(workspace, &cache, feed.as_ref()) {
+                    Self::mark_retired_cache_untrusted(&cache, &left);
+                    return Ok((
+                        cache,
+                        Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                    ));
+                }
+                // Concurrent budget eviction or unregister (not root
+                // replacement): keep the detached private handle without
+                // ever returning WouldBlock out of an unbounded borrow.
+                let mut memo = fs::lock_within(&cache, left())?;
+                Self::bind_memo_stamps(&mut memo, ring);
+                drop(memo);
+                return Ok((cache, None));
+            };
             // Take-and-apply is ATOMIC to concurrent vouchers via `feed.apply_gate`
             // while keeping `Mutex<DomainCache>` free across all off-lock disk I/O.
             // Every map lock above is released first; lock order is strictly
             // `(optional write flock) -> feed.apply_gate -> Mutex<DomainCache> -> feed.state`.
-            let (applied, cleanup) = if apply_feed && let Some(feed) = &feed {
+            let (applied, cleanup) = if let Some(feed) = &feed {
                 let applying = timing::op::phase("memo.apply");
-                let (mut memo, applied, cleanup) =
-                    self.apply_pending_and_lock(workspace, &cache, feed, left())?;
-                applying.stop();
-                Self::bind_memo_stamps(&mut memo, ring);
-                drop(memo);
-                (applied, cleanup)
+                let apply_outcome = apply_pending_and_lock_inner(
+                    workspace,
+                    &cache,
+                    feed,
+                    left(),
+                    ApplyMode::Full,
+                    Some(&checked),
+                    #[cfg(test)]
+                    Some(&self.pause_in_feed_apply),
+                );
+                match apply_outcome {
+                    Ok((mut memo, applied, cleanup)) => {
+                        applying.stop();
+                        Self::bind_memo_stamps(&mut memo, ring);
+                        drop(memo);
+                        (applied, cleanup)
+                    }
+                    Err(e) => {
+                        drop(applying);
+                        if e.kind() == io::ErrorKind::WouldBlock {
+                            if self.retire_if_root_invalid(workspace, &cache, Some(feed)) {
+                                Self::mark_retired_cache_untrusted(&cache, &left);
+                                return Ok((
+                                    Arc::clone(&cache),
+                                    Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                                ));
+                            }
+                            if budget.is_none()
+                                || self
+                                    .published_memo(workspace)
+                                    .is_none_or(|(p, _)| !Arc::ptr_eq(&p, &cache))
+                            {
+                                let mut memo = fs::lock_within(&cache, left())?;
+                                Self::bind_memo_stamps(&mut memo, ring);
+                                drop(memo);
+                                return Ok((Arc::clone(&cache), None));
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
             } else {
                 let mut memo = fs::lock_within(&cache, left())?;
+                if !checked.still_matches(workspace) {
+                    drop(memo);
+                    let _ = self.retire_if_root_invalid(workspace, &cache, None);
+                    Self::mark_retired_cache_untrusted(&cache, &left);
+                    return Ok((
+                        cache,
+                        Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                    ));
+                }
                 Self::bind_memo_stamps(&mut memo, ring);
                 (None, feed::ApplyCleanup::default())
             };
             drop(cleanup);
-            if let Some(feed) = feed.as_ref().filter(|feed| feed.detect_root_lost()) {
-                self.retire_lost_feed(workspace, feed, &cache);
-                if !apply_feed && attempt == 0 && workspace.is_dir() {
-                    continue;
-                }
-            } else if feed.is_none() && self.published_memo_root_replaced(workspace, &cache) {
-                self.retire_replaced_memo(workspace, &cache);
-                if attempt == 0 && workspace.is_dir() {
-                    continue;
-                }
+            if self.retire_if_root_invalid(workspace, &cache, feed.as_ref()) {
+                Self::mark_retired_cache_untrusted(&cache, &left);
+                return Ok((
+                    cache,
+                    Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                ));
             }
             return Ok((cache, applied));
         }
@@ -6711,36 +7252,57 @@ impl Registry {
         ring: &crate::ring::WorkspaceRing,
         cache: &Arc<Mutex<fs::DomainCache>>,
     ) -> bool {
-        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
-        let caches = self
-            .domain_caches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let matched = rings
-            .get(workspace)
-            .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), ring))
-            && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache));
-        if matched {
-            ring.pin_door();
+        let matched = {
+            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            let caches = self
+                .domain_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let matched = rings
+                .get(workspace)
+                .is_some_and(|r| std::ptr::eq(Arc::as_ptr(r), ring))
+                && caches.get(workspace).is_some_and(|c| Arc::ptr_eq(c, cache));
+            if matched {
+                ring.pin_door();
+            }
+            matched
+        };
+        if !matched {
+            return false;
         }
-        matched
+        if self.require_published_cache_root(workspace, cache).is_err() {
+            ring.unpin_door();
+            return false;
+        }
+        true
     }
 
     /// The workspace's currently published `(ring, memo)` pair when both maps
-    /// hold an entry, pinning the ring against eviction under `rings` lock.
+    /// hold an entry, pinning the ring against eviction under `rings` lock and
+    /// verifying [`Self::require_published_cache_root`].
     pub(crate) fn published_pair_pinned(
         &self,
         workspace: &Path,
     ) -> Option<(crate::ring::DoorPin, Arc<Mutex<fs::DomainCache>>)> {
-        let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
-        let caches = self
-            .domain_caches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let ring = Arc::clone(rings.get(workspace)?);
-        let cache = Arc::clone(caches.get(workspace)?);
-        ring.pin_door();
-        Some((crate::ring::DoorPin::from_pinned(ring), cache))
+        let (pin, cache) = {
+            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            let caches = self
+                .domain_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let ring = Arc::clone(rings.get(workspace)?);
+            let cache = Arc::clone(caches.get(workspace)?);
+            ring.pin_door();
+            (crate::ring::DoorPin::from_pinned(ring), cache)
+        };
+        if self
+            .require_published_cache_root(workspace, &cache)
+            .is_err()
+        {
+            drop(pin);
+            return None;
+        }
+        Some((pin, cache))
     }
 
     /// Resolve `(ring, memo)` as ONE published pair before a write door or run
@@ -7231,6 +7793,7 @@ impl Registry {
         // `memo.root(ws_root)` walk, which stalls concurrent readers, write
         // doors, and seat lookups behind `memo.wait`.
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+            let checked = self.published_sweep_root(&ws_root.0, cache)?;
             let lock_memo = || -> io::Result<fs::MemoGuard<'_, fs::DomainCache>> {
                 if let Some(end) = deadline {
                     let rem = end.saturating_duration_since(Instant::now());
@@ -7245,6 +7808,16 @@ impl Registry {
             let scope = fs::domain::Scope::load(ws_root)?;
             let prep = {
                 let mut memo = lock_memo()?;
+                if let Some(expected) = checked.as_ref()
+                    && !expected.still_matches(&ws_root.0)
+                {
+                    drop(memo);
+                    let _ = self.published_sweep_root(&ws_root.0, cache)?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "workspace root replaced before floor sweep prepare",
+                    ));
+                }
                 memo.prepare_root_sweep(ws_root, scope)
             };
             let output = match prep.run_retaining(ws_root) {
@@ -7254,6 +7827,9 @@ impl Registry {
                         let _hold = fs::caller::hold();
                         if let Ok(mut memo) =
                             fs::lock_within(cache, Some(Duration::from_millis(50)))
+                            && checked
+                                .as_ref()
+                                .is_none_or(|expected| expected.still_matches(&ws_root.0))
                         {
                             memo.retain_unobserved_reads(partial);
                         }
@@ -7270,6 +7846,9 @@ impl Registry {
                         let _hold = fs::caller::hold();
                         if let Ok(mut memo) =
                             fs::lock_within(cache, Some(Duration::from_millis(50)))
+                            && checked
+                                .as_ref()
+                                .is_none_or(|expected| expected.still_matches(&ws_root.0))
                             && let Ok((fs::SweepCommit::Committed(_), cleanup)) =
                                 memo.try_commit_root_sweep_deferred(output)
                         {
@@ -7281,6 +7860,16 @@ impl Registry {
                     return Err(err);
                 }
             };
+            if let Some(expected) = checked.as_ref()
+                && !expected.still_matches(&ws_root.0)
+            {
+                drop(memo);
+                let _ = self.published_sweep_root(&ws_root.0, cache)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced before floor sweep commit",
+                ));
+            }
             let (commit, cleanup) = memo.try_commit_root_sweep_deferred(output)?;
             if let fs::SweepCommit::Committed(root) = commit {
                 let answer = then(&mut memo);
@@ -7311,15 +7900,7 @@ impl Registry {
         cache_feed: Option<&Arc<feed::WorkspaceFeed>>,
         deadline: Option<Instant>,
     ) -> io::Result<Arc<Mutex<fs::DomainCache>>> {
-        let retired = if let Some(feed) = cache_feed.filter(|feed| feed.detect_root_lost()) {
-            self.retire_lost_feed(workspace, feed, &cache);
-            true
-        } else if cache_feed.is_none() && self.published_memo_root_replaced(workspace, &cache) {
-            self.retire_replaced_memo(workspace, &cache);
-            true
-        } else {
-            false
-        };
+        let retired = self.retire_if_root_invalid(workspace, &cache, cache_feed);
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(deadline_would_block());
         }
@@ -7346,6 +7927,7 @@ impl Registry {
         self.currency_pass_until(workspace, timeout, None, then)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn currency_pass_until<R>(
         &self,
         workspace: &Path,
@@ -7402,47 +7984,88 @@ impl Registry {
             _ => Some(feed::CookieOutcome::Unproven),
         };
         let trigger = {
-            let (mut memo, applied, cleanup) = if let Some(feed) = &cache_feed {
-                let budget = remaining_budget(deadline)?;
-                let applying = timing::op::phase("memo.apply");
-                let res = self.apply_pending_and_lock(workspace, &cache, feed, budget)?;
-                applying.stop();
-                res
+            let root_check = self.require_published_cache_root(workspace, &cache);
+            if root_check.is_err() {
+                FloorTrigger::Collapse
             } else {
-                let memo = match remaining_budget(deadline)? {
-                    Some(rem) => fs::lock_within(&cache, Some(rem))?,
-                    None => fs::lock_memo_for_caller(&cache)?,
+                let checked = root_check.ok();
+                let applied_res = if let Some(feed) = &cache_feed {
+                    let budget = remaining_budget(deadline)?;
+                    let applying = timing::op::phase("memo.apply");
+                    let res = apply_pending_and_lock_inner(
+                        workspace,
+                        &cache,
+                        feed,
+                        budget,
+                        ApplyMode::Full,
+                        checked.as_ref(),
+                        #[cfg(test)]
+                        Some(&self.pause_in_feed_apply),
+                    );
+                    applying.stop();
+                    match res {
+                        Ok(ok) => Some(ok),
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                && checked
+                                    .as_ref()
+                                    .is_some_and(|c| !c.still_matches(workspace)) =>
+                        {
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    let memo = match remaining_budget(deadline)? {
+                        Some(rem) => fs::lock_within(&cache, Some(rem))?,
+                        None => fs::lock_memo_for_caller(&cache)?,
+                    };
+                    if checked
+                        .as_ref()
+                        .is_some_and(|c| !c.still_matches(workspace))
+                    {
+                        drop(memo);
+                        None
+                    } else {
+                        Some((memo, None, feed::ApplyCleanup::default()))
+                    }
                 };
-                (memo, None, feed::ApplyCleanup::default())
-            };
-            Self::bind_memo_stamps(&mut memo, ring);
-            let root_lost = cache_feed
-                .as_ref()
-                .is_some_and(|feed| feed.detect_root_lost());
-            let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-            match if root_lost {
-                Err(FloorTrigger::Collapse)
-            } else {
-                vouch(cookie, collapse, &mut memo)
-            } {
-                Ok(root) => {
-                    vouched_span.stop();
-                    let answer = then(&mut memo);
-                    let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
-                    drop(memo);
-                    drop(cleanup);
-                    return Ok(CurrencyPass {
-                        root,
-                        vouched: true,
-                        answer,
-                        cache,
-                        observation,
-                    });
-                }
-                Err(trigger) => {
-                    drop(memo);
-                    drop(cleanup);
-                    trigger
+                if let Some((mut memo, applied, cleanup)) = applied_res {
+                    Self::bind_memo_stamps(&mut memo, ring);
+                    let root_lost = checked
+                        .as_ref()
+                        .is_some_and(|c| !c.still_matches(workspace))
+                        || cache_feed
+                            .as_ref()
+                            .is_some_and(|feed| feed.detect_root_lost());
+                    let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
+                    match if root_lost {
+                        Err(FloorTrigger::Collapse)
+                    } else {
+                        vouch(cookie, collapse, &mut memo)
+                    } {
+                        Ok(root) => {
+                            vouched_span.stop();
+                            let answer = then(&mut memo);
+                            let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
+                            drop(memo);
+                            drop(cleanup);
+                            return Ok(CurrencyPass {
+                                root,
+                                vouched: true,
+                                answer,
+                                cache: Arc::clone(&cache),
+                                observation,
+                            });
+                        }
+                        Err(trigger) => {
+                            drop(memo);
+                            drop(cleanup);
+                            trigger
+                        }
+                    }
+                } else {
+                    FloorTrigger::Collapse
                 }
             }
         };
@@ -7930,6 +8553,9 @@ impl Registry {
         if !self.stream_ordered(Some(&feed)) {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         }
+        let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        };
         // Coordinate with unlocked `feed::apply` in strict lock order
         // (`apply_gate -> Mutex<DomainCache> -> sync.state`) so a mid-rebaseline
         // or mid-collapse apply that already called `feed.take()` cannot make
@@ -7940,6 +8566,12 @@ impl Registry {
         let Ok(memo) = fs::lock_within(&cache, Some(rem())) else {
             return feed::VouchProbe::TransientHoldoff;
         };
+        if !checked.still_matches(workspace) {
+            drop(memo);
+            drop(apply_guard);
+            Self::collapse_feed_root(&feed);
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
         let state = feed.vouch_state();
         if state != feed::VouchProbe::Vouched {
             return state;
@@ -7950,7 +8582,15 @@ impl Registry {
         if !memo_trusted {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         }
-        feed.probe_vouch_status(workspace, rem().max(Duration::from_millis(1)))
+        let probed = feed.probe_vouch_status(workspace, rem().max(Duration::from_millis(1)));
+        if probed != feed::VouchProbe::NeedsUnquiescedFloor
+            && self
+                .require_published_cache_root(workspace, &cache)
+                .is_err()
+        {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
+        probed
     }
 
     /// The write door's §6.1 door-entry observation. Its floor walks the
@@ -8018,15 +8658,7 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         feed: Option<&Arc<feed::WorkspaceFeed>>,
     ) -> Option<io::Error> {
-        let retired = if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
-            self.retire_lost_feed(workspace, feed, cache);
-            true
-        } else if feed.is_none() && self.published_memo_root_replaced(workspace, cache) {
-            self.retire_replaced_memo(workspace, cache);
-            true
-        } else {
-            false
-        };
+        let retired = self.retire_if_root_invalid(workspace, cache, feed);
         retired.then(|| {
             if workspace.is_dir() {
                 io::Error::new(
@@ -8039,6 +8671,7 @@ impl Registry {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn door_observation_as(
         &self,
         workspace: &Path,
@@ -8070,6 +8703,28 @@ impl Registry {
         if let Some(feed) = feed.as_ref().filter(|_| !ordered) {
             feed.retry_helper();
         }
+        let checked_root = if feed.is_some() {
+            let Ok(checked) = self.require_published_cache_root(workspace, cache) else {
+                let (_, refused) = FloorTrigger::Collapse.door();
+                floor_span.stop_as(refused);
+                if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref())
+                {
+                    return Err(err);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace memo detached before door observation",
+                ));
+            };
+            Some(checked)
+        } else {
+            if let Some(err) = self.retire_replaced_door_cache(workspace, cache, None) {
+                let (_, refused) = FloorTrigger::NoFeed.door();
+                floor_span.stop_as(refused);
+                return Err(err);
+            }
+            None
+        };
         let cookie = feed.as_ref().filter(|_| ordered).map(|feed| {
             if doubt_on_timeout {
                 feed.cookie_barrier(workspace, timeout)
@@ -8093,9 +8748,24 @@ impl Registry {
         // readers, reconciles, and write doors are never starved behind it.
         let lock_wait_started = Instant::now();
         let (mut memo, applied, cleanup) = if let Some(feed) = &feed {
-            match self.apply_pending_and_lock(workspace, cache, feed, Some(timeout)) {
+            match apply_pending_and_lock_inner(
+                workspace,
+                cache,
+                feed,
+                Some(timeout),
+                ApplyMode::Full,
+                checked_root.as_ref(),
+                #[cfg(test)]
+                Some(&self.pause_in_feed_apply),
+            ) {
                 Ok(res) => res,
                 Err(e) => {
+                    if let Some(err) = self.retire_replaced_door_cache(workspace, cache, Some(feed))
+                    {
+                        let (_, refused) = FloorTrigger::Collapse.door();
+                        floor_span.stop_as(refused);
+                        return Err(err);
+                    }
                     floor_span.stop_as(DOOR_LOCK_CONTENDED);
                     return Err(e);
                 }
@@ -8125,23 +8795,33 @@ impl Registry {
         let lock_wait_elapsed = lock_wait_started.elapsed();
         let root_lost = feed.as_ref().is_some_and(|feed| feed.detect_root_lost());
         let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-        let trigger = if root_lost {
-            FloorTrigger::Collapse
+        let (vouched_root, trigger) = if root_lost {
+            (None, FloorTrigger::Collapse)
         } else if feed.is_some() && !ordered {
-            FloorTrigger::StreamUnordered
+            (None, FloorTrigger::StreamUnordered)
         } else {
             match vouch(cookie, collapse, &mut memo) {
-                Ok(root) => {
-                    vouched_span.stop();
-                    drop(memo);
-                    drop(cleanup);
-                    return Ok(root);
-                }
-                Err(trigger) => trigger,
+                Ok(root) => (Some(root), FloorTrigger::Collapse),
+                Err(trigger) => (None, trigger),
             }
         };
         drop(memo);
         drop(cleanup);
+        if let Some(root) = vouched_root {
+            if self.require_published_cache_root(workspace, cache).is_ok() {
+                vouched_span.stop();
+                return Ok(root);
+            }
+            let (_, refused) = FloorTrigger::Collapse.door();
+            floor_span.stop_as(refused);
+            if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref()) {
+                return Err(err);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "workspace memo detached during vouched door observation",
+            ));
+        }
         if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref()) {
             let (_, refused) = trigger.door();
             floor_span.stop_as(refused);
@@ -8161,6 +8841,7 @@ impl Registry {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     #[cfg_attr(not(test), allow(clippy::unused_self))]
     fn door_floor_sweep(
         &self,
@@ -8174,6 +8855,13 @@ impl Registry {
         let ws_root = fs::WorkspaceRoot(workspace.to_path_buf());
         let mut remaining = commit_budget;
         for _ in 0..Self::MAX_UNLOCKED_SWEEP_ATTEMPTS {
+            let checked = match self.published_sweep_root(&ws_root.0, cache) {
+                Ok(checked) => checked,
+                Err(e) => {
+                    floor_span.stop_as(refused);
+                    return Err(e);
+                }
+            };
             let scope = match fs::domain::Scope::load(&ws_root) {
                 Ok(scope) => scope,
                 Err(e) => {
@@ -8190,6 +8878,17 @@ impl Registry {
                 }
             };
             remaining = remaining.saturating_sub(wait_started.elapsed());
+            if let Some(expected) = checked.as_ref()
+                && !expected.still_matches(&ws_root.0)
+            {
+                drop(memo);
+                floor_span.stop_as(refused);
+                let _ = self.published_sweep_root(&ws_root.0, cache)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "workspace root replaced before door floor sweep prepare",
+                ));
+            }
             let prep = memo.prepare_root_sweep(&ws_root, scope);
             drop(memo);
             let output = match prep.run_retaining(&ws_root) {
@@ -8199,6 +8898,9 @@ impl Registry {
                         let _hold = fs::caller::hold();
                         if let Ok(mut memo) =
                             fs::lock_within(cache, Some(Duration::from_millis(50)))
+                            && checked
+                                .as_ref()
+                                .is_none_or(|expected| expected.still_matches(&ws_root.0))
                         {
                             memo.retain_unobserved_reads(partial);
                         }
@@ -8223,6 +8925,17 @@ impl Registry {
                         return Err(e);
                     }
                 };
+                if let Some(expected) = checked.as_ref()
+                    && !expected.still_matches(&ws_root.0)
+                {
+                    drop(memo);
+                    floor_span.stop_as(refused);
+                    let _ = self.published_sweep_root(&ws_root.0, cache)?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "workspace root replaced before door floor sweep commit",
+                    ));
+                }
                 let committed = memo.try_commit_root_sweep_deferred(output);
                 drop(memo);
                 committed
@@ -8302,14 +9015,17 @@ impl Registry {
         let Some(feed) = self.feed_of(workspace, cache) else {
             return VouchedProbe::Unproven;
         };
-        if !self.stream_ordered(Some(&feed)) || feed.detect_root_lost() {
+        if !self.stream_ordered(Some(&feed)) {
+            return VouchedProbe::Unproven;
+        }
+        if self.require_published_cache_root(workspace, cache).is_err() {
             return VouchedProbe::Unproven;
         }
         match feed.cookie_probe_outcome(workspace, budget) {
             feed::ProbeOutcome::Seen => {
                 let remaining = budget.saturating_sub(started.elapsed());
                 let Ok((mut memo, applied, cleanup)) =
-                    self.apply_pending_and_lock(workspace, cache, &feed, Some(remaining))
+                    self.apply_pending_and_lock_checked(workspace, cache, &feed, Some(remaining))
                 else {
                     return VouchedProbe::Unproven;
                 };
@@ -8325,17 +9041,27 @@ impl Registry {
                 };
                 drop(memo);
                 drop(cleanup);
+                if matches!(probe, VouchedProbe::Vouched(_))
+                    && self.require_published_cache_root(workspace, cache).is_err()
+                {
+                    return VouchedProbe::Unproven;
+                }
                 probe
             }
             feed::ProbeOutcome::LookTimedOut => {
-                if !feed.detect_root_lost()
-                    && let Ok((memo, _, cleanup)) =
-                        self.apply_pending_and_lock(workspace, cache, &feed, Some(Duration::ZERO))
-                {
+                if self.require_published_cache_root(workspace, cache).is_err() {
+                    return VouchedProbe::Unproven;
+                }
+                if let Ok((memo, _, cleanup)) = self.apply_pending_and_lock_checked(
+                    workspace,
+                    cache,
+                    &feed,
+                    Some(Duration::ZERO),
+                ) {
                     drop(memo);
                     drop(cleanup);
                 }
-                if feed.detect_root_lost() {
+                if self.require_published_cache_root(workspace, cache).is_err() {
                     VouchedProbe::Unproven
                 } else {
                     VouchedProbe::LookTimedOut
@@ -8366,16 +9092,14 @@ impl Registry {
         let Some(feed) = self.feed_of(workspace, cache) else {
             return false;
         };
-        if !self.stream_ordered(Some(&feed))
-            || feed.degraded_cause().is_some()
-            || feed.detect_root_lost()
-        {
+        if !self.stream_ordered(Some(&feed)) || feed.degraded_cause().is_some() {
             return false;
         }
-        // Quick pre-check before cookie I/O or feed.take(): bail if already
-        // lost, colliding, wrong instance/scope, or evicted leaf log.
-        {
-            let Ok(memo) = fs::lock_within(cache, Some(left())) else {
+        // Quick pre-check before cookie I/O or feed.take(): bail if root
+        // replaced/retired, already lost, colliding, wrong instance/scope, or
+        // evicted leaf log.
+        let checked = {
+            let Ok(memo) = self.lock_published_memo(workspace, cache, Some(left())) else {
                 return false;
             };
             if memo.pending_losses() != expected.losses
@@ -8387,7 +9111,8 @@ impl Registry {
             {
                 return false;
             }
-        }
+            memo.into_checked()
+        };
         if !matches!(
             feed.cookie_probe_outcome(workspace, left()),
             feed::ProbeOutcome::Seen
@@ -8405,10 +9130,10 @@ impl Registry {
         let pending = feed.take();
         let (memo, applied, cleanup) = match pending {
             feed::Pending::Clean => {
-                let Ok(memo) = fs::lock_within(cache, Some(left())) else {
+                let Ok(memo) = self.lock_published_memo(workspace, cache, Some(left())) else {
                     return false;
                 };
-                (memo, None, feed::ApplyCleanup::default())
+                (memo.into_memo(), None, feed::ApplyCleanup::default())
             }
             feed::Pending::All(cause) => {
                 // Never run Rung::Rebaseline (whole-tree walk) or Sweep under
@@ -8433,6 +9158,7 @@ impl Registry {
                     feed::UnwatchedLooked::default(),
                     false,
                     true,
+                    Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
                     None,
@@ -8466,6 +9192,7 @@ impl Registry {
                     feed::UnwatchedLooked::default(),
                     false,
                     true,
+                    Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
                     None,
@@ -8488,7 +9215,7 @@ impl Registry {
             && memo.changed_paths_since(expected.leaf_seq).is_some();
         drop(memo);
         drop(cleanup);
-        ok
+        ok && self.require_published_cache_root(workspace, cache).is_ok()
     }
 
     /// Restore this workspace's §6.5 checkpoint, adjudicating its journal
@@ -9555,7 +10282,7 @@ impl Registry {
                 // memo under quiesce — still drain any untold door holes
                 // opened during the unquiesced gap so committed changes are
                 // never silently lost.
-                ring.flush_drain_only(&ws_root, rem)
+                ring.flush_drain_only(&ws_root, self, rem)
             } else if prepared.prewalked.contains(&ws) {
                 ring.flush_detect_prewalked(&ws_root, self, rem)
             } else {
@@ -16794,6 +17521,123 @@ mod engine_tests {
         assert_eq!(final_root.0, b2_root);
     }
 
+    /// Round 11 Row 4 (P1): off-lock `feed::apply` reads pre-sweep bytes (v2),
+    /// then disk moves to v3 and a newer floor sweep starts (same `mut_seq`)
+    /// and reads v3; when `commit_paths_apply` runs first, it must NOT stamp
+    /// pre-sweep v2 into `recent_overlays` and cause `try_commit_root_sweep_deferred`
+    /// to skip the sweep's fresher v3 or admit a guarded `splice` on stale `if_root = r_v2`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn offlock_r11_row4_offlock_feed_apply_does_not_skip_newer_floor_sweep() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(
+            home.path(),
+            &[("a.md", &plan_page("v1")), ("y.md", &plan_page("still"))],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let (_, vouched0) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert!(vouched0);
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.live_feed(&canonical).expect("live feed");
+        let fs_root = ::fs::WorkspaceRoot(canonical.clone());
+
+        // Step 1: foreign edit writes v2; mark dirty; park feed::apply after off-lock read of v2.
+        let v2 = plan_page("v2");
+        fs::write(canonical.join("a.md"), &v2).unwrap();
+        let r_v2 = ::fs::domain_snapshot(&fs_root).unwrap().1;
+        feed.note_dirty([Path::new("a.md")]);
+
+        let (apply_arrived_tx, apply_arrived_rx) = std::sync::mpsc::channel();
+        let (apply_release_tx, apply_release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() =
+            Some((canonical.clone(), apply_arrived_tx, apply_release_rx));
+        let r_a = Arc::clone(&reg);
+        let c_a = canonical.clone();
+        let apply_thread =
+            std::thread::spawn(move || r_a.currency_refresh(&c_a, Duration::from_secs(10)));
+        apply_arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("feed::apply parked after reading v2 off-lock");
+
+        // Step 2: disk advances to v3; newer floor sweep starts (same mut_seq) and reads v3.
+        let v3 = plan_page("v3");
+        let v3_digest = model::leaf_digest(v3.as_bytes());
+        fs::write(canonical.join("a.md"), &v3).unwrap();
+        let r_v3 = ::fs::domain_snapshot(&fs_root).unwrap().1;
+        assert_ne!(r_v2, r_v3);
+
+        let (sw_arrived_tx, sw_arrived_rx) = std::sync::mpsc::channel();
+        let (sw_release_tx, sw_release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), sw_arrived_tx, sw_release_rx));
+        let r_b = Arc::clone(&reg);
+        let fs_b = fs_root.clone();
+        let c_b = Arc::clone(&cache);
+        let sweep_thread = std::thread::spawn(move || {
+            r_b.run_unlocked_floor_sweep_until(&fs_b, &c_b, None, |m| {
+                (m.fold_at(Path::new("a.md")), m.guard_currency())
+            })
+        });
+        sw_arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("newer floor sweep parked after reading v3 off-lock");
+
+        // Step 3: older feed::apply resumes first; retry must re-read v3 rather than
+        // stamping pre-sweep v2 into recent_overlays.
+        let _ = apply_release_tx.send(());
+        let _ = apply_thread.join().unwrap().unwrap();
+
+        // Step 4: newer floor sweep commits.
+        let _ = sw_release_tx.send(());
+        let (sweep_root, (a_fold, currency), _) = sweep_thread.join().unwrap().unwrap();
+
+        // Step 5: guarded splice carrying stale if_root = r_v2 must refuse RootMismatch.
+        let observe = || Ok(sweep_root.clone());
+        let mut stale_args = splice_args("y.md", "still", "admitted_on_stale_v2");
+        stale_args.if_root = Some(wire::Root(r_v2.0.clone()));
+        let splice_err = wire_serve::write::splice(
+            &fs_root,
+            None,
+            &stale_args,
+            &[],
+            Some(wire_serve::write::ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        );
+
+        eprintln!(
+            "ROW4: sweep_root={} r_v2={} r_v3={} a_fold_is_v3={} currency={:?} splice_ok={}",
+            sweep_root.0,
+            r_v2.0,
+            r_v3.0,
+            a_fold == Ok(::fs::resident::ScopeFold::Value(v3_digest)),
+            currency,
+            splice_err.is_ok()
+        );
+        assert_eq!(
+            sweep_root, r_v3,
+            "newer floor sweep must commit v3, not skip it due to older off-lock feed::apply's v2"
+        );
+        assert_eq!(
+            a_fold,
+            Ok(::fs::resident::ScopeFold::Value(v3_digest)),
+            "memo leaf must hold v3, not stale v2"
+        );
+        assert_eq!(
+            splice_err
+                .expect_err("guarded splice with stale if_root = r_v2 must refuse")
+                .code,
+            wire::ErrorCode::RootMismatch
+        );
+    }
+
     /// Unlocked `Rung::Rebaseline` runs `fresh.root(root)` with `Mutex<DomainCache>`
     /// free and preserves any concurrent write-door leaf overlay on swap.
     #[test]
@@ -16877,6 +17721,7 @@ mod engine_tests {
                     &feed,
                     Some(Duration::from_millis(20)),
                     ApplyMode::Full,
+                    None,
                     Some(&reg.pause_in_feed_apply),
                 )?;
                 let fold = memo.fold_at(Path::new("a.md"));
@@ -18154,6 +18999,344 @@ mod engine_tests {
         );
     }
 
+    /// Round 11 Row 1 (P0): an off-lock `Rung::Rebaseline` started before a
+    /// newer floor sweep and committed after that sweep started must NOT cause
+    /// `try_commit_root_sweep_deferred` to yield to the older rebaseline,
+    /// discard the newer sweep's reads / `losses_at_start`, serve a stale root,
+    /// or admit a guarded `splice` on stale `if_root`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn offlock_r11_row1_rebaseline_before_sweep_does_not_discard_newer_sweep() {
+        // Phase A: read floor sweep + acked_losses.
+        let (phase_a_root, r_v1_a, r_v2_a, a_fold, v2_digest, pending_losses_after) = {
+            let home = tempfile::tempdir().unwrap();
+            let reg = Arc::new(registry_in(home.path()));
+            let v1 = plan_page("v1");
+            let ws = write_ws(home.path(), &[("a.md", &v1), ("y.md", &plan_page("still"))]);
+            let canonical = workspace::canonicalize(&ws).unwrap();
+            reg.warm_or_build(&canonical).unwrap();
+            let (r_v1, vouched) = reg
+                .currency_refresh(&canonical, Duration::from_secs(10))
+                .unwrap();
+            assert!(vouched);
+            let cache = reg.domain_cache(&canonical);
+            let fs_root = ::fs::WorkspaceRoot(canonical.clone());
+
+            assert!(reg.rescan(&canonical, crate::RescanCause::InstanceChange));
+            let (reb_arrived_tx, reb_arrived_rx) = std::sync::mpsc::channel();
+            let (reb_release_tx, reb_release_rx) = std::sync::mpsc::channel();
+            *reg.pause_in_feed_apply.lock().unwrap() =
+                Some((canonical.clone(), reb_arrived_tx, reb_release_rx));
+
+            let r_a = Arc::clone(&reg);
+            let c_a = canonical.clone();
+            let rebaseline = std::thread::spawn(move || r_a.domain_cache(&c_a));
+            reb_arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("rebaseline parked after reading v1 off-lock");
+
+            // Disk advances to v2 and a new loss lands AFTER rebaseline read v1.
+            let v2 = plan_page("v2");
+            fs::write(canonical.join("a.md"), &v2).unwrap();
+            let v2_digest = model::leaf_digest(v2.as_bytes());
+            let r_v2 = ::fs::domain_snapshot(&fs_root).unwrap().1;
+            assert_ne!(r_v1, r_v2);
+            cache
+                .lock()
+                .unwrap()
+                .feed_gen()
+                .note_loss("post-rebaseline-loss");
+
+            // Start a newer floor sweep while rebaseline is still parked.
+            let (sw_arrived_tx, sw_arrived_rx) = std::sync::mpsc::channel();
+            let (sw_release_tx, sw_release_rx) = std::sync::mpsc::channel();
+            *reg.pause_in_floor_sweep.lock().unwrap() =
+                Some((canonical.clone(), sw_arrived_tx, sw_release_rx));
+            let r_b = Arc::clone(&reg);
+            let fs_b = fs_root.clone();
+            let c_b = Arc::clone(&cache);
+            let sweep = std::thread::spawn(move || {
+                r_b.run_unlocked_floor_sweep_until(&fs_b, &c_b, None, |m| {
+                    (m.fold_at(Path::new("a.md")), m.pending_losses())
+                })
+            });
+            sw_arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("newer floor sweep parked after reading v2 off-lock");
+
+            // Older rebaseline commits first, swapping *cache = fresh (v1).
+            let _ = reb_release_tx.send(());
+            let _ = rebaseline.join().unwrap();
+
+            // Newer floor sweep resumes and commits.
+            let _ = sw_release_tx.send(());
+            let (sweep_root, (a_fold, pending_losses), _) = sweep.join().unwrap().unwrap();
+            (sweep_root, r_v1, r_v2, a_fold, v2_digest, pending_losses)
+        };
+
+        // Phase B: guarded write (`splice`) carrying stale `if_root = r_v1`
+        // whose `door_floor_sweep` starts after `a.md` became `v2`.
+        let (splice_admitted, splice_code, r_v1_b, r_v2_b) = {
+            let home = tempfile::tempdir().unwrap();
+            let reg = Arc::new(registry_in(home.path()));
+            let v1 = plan_page("v1");
+            let ws = write_ws(home.path(), &[("a.md", &v1), ("y.md", &plan_page("still"))]);
+            let canonical = workspace::canonicalize(&ws).unwrap();
+            reg.warm_or_build(&canonical).unwrap();
+            let (r_v1, vouched) = reg
+                .currency_refresh(&canonical, Duration::from_secs(10))
+                .unwrap();
+            assert!(vouched);
+            let cache = reg.domain_cache(&canonical);
+            let fs_root = ::fs::WorkspaceRoot(canonical.clone());
+
+            assert!(reg.rescan(&canonical, crate::RescanCause::InstanceChange));
+            let (reb_arrived_tx, reb_arrived_rx) = std::sync::mpsc::channel();
+            let (reb_release_tx, reb_release_rx) = std::sync::mpsc::channel();
+            *reg.pause_in_feed_apply.lock().unwrap() =
+                Some((canonical.clone(), reb_arrived_tx, reb_release_rx));
+
+            let r_a = Arc::clone(&reg);
+            let c_a = canonical.clone();
+            let rebaseline = std::thread::spawn(move || r_a.domain_cache(&c_a));
+            reb_arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("rebaseline parked after reading v1 off-lock");
+
+            let v2 = plan_page("v2");
+            fs::write(canonical.join("a.md"), &v2).unwrap();
+            let r_v2 = ::fs::domain_snapshot(&fs_root).unwrap().1;
+            assert_ne!(r_v1, r_v2);
+
+            let (sw_arrived_tx, sw_arrived_rx) = std::sync::mpsc::channel();
+            let (sw_release_tx, sw_release_rx) = std::sync::mpsc::channel();
+            *reg.pause_in_floor_sweep.lock().unwrap() =
+                Some((canonical.clone(), sw_arrived_tx, sw_release_rx));
+            let r_b = Arc::clone(&reg);
+            let c_b = canonical.clone();
+            let cache_b = Arc::clone(&cache);
+            let r_v1_str = r_v1.0.clone();
+            let writer = std::thread::spawn(move || {
+                let fs_b = ::fs::WorkspaceRoot(c_b.clone());
+                let observe = || {
+                    r_b.door_floor_sweep(
+                        &c_b,
+                        &cache_b,
+                        Duration::from_secs(10),
+                        FloorTrigger::Untrusted,
+                        timing::phase("door.floor"),
+                    )
+                };
+                let mut args = splice_args("y.md", "still", "admitted_on_stale_root");
+                args.if_root = Some(wire::Root(r_v1_str));
+                wire_serve::write::splice(
+                    &fs_b,
+                    None,
+                    &args,
+                    &[],
+                    Some(wire_serve::write::ResidentDoor {
+                        cache: &cache_b,
+                        observe: &observe,
+                        sql_world: None,
+                        feed: None,
+                    }),
+                )
+            });
+            sw_arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("door_floor_sweep parked after reading v2 off-lock");
+
+            // Older rebaseline commits first (fresh has a.md = v1, Trusted).
+            let _ = reb_release_tx.send(());
+            let _ = rebaseline.join().unwrap();
+
+            // Writer's newer door_floor_sweep resumes; splice checks if_root.
+            let _ = sw_release_tx.send(());
+            match writer.join().unwrap() {
+                Ok(_) => (true, None, r_v1, r_v2),
+                Err(e) => (false, Some(e.code), r_v1, r_v2),
+            }
+        };
+
+        eprintln!(
+            "ROW1 Phase A: sweep_root={} r_v1={} r_v2={} a_fold_is_v2={} pending_losses_after={}",
+            phase_a_root.0,
+            r_v1_a.0,
+            r_v2_a.0,
+            a_fold == Ok(::fs::resident::ScopeFold::Value(v2_digest)),
+            pending_losses_after
+        );
+        eprintln!(
+            "ROW1 Phase B: splice_admitted_on_stale_if_root={} err_code={:?} r_v1={} r_v2={}",
+            splice_admitted, splice_code, r_v1_b.0, r_v2_b.0
+        );
+        assert_eq!(
+            phase_a_root, r_v2_a,
+            "newer floor sweep must return v2 root, not older rebaseline's stale v1 root"
+        );
+        assert_eq!(
+            a_fold,
+            Ok(::fs::resident::ScopeFold::Value(v2_digest)),
+            "memo must hold v2 after newer floor sweep"
+        );
+        assert_eq!(
+            pending_losses_after, 0,
+            "newer floor sweep must absorb losses_at_start"
+        );
+        assert!(
+            !splice_admitted,
+            "guarded splice with stale if_root=r_v1 must NOT be admitted after a.md moved to v2"
+        );
+        assert_eq!(splice_code, Some(wire::ErrorCode::RootMismatch));
+    }
+
+    /// Round 11 Row 2 (P1): `commit_rebaseline` swaps `*cache = fresh` (which
+    /// allocates a brand-new `served_mirror` Arc) without adopting
+    /// `old.served_mirror` or updating `Registry::served_mirrors`, freezing
+    /// `mirrored_head` at the pre-rebaseline root for fast-path named reads.
+    #[test]
+    fn offlock_r11_row2_rebaseline_updates_served_mirror_for_named_read_fast_path() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(
+            home.path(),
+            &[("a.md", &plan_page("v1")), ("b.md", &plan_page("b1"))],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let (r1, vouched1) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert!(vouched1);
+        assert_eq!(reg.mirrored_head(&canonical), Some(r1.clone()));
+
+        // Trigger Rung::Rebaseline (InstanceChange) and apply it.
+        assert!(reg.rescan(&canonical, crate::RescanCause::InstanceChange));
+        let cache = reg.domain_cache(&canonical);
+
+        // Advance workspace and warm engine to v2 (r2 != r1).
+        fs::write(canonical.join("a.md"), plan_page("v2")).unwrap();
+        let (r2, _) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert_ne!(r1, r2);
+        reg.warm_or_build(&canonical).unwrap();
+
+        // Hold Mutex<DomainCache> so named_read_head_root falls back to
+        // Registry::mirrored_head (same fallback occurs when served_cached is None).
+        let hold = cache.lock().unwrap();
+        let mirror_now = reg.mirrored_head(&canonical);
+        let fast =
+            reg.resolve_named_read_fast_path(&canonical, Path::new("a.md"), NamedReadPins::Skip);
+        drop(hold);
+
+        let (engine_fp, head_root) = match fast {
+            NamedReadFastPath::Engine { engine, head_root }
+            | NamedReadFastPath::Disk { engine, head_root } => {
+                (engine.at_fingerprint.0.clone(), head_root.0)
+            }
+            NamedReadFastPath::FullPass => panic!("expected warm fast path"),
+        };
+        eprintln!(
+            "ROW2: r1={} r2={} engine_fp={} head_root={} mirror_now={:?}",
+            r1.0,
+            r2.0,
+            engine_fp,
+            head_root,
+            mirror_now.as_ref().map(|m| m.0.as_str())
+        );
+        assert_eq!(
+            mirror_now,
+            Some(r2.clone()),
+            "Registry::mirrored_head must track post-rebaseline root r2, not stay frozen at r1"
+        );
+        assert_eq!(
+            head_root, r2.0,
+            "named_read_head_root must stamp r2, not frozen pre-rebaseline r1"
+        );
+    }
+
+    /// Round 11 Row 3 (P1): `commit_rebaseline` overwrites `fresh`'s newer disk
+    /// leaf with `ConcurrentPaths` via `preserve_concurrent_leaf` without
+    /// re-queuing those paths in `feed`, allowing a delayed write-door overlay
+    /// to regress fresher disk bytes and stay `GuardCurrency::Trusted` forever.
+    #[test]
+    fn offlock_r11_row3_rebaseline_concurrent_overlay_does_not_regress_fresher_disk() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(home.path(), &[("a.md", &plan_page("v0"))]);
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let (_, vouched0) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert!(vouched0);
+        let cache = reg.domain_cache(&canonical);
+        let fs_root = ::fs::WorkspaceRoot(canonical.clone());
+
+        // Open InstanceChange doubt; external edit writes newer v2 while doubt
+        // is open (watcher event collapsed into doubt).
+        assert!(reg.rescan(&canonical, crate::RescanCause::InstanceChange));
+        let v1_bytes = plan_page("stale_overlay_v1");
+        let v1_digest = model::leaf_digest(v1_bytes.as_bytes());
+        let v2_bytes = plan_page("fresher_disk_v2");
+        let v2_digest = model::leaf_digest(v2_bytes.as_bytes());
+        fs::write(canonical.join("a.md"), &v2_bytes).unwrap();
+        let r_v2 = ::fs::domain_snapshot(&fs_root).unwrap().1;
+        // Let watcher settle while doubt is still open so no dirty event remains after take().
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Park rebaseline after fresh.root reads fresher v2 from disk.
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() =
+            Some((canonical.clone(), arrived_tx, release_rx));
+        let r_a = Arc::clone(&reg);
+        let c_a = canonical.clone();
+        let rebaseline = std::thread::spawn(move || r_a.domain_cache(&c_a));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rebaseline parked after reading v2 off-lock");
+
+        // Delayed write-door overlay of older v1 lands on cache while rebaseline
+        // is off-lock (recorded in recent_overlays).
+        cache
+            .lock()
+            .unwrap()
+            .overlay_leaf(Path::new("a.md"), v1_digest)
+            .unwrap();
+
+        let _ = release_tx.send(());
+        let _ = rebaseline.join().unwrap();
+
+        // Next vouched refresh must reconcile to disk v2, not stay Trusted at v1.
+        let (after_root, vouched_after) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        let (fold_after, currency_after) = {
+            let mut memo = cache.lock().unwrap();
+            (memo.fold_at(Path::new("a.md")), memo.guard_currency())
+        };
+        eprintln!(
+            "ROW3: after_root={} r_v2={} vouched={} fold_is_v2={} fold_is_v1={} currency={:?}",
+            after_root.0,
+            r_v2.0,
+            vouched_after,
+            fold_after == Ok(::fs::resident::ScopeFold::Value(v2_digest)),
+            fold_after == Ok(::fs::resident::ScopeFold::Value(v1_digest)),
+            currency_after
+        );
+        assert_eq!(
+            after_root, r_v2,
+            "vouched refresh after rebaseline concurrent overlay must converge to fresher disk v2"
+        );
+        assert_eq!(
+            fold_after,
+            Ok(::fs::resident::ScopeFold::Value(v2_digest)),
+            "memo leaf must converge to v2, not remain regressed at v1"
+        );
+    }
+
     /// Cold-boot `cold_gate` background `drawer-rebuild` pre-warms `base_walk`
     /// and `exclusion_index` after publishing the engine when an on-disk
     /// `sql.duckdb` already exists, and skips them when none exists.
@@ -18312,6 +19495,215 @@ mod engine_tests {
         assert!(
             matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
             "cancel_post_warm must skip post-warm base_walk"
+        );
+    }
+
+    /// PR #693 R1/R2 (`adopt-entries P1`): `adopt_entries` must prune workspaces
+    /// unregistered mid-handover (dropping their resident in-memory state too),
+    /// update `last_use` / `registered_at` from the outgoing daemon's flushed
+    /// `state.json`, and insert newly registered workspaces.
+    #[test]
+    fn adopt_entries_prunes_unregistered_evicts_resident_and_updates_last_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_keep_dir = dir.path().join("ws-keep");
+        let ws_drop_dir = dir.path().join("ws-drop");
+        let ws_new_dir = dir.path().join("ws-new");
+        fs::create_dir_all(&ws_keep_dir).unwrap();
+        fs::create_dir_all(&ws_drop_dir).unwrap();
+        fs::create_dir_all(&ws_new_dir).unwrap();
+        fs::write(ws_keep_dir.join("a.md"), "# Keep\n").unwrap();
+        fs::write(ws_drop_dir.join("a.md"), "# Drop\n").unwrap();
+        fs::write(ws_new_dir.join("a.md"), "# New\n").unwrap();
+        let ws_keep = workspace::canonicalize(&ws_keep_dir).unwrap();
+        let ws_drop = workspace::canonicalize(&ws_drop_dir).unwrap();
+        let ws_new = workspace::canonicalize(&ws_new_dir).unwrap();
+
+        let state_path = dir.path().join("state.json");
+        let initial = vec![
+            WorkspaceEntry {
+                workspace: ws_keep.clone(),
+                registered_at: 100,
+                last_use: 100,
+            },
+            WorkspaceEntry {
+                workspace: ws_drop.clone(),
+                registered_at: 100,
+                last_use: 100,
+            },
+        ];
+        crate::state::StateStore::new(state_path.clone())
+            .save(&initial)
+            .unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(state_path.clone()),
+            dir.path().join("cache"),
+            initial,
+        );
+        reg.warm_or_build(&ws_keep).unwrap();
+        reg.warm_or_build(&ws_drop).unwrap();
+        assert!(reg.engines.read().unwrap().contains_key(&ws_drop));
+
+        let flushed = vec![
+            WorkspaceEntry {
+                workspace: ws_keep.clone(),
+                registered_at: 100,
+                last_use: 500,
+            },
+            WorkspaceEntry {
+                workspace: ws_new.clone(),
+                registered_at: 600,
+                last_use: 600,
+            },
+        ];
+        reg.adopt_entries(flushed, &std::collections::HashSet::new());
+
+        let entries = reg.entries();
+        assert!(
+            !entries.iter().any(|e| e.workspace == ws_drop),
+            "adopt_entries must prune workspaces unregistered mid-handover: {entries:?}"
+        );
+        assert!(
+            !reg.engines.read().unwrap().contains_key(&ws_drop),
+            "pruned workspace's resident engine must be released"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.workspace == ws_keep)
+                .unwrap()
+                .last_use,
+            500,
+            "adopt_entries must update last_use from flushed state.json"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.workspace == ws_new)
+                .unwrap()
+                .last_use,
+            600,
+            "adopt_entries must insert newly registered workspace"
+        );
+
+        let on_disk = crate::state::StateStore::new(state_path).load();
+        assert!(
+            !on_disk.iter().any(|e| e.workspace == ws_drop),
+            "persisted state.json must not resurrect unregistered workspace"
+        );
+        assert_eq!(
+            on_disk
+                .iter()
+                .find(|e| e.workspace == ws_keep)
+                .unwrap()
+                .last_use,
+            500,
+            "persisted state.json must carry updated last_use"
+        );
+        assert!(on_disk.iter().any(|e| e.workspace == ws_new));
+    }
+
+    /// PR #702 R1 P1 #1 & #2 + P2:
+    /// - A workspace warmed via `Offer::Warm` that never entered `self.inner`
+    ///   and is absent from flushed `state.json` must have its resident state
+    ///   (engine, ring, feed, memo, etc.) evicted by `adopt_entries`.
+    /// - A carried subscribed workspace (in `protected_subscribed`) or a ring
+    ///   already marked eviction-pinned (`mark_handover_pending`) must NOT be
+    ///   evicted even if omitted from `state.json`.
+    /// - `StateStore::try_load` returns `None` on `NotFound` so a missing state
+    ///   file never wipes warmed registrations.
+    #[test]
+    fn adopt_entries_evicts_warmed_unregistered_preserves_subscribed_and_try_load_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_warmed_only_dir = dir.path().join("ws-warmed-only");
+        let ws_subscribed_dir = dir.path().join("ws-subscribed");
+        let ws_pinned_dir = dir.path().join("ws-pinned");
+        for p in [&ws_warmed_only_dir, &ws_subscribed_dir, &ws_pinned_dir] {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("a.md"), "# Doc\n").unwrap();
+        }
+        let ws_warmed_only = workspace::canonicalize(&ws_warmed_only_dir).unwrap();
+        let ws_subscribed = workspace::canonicalize(&ws_subscribed_dir).unwrap();
+        let ws_pinned = workspace::canonicalize(&ws_pinned_dir).unwrap();
+
+        let missing_state = dir.path().join("missing-state.json");
+        assert!(
+            crate::state::StateStore::new(missing_state.clone())
+                .try_load()
+                .is_none(),
+            "StateStore::try_load must return None on NotFound"
+        );
+        assert!(
+            crate::state::StateStore::new(missing_state)
+                .load()
+                .is_empty(),
+            "StateStore::load still maps NotFound to empty Vec"
+        );
+
+        let state_path = dir.path().join("state.json");
+        let reg = Registry::new(
+            crate::state::StateStore::new(state_path),
+            dir.path().join("cache"),
+            Vec::new(),
+        );
+        // Simulate Offer::Warm priming: resident state exists, never entered `inner`.
+        reg.warm_or_build(&ws_warmed_only).unwrap();
+        let _ = reg.ring(&ws_warmed_only);
+        reg.warm_or_build(&ws_subscribed).unwrap();
+        let _ = reg.ring(&ws_subscribed);
+        reg.warm_or_build(&ws_pinned).unwrap();
+        let pinned_ring = reg.ring(&ws_pinned);
+        pinned_ring.pin_door();
+        pinned_ring.mark_handover_pending();
+
+        assert!(reg.engines.read().unwrap().contains_key(&ws_warmed_only));
+        assert!(reg.rings.lock().unwrap().contains_key(&ws_warmed_only));
+        assert!(
+            reg.domain_caches
+                .lock()
+                .unwrap()
+                .contains_key(&ws_warmed_only)
+        );
+
+        let mut protected = std::collections::HashSet::new();
+        protected.insert(ws_subscribed.clone());
+        reg.adopt_entries(Vec::new(), &protected);
+
+        assert!(
+            !reg.engines.read().unwrap().contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace engine must be evicted"
+        );
+        assert!(
+            !reg.rings.lock().unwrap().contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace ring must be evicted"
+        );
+        assert!(
+            !reg.domain_caches
+                .lock()
+                .unwrap()
+                .contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace memo must be evicted"
+        );
+        assert!(
+            !reg.feeds.lock().unwrap().contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace feed must be evicted"
+        );
+
+        assert!(
+            reg.rings.lock().unwrap().contains_key(&ws_subscribed),
+            "carried subscribed workspace ring must survive adopt_entries"
+        );
+        assert!(
+            reg.engines.read().unwrap().contains_key(&ws_subscribed),
+            "carried subscribed workspace engine must survive adopt_entries"
+        );
+        assert!(
+            reg.rings.lock().unwrap().contains_key(&ws_pinned),
+            "eviction-pinned ring must survive adopt_entries"
+        );
+        assert!(
+            reg.rings.lock().unwrap()[&ws_pinned].is_eviction_pinned(),
+            "eviction-pinned ring must keep its pin"
         );
     }
 }
