@@ -4432,6 +4432,14 @@ fn dispatch_read(
                     }
                 }
             }
+            // On an unprimed cold workspace, enter the §3.2 cold gate before
+            // priming so one background drawer rebuild warms from checkpoint +
+            // parse-cache while callers receive retryable `corpus_warming`,
+            // instead of blocking subscribers on `cycle_gate` and running a
+            // duplicate single-threaded full-corpus disk snapshot.
+            if ring.watch_root().is_none() {
+                cold_gate_wire(registry, ws)?;
+            }
             // Prime before ack: first reconcile adopts baseline silently;
             // ack-then-prime would swallow interim edits. The (root, seq)
             // pair is one instant's — a live sub anchors at exactly the tip
@@ -6045,7 +6053,8 @@ mod hello_config_grade_tests {
             started.elapsed()
         );
 
-        // Dead-instance cursor still refuses root_unknown before the cold gate.
+        // Dead-instance cursor still refuses fingerprint_unknown (v3 spelling
+        // of root_unknown) before the cold gate.
         let dead = b.call(&json!({
             "op": "sub",
             "tree_instance": "dead.0.0",
@@ -6053,8 +6062,8 @@ mod hello_config_grade_tests {
         }));
         assert_eq!(
             dead["error"]["code"],
-            json!("root_unknown"),
-            "dead-instance cursor must still refuse root_unknown before cold_gate: {dead}"
+            json!("fingerprint_unknown"),
+            "dead-instance cursor must still refuse fingerprint_unknown before cold_gate: {dead}"
         );
 
         // Release the parked drawer rebuild and verify retry on the SAME connection

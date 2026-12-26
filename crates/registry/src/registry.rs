@@ -772,12 +772,18 @@ fn remaining_budget(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
 }
 
 /// §3.2 cold-read state: which workspaces have a background drawer rebuild
-/// running, and the cause of the last rebuild that failed.
+/// running, how many post-warm background steps (SQL secondary-plane pre-warms)
+/// are still running, and the cause of the last rebuild that failed.
 #[derive(Debug, Default)]
 struct ColdBuilds {
     /// Workspaces with a background rebuild in flight — the single-flight
     /// key: however many callers ask, one rebuild runs per workspace.
     in_flight: BTreeSet<PathBuf>,
+    /// Background `drawer-rebuild` threads currently running post-publish
+    /// secondary-plane pre-warm (`prewarm_sql_planes`). Not consulted by
+    /// `cold_gate` (so reads and `sub` unblock immediately when the drawer
+    /// publishes), but waited on by `drain_cold_builds` and `cold_builds_idle`.
+    post_warm: usize,
     /// The last background rebuild failure per workspace. Served (and
     /// cleared) by the next cold read as `io_error{cause}` — warming never
     /// masks a broken corpus; the read after that kicks a fresh rebuild.
@@ -3266,47 +3272,7 @@ impl Registry {
         let key = canonical.clone();
         let spawned = std::thread::Builder::new()
             .name("drawer-rebuild".into())
-            .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    registry.warm_or_build(&canonical)
-                }));
-                {
-                    let mut builds = registry
-                        .cold_builds
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    builds.in_flight.remove(&canonical);
-                    match &outcome {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => {
-                            builds.failed.insert(canonical.clone(), e.to_string());
-                        }
-                        // A panicking rebuild must not wedge the workspace
-                        // in a warming state no thread will ever end.
-                        Err(_) => {
-                            builds.failed.insert(
-                                canonical.clone(),
-                                "the background drawer rebuild panicked".to_owned(),
-                            );
-                        }
-                    }
-                }
-                registry.cold_builds_done.notify_all();
-                match outcome {
-                    Ok(Ok(outcome)) => timing::say!(
-                        "registry: drawer warm for {} ({outcome:?})",
-                        canonical.display()
-                    ),
-                    Ok(Err(e)) => timing::say!(
-                        "registry: background drawer rebuild failed for {} ({e})",
-                        canonical.display()
-                    ),
-                    Err(_) => timing::say!(
-                        "registry: background drawer rebuild panicked for {}",
-                        canonical.display()
-                    ),
-                }
-            });
+            .spawn(move || registry.run_cold_drawer_rebuild(&canonical));
         if spawned.is_err() {
             // Could not spawn the builder: clear the flag and serve inline
             // rather than wedging every read in a warming state no thread
@@ -3335,6 +3301,79 @@ impl Registry {
             return Ok(ColdGate::Failed(cause));
         }
         Ok(ColdGate::Serve)
+    }
+
+    fn run_cold_drawer_rebuild(self: &Arc<Self>, canonical: &Path) {
+        struct PostWarmGuard {
+            registry: Arc<Registry>,
+        }
+        impl Drop for PostWarmGuard {
+            fn drop(&mut self) {
+                let mut builds = self
+                    .registry
+                    .cold_builds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                builds.post_warm = builds.post_warm.saturating_sub(1);
+                drop(builds);
+                self.registry.cold_builds_done.notify_all();
+            }
+        }
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.warm_or_build(canonical)
+        }));
+        let mut post_warm_guard = None;
+        {
+            let mut builds = self
+                .cold_builds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            builds.in_flight.remove(canonical);
+            match &outcome {
+                Ok(Ok(_)) => {
+                    builds.post_warm += 1;
+                    post_warm_guard = Some(PostWarmGuard {
+                        registry: Arc::clone(self),
+                    });
+                }
+                Ok(Err(e)) => {
+                    builds.failed.insert(canonical.to_path_buf(), e.to_string());
+                }
+                // A panicking rebuild must not wedge the workspace
+                // in a warming state no thread will ever end.
+                Err(_) => {
+                    builds.failed.insert(
+                        canonical.to_path_buf(),
+                        "the background drawer rebuild panicked".to_owned(),
+                    );
+                }
+            }
+        }
+        self.cold_builds_done.notify_all();
+        match outcome {
+            Ok(Ok(outcome)) => {
+                timing::say!(
+                    "registry: drawer warm for {} ({outcome:?})",
+                    canonical.display()
+                );
+                // Pre-warm `.base` and out-of-domain exclusion planes after
+                // unblocking reads/`sub`, so the first cold-boot `sql` avoids
+                // full-tree walks inline. No-op when `sql.duckdb` is absent.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.prewarm_sql_planes(canonical);
+                }));
+            }
+            Ok(Err(e)) => timing::say!(
+                "registry: background drawer rebuild failed for {} ({e})",
+                canonical.display()
+            ),
+            Err(_) => timing::say!(
+                "registry: background drawer rebuild panicked for {}",
+                canonical.display()
+            ),
+        }
+        drop(post_warm_guard);
     }
 
     /// Watch priming's candidates (merkle-spec §6.7): the resident
@@ -3400,14 +3439,16 @@ impl Registry {
         }
     }
 
-    /// Is no background drawer rebuild or batch refresh in flight?
+    /// Is no background drawer rebuild, post-warm SQL plane pre-warm, or batch
+    /// refresh in flight?
     pub(crate) fn cold_builds_idle(&self) -> bool {
-        let cold_idle = self
-            .cold_builds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .in_flight
-            .is_empty();
+        let cold_idle = {
+            let builds = self
+                .cold_builds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            builds.in_flight.is_empty() && builds.post_warm == 0
+        };
         let batch_idle = self
             .batch_warms
             .lock()
@@ -3848,7 +3889,9 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner);
             let (_builds, timed) = self
                 .cold_builds_done
-                .wait_timeout_while(builds, timeout, |builds| !builds.in_flight.is_empty())
+                .wait_timeout_while(builds, timeout, |builds| {
+                    !builds.in_flight.is_empty() || builds.post_warm != 0
+                })
                 .unwrap_or_else(PoisonError::into_inner);
             timed.timed_out()
         };
