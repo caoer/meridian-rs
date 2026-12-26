@@ -2489,6 +2489,19 @@ impl WorkspaceFeed {
         s.take()
     }
 
+    /// Whether any unapplied doubt, dirty path, or removed prefix is currently
+    /// queued in this feed's inner event state. Acquires ONLY `sync.state`
+    /// (strict lock order `apply_gate -> Mutex<DomainCache> -> sync.state`),
+    /// performing zero disk I/O and no mutation.
+    pub(crate) fn has_pending(&self) -> bool {
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        s.doubt.is_some() || !s.dirty.is_empty() || !s.removed_prefixes.is_empty()
+    }
+
     /// Record an APPLY-BORN rescan ([`RescanCause::DomainConfig`], [`RescanCause::UnreadableMember`])
     /// in the counters and the cause record. The loss itself was already
     /// noted on the generation cell inside the apply, under the memo lock —

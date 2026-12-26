@@ -3688,7 +3688,10 @@ fn barrier_rebaseline_with_same_mutation_seqs_must_note_loss_via_instance_id() {
             },
         );
     });
-    assert!(swapped.load(Ordering::SeqCst), "barrier fsync must have fired");
+    assert!(
+        swapped.load(Ordering::SeqCst),
+        "barrier fsync must have fired"
+    );
     assert!(
         cache.lock().unwrap().pending_losses() > 0,
         "concurrent Rung::Rebaseline during Barrier with identical (observe_seq, membership_seq) MUST note_loss via instance_id mismatch"

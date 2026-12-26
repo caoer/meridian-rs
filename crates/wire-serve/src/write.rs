@@ -567,7 +567,7 @@ fn handle_set_commit_event<'d>(
         fs::SetCommitEvent::Barrier(syncs) => {
             state.memo_dropped = true;
             state.barrier_ran = true;
-            let before = memo.as_ref().map(|m| m.mutation_seqs());
+            let before = memo.as_ref().map(|m| (m.instance_id(), m.mutation_seqs()));
             drop(memo.take());
             syncs.flush();
             let hint = door.feed.and_then(DoorFeed::barrier_dirty_hint);
@@ -576,8 +576,10 @@ fn handle_set_commit_event<'d>(
             }
             state.barrier_hint = hint;
             let reacquired = fs::lock_memo(&door.cache);
-            let after = reacquired.mutation_seqs();
-            if before.is_none_or(|b| b.0 != after.0 || b.1 != after.1) {
+            let after = (reacquired.instance_id(), reacquired.mutation_seqs());
+            if before.is_none_or(|(id, seqs)| {
+                id != after.0 || seqs.0 != after.1.0 || seqs.1 != after.1.1
+            }) {
                 state.barrier_note_loss = true;
             }
             *memo = Some(reacquired);

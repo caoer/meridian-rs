@@ -2391,15 +2391,27 @@ fn apply_paths_unlocked_inner<'a>(
         looked = std::mem::take(&mut rollback.looked);
         match feed::commit_paths_apply(&mut memo, out) {
             feed::CommitPathsOutcome::Done {
-                applied,
+                mut applied,
                 requeue_dirty,
             } => {
+                feed.requeue_dirty(requeue_dirty);
+                // Re-check `feed.has_pending()` UNDER `Mutex<DomainCache>`: a
+                // concurrent write door finishing a mid-commit durability
+                // barrier may have queued `BarrierDirtyHint::note_dirty_under_memo`
+                // while we were off-lock in `read_paths_off_lock` (strict lock
+                // order `apply_gate -> Mutex<DomainCache> -> sync.state`). Never
+                // return non-collapsing `Applied::Members(_)` while dirty/doubt
+                // work remains queued in `feed`.
+                if let feed::Applied::Members(n) = applied
+                    && feed.has_pending()
+                {
+                    applied = feed::Applied::Requeued(n);
+                }
                 if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
                 } else if matches!(applied, feed::Applied::Requeued(_)) {
                     feed.restore_unwatched_looked(looked);
                 }
-                feed.requeue_dirty(requeue_dirty);
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
                 return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
             }

@@ -698,7 +698,10 @@ fn barrier_note_dirty_under_memo_during_unrelated_paths_apply_must_not_vouch_sta
     std::fs::write(ws.join("notes/plan.md"), &outsider).unwrap();
     let _ = reg.currency_refresh(&ws, WAIT).unwrap();
     assert_eq!(
-        cache.lock().unwrap().leaf_digest(Path::new("notes/plan.md")),
+        cache
+            .lock()
+            .unwrap()
+            .leaf_digest(Path::new("notes/plan.md")),
         Some(model::leaf_digest(outsider.as_bytes()))
     );
 
@@ -739,7 +742,10 @@ fn barrier_note_dirty_under_memo_during_unrelated_paths_apply_must_not_vouch_sta
         // Follow-up apply drains `notes/plan.md` and restores outsider bytes.
         let _ = reg.domain_cache(&ws);
         assert_eq!(
-            cache.lock().unwrap().leaf_digest(Path::new("notes/plan.md")),
+            cache
+                .lock()
+                .unwrap()
+                .leaf_digest(Path::new("notes/plan.md")),
             Some(model::leaf_digest(outsider.as_bytes())),
             "follow-up apply must drain late dirty hint and restore outsider bytes"
         );
@@ -756,9 +762,8 @@ fn barrier_note_dirty_under_memo_during_unrelated_paths_apply_must_not_vouch_sta
         let ws_bg = ws.clone();
         let expected_root = clobbered_root.clone();
         let scope_bg = scope.clone();
-        let caller = std::thread::spawn(move || {
-            r_bg.vouched_quiet_under(&ws_bg, &expected_root, &scope_bg)
-        });
+        let caller =
+            std::thread::spawn(move || r_bg.vouched_quiet_under(&ws_bg, &expected_root, &scope_bg));
 
         arrived
             .recv_timeout(WAIT)
@@ -782,7 +787,10 @@ fn barrier_note_dirty_under_memo_during_unrelated_paths_apply_must_not_vouch_sta
         );
         let _ = reg.domain_cache(&ws);
         assert_eq!(
-            cache.lock().unwrap().leaf_digest(Path::new("notes/plan.md")),
+            cache
+                .lock()
+                .unwrap()
+                .leaf_digest(Path::new("notes/plan.md")),
             Some(model::leaf_digest(outsider.as_bytes())),
             "follow-up apply must restore outsider bytes after echo-apply rejection"
         );
