@@ -1735,14 +1735,22 @@ impl RunningServer {
                     conns,
                     subscribed,
                 } => {
-                    finish_adopted_rings(&registry, &subscribed, &targets.unprimable_subscribed);
+                    let protected_subscribed: std::collections::HashSet<PathBuf> = subscribed
+                        .iter()
+                        .filter(|e| {
+                            e.workspace.is_dir()
+                                && !targets.unprimable_subscribed.contains(&e.workspace)
+                        })
+                        .map(|e| e.workspace.clone())
+                        .collect();
                     if let Some(entries) = StateStore::new(config.state_path.clone()).try_load() {
                         let entries = entries
                             .into_iter()
                             .filter(|e| e.workspace.is_dir())
                             .collect();
-                        registry.adopt_entries(entries);
+                        registry.adopt_entries(entries, &protected_subscribed);
                     }
+                    finish_adopted_rings(&registry, &subscribed, &targets.unprimable_subscribed);
                     let preopen_sql = select_sql_preopen_targets(&registry, &warm, &subscribed);
                     timing::say!(
                         "registry: took over from the serving daemon ({} workspace(s) warm, {} connection(s) carried)",

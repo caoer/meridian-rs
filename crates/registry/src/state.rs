@@ -51,14 +51,14 @@ impl StateStore {
         self.try_load().unwrap_or_default()
     }
 
-    /// Load the registered set, returning `None` when the file exists but
-    /// cannot be read or parsed (so handover adoption does not wipe warmed
-    /// registrations on a corrupt or transiently unreadable state file).
-    /// A missing file (`NotFound`) returns `Some(Vec::new())`.
+    /// Load the registered set, returning `None` when the file is absent
+    /// (`NotFound`) or cannot be read or parsed (so handover adoption does not
+    /// wipe warmed registrations on a missing, corrupt, or transiently
+    /// unreadable state file — e.g. a legacy/mock resident or swallowed flush).
     pub(crate) fn try_load(&self) -> Option<Vec<WorkspaceEntry>> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
             Err(e) => {
                 timing::say!(
                     "registry: cannot read state file {} ({e}); starting cold",
