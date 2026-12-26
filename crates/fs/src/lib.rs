@@ -7656,12 +7656,15 @@ where
     let prior_empty = prior.docs.is_empty() && prior.unserved.is_empty() && prior.leaves.is_empty();
     let strictly_sorted = work.windows(2).all(|w| w[0].0 < w[1].0);
 
-    let (docs, unserved, leaves, index, parsed, indexed, diverged) =
+    let (docs, unserved, leaves, mut index, parsed, indexed, diverged) =
         if prior_empty && strictly_sorted {
             assemble_cold_parallel(work, published)
         } else {
             apply_incremental_parallel(prior, work, published)?
         };
+    if index.secondary_prefixes() != domain.secondary_prefixes() {
+        Arc::make_mut(&mut index).set_secondary_prefixes(domain.secondary_prefixes());
+    }
 
     let folded = match fresh_root {
         Some(root) if !diverged => root.clone(),
@@ -7834,12 +7837,15 @@ fn update_corpus_at<S: SlotMap>(
             apply(&mover.0, load_mover(root, mover)?)?;
         }
     }
-    let index = if let Some(index) = index {
+    let mut index = if let Some(index) = index {
         index
     } else {
         indexed = docs.len();
         Arc::new(docs.index()?)
     };
+    if index.secondary_prefixes() != domain.secondary_prefixes() {
+        Arc::make_mut(&mut index).set_secondary_prefixes(domain.secondary_prefixes());
+    }
     // §6.8 fold-free rebuild stamp: the pass still folds its OWN leaf set —
     // when that set is byte-equal to the snapshot it planned against, the
     // fold of equal inputs IS the snapshot's minted root (§4.2.1 purity),

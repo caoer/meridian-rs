@@ -42,7 +42,7 @@ pub const CONFIG_FILE_NAME: &str = "mdfs_config.yaml";
 /// attested surface is itself attested, so an ignore-list change moves the root
 /// instead of silently reshaping what gets checked. Bootstrap is not circular —
 /// read the config, compute the domain, then hash the domain including it.
-pub const DOMAIN_CONFIG_PATH: &str = "meridian/domain.md";
+pub const DOMAIN_CONFIG_PATH: &str = model::DOMAIN_CONFIG_PATH;
 
 /// The attested armed-set artifact (registration ruling § 4) — the one page the
 /// door reads to learn a workspace's armed set, one row per armed id. Ordinary
@@ -77,6 +77,7 @@ pub const ATTESTED_MARKER_PATH: &str = "meridian/attested";
 pub struct Domain {
     version: u32,
     rules: Vec<Rule>,
+    secondary: Vec<String>,
 }
 
 /// WHICH §12.1 rule keeps a path out of the hash domain.
@@ -763,19 +764,29 @@ impl Domain {
     /// Requested heap these rules own. The inline struct is its owner's.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
-        let Self { version: _, rules } = self;
-        rules.iter().fold(
-            rules.capacity().saturating_mul(size_of::<Rule>()),
-            |bytes, rule| {
-                let Rule {
-                    negate: _,
-                    anchored: _,
-                    dir_only: _,
-                    segs,
-                } = rule;
-                bytes.saturating_add(model::allocation::strings_bytes(segs, segs.capacity()))
-            },
-        )
+        let Self {
+            version: _,
+            rules,
+            secondary,
+        } = self;
+        rules
+            .iter()
+            .fold(
+                rules.capacity().saturating_mul(size_of::<Rule>()),
+                |bytes, rule| {
+                    let Rule {
+                        negate: _,
+                        anchored: _,
+                        dir_only: _,
+                        segs,
+                    } = rule;
+                    bytes.saturating_add(model::allocation::strings_bytes(segs, segs.capacity()))
+                },
+            )
+            .saturating_add(model::allocation::strings_bytes(
+                secondary,
+                secondary.capacity(),
+            ))
     }
 
     /// The default domain: md-only floor + dot-segment ignore, no custom rules,
@@ -809,6 +820,7 @@ impl Domain {
         Domain {
             version: cfg.version,
             rules: cfg.ignore.iter().filter_map(|p| Rule::parse(p)).collect(),
+            secondary: model::parse_secondary_prefixes_yaml(yaml),
         }
     }
 
@@ -864,6 +876,15 @@ impl Domain {
     #[must_use]
     pub fn has_rules(&self) -> bool {
         !self.rules.is_empty()
+    }
+
+    /// Declared secondary-place prefixes (`secondary:` in `meridian/domain.md`),
+    /// each normalized with a trailing `/`, sorted and deduplicated. Candidates
+    /// under any prefix here yield to candidates outside all of them during
+    /// stage-1 link and pin resolution.
+    #[must_use]
+    pub fn secondary_prefixes(&self) -> &[String] {
+        &self.secondary
     }
 
     /// Is `rel` — a workspace-relative path — in the HASH domain?
@@ -1055,6 +1076,10 @@ impl Domain {
 impl model::HashDomain for Domain {
     fn contains(&self, rel: &str) -> bool {
         Domain::contains(self, Path::new(rel))
+    }
+
+    fn secondary_prefixes(&self) -> &[String] {
+        Domain::secondary_prefixes(self)
     }
 }
 
@@ -1748,6 +1773,21 @@ mod tests {
             let p = Path::new(path);
             assert_eq!(d.exclusion_in_walked_dir(p), d.exclusion(p), "{path}");
         }
+    }
+
+    #[test]
+    fn secondary_prefixes_parse_and_normalize_equally_across_yaml_forms() {
+        let block = Domain::from_markdown(
+            "---\nversion: 2\nsecondary:\n  - \"past/\"  # older copy\n  - /archive/old\n  - past\n---\n# Domain\n",
+        );
+        let flow = Domain::from_markdown(
+            "---\nversion: 2\nsecondary: [\"archive/old/\", 'past/'] # comment\n---\n# Domain\n",
+        );
+        assert_eq!(block.secondary_prefixes(), &["archive/old/", "past/"]);
+        assert_eq!(flow.secondary_prefixes(), &["archive/old/", "past/"]);
+        assert_eq!(block, flow);
+        assert!(block.same_rules(&Domain::new()));
+        assert_ne!(block, Domain::new());
     }
 
     #[test]

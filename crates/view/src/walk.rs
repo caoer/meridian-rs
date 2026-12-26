@@ -108,6 +108,16 @@ pub fn walk(
     )
 }
 
+fn corpus_index_for(corpus: &model::RootedCorpus<'_>) -> model::CorpusIndex {
+    let mut index = corpus_index(corpus.ambient_docs());
+    if let Some(domain) = corpus.hash_domain()
+        && !domain.secondary_prefixes().is_empty()
+    {
+        index.set_secondary_prefixes(domain.secondary_prefixes());
+    }
+    index
+}
+
 /// [`walk`] against root-keyed corpus + mount table. Root is ambient; edges
 /// are root-aware (mounted root coloured against that root; unmounted → grey).
 ///
@@ -122,7 +132,7 @@ pub fn walk_rooted(
 ) -> Result<WalkReport, WalkError> {
     let world = Eager {
         corpus,
-        index: corpus_index(corpus.ambient_docs()),
+        index: corpus_index_for(corpus),
     };
     match walk_world(&world, mounts, root, direction, depth_bound) {
         Ok(report) => Ok(report),
@@ -692,7 +702,7 @@ pub fn lock_pin_colors_rooted_with_sources(
     let docs = corpus.ambient_docs();
     let world = Eager {
         corpus,
-        index: corpus_index(docs),
+        index: corpus_index_for(corpus),
     };
     let mut out = Vec::new();
     for (path, doc) in docs.iter().chain(extra_sources.iter()) {
@@ -719,7 +729,7 @@ pub fn lock_pin_colors_for_holders<'a>(
 ) -> Vec<PinColor> {
     let world = Eager {
         corpus,
-        index: corpus_index(corpus.ambient_docs()),
+        index: corpus_index_for(corpus),
     };
     let mut out = Vec::new();
     for (path, doc) in holders {

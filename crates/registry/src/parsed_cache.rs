@@ -495,11 +495,13 @@ pub(crate) fn adopt(
                 slots.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
                 let _ = sort_leaves.join();
             });
-            let index = model::CorpusIndex::from_sorted_aliases(
+            let mut index = model::CorpusIndex::from_sorted_aliases(
                 slots
                     .iter()
                     .map(|(name, slot)| (name.as_str(), slot.aliases())),
             );
+            let domain = fs::domain::Domain::load(&fs::WorkspaceRoot(workspace.to_path_buf()))?;
+            index.set_secondary_prefixes(domain.secondary_prefixes());
             let (slots_map, leaves_map) = std::thread::scope(|scope| {
                 let build_leaves = scope.spawn(|| leaves.into_iter().collect::<model::Leaves>());
                 let slots_map: Slots = slots.into_iter().collect();

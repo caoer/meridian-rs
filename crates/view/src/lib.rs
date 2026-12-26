@@ -223,7 +223,12 @@ fn project(
     exclusion: Option<ExclusionProbe<'_>>,
     base: Option<&BaseWalk<'_>>,
 ) -> duckdb::Result<()> {
-    let index = corpus_index(docs);
+    let mut index = corpus_index(docs);
+    if let Some(domain) = corpus.hash_domain()
+        && !domain.secondary_prefixes().is_empty()
+    {
+        index.set_secondary_prefixes(domain.secondary_prefixes());
+    }
     let mut rows = Rows::default();
     for (path, doc) in docs {
         collect_doc(path, doc, &index, &mut rows, corpus, mounts);

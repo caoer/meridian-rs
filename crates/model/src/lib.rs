@@ -2826,11 +2826,14 @@ impl Candidates {
 ///
 /// Houses the vault name/alias index the walk plane's stage 1 needs
 /// (`getFirstLinkpathDest` parity, contract §4.5): file basename → paths and
-/// frontmatter alias → paths, both lowercased (stage 1 is case-insensitive).
+/// frontmatter alias → paths, both lowercased (stage 1 is case-insensitive),
+/// plus optional normalized secondary-place prefixes declared in
+/// [`DOMAIN_CONFIG_PATH`] whose candidates yield to any candidate outside them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CorpusIndex {
     by_basename: NameTable,
     by_alias: NameTable,
+    secondary_prefixes: Option<Arc<Vec<String>>>,
 }
 
 impl CorpusIndex {
@@ -2838,6 +2841,69 @@ impl CorpusIndex {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Declared secondary-place prefixes (each normalized with a trailing `/`,
+    /// sorted and deduplicated). Candidates under any prefix here yield to a
+    /// candidate outside all of them during stage-1 link/ref resolution.
+    #[must_use]
+    pub fn secondary_prefixes(&self) -> &[String] {
+        self.secondary_prefixes
+            .as_deref()
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Set the secondary-place prefixes for this index.
+    pub fn set_secondary_prefixes(&mut self, prefixes: &[String]) {
+        let normalized = normalize_secondary_prefixes(prefixes);
+        if normalized.is_empty() {
+            self.secondary_prefixes = None;
+        } else if self.secondary_prefixes() != normalized.as_slice() {
+            self.secondary_prefixes = Some(Arc::new(normalized));
+        }
+    }
+
+    /// Return this index with the given secondary-place prefixes applied.
+    #[must_use]
+    pub fn with_secondary_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let normalized = normalize_secondary_prefixes(prefixes);
+        self.secondary_prefixes = (!normalized.is_empty()).then(|| Arc::new(normalized));
+        self
+    }
+
+    fn is_secondary(&self, path: &str) -> bool {
+        self.secondary_prefixes
+            .as_deref()
+            .is_some_and(|prefixes| prefixes.iter().any(|p| path.starts_with(p.as_str())))
+    }
+
+    fn apply_secondary_yield<'a>(&self, raw: Cow<'a, [String]>) -> Cow<'a, [String]> {
+        if raw.len() <= 1 || self.secondary_prefixes.is_none() {
+            return raw;
+        }
+        if !raw.iter().any(|p| self.is_secondary(p)) {
+            return raw;
+        }
+        if !raw.iter().any(|p| !self.is_secondary(p)) {
+            return raw;
+        }
+        Cow::Owned(
+            raw.iter()
+                .filter(|p| !self.is_secondary(p))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    fn secondary_isolated_heap_bytes(&self) -> usize {
+        self.secondary_prefixes.as_ref().map_or(0, |prefixes| {
+            allocation::arc_bytes::<Vec<String>>()
+                .saturating_add(allocation::strings_bytes(prefixes, prefixes.capacity()))
+        })
     }
 
     /// Heap owned by this index in isolation.
@@ -2849,6 +2915,7 @@ impl CorpusIndex {
                 self.by_alias
                     .heap_bytes_isolated(String::capacity, Candidates::isolated_heap_bytes),
             )
+            .saturating_add(self.secondary_isolated_heap_bytes())
     }
 
     /// Heap that this index adds beyond `prior` indexes (merkle-spec §6.4),
@@ -2864,6 +2931,18 @@ impl CorpusIndex {
         }
         let prior_basenames: Vec<&NameTable> = prior.iter().map(|idx| &idx.by_basename).collect();
         let prior_aliases: Vec<&NameTable> = prior.iter().map(|idx| &idx.by_alias).collect();
+        let secondary_delta = match &self.secondary_prefixes {
+            Some(prefixes)
+                if !prior.iter().any(|p| {
+                    p.secondary_prefixes
+                        .as_ref()
+                        .is_some_and(|other| Arc::ptr_eq(prefixes, other))
+                }) =>
+            {
+                self.secondary_isolated_heap_bytes()
+            }
+            _ => 0,
+        };
         self.by_basename
             .heap_bytes_delta(
                 &prior_basenames,
@@ -2877,13 +2956,18 @@ impl CorpusIndex {
                 Candidates::isolated_heap_bytes,
                 Candidates::shares_heap_with,
             ))
+            .saturating_add(secondary_delta)
     }
 
     /// Heap that this index adds to the generations already counted.
     pub fn shared_heap_bytes(&self, seen: &mut allocation::Seen) -> usize {
+        let secondary = match &self.secondary_prefixes {
+            Some(prefixes) if seen.first(prefixes) => self.secondary_isolated_heap_bytes(),
+            _ => 0,
+        };
         [&self.by_basename, &self.by_alias]
             .into_iter()
-            .fold(0usize, |sum, map| {
+            .fold(secondary, |sum, map| {
                 sum.saturating_add(map.heap_bytes(seen, String::capacity, Candidates::heap_bytes))
             })
     }
@@ -2910,6 +2994,7 @@ impl CorpusIndex {
         Self {
             by_basename: build_name_table(by_basename),
             by_alias: build_name_table(by_alias),
+            secondary_prefixes: None,
         }
     }
 
@@ -2920,6 +3005,9 @@ impl CorpusIndex {
         for alias in doc_aliases(doc) {
             add_to(&mut self.by_alias, alias, path, push_unique);
         }
+        if path == DOMAIN_CONFIG_PATH {
+            self.set_secondary_prefixes(&secondary_prefixes_from_doc(doc));
+        }
     }
 
     /// Index one document at the position a from-scratch build gives it: a
@@ -2929,6 +3017,9 @@ impl CorpusIndex {
     /// (merkle-spec §6.8), so the patched index equals the from-scratch one.
     pub fn insert_ordered(&mut self, path: &str, doc: &Document) {
         self.insert_ordered_aliases(path, &doc_aliases(doc));
+        if path == DOMAIN_CONFIG_PATH {
+            self.set_secondary_prefixes(&secondary_prefixes_from_doc(doc));
+        }
     }
 
     /// [`Self::insert_ordered`] from already-extracted aliases
@@ -2966,6 +3057,9 @@ impl CorpusIndex {
     /// from-scratch build over the remaining documents would never mint it.
     pub fn remove(&mut self, path: &str, doc: &Document) {
         self.remove_aliases(path, &doc_aliases(doc));
+        if path == DOMAIN_CONFIG_PATH {
+            self.secondary_prefixes = None;
+        }
     }
 
     /// [`remove`](Self::remove) by the aliases `path`'s document was indexed
@@ -3059,7 +3153,7 @@ impl CorpusIndex {
                     .cloned()
                     .collect();
                 if !narrowed.is_empty() {
-                    return Cow::Owned(narrowed);
+                    return self.apply_secondary_yield(Cow::Owned(narrowed));
                 }
             }
             self.by_alias.get(&key)
@@ -3068,7 +3162,8 @@ impl CorpusIndex {
                 .get(base)
                 .or_else(|| self.by_alias.get(&key))
         };
-        bucket.map_or(Cow::Borrowed(NONE), |paths| Cow::Borrowed(paths.as_slice()))
+        let raw = bucket.map_or(Cow::Borrowed(NONE), |paths| Cow::Borrowed(paths.as_slice()));
+        self.apply_secondary_yield(raw)
     }
 
     /// Sole address owner: resolve a ref spelling (`meridian-lock` ref,
@@ -3222,6 +3317,12 @@ pub trait HashDomain: std::fmt::Debug {
     /// `false` means "not hashed", never "not addressable": the excluded file
     /// is still served by every door the caller names a path at.
     fn contains(&self, rel: &str) -> bool;
+
+    /// Declared secondary-place prefixes whose candidates yield to any
+    /// candidate outside them during stage-1 link/ref resolution.
+    fn secondary_prefixes(&self) -> &[String] {
+        &[]
+    }
 }
 
 /// The existence question — "is there a file at this ambient-root-relative
@@ -4268,6 +4369,119 @@ fn fm_key_line<'a>(lines: &[&'a str], key: &str) -> Option<(usize, &'a str)> {
             None
         }
     })
+}
+
+/// The domain configuration page path (`meridian/domain.md`), shared so
+/// `model`, `fs`, and `view` speak one spelling.
+pub const DOMAIN_CONFIG_PATH: &str = "meridian/domain.md";
+
+/// Normalize declared secondary-place prefixes: trim whitespace and leading or
+/// trailing `/`, drop empty or `.`/`..`-bearing entries, append a single `/`
+/// for whole-segment prefix matching, sort and deduplicate.
+#[must_use]
+pub fn normalize_secondary_prefixes<I, S>(prefixes: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = prefixes
+        .into_iter()
+        .filter_map(|raw| {
+            let trimmed = strip_unquoted_comment(raw.as_ref())
+                .trim()
+                .trim_matches(['"', '\''])
+                .trim()
+                .trim_matches('/');
+            if trimmed.is_empty() {
+                return None;
+            }
+            let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.is_empty() || segs.iter().any(|s| *s == "." || *s == "..") {
+                return None;
+            }
+            let mut prefix = segs.join("/");
+            prefix.push('/');
+            Some(prefix)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Parse `secondary:` from a frontmatter block or bare YAML config text into
+/// normalized secondary-place prefixes. One reader shared by `model`,
+/// `fs::domain`, and `view::store`.
+#[must_use]
+pub fn parse_secondary_prefixes_yaml(yaml: &str) -> Vec<String> {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let Some((at, remainder)) = fm_key_line(&lines, "secondary") else {
+        return Vec::new();
+    };
+    let remainder = strip_unquoted_comment(remainder);
+    if let scalar::Scalar::Quoted(one) = scalar::decode(remainder)
+        && !is_flow_list(&one)
+    {
+        return normalize_secondary_prefixes([one]);
+    }
+    let value = fm_flow_join(&lines, at, scalar::text(remainder));
+    if !value.trim().is_empty() {
+        return parse_secondary_value(&value);
+    }
+    if let Some(flow) = fm_flow_below(&lines, at) {
+        return parse_secondary_value(&flow);
+    }
+    normalize_secondary_prefixes(fm_block_items(&lines, at))
+}
+
+/// Parse a `secondary:` value string (bare scalar or flow list `[a/, b/]`) into
+/// normalized secondary-place prefixes — matches what [`fm_value`] stores in
+/// SQL `frontmatter.value`.
+#[must_use]
+pub fn parse_secondary_value(value: &str) -> Vec<String> {
+    let trimmed = strip_unquoted_comment(value).trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut quote = None;
+    let items = inner.split(|c: char| {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            _ => {}
+        }
+        c == ',' && quote.is_none()
+    });
+    normalize_secondary_prefixes(items)
+}
+
+/// Extract normalized secondary-place prefixes from a parsed
+/// [`DOMAIN_CONFIG_PATH`] document.
+#[must_use]
+pub fn secondary_prefixes_from_doc(doc: &Document) -> Vec<String> {
+    let Some(fm) = find_frontmatter(&doc.root) else {
+        return Vec::new();
+    };
+    parse_secondary_prefixes_yaml(&doc.raw[fm.span.clone()])
+}
+
+/// Return the slice of `line` before an unquoted `#`.
+fn strip_unquoted_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote = 0u8;
+    for (i, &c) in bytes.iter().enumerate() {
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'#' {
+            return &line[..i];
+        }
+    }
+    line
 }
 
 /// The revision of stage 1's candidate and pick rule ([`pick_source_relative`]).
@@ -6661,6 +6875,44 @@ mod node_layout_tests {
             entries.iter().map(|(p, a)| (*p, a.as_slice())),
         );
         assert_eq!(bulk_rev, ordered);
+    }
+
+    #[test]
+    fn corpus_index_secondary_prefix_yields_on_whole_segments_and_tracks_heap() {
+        let empty = crate::build(String::new(), syntax::parse(""));
+        let domain_doc = crate::build(
+            "---\nsecondary:\n  - \"past/\"\n---\n# Domain\n".to_owned(),
+            syntax::parse("---\nsecondary:\n  - \"past/\"\n---\n# Domain\n"),
+        );
+
+        let mut idx = crate::CorpusIndex::new();
+        idx.insert("past/ab/id1/id1.md", &empty);
+        idx.insert("past-other/id2.md", &empty);
+        idx.insert("past/cd/id2.md", &empty);
+        idx.insert("past/ef/onlypast.md", &empty);
+        idx.insert("live/id1/id1.md", &empty);
+        idx.insert(crate::DOMAIN_CONFIG_PATH, &domain_doc);
+
+        assert_eq!(idx.secondary_prefixes(), &["past/"]);
+        // Primary wins unambiguously, even from inside the secondary folder.
+        assert_eq!(idx.linkpath_candidates("id1"), vec!["live/id1/id1.md"]);
+        assert_eq!(
+            idx.resolve_linkpath("id1", "past/ab/id1/sibling.md"),
+            Some("live/id1/id1.md".to_owned())
+        );
+        // Whole-segment boundary: `past-other/` is NOT under `past/`, so `past/` yields to it.
+        assert_eq!(idx.linkpath_candidates("id2"), vec!["past-other/id2.md"]);
+        // Past-only remains reachable.
+        assert_eq!(
+            idx.linkpath_candidates("onlypast"),
+            vec!["past/ef/onlypast.md"]
+        );
+        // Removing `meridian/domain.md` clears secondary prefixes.
+        let before_drop = idx.clone();
+        assert_eq!(idx.heap_bytes_delta(&[&before_drop]), 0);
+        idx.remove(crate::DOMAIN_CONFIG_PATH, &domain_doc);
+        assert_eq!(idx.secondary_prefixes(), [] as [String; 0]);
+        assert_eq!(idx.linkpath_candidates("id1").len(), 2);
     }
     /// Every node of every resident tree carries this layout, so a variant that
     /// grows past 32 payload bytes moves the residency ledger's per-node cost.
