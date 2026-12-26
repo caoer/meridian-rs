@@ -113,21 +113,19 @@ mod linux {
                  stops when its unit stops: {why}"
             );
             eprintln!("mrd: {line}");
-            say_in_voice(
-                socket,
-                &format!("client pid {}: {line}", std::process::id()),
-            );
+            say_in_voice(&format!("client pid {}: {line}", std::process::id()));
         }
     }
 
-    /// Append `line` to the daemon's voice file beside its socket (`<socket-stem>.log`), the
-    /// lane an investigator of a daemon loss reads; the caller's stderr may be discarded.
-    fn say_in_voice(socket: &Path, line: &str) {
+    /// Append `line` to the daemon's persistent voice file (`<cache-root>/registry/daemon.log`),
+    /// the lane an investigator of a daemon loss reads; the caller's stderr may be discarded.
+    fn say_in_voice(line: &str) {
         use std::io::Write as _;
-        if let Ok(mut voice) = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(socket.with_extension("log"))
+        if let Ok(path) = crate::daemon::voice_path()
+            && let Ok(mut voice) = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
         {
             let _ = writeln!(voice, "{line}");
         }
