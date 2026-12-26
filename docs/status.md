@@ -1936,7 +1936,7 @@ own, `mrd-engine-<socket-stem>-<pid>.scope` in `app.slice`: one
 `MemoryLow`. Only a daemon this call spawned and that won the flock (the
 pidfile names it) is moved; a flock loser has exited. No account bus: nothing
 is attempted. A call that fails leaves the daemon serving where it is and
-says so in one line, on stderr and in the daemon's `<socket-stem>.log`; it
+says so in one line, on stderr and in the daemon's `<cache-root>/registry/daemon.log`; it
 never fails the spawn. Any other cache root (a
 test sandbox, a fixture, a script that moves `HOME`) keeps its daemon in the caller's cgroup, so the
 caller's teardown still reaps it. Not Linux: unchanged.
@@ -1945,13 +1945,20 @@ caller's teardown still reaps it. Not Linux: unchanged.
 141, the status a shell gives a program ended by `SIGPIPE`, on every verb. A verb
 that writes prints after its write, so the write stands.
 
-#### The daemon's own lane — `<socket-stem>.log`
+#### The daemon's own lane — `<cache-root>/registry/daemon.log`
 
 **The auto-spawn gives the daemon a voice**, which a detached daemon otherwise
-lacks: its stderr is `<socket-stem>.log`, opened append beside the socket and
-pidfile keyed off the same stem —
-`$XDG_RUNTIME_DIR/mrd/<12hex>.log` on Linux, else
-`$HOME/.cache/mrd-run/<12hex>.log`. It carries the daemon's startup and
+lacks: its stderr is `<cache-root>/registry/daemon.log`, opened append inside
+the persistent registry directory beside `state.json` and the `socket` pointer
+(`${XDG_CACHE_HOME:-$HOME/.cache}/meridian/registry/daemon.log`). Placing it
+under the cache root rather than beside the socket under `$XDG_RUNTIME_DIR/mrd/`
+(which is a tmpfs on Linux) ensures the log survives a reboot and gives every
+client and daemon sharing a cache root the same path regardless of
+`XDG_RUNTIME_DIR`. When an older supervisor launches `mrd daemon` with stderr
+attached to the legacy runtime-directory `<socket-stem>.log`, the daemon
+mirrors `timing::say!` lines to `<cache-root>/registry/daemon.log` as well so
+operational lines survive a reboot while the supervisor's own runtime log tail
+continues to work. It carries the daemon's startup and
 shutdown lines, any refusal or panic it dies with, the registry's operational
 diagnostics and, while the mode is on, every `mrd-timing:` diagnostic, every
 measurement that degraded to stderr, and the `MRD_TIMING=1` form.
@@ -1962,8 +1969,8 @@ measurement that degraded to stderr, and the `MRD_TIMING=1` form.
   daemon that died at startup — panic, unresolvable layout, unbindable socket,
   poisoned state file — would present only as "5 seconds slower". The client
   polls 5 s, degrades to the ephemeral engine, never refuses.
-- **What a run that did not ask for the mode pays**: one file beside the
-  socket, a few lines per daemon lifetime, not per operation.
+- **What a run that did not ask for the mode pays**: one file in the registry
+  directory, a few lines per daemon lifetime, not per operation.
 - **The degrade quotes it.** When a daemon this run spawned never binds, the
   client reads back the region that child appended and names the cause on its
   own stderr, with the lane's path.
