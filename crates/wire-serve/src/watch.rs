@@ -1811,8 +1811,11 @@ fn snapshot_error(e: &std::io::Error) -> Box<ErrorBody> {
 /// [`reconcile`]'s priming arm).
 ///
 /// `Ok(false)`, with nothing changed, when a re-read races its leaf (the
-/// file moved past it, or vanished) or the watch is already primed: the
-/// caller falls back to [`reconcile`], the full snapshot under the flock.
+/// file moved past it, or vanished) or the watch is already primed: when
+/// unprimed, the caller drops `.meridian/write.lock` immediately and
+/// re-observes + re-captures [`PrimeSnapshot`] off-lock within its shared
+/// priming deadline (never running a full-corpus walk under the flock); when
+/// already primed, the caller settles the movers through `reconcile_seen`.
 ///
 /// # Errors
 /// A re-read fails with anything but absence.

@@ -5418,6 +5418,8 @@ fn pr742_r1_older_p1_map_prep_obs_err_notfound_returns_busy() {
         &ws_root,
         &registry,
         &std::io::Error::from(std::io::ErrorKind::NotFound),
+        None,
+        live_root_id(&ws_root.0),
     );
     assert_eq!(
         direct.code,
@@ -5498,4 +5500,491 @@ fn bench_prime_mover_race_flock_hold_350k() {
     eprintln!("BENCH_WRITER_FLOCK_WAIT_MS={writer_wait_ms:.2}");
     eprintln!("BENCH_PHASES={phases}");
     prime_res.expect("prime() must succeed");
+}
+
+// ---------------------------------------------------------------------------
+// PR #742 R2 follow-up: Prime Error Rule Table + ba898a35's 3 tightenings
+// ---------------------------------------------------------------------------
+
+/// PR #742 R2 P1 (`ring.rs:2886-2895`) + tightening #2:
+/// When an atomic `R1 -> R2` root swap completes mid-`PrimeSnapshot::take*`
+/// (so `ws_root.0.exists() == true` when `PrimeSnapshot` returns `Err`),
+/// `prime()` MUST NOT return hard `IoError` — it must evaluate
+/// `retire_if_published_root_invalid` unconditionally (collapsing `R1`'s stale
+/// published memo/feed) and retry on `R2` within the shared `prime_deadline`.
+#[cfg(unix)]
+#[test]
+fn pr742_r2_p1_prime_snapshot_atomic_swap_retries_on_r2_and_retires_r1() {
+    use model::bytes::{ByteIdentity, ByteLease, ByteRetention, RetainedBytes, SharedBytes};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct SimpleVersion(SharedBytes);
+    impl RetainedBytes for SimpleVersion {
+        fn identity(&self) -> ByteIdentity {
+            ByteIdentity {
+                digest: model::leaf_digest(self.0.as_bytes()),
+                len: self.0.len() as u64,
+            }
+        }
+        fn pin(&self) -> std::io::Result<Box<dyn ByteLease>> {
+            Ok(Box::new(self.0.clone()))
+        }
+    }
+
+    #[derive(Debug)]
+    struct SwapOnFirstRetain {
+        ws_root: std::path::PathBuf,
+        staging_r2: std::path::PathBuf,
+        old_r1: std::path::PathBuf,
+        calls: AtomicUsize,
+    }
+    impl ByteRetention for SwapOnFirstRetain {
+        fn retain(&self, bytes: Vec<u8>) -> std::io::Result<Arc<dyn RetainedBytes>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Complete atomic R1 -> R2 swap so ws_root.exists() is TRUE when Err returns.
+                std::fs::rename(&self.ws_root, &self.old_r1).unwrap();
+                std::fs::rename(&self.staging_r2, &self.ws_root).unwrap();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "simulated mid-walk vanish during completed R1->R2 swap",
+                ));
+            }
+            Ok(Arc::new(SimpleVersion(SharedBytes::from(bytes))))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let staging_r2 = dir.path().join("ws-r2-staging");
+    let old_r1 = dir.path().join("ws-r1-old");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    std::fs::create_dir_all(&staging_r2).unwrap();
+    std::fs::write(staging_r2.join("b.md"), body("b.md", 1)).unwrap();
+
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let id_r1 = crate::feed::dir_identity(&ws_root.0).unwrap();
+    let id_r2 = crate::feed::dir_identity(&staging_r2).unwrap();
+    assert_ne!(id_r1, id_r2);
+
+    // Pre-publish R1's memo + live feed so we can assert tightening #2 (unconditional retire).
+    let cache_r1 = registry.domain_cache(&ws_root.0);
+    let _ = observe(&registry, &ws_root, &cache_r1);
+    let (_, live_feed_r1) = registry.published_memo(&ws_root.0).unwrap();
+    let live_feed_r1 = live_feed_r1.expect("R1 live feed");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    live_feed_r1.set_drop_root_self(true);
+
+    let retention = Arc::new(SwapOnFirstRetain {
+        ws_root: ws_root.0.clone(),
+        staging_r2,
+        old_r1,
+        calls: AtomicUsize::new(0),
+    });
+    let ring = Arc::new(WorkspaceRing::with_retention(
+        &ws_root,
+        retention.clone() as Arc<dyn ByteRetention>,
+    ));
+    let _sub = ring.subscribe();
+
+    let res = ring.prime(&ws_root, &registry);
+    assert!(
+        res.is_ok(),
+        "prime() after completed atomic R1->R2 swap during PrimeSnapshot must retry onto R2 \
+         (never hard IoError); got {res:?}"
+    );
+    assert!(
+        live_feed_r1.root_lost(),
+        "tightening #2: R1 live feed must be retired/collapsed unconditionally (not short-circuited)"
+    );
+    assert_eq!(
+        ring.state().root_id,
+        Some(id_r2),
+        "ring must be primed on R2 root identity"
+    );
+}
+
+/// PR #742 R2 older P1 (`ring.rs:3557-3571`, `:2696`, `:2747`):
+/// Attempt-0 `domain_cache_for_ring` `NotFound` and `cycle_locked(Work::Prime)`
+/// `WriteLock::acquire_within` `NotFound` must map to `WorkspaceBusy` (retiring
+/// any stale published memo/feed), never hard `IoError`.
+#[cfg(unix)]
+#[test]
+fn pr742_r2_older_p1_prime_attempt0_notfound_and_flock_notfound_return_busy() {
+    // Sub-case A: attempt-0 domain_cache_for_ring on absent root -> WorkspaceBusy (never IoError).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws-missing");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let ring = registry.ring(&ws_root.0);
+        let _sub = registry.subscribe(&ws_root.0);
+        std::fs::remove_dir_all(&ws_root.0).unwrap();
+
+        let err = ring
+            .prime(&ws_root, &registry)
+            .expect_err("prime() on absent root must fail");
+        assert_eq!(
+            err.code,
+            ErrorCode::WorkspaceBusy,
+            "attempt-0 domain_cache_for_ring NotFound must return WorkspaceBusy, not IoError; \
+             got {err:?}"
+        );
+    }
+
+    // Sub-case B: cycle_locked(Work::Prime) WriteLock::acquire_within NotFound during swap gap
+    // -> retires stale live feed and returns WorkspaceBusy (never IoError).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws-flock-gap");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        let cache = registry.domain_cache(&ws_root.0);
+        let _ = observe(&registry, &ws_root, &cache);
+        let (_, live_feed) = registry.published_memo(&ws_root.0).unwrap();
+        let live_feed = live_feed.expect("live feed");
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        live_feed.set_drop_root_self(true);
+
+        let ring = registry.ring(&ws_root.0);
+        let _sub = registry.subscribe(&ws_root.0);
+        let (snap_announced, snap_resume) = ring.pause_next_prime_snapshot();
+
+        let err = std::thread::scope(|scope| {
+            let ring_ref = &ring;
+            let ws_ref = &ws_root;
+            let reg_ref = &registry;
+            let handle = scope.spawn(move || ring_ref.prime(ws_ref, reg_ref));
+
+            snap_announced
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            let moved = ws_ref.0.with_file_name("ws-flock-gap-old");
+            std::fs::rename(&ws_ref.0, &moved).unwrap();
+            snap_resume.send(()).unwrap();
+            handle.join().unwrap()
+        })
+        .expect_err("prime() hitting swap gap before WriteLock::acquire_within must fail");
+
+        assert_eq!(
+            err.code,
+            ErrorCode::WorkspaceBusy,
+            "cycle_locked(Work::Prime) WriteLock::acquire_within NotFound must return \
+             WorkspaceBusy, never IoError; got {err:?}"
+        );
+        assert!(
+            live_feed.root_lost(),
+            "cycle_locked(Work::Prime) WriteLock NotFound must retire/collapse stale live feed"
+        );
+    }
+}
+
+/// PR #742 R2 P2 #1 (`ring.rs:2746-2748`, `:2859-2870`):
+/// Transient `WouldBlock`/`TimedOut`/`ConnectionAborted` from `door_observation`
+/// during `was_unprimed` priming must map to `WorkspaceBusy` (never `IoError`),
+/// a completed `R1 -> R2` swap retries within shared `prime_deadline` while
+/// retiring stale state, a swap gap returns `WorkspaceBusy`, and a persistent
+/// I/O error on an intact root preserves `IoError`.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr742_r2_p2_1_prime_door_observation_transient_busy_returns_workspace_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws-obs-busy");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let cache = registry.domain_cache(&ws_root.0);
+    let _ = observe(&registry, &ws_root, &cache);
+    let (_, live_feed) = registry.published_memo(&ws_root.0).unwrap();
+    let live_feed = live_feed.expect("live feed");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    live_feed.set_drop_root_self(true);
+
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    let pre_id = live_root_id(&ws_root.0);
+    let future_deadline = Instant::now() + Duration::from_secs(5);
+
+    // 1. Transient WouldBlock / TimedOut / ConnectionAborted on intact root -> WorkspaceBusy (no retry).
+    for kind in [
+        std::io::ErrorKind::WouldBlock,
+        std::io::ErrorKind::TimedOut,
+        std::io::ErrorKind::ConnectionAborted,
+    ] {
+        let io_err = std::io::Error::from(kind);
+        match ring.classify_prime_door_obs_err(
+            &ws_root,
+            &registry,
+            &io_err,
+            pre_id,
+            0,
+            3,
+            future_deadline,
+        ) {
+            PrimeObsErrOutcome::Fail(err) => assert_eq!(
+                err.code,
+                ErrorCode::WorkspaceBusy,
+                "door_observation {kind:?} must map to WorkspaceBusy, not IoError; got {err:?}"
+            ),
+            PrimeObsErrOutcome::Retry => {
+                panic!(
+                    "door_observation {kind:?} on intact root must return WorkspaceBusy, not retry"
+                )
+            }
+        }
+    }
+
+    // 2. Genuine environmental IoError on intact root -> IoError (no retry).
+    let perm_err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    match ring.classify_prime_door_obs_err(
+        &ws_root,
+        &registry,
+        &perm_err,
+        pre_id,
+        0,
+        3,
+        future_deadline,
+    ) {
+        PrimeObsErrOutcome::Fail(err) => assert_eq!(
+            err.code,
+            ErrorCode::IoError,
+            "door_observation PermissionDenied on intact root must preserve IoError; got {err:?}"
+        ),
+        PrimeObsErrOutcome::Retry => {
+            panic!("intact-root PermissionDenied must not retry")
+        }
+    }
+
+    // 3. Completed R1 -> R2 swap during door_observation -> retires stale R1 feed & retries on R2.
+    let moved = ws_root.0.with_file_name("ws-obs-busy-old");
+    std::fs::rename(&ws_root.0, &moved).unwrap();
+    std::fs::create_dir_all(&ws_root.0).unwrap();
+    std::fs::write(ws_root.0.join("b.md"), body("b.md", 1)).unwrap();
+    let swap_err = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+    assert!(
+        matches!(
+            ring.classify_prime_door_obs_err(
+                &ws_root,
+                &registry,
+                &swap_err,
+                pre_id,
+                0,
+                3,
+                future_deadline,
+            ),
+            PrimeObsErrOutcome::Retry
+        ),
+        "completed R1->R2 swap with budget remaining must retry on R2"
+    );
+    assert!(
+        live_feed.root_lost(),
+        "completed R1->R2 swap during door_observation must retire stale R1 live feed"
+    );
+
+    // 4. Expired shared deadline on completed swap -> WorkspaceBusy (no retry).
+    let expired_deadline = Instant::now()
+        .checked_sub(Duration::from_millis(10))
+        .unwrap();
+    match ring.classify_prime_door_obs_err(
+        &ws_root,
+        &registry,
+        &swap_err,
+        pre_id,
+        0,
+        3,
+        expired_deadline,
+    ) {
+        PrimeObsErrOutcome::Fail(err) => assert_eq!(
+            err.code,
+            ErrorCode::WorkspaceBusy,
+            "expired shared deadline on swap must return WorkspaceBusy; got {err:?}"
+        ),
+        PrimeObsErrOutcome::Retry => panic!("expired shared deadline must not retry"),
+    }
+}
+
+/// PR #742 R2 P2 #3 + tightening #1 (`ring.rs:2829`):
+/// All `MAX_PRIME_ATTEMPTS` share one `prime_deadline = Instant::now() + self.prime_budget`
+/// (no budget multiplication across retries), while `attempt == 0` stays non-failing
+/// on zero/tight `prime_budget` when uncontended.
+#[cfg(unix)]
+#[test]
+fn pr742_r2_p2_3_shared_prime_deadline_and_attempt0_zero_budget_uncontended() {
+    // Sub-case A: attempt 0 spends past prime_budget and hits PrimeRaced -> must NOT
+    // start attempt 1 with a fresh budget; returns WorkspaceBusy immediately.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws-deadline");
+        std::fs::create_dir_all(&ws).unwrap();
+        let a = ws.join("a.md");
+        std::fs::write(&a, body("a.md", 0)).unwrap();
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        let cache = registry.domain_cache(&ws_root.0);
+        let _ = observe(&registry, &ws_root, &cache);
+
+        let mut ring = WorkspaceRing::new(&ws_root);
+        ring.prime_budget = Duration::from_millis(80);
+        let ring = Arc::new(ring);
+        let _sub = ring.subscribe();
+
+        let (snap_announced, snap_resume) = ring.pause_next_prime_snapshot();
+        let (memo_announce, memo_announced) = std::sync::mpsc::channel();
+        let (memo_resume, memo_resumed) = std::sync::mpsc::channel();
+        *ring.pause_after_memo_observation.lock().unwrap() = Some((memo_announce, memo_resumed));
+
+        let res = std::thread::scope(|scope| {
+            let ring_ref = &ring;
+            let ws_ref = &ws_root;
+            let reg_ref = &registry;
+            let handle = scope.spawn(move || ring_ref.prime(ws_ref, reg_ref));
+
+            snap_announced
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            // Spend beyond the 80ms shared prime_budget during attempt 0.
+            std::thread::sleep(Duration::from_millis(120));
+            std::fs::write(&a, body("a.md", 1)).unwrap();
+            let _ = observe(reg_ref, ws_ref, &cache);
+            snap_resume.send(()).unwrap();
+
+            memo_announced
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            std::fs::write(&a, body("a.md", 2)).unwrap();
+            memo_resume.send(()).unwrap();
+
+            handle.join().unwrap()
+        });
+
+        let err = res.expect_err(
+            "prime() must not start attempt 1 after shared prime_deadline has already expired",
+        );
+        assert_eq!(
+            err.code,
+            ErrorCode::WorkspaceBusy,
+            "expired shared prime_deadline must return WorkspaceBusy; got {err:?}"
+        );
+    }
+
+    // Sub-case B (tightening #1): zero prime_budget on attempt 0 still succeeds when uncontended.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws-zero-budget");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+
+        let mut ring = WorkspaceRing::new(&ws_root);
+        ring.prime_budget = Duration::ZERO;
+        let ring = Arc::new(ring);
+        let _sub = ring.subscribe();
+
+        ring.prime(&ws_root, &registry).expect(
+            "tightening #1: attempt 0 with zero prime_budget must succeed when uncontended",
+        );
+    }
+}
+
+/// PR #742 R2 P2 #2 + tightening #3 (`ring.rs:888-955`):
+/// When `R1 -> R2` happens AND a concurrent reader already retired `R1` and
+/// published a valid `Cache(R2)` (so `retire_if_published_root_invalid` returns
+/// `false`), a non-`NotFound` error from `WriteLock::acquire_within` during
+/// handover abandon (`try_abandon_replaced_root_under_flock`) MUST still map to
+/// `WorkspaceBusy` (via `pre_root_id` / `expected` root comparison), never `IoError`.
+#[cfg(unix)]
+#[test]
+fn pr742_r2_p2_2_handover_write_lock_concurrent_r2_republication_returns_busy() {
+    let mut world = World::new(false);
+    let _ = numbered_review(&mut world);
+    assert!(world.ring.has_untold(), "precondition: R1 open hole exists");
+
+    // Replace R1 with R2 where `.meridian` is a regular file (so WriteLock::acquire_within
+    // fails with AlreadyExists — NOT NotFound and NOT WouldBlock), AND warm Cache(R2) so
+    // `registry.retire_if_published_root_invalid(&ws_root.0)` returns FALSE!
+    let moved = world.root.0.with_file_name("ws-r2-repub-old");
+    std::fs::rename(&world.root.0, &moved).unwrap();
+    std::fs::create_dir_all(&world.root.0).unwrap();
+    std::fs::write(world.root.0.join("b.md"), body("b.md", 0)).unwrap();
+    assert!(
+        world
+            .registry
+            .retire_if_published_root_invalid(&world.root.0)
+    );
+    let cache_r2 = world.registry.domain_cache(&world.root.0);
+    let _ = observe(&world.registry, &world.root, &cache_r2);
+    // Replace `.meridian` with a regular file after observing R2.
+    let dot_m = world.root.0.join(".meridian");
+    if dot_m.exists() {
+        std::fs::remove_dir_all(&dot_m).unwrap();
+    }
+    std::fs::write(&dot_m, "not a directory").unwrap();
+    assert!(
+        !world
+            .registry
+            .retire_if_published_root_invalid(&world.root.0),
+        "precondition: Cache(R2) is published and valid for R2, so retire_if_published_root_invalid is false"
+    );
+
+    let err = world
+        .ring
+        .try_abandon_replaced_root_under_flock(&world.root, &world.registry)
+        .expect_err("try_abandon_replaced_root_under_flock must fail when R2 .meridian is a file");
+    assert_eq!(
+        err.code,
+        ErrorCode::WorkspaceBusy,
+        "tightening #3: handover WriteLock non-NotFound error after R1->R2 + concurrent R2 \
+         re-publication must return WorkspaceBusy (not IoError); got {err:?}"
+    );
+
+    // Direct check of map_prep_obs_err under concurrent R2 re-publication:
+    // retire_if_published_root_invalid is false (Cache(R2) matches R2), yet
+    // pre_root_id (R1) != live R2 -> must map non-NotFound error to WorkspaceBusy,
+    // while an intact root (pre_root_id == live R2) preserves IoError.
+    let r1_id = crate::feed::dir_identity(&moved).ok();
+    let r2_id = crate::feed::dir_identity(&world.root.0).ok();
+    assert_ne!(r1_id, r2_id);
+    let perm_err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let busy =
+        WorkspaceRing::map_prep_obs_err(&world.root, &world.registry, &perm_err, None, r1_id);
+    assert_eq!(
+        busy.code,
+        ErrorCode::WorkspaceBusy,
+        "tightening #3: map_prep_obs_err with stale pre_root_id after concurrent R2 \
+         re-publication must return WorkspaceBusy; got {busy:?}"
+    );
+    let intact =
+        WorkspaceRing::map_prep_obs_err(&world.root, &world.registry, &perm_err, None, r2_id);
+    assert_eq!(
+        intact.code,
+        ErrorCode::IoError,
+        "map_prep_obs_err on intact root must preserve genuine IoError; got {intact:?}"
+    );
 }
