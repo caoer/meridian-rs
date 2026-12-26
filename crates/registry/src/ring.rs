@@ -114,6 +114,9 @@ pub struct WorkspaceRing {
     registered: bool,
     /// Live subscriptions — drives detection and reaper exemption.
     subscribers: AtomicUsize,
+    /// Single-flight claim for this ring's background detect worker thread so
+    /// N subscribers share at most one detector off their delivery loops.
+    detect_worker_running: AtomicBool,
     /// Active published write doors / run commits holding an eviction pin
     /// acquired under `Registry::rings` lock.
     active_doors: AtomicUsize,
@@ -496,6 +499,7 @@ impl WorkspaceRing {
             retention,
             registered,
             subscribers: AtomicUsize::new(0),
+            detect_worker_running: AtomicBool::new(false),
             active_doors: AtomicUsize::new(0),
             served: Mutex::new(BTreeMap::new()),
             next_sub: AtomicU64::new(0),
@@ -652,6 +656,25 @@ impl WorkspaceRing {
     #[must_use]
     pub fn has_subscribers(&self) -> bool {
         self.subscribers.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether a background detect worker is currently running for this ring.
+    #[must_use]
+    pub(crate) fn is_detect_worker_running(&self) -> bool {
+        self.detect_worker_running.load(Ordering::Acquire)
+    }
+
+    /// Atomically claim the single background detect worker slot for this ring.
+    #[must_use]
+    pub(crate) fn try_claim_detect_worker(&self) -> bool {
+        self.detect_worker_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Release the background detect worker slot when the worker thread exits.
+    pub(crate) fn release_detect_worker(&self) {
+        self.detect_worker_running.store(false, Ordering::Release);
     }
 
     /// Whether this ring was minted by `Registry::new_ring` (and must still be
@@ -1073,7 +1096,7 @@ impl WorkspaceRing {
             return Err(Self::busy_err(format!("{what}: workspace root replaced")));
         }
         match self.drain_inner(ws_root, staged, locked, None, None, Some(&fresh)) {
-            DrainOutcome::Done(told) => Ok(told),
+            DrainOutcome::Done { told, .. } => Ok(told),
             DrainOutcome::RootReplaced => {
                 let _ = registry.require_published_cache_root(&ws_root.0, cache);
                 Err(Self::busy_err(format!(
@@ -1094,17 +1117,38 @@ impl WorkspaceRing {
         deadline: Instant,
         what: &str,
     ) -> Result<bool, Box<ErrorBody>> {
+        Ok(self
+            .drain_within_checked_outcome(
+                ws_root, registry, cache, checked, locked, deadline, what,
+            )?
+            .0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_within_checked_outcome(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        checked: &crate::registry::CheckedRoot,
+        locked: bool,
+        deadline: Instant,
+        what: &str,
+    ) -> Result<(bool, bool), Box<ErrorBody>> {
         let fresh = self.require_published_prime_root(ws_root, registry, cache, what)?;
         if !checked.still_matches(&ws_root.0) {
             let _ = registry.require_published_cache_root(&ws_root.0, cache);
             return Err(Self::busy_err(format!("{what}: workspace root replaced")));
         }
         match self.drain_inner(ws_root, None, locked, None, Some(deadline), Some(&fresh)) {
-            DrainOutcome::Done(told) => {
+            DrainOutcome::Done {
+                told,
+                retryable_debt_fault,
+            } => {
                 if Instant::now() >= deadline && self.has_untold_or_debt() {
                     return Err(Self::busy_err("pre-handover hole drain exceeded deadline"));
                 }
-                Ok(told)
+                Ok((told, retryable_debt_fault))
             }
             DrainOutcome::RootReplaced => {
                 let _ = registry.require_published_cache_root(&ws_root.0, cache);
@@ -1201,12 +1245,13 @@ impl WorkspaceRing {
                 ));
             }
             let Some(step) = state.watch.step(seen) else {
-                state.watch.take_scope(&seen.scope);
+                let retired = state.watch.take_scope(&seen.scope);
                 #[cfg(unix)]
                 if allow_root_transition && state.holes.is_empty() && !state.watch.has_debt() {
                     state.root_id = checked.root_id();
                 }
                 drop(state);
+                drop(retired);
                 let _ = self.require_published_prime_root(
                     ws_root,
                     registry,
@@ -1658,7 +1703,7 @@ impl WorkspaceRing {
             "flock.hold.handover",
             "pre-handover hole drain",
         )?;
-        let told = self.drain_within_checked(
+        let (told, retryable_debt_fault) = self.drain_within_checked_outcome(
             ws_root,
             registry,
             &cache,
@@ -1674,11 +1719,20 @@ impl WorkspaceRing {
             "pre-handover hole drain",
         )?;
         let state = self.state();
-        if !state.holes.is_empty() || state.watch.has_debt() {
+        if !state.holes.is_empty()
+            || retryable_debt_fault
+            || (state.watch.has_debt() && Instant::now() >= deadline)
+        {
             return Err(Self::busy_err(
-                "dirty workspace retained untold holes or unsettled hook debt during \
+                "dirty workspace retained untold holes or retryable unsettled hook debt during \
                  pre-handover hole drain",
             ));
+        }
+        if state.watch.has_debt() {
+            return Err(io_error_body(&std::io::Error::other(
+                "skipped_io workspace retained unreadable or disk-moved hook debt during \
+                 pre-handover hole drain",
+            )));
         }
         Ok(told)
     }
@@ -2163,9 +2217,11 @@ impl WorkspaceRing {
             let mut state = self.state_to_push();
             let at_before = state.watch.root() == Some(&frame.delta.root_before);
             let retired = at_before.then(|| {
-                state
-                    .watch
-                    .follow_blind(&frame.delta.files, &frame.delta.root_after)
+                state.watch.follow_blind(
+                    &frame.delta.files,
+                    frame.rescope.is_some(),
+                    &frame.delta.root_after,
+                )
             });
             state.ring.advance(frame);
             retired
@@ -2340,7 +2396,7 @@ impl WorkspaceRing {
         if pause() {
             return Ok(false);
         }
-        self.cycle(ws_root, registry, floor_due)
+        self.cycle_unless(ws_root, registry, floor_due, &pause)
     }
 
     /// Establish baseline and return the settled `(root, tip seq)` — at
@@ -2430,11 +2486,28 @@ impl WorkspaceRing {
         registry: &crate::Registry,
         force_floor: bool,
     ) -> Result<bool, Box<ErrorBody>> {
+        self.cycle_unless(ws_root, registry, force_floor, &|| false)
+    }
+
+    fn cycle_unless(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        force_floor: bool,
+        pause: &impl Fn() -> bool,
+    ) -> Result<bool, Box<ErrorBody>> {
         let (was_unprimed, rescopes) = {
             let state = self.state();
             (state.watch.root().is_none(), state.watch.rescopes())
         };
-        let result = self.cycle_inner(ws_root, registry, force_floor, was_unprimed, rescopes);
+        let result = self.cycle_inner(
+            ws_root,
+            registry,
+            force_floor,
+            was_unprimed,
+            rescopes,
+            pause,
+        );
         if !was_unprimed && result.is_err() {
             self.state().last_detect = Some(Instant::now());
         }
@@ -2449,6 +2522,7 @@ impl WorkspaceRing {
         force_floor: bool,
         was_unprimed: bool,
         rescopes: u64,
+        pause: &impl Fn() -> bool,
     ) -> Result<bool, Box<ErrorBody>> {
         let floor_started = Instant::now();
         // First what the write doors numbered: it needs no observation.
@@ -2504,15 +2578,24 @@ impl WorkspaceRing {
                 registry
                     .backstop(&ws_root.0, &cache)
                     .map_err(|e| io_error_body(&e))?;
+                if !was_unprimed && pause() {
+                    return Ok(told);
+                }
                 // Row A: drain open places between the unlocked backstop and
                 // door_observation passes so subscribers do not wait through both.
                 if !was_unprimed {
                     told |= self.drain_counted(ws_root, None, false, Some(&mut waited));
                 }
             }
+            if !was_unprimed && pause() {
+                return Ok(told);
+            }
             registry
                 .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                 .map_err(|e| io_error_body(&e))?;
+            if !was_unprimed && pause() {
+                return Ok(told);
+            }
             if !was_unprimed {
                 told |= self.drain_counted(ws_root, None, false, Some(&mut waited));
             }
@@ -2619,6 +2702,7 @@ impl WorkspaceRing {
                     force_floor,
                     floor_started,
                     work,
+                    pause,
                 )? {
                     Locked::Done { told, .. } => return Ok(told),
                     Locked::StalePair
@@ -2644,6 +2728,9 @@ impl WorkspaceRing {
         // once more; the second time what the memo holds is numbered as it is,
         // so edits that keep coming delay a frame by one round, not for good.
         for last in [false, true] {
+            if pause() {
+                return Ok(told);
+            }
             if last {
                 if force_floor {
                     registry
@@ -2682,14 +2769,31 @@ impl WorkspaceRing {
             };
             #[cfg(test)]
             park(&self.pause_after_stage);
+            if pause() {
+                return Ok(told);
+            }
             let work = Work::Tell { staged, last };
-            match self.cycle_locked(ws_root, registry, &cache, force_floor, floor_started, work)? {
+            match self.cycle_locked(
+                ws_root,
+                registry,
+                &cache,
+                force_floor,
+                floor_started,
+                work,
+                pause,
+            )? {
                 Locked::Done { told: now, left } => {
                     told |= now;
+                    if pause() {
+                        return Ok(told);
+                    }
                     told |= self.drain_counted(ws_root, left, false, Some(&mut waited));
                     return Ok(told);
                 }
                 Locked::Raced(left) => {
+                    if pause() {
+                        return Ok(told);
+                    }
                     told |= self.drain_counted(ws_root, Some(left), false, Some(&mut waited));
                 }
                 Locked::StalePair => {
@@ -2720,7 +2824,7 @@ impl WorkspaceRing {
     #[cfg(test)]
     fn drain(&self, ws_root: &fs::WorkspaceRoot, ready: Option<Staged>, flocked: bool) -> bool {
         match self.drain_inner(ws_root, ready, flocked, None, None, None) {
-            DrainOutcome::Done(told) => told,
+            DrainOutcome::Done { told, .. } => told,
             DrainOutcome::RootReplaced => false,
         }
     }
@@ -2734,7 +2838,7 @@ impl WorkspaceRing {
         waited: Option<&mut Option<u64>>,
     ) -> bool {
         match self.drain_inner(ws_root, ready, flocked, waited, None, None) {
-            DrainOutcome::Done(told) => told,
+            DrainOutcome::Done { told, .. } => told,
             DrainOutcome::RootReplaced => false,
         }
     }
@@ -2750,6 +2854,7 @@ impl WorkspaceRing {
         checked: Option<&crate::registry::CheckedRoot>,
     ) -> DrainOutcome {
         let mut told = false;
+        let mut retryable_debt_fault = false;
         loop {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
@@ -2962,7 +3067,10 @@ impl WorkspaceRing {
         // While a place is open its file's old body stays the lagging one: the
         // step that moves the file next takes the open change to the hooks.
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            return DrainOutcome::Done(told);
+            return DrainOutcome::Done {
+                told,
+                retryable_debt_fault,
+            };
         }
         if checked.map_or_else(
             || !self.disk_matches_ring_root(&ws_root.0),
@@ -2979,7 +3087,8 @@ impl WorkspaceRing {
             settled.then(|| state.watch.behind()).flatten()
         };
         if let Some(behind) = behind {
-            let bodies = behind.read(ws_root);
+            let (bodies, read_retryable_fault) = behind.read_with_fault(ws_root);
+            retryable_debt_fault |= read_retryable_fault;
             if checked.map_or_else(
                 || !self.disk_matches_ring_root(&ws_root.0),
                 |c| !c.still_matches(&ws_root.0),
@@ -3014,7 +3123,9 @@ impl WorkspaceRing {
                         timing::say!(
                             "registry: drain debt before pin_bytes failed for {path}: {e}"
                         );
-                        if !is_retryable_pin_error(&e) {
+                        if is_retryable_pin_error(&e) {
+                            retryable_debt_fault = true;
+                        } else {
                             clear_without_effects.push(path.clone());
                         }
                         continue;
@@ -3025,7 +3136,9 @@ impl WorkspaceRing {
                     Ok(None) => continue,
                     Err(e) => {
                         timing::say!("registry: drain debt after pin_bytes failed for {path}: {e}");
-                        if !is_retryable_pin_error(&e) {
+                        if is_retryable_pin_error(&e) {
+                            retryable_debt_fault = true;
+                        } else {
                             clear_without_effects.push(path.clone());
                         }
                         continue;
@@ -3053,6 +3166,9 @@ impl WorkspaceRing {
                 None
             };
             let can_emit_frame = flocked || debt_flock.is_some();
+            if needs_frame && !can_emit_frame {
+                retryable_debt_fault = true;
+            }
             let retired = {
                 let mut state = self.state_to_push();
                 if !state.drain_root_matches(checked, &ws_root.0) {
@@ -3113,7 +3229,10 @@ impl WorkspaceRing {
             drop(debt_flock);
             drop(retired);
         }
-        DrainOutcome::Done(told)
+        DrainOutcome::Done {
+            told,
+            retryable_debt_fault,
+        }
     }
 
     /// Does the baseline stand on the memo's root and scope as they are now?
@@ -3172,7 +3291,7 @@ impl WorkspaceRing {
     /// - A frame staged from a root the watch left, or to one the memo left, is
     ///   not published: a door may have numbered the same change ahead of its
     ///   commit, and [`Self::drain`] then puts the staged frame in that place.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn cycle_locked(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -3181,6 +3300,7 @@ impl WorkspaceRing {
         force_floor: bool,
         floor_started: Instant,
         work: Work,
+        pause: &impl Fn() -> bool,
     ) -> Result<Locked, Box<ErrorBody>> {
         let priming = matches!(work, Work::Prime(_));
         let full = force_floor || priming;
@@ -3191,15 +3311,6 @@ impl WorkspaceRing {
         } else {
             "flock.hold.detect"
         };
-        let acquired = if priming {
-            // Priming waits for the flock: the slow-op ledger's `flock.wait`.
-            let wait = timing::op::phase("flock.wait");
-            let acquired = fs::WriteLock::acquire_within(ws_root, self.prime_budget);
-            wait.stop();
-            acquired
-        } else {
-            fs::WriteLock::acquire(ws_root)
-        };
         // What an unpublished cycle leaves: the staged frame, for the writer
         // that numbers the same change.
         let unpublished = |work: Work| Locked::Done {
@@ -3208,6 +3319,18 @@ impl WorkspaceRing {
                 Work::Tell { staged, .. } => staged,
                 Work::Prime(_) => None,
             },
+        };
+        if !priming && pause() {
+            return Ok(unpublished(work));
+        }
+        let acquired = if priming {
+            // Priming waits for the flock: the slow-op ledger's `flock.wait`.
+            let wait = timing::op::phase("flock.wait");
+            let acquired = fs::WriteLock::acquire_within(ws_root, self.prime_budget);
+            wait.stop();
+            acquired
+        } else {
+            fs::WriteLock::acquire(ws_root)
         };
         let Ok(write_lock) = acquired.map(|lock| lock.timed(holder)) else {
             // A write is in flight; its change keeps. A full cycle that lost
@@ -3543,7 +3666,10 @@ impl WorkspaceRing {
         let record_moves = match &evidence {
             Some((Ok(moved), _)) => RecordMoves::Journal(moved),
             Some((Err(leaves), _)) => RecordMoves::Whole(leaves),
-            None => RecordMoves::Blind(&frame.delta.files),
+            None => RecordMoves::Blind {
+                files: &frame.delta.files,
+                rescoped: frame.rescope.is_some(),
+            },
         };
         let RecordDebtPeek {
             at_before: at_before_peek,
@@ -3632,7 +3758,11 @@ impl WorkspaceRing {
                         .watch
                         .follow_written(ws_root, moved, written_prepared, &scope, &onto)
                 }
-                None => state.watch.follow_blind(&frame.delta.files, &onto),
+                None => {
+                    state
+                        .watch
+                        .follow_blind(&frame.delta.files, frame.rescope.is_some(), &onto)
+                }
             });
             break (debt_retired, follow_retired, all_debt_handles);
         };
@@ -3707,8 +3837,8 @@ impl WorkspaceRing {
                 return None;
             }
             let Some(step) = state.watch.step(seen) else {
-                if state.watch.root() == Some(&seen.root) {
-                    state.watch.take_scope(&seen.scope);
+                let retired = if state.watch.root() == Some(&seen.root) {
+                    let retired = state.watch.take_scope(&seen.scope);
                     #[cfg(unix)]
                     if let Some(c) = checked
                         && state.holes.is_empty()
@@ -3716,8 +3846,12 @@ impl WorkspaceRing {
                     {
                         state.root_id = c.root_id();
                     }
-                }
-                return Some((false, None));
+                    Some(retired)
+                } else {
+                    None
+                };
+                drop(state);
+                return Some((false, retired));
             };
             if !has_reader {
                 let RingState {
@@ -3780,8 +3914,8 @@ impl WorkspaceRing {
                 return None;
             }
             let Some(step) = state.watch.step_moved(root_after, scope, moves) else {
-                if state.watch.root() == Some(root_after) {
-                    state.watch.take_scope(scope);
+                let retired = if state.watch.root() == Some(root_after) {
+                    let retired = state.watch.take_scope(scope);
                     #[cfg(unix)]
                     if let Some(c) = checked
                         && state.holes.is_empty()
@@ -3789,8 +3923,12 @@ impl WorkspaceRing {
                     {
                         state.root_id = c.root_id();
                     }
-                }
-                return Some((false, None));
+                    Some(retired)
+                } else {
+                    None
+                };
+                drop(state);
+                return Some((false, retired));
             };
             if !has_reader {
                 let RingState {
@@ -4011,20 +4149,26 @@ impl WorkspaceRing {
                 }
             }
             Some(SettleBehind::ScopeOnly { root, scope }) => {
-                let mut state = self.state_to_push();
-                if !checked.still_matches(&ws_root.0) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "workspace root replaced during settle",
-                    ));
-                }
-                if state.watch.root() == Some(&root) {
-                    state.watch.take_scope(&scope);
-                    #[cfg(unix)]
-                    if state.holes.is_empty() && !state.watch.has_debt() {
-                        state.root_id = checked.root_id();
+                let retired = {
+                    let mut state = self.state_to_push();
+                    if !checked.still_matches(&ws_root.0) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "workspace root replaced during settle",
+                        ));
                     }
-                }
+                    if state.watch.root() == Some(&root) {
+                        let retired = state.watch.take_scope(&scope);
+                        #[cfg(unix)]
+                        if state.holes.is_empty() && !state.watch.has_debt() {
+                            state.root_id = checked.root_id();
+                        }
+                        Some(retired)
+                    } else {
+                        None
+                    }
+                };
+                drop(retired);
             }
             Some(SettleBehind::Moved { root, scope, moves }) => {
                 #[cfg(test)]
@@ -4706,7 +4850,10 @@ impl wire_serve::seq::SeqSink for DoorPlane<'_> {
 enum RecordMoves<'a> {
     Journal(&'a BTreeMap<String, Option<[u8; 32]>>),
     Whole(&'a BTreeMap<String, [u8; 32]>),
-    Blind(&'a [wire::DeltaFile]),
+    Blind {
+        files: &'a [wire::DeltaFile],
+        rescoped: bool,
+    },
 }
 
 #[derive(Default)]
@@ -4780,24 +4927,40 @@ fn collect_record_debt_targets(
                 }
             }
         }
-        RecordMoves::Blind(files) => {
-            let Some(scope) = watch.scope() else {
-                return RecordDebtTargets::default();
-            };
-            let blind_paths: BTreeSet<&str> = files
-                .iter()
-                .flat_map(|file| {
-                    std::iter::once(file.path.0.as_str())
-                        .chain(file.from_path.as_ref().map(|p| p.0.as_str()))
-                })
-                .filter(|path| scope.domain.contains(std::path::Path::new(path)))
-                .collect();
-            for path in watch.live_debt_paths() {
-                if evaluated.contains(path) || holes.iter().any(|hole| hole.step.moves_path(path)) {
-                    continue;
-                }
-                if blind_paths.contains(path) {
+        RecordMoves::Blind { files, rescoped } => {
+            if rescoped {
+                for path in watch.live_debt_paths() {
+                    if evaluated.contains(path)
+                        || holes.iter().any(|hole| hole.step.moves_path(path))
+                    {
+                        continue;
+                    }
                     target_paths.push(path.to_owned());
+                    if let Some(leaf) = watch.behind_leaf(path) {
+                        departing.insert(path.to_owned(), leaf);
+                    }
+                }
+            } else {
+                let Some(scope) = watch.scope() else {
+                    return RecordDebtTargets::default();
+                };
+                let blind_paths: BTreeSet<&str> = files
+                    .iter()
+                    .flat_map(|file| {
+                        std::iter::once(file.path.0.as_str())
+                            .chain(file.from_path.as_ref().map(|p| p.0.as_str()))
+                    })
+                    .filter(|path| scope.domain.contains(std::path::Path::new(path)))
+                    .collect();
+                for path in watch.live_debt_paths() {
+                    if evaluated.contains(path)
+                        || holes.iter().any(|hole| hole.step.moves_path(path))
+                    {
+                        continue;
+                    }
+                    if blind_paths.contains(path) {
+                        target_paths.push(path.to_owned());
+                    }
                 }
             }
         }
@@ -4983,7 +5146,10 @@ enum Work {
 }
 
 enum DrainOutcome {
-    Done(bool),
+    Done {
+        told: bool,
+        retryable_debt_fault: bool,
+    },
     RootReplaced,
 }
 

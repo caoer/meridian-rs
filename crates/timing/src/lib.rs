@@ -172,12 +172,36 @@ pub fn enable_say_timestamps() {
     SAY_TIMESTAMPS.store(true, Ordering::Relaxed);
 }
 
+/// Mirror [`say!`] lines to `file` in addition to stderr.
+///
+/// Called once at daemon startup when a legacy supervisor pointed stderr at a
+/// runtime-directory `<socket-stem>.log` (tmpfs on Linux) so operational lines
+/// still land in `<cache-root>/registry/daemon.log` across reboots while the
+/// supervisor's own tail of the runtime file keeps working. A failed write is
+/// dropped, matching [`say!`]'s never-panic law.
+pub fn set_say_mirror(file: File) {
+    let _ = SAY_MIRROR.set(Mutex::new(file));
+}
+
 /// The body of [`say!`]; call the macro.
 #[doc(hidden)]
 pub fn say_line(args: std::fmt::Arguments<'_>) {
+    let mirror = SAY_MIRROR.get();
     if SAY_TIMESTAMPS.load(Ordering::Relaxed) {
         let ts = format_utc_rfc3339(SystemTime::now());
-        let _ = writeln!(std::io::stderr().lock(), "{args} ts={ts}");
+        if let Some(mirror) = mirror {
+            let line = format!("{args} ts={ts}\n");
+            let _ = std::io::stderr().lock().write_all(line.as_bytes());
+            let mut file = mirror.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = file.write_all(line.as_bytes());
+        } else {
+            let _ = writeln!(std::io::stderr().lock(), "{args} ts={ts}");
+        }
+    } else if let Some(mirror) = mirror {
+        let line = format!("{args}\n");
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        let mut file = mirror.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = file.write_all(line.as_bytes());
     } else {
         let _ = writeln!(std::io::stderr().lock(), "{args}");
     }
@@ -216,6 +240,7 @@ fn format_unix_secs_utc(secs: u64) -> String {
 }
 
 static SAY_TIMESTAMPS: AtomicBool = AtomicBool::new(false);
+static SAY_MIRROR: OnceLock<Mutex<File>> = OnceLock::new();
 static SINK: OnceLock<Sink> = OnceLock::new();
 static LABEL: OnceLock<String> = OnceLock::new();
 

@@ -624,8 +624,9 @@ impl WatchState {
             .watcher
             .advance(fs::PreparedBaseline::default(), &removed);
         self.root = Some(root.clone());
-        self.take_scope(scope);
+        let scope_retired = self.take_scope(scope);
         debt_retired.push(retired);
+        debt_retired.extend(scope_retired.0);
         Retired(debt_retired)
     }
 
@@ -659,7 +660,24 @@ impl WatchState {
         let watcher = &self.watcher;
         self.behind
             .retain(|path, leaf| watcher.entry_leaf(path) != Some(*leaf));
-        Retired(vec![rest, retired])
+        let mut all_retired = vec![rest, retired];
+        if !self.debt.is_empty() {
+            let orphaned: Vec<String> = self
+                .debt
+                .keys()
+                .filter(|path| !self.behind.contains_key(*path))
+                .cloned()
+                .collect();
+            if !orphaned.is_empty() {
+                for path in orphaned {
+                    if let Some(body) = self.debt.remove(&path) {
+                        all_retired.push(body);
+                    }
+                }
+                self.debt_epoch = self.debt_epoch.wrapping_add(1);
+            }
+        }
+        Retired(all_retired)
     }
 
     /// The lagging members, for [`Self::absorb`]. `None` when none lags.
@@ -829,8 +847,11 @@ impl WatchState {
     }
 
     /// [`Self::follow`] a commit whose leaves nobody can name: the files its
-    /// frame names lag with a leaf no bytes have.
-    pub fn follow_blind(&mut self, files: &[DeltaFile], root: &Root) -> Retired {
+    /// frame names lag with a leaf no bytes have. When `rescoped` is true
+    /// (`frame.rescope.is_some()`), departing members were collapsed out of
+    /// `files` and this blind fallback lacks the new scope, so all remaining
+    /// `self.debt` is cleared honestly (PR #692 R2 P1 #1).
+    pub fn follow_blind(&mut self, files: &[DeltaFile], rescoped: bool, root: &Root) -> Retired {
         let Some(scope) = self.scope.clone() else {
             return Retired::default();
         };
@@ -838,7 +859,14 @@ impl WatchState {
         let paths = paths.chain(files.iter().filter_map(|file| file.from_path.as_ref()));
         let members = paths.filter(|path| scope.domain.contains(std::path::Path::new(&path.0)));
         let moved = members.map(|path| (path.0.clone(), Some([0; 32])));
-        self.move_onto(moved.collect(), &scope, root)
+        let mut retired = self.move_onto(moved.collect(), &scope, root);
+        if rescoped && !self.debt.is_empty() {
+            for (_, body) in std::mem::take(&mut self.debt) {
+                retired.0.push(body);
+            }
+            self.debt_epoch = self.debt_epoch.wrapping_add(1);
+        }
+        retired
     }
 
     /// What the corpus did after the numbered `step` to the paths it moved.
@@ -931,7 +959,12 @@ impl WatchState {
 
     /// Take `scope` with the baseline. The step may stand on a memo that has not
     /// read what `scope` admits, so the scope it replaces is kept.
-    pub fn take_scope(&mut self, scope: &fs::domain::Scope) {
+    ///
+    /// When `scope` changes, any entries outside `scope.domain` are pruned from
+    /// `behind`, `debt`, and `watcher` (bumping `debt_epoch` and `body_ver`),
+    /// returning retired handles for release outside `ring.state` (PR #692 R2 P1 #1).
+    pub fn take_scope(&mut self, scope: &fs::domain::Scope) -> Retired {
+        let mut retired = Vec::new();
         if let Some(before) = self.scope.replace(scope.clone())
             && before != *scope
         {
@@ -939,7 +972,43 @@ impl WatchState {
             if !self.unread.contains(&before) {
                 self.unread.push(before);
             }
+            let domain = &scope.domain;
+            let behind_out: Vec<String> = self
+                .behind
+                .keys()
+                .filter(|path| !domain.contains(std::path::Path::new(path.as_str())))
+                .cloned()
+                .collect();
+            for path in &behind_out {
+                self.behind.remove(path);
+            }
+            let debt_out: Vec<String> = self
+                .debt
+                .keys()
+                .filter(|path| !domain.contains(std::path::Path::new(path.as_str())))
+                .cloned()
+                .collect();
+            let mut debt_changed = false;
+            for path in &debt_out {
+                if let Some(body) = self.debt.remove(path) {
+                    retired.push(body);
+                    debt_changed = true;
+                }
+            }
+            if debt_changed {
+                self.debt_epoch = self.debt_epoch.wrapping_add(1);
+            }
+            let (watcher_out, watcher_retired) = self.watcher.retain_domain(domain);
+            retired.push(watcher_retired);
+            let mut pruned: BTreeSet<String> = behind_out.into_iter().collect();
+            pruned.extend(debt_out);
+            pruned.extend(watcher_out);
+            for path in pruned {
+                let ver = self.bump_ver();
+                self.body_ver.insert(path, ver);
+            }
         }
+        Retired(retired)
     }
 
     /// The baseline root this watcher last rebased on (`None`: unprimed).
@@ -1068,7 +1137,7 @@ pub fn reconcile_delta(
         return reconcile(ws_root, ring, watch);
     }
     let Some(step) = watch.step(seen) else {
-        watch.take_scope(&seen.scope);
+        drop(watch.take_scope(&seen.scope));
         return Ok(None);
     };
     let Some(minted) = stage(ws_root, &step)? else {
@@ -1094,18 +1163,43 @@ impl Behind {
     /// [`WatchState::absorb`]. One that is not there, or that its backing
     /// refuses, goes on lagging.
     pub fn read(&self, ws_root: &fs::WorkspaceRoot) -> fs::PreparedBaseline {
+        self.read_with_fault(ws_root).0
+    }
+
+    /// Like [`Self::read`], also reporting whether any lagging path hit a
+    /// retryable transient disk read error (`Interrupted`/`WouldBlock`/`TimedOut`)
+    /// or `prepare_snapshot` / `retention.retain` failure (PR #716 R1 #2) so
+    /// `flush_drain_only` distinguishes retryable faults (`WorkspaceBusy`) from
+    /// final unreadable / disk-moved state (`IoError`).
+    pub fn read_with_fault(&self, ws_root: &fs::WorkspaceRoot) -> (fs::PreparedBaseline, bool) {
         let mut bodies = Vec::new();
+        let mut retryable_fault = false;
         for (path, leaf) in &self.leaves {
-            if let Ok(Some(bytes)) = read_verified(ws_root, path, Some(*leaf)) {
-                bodies.push((path.clone(), bytes));
+            match fs::read_regular_nonblock(&ws_root.0.join(path)) {
+                Ok(bytes) if model::leaf_digest(&bytes) == *leaf => {
+                    bodies.push((path.clone(), bytes));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    timing::say!("watch: transient read error for lagging {path}: {e}");
+                    retryable_fault = true;
+                }
+                Ok(_) | Err(_) => {}
             }
         }
-        preparer(ws_root, self.retention.as_ref())
-            .prepare_snapshot(bodies)
-            .unwrap_or_else(|error| {
+        match preparer(ws_root, self.retention.as_ref()).prepare_snapshot(bodies) {
+            Ok(prepared) => (prepared, retryable_fault),
+            Err(error) => {
                 timing::say!("watch: a baseline body stays unread: {error}");
-                fs::PreparedBaseline::default()
-            })
+                (fs::PreparedBaseline::default(), true)
+            }
+        }
     }
 }
 
@@ -1268,9 +1362,6 @@ impl Late {
                 late.after.insert(path.clone(), body.bytes().to_vec());
             } else if let Some(bytes) = kept.get(path) {
                 late.after.insert(path.clone(), bytes.clone());
-                if !matches!(read_verified(ws_root, path, moved.after), Ok(Some(_))) {
-                    late.overtaken = true;
-                }
             } else if let Ok(Some(bytes)) = read_verified(ws_root, path, moved.after) {
                 late.after.insert(path.clone(), bytes);
             } else {
@@ -1540,7 +1631,15 @@ pub fn fill(
         for path in &unfed {
             if !later_steps.iter().any(|later| later.moves_path(path))
                 && !watch.debt.contains_key(path)
-                && watch.behind.contains_key(path)
+                && step
+                    .moved
+                    .get(path)
+                    .and_then(|moved| moved.after)
+                    .is_some_and(|after| watch.behind.get(path) == Some(&after))
+                && watch
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.domain.contains(std::path::Path::new(path)))
                 && step.held_ver.get(path) == Some(&watch.entry_ver(path))
             {
                 let mut single = fs::PreparedBaseline::default();
@@ -1762,7 +1861,7 @@ pub fn sync_silent(
         return Ok(false);
     }
     let Some(step) = watch.step(seen) else {
-        watch.take_scope(&seen.scope);
+        drop(watch.take_scope(&seen.scope));
         return Ok(true);
     };
     let Some(after) = read_step(ws_root, &step)? else {
@@ -2285,6 +2384,136 @@ mod tests {
         }
     }
 
+    /// PR #692 R2 P1 #2 (3/3): `watch::fill` must check
+    /// `watch.behind.get(path) == Some(&after)` (not just `contains_key`), so
+    /// an unabsorbed `follow_written` (`behind[a.md] = leaf(v2)`) or
+    /// `follow_blind` (`behind[a.md] = [0; 32]`) that left `entry_ver`
+    /// unchanged never allows `fill` to insert stale `watch.debt`.
+    #[test]
+    fn pr692_r2_2_fill_does_not_record_debt_onto_unabsorbed_or_blind_behind() {
+        for blind in [false, true] {
+            let (_dir, root) = scratch_root();
+            let a_path = root.0.join("a.md");
+            let v0 = b"# A\n\nv0\n";
+            let v1 = b"# A\n\nv1\n";
+            let v2 = b"# A\n\nv2\n";
+            std::fs::write(&a_path, v0).unwrap();
+
+            let mut ring = RootRing::new();
+            let mut watch = WatchState::new(&root);
+            reconcile(&root, &mut ring, &mut watch).unwrap();
+            let scope = watch.scope().unwrap().clone();
+
+            // Reserve Step 1 (`v0 -> v1`).
+            let seen1 = Observation {
+                root: Root("b3:1".into()),
+                leaves: BTreeMap::from([("a.md".into(), model::leaf_digest(v1))]),
+                scope: scope.clone(),
+            };
+            let step1 = watch.step(&seen1).unwrap();
+            let (seq, retired) = reserve(&mut ring, &mut watch, &step1);
+            drop(retired);
+
+            // Mint Step 1 while `a.md` is overtaken on disk -> `unfed = {"a.md"}`.
+            std::fs::write(&a_path, b"# A\n\novertaken\n").unwrap();
+            let late = Late::read(&root, &step1, &Bodies::new(), None);
+            let since_before_door = watch.since(&step1, &[], None);
+            let minted = late.mint(&root, &step1, &since_before_door);
+            assert!(
+                minted.unfed.contains("a.md"),
+                "precondition: minted marks a.md unfed"
+            );
+
+            // Before `fill`, a door commits without absorbing `a.md` into
+            // `watcher` (`follow_blind` -> `[0; 32]`, or `follow_written`
+            // whose written body was already overwritten on disk -> `leaf(v2)`
+            // stays in `behind` without bumping `body_ver`).
+            if blind {
+                let files = vec![DeltaFile {
+                    path: Path("a.md".into()),
+                    change: FileChange::Modified,
+                    from_path: None,
+                    file_rev_before: None,
+                    file_rev_after: None,
+                    nodes: Vec::new(),
+                }];
+                let retired = watch.follow_blind(&files, false, &Root("b3:2".into()));
+                drop(retired);
+            } else {
+                let retired = watch.follow_written(
+                    &root,
+                    BTreeMap::from([("a.md".into(), Some(model::leaf_digest(v2)))]),
+                    fs::PreparedBaseline::default(),
+                    &scope,
+                    &Root("b3:2".into()),
+                );
+                drop(retired);
+            }
+
+            let new_ver = watch.bump_ver();
+            let (told, retired) = fill(&mut ring, &mut watch, seq, &step1, minted, new_ver, &[]);
+            drop(retired);
+            assert!(told, "ring.fill succeeded");
+            assert!(
+                !watch.has_debt(),
+                "watch::fill must not insert debt when behind moved past step.moved.after (blind={blind})"
+            );
+        }
+    }
+
+    /// PR #692 R2 P1 #1 (3/3): `WatchState::take_scope` narrowing scope at an
+    /// unchanged root must prune out-of-scope entries from `behind`, `debt`,
+    /// and `watcher`.
+    #[test]
+    fn pr692_r2_1_take_scope_prunes_out_of_scope_behind_and_debt() {
+        let (_dir, root) = scratch_root();
+        let a_path = root.0.join("a.md");
+        let v0 = b"# A\n\nv0\n";
+        let v1 = b"# A\n\nv1\n";
+        std::fs::write(&a_path, v0).unwrap();
+
+        let mut ring = RootRing::new();
+        let mut watch = WatchState::new(&root);
+        reconcile(&root, &mut ring, &mut watch).unwrap();
+        let scope = watch.scope().unwrap().clone();
+
+        let seen1 = Observation {
+            root: Root("b3:1".into()),
+            leaves: BTreeMap::from([("a.md".into(), model::leaf_digest(v1))]),
+            scope: scope.clone(),
+        };
+        let step1 = watch.step(&seen1).unwrap();
+        let (seq, retired) = reserve(&mut ring, &mut watch, &step1);
+        drop(retired);
+        std::fs::write(&a_path, b"").unwrap();
+        let late = Late::read(&root, &step1, &Bodies::new(), None);
+        let since = watch.since(&step1, &[], None);
+        let minted = late.mint(&root, &step1, &since);
+        let new_ver = watch.bump_ver();
+        let (_, retired) = fill(&mut ring, &mut watch, seq, &step1, minted, new_ver, &[]);
+        drop(retired);
+        assert!(watch.has_debt(), "precondition: a.md in watch.debt");
+
+        // Narrow scope to ignore `a.md` at unchanged root.
+        std::fs::create_dir_all(root.0.join("meridian")).unwrap();
+        std::fs::write(
+            root.0.join(fs::domain::DOMAIN_CONFIG_PATH),
+            "---\nignore:\n  - \"a.md\"\n---\n# Domain\n",
+        )
+        .unwrap();
+        let (_, _, narrow_scope) = fs::domain_snapshot_scoped(&root).unwrap();
+        drop(watch.take_scope(&narrow_scope));
+
+        assert!(
+            !watch.has_debt(),
+            "take_scope narrowing must prune out-of-scope debt"
+        );
+        assert!(
+            watch.behind_leaf("a.md").is_none(),
+            "take_scope narrowing must prune out-of-scope behind entry"
+        );
+    }
+
     /// R1 row 3 & R9 row 5: a commit that restores the old digest `v0`,
     /// followed by a second commit whose body lags, must not have its `v0`
     /// entry overwritten by `Step 1`'s rebase onto `v1`.
@@ -2364,6 +2593,40 @@ mod tests {
             Some(model::leaf_digest(v0)),
             "WatchState must keep Commit 1's restored v0 rather than rebasing onto Step 1's v1"
         );
+    }
+
+    /// PR #643 R2 P2: when `kept` already holds a step's exact `after` bytes,
+    /// `Late::read` must not re-read/re-hash disk or mark the step `overtaken`.
+    #[test]
+    fn late_read_kept_hit_does_not_rehash_disk_or_mark_overtaken() {
+        let (_dir, root) = scratch_root();
+        let v0 = b"# A\n\nv0\n";
+        let v1 = b"# A\n\nv1\n";
+        let v2 = b"# A\n\nv2\n";
+        let a_path = root.0.join("a.md");
+        std::fs::write(&a_path, v0).unwrap();
+
+        let mut ring = RootRing::new();
+        let mut watch = WatchState::new(&root);
+        reconcile(&root, &mut ring, &mut watch).unwrap();
+        let scope = watch.scope().unwrap().clone();
+
+        let seen1 = Observation {
+            root: Root("b3:1".into()),
+            leaves: BTreeMap::from([("a.md".into(), model::leaf_digest(v1))]),
+            scope,
+        };
+        let step1 = watch.step(&seen1).unwrap();
+        let kept = Bodies::from([("a.md".into(), v1.to_vec())]);
+
+        // Disk already moved past v1 (to v2) because the door overwrote it.
+        std::fs::write(&a_path, v2).unwrap();
+        let late = Late::read(&root, &step1, &kept, None);
+        assert!(
+            !late.overtaken(),
+            "kept hit already holds exact after bytes and must not mark overtaken"
+        );
+        assert_eq!(late.after.get("a.md").map(Vec::as_slice), Some(&v1[..]));
     }
 
     /// A scratch workspace root for classification tests. Files the disk

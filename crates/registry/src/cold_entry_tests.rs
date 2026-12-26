@@ -2136,3 +2136,100 @@ fn look_timed_out_on_unseeded_memo_after_invalidate_for_reobserve_does_not_error
         "steady detect must stamp last_detect"
     );
 }
+
+/// PR #643 Row 8: concurrent `write_door_pair` callers on the same workspace
+/// must coalesce their pre-flock 100 ms `door_observation_vouched` probe
+/// instead of each writing its own cookie sentinel and stalling independently.
+#[test]
+fn concurrent_write_door_pair_coalesces_cookie_probes() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = Arc::new(registry_in(home.path()));
+    let ws = workspace(&reg, home.path(), "coalesce-probe");
+    // Warm and publish the workspace pair first.
+    let (_ring, cache) = crate::server::write_door_pair(&reg, &ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    let feed = reg.live_feed(&ws).expect("live feed");
+    let cookies_before = feed.cookie_written();
+
+    // Hold `cache` past `DOOR_PROBE_BUDGET` (100 ms) so the first probe's
+    // `apply_pending_and_lock` keeps the wave in flight while 6 concurrent
+    // write-door callers arrive simultaneously.
+    let held = cache.lock().unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(7));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let reg = Arc::clone(&reg);
+        let ws = ws.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            crate::server::write_door_pair(&reg, &ws, Duration::from_secs(2)).unwrap();
+        }));
+    }
+    barrier.wait();
+    std::thread::sleep(Duration::from_millis(160));
+    drop(held);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let written = feed.cookie_written().saturating_sub(cookies_before);
+    assert!(
+        written <= 2,
+        "6 concurrent write_door_pair callers must coalesce their 100 ms cookie probes into at most 2 waves, wrote {written} cookies"
+    );
+}
+
+/// PR #714 R1 P1 #2 + main #5273 inode-reuse root cause:
+/// 1) `feed::dir_identity` must reject a regular file with `NotADirectory`
+///    (so ext4/tmpfs inode reuse after `rm -rf ws && touch ws` never matches
+///    the old directory's `(dev, ino)`).
+/// 2) Even if `start_cold_feed` returns `FeedSlot::Failed` while `ws` is
+///    replaced by a regular file mid-entry, `enter_cold_inner` must skip
+///    publishing sticky `FeedSlot::Failed` and `memo_root_ids`.
+#[cfg(unix)]
+#[test]
+fn dir_identity_and_enter_cold_reject_regular_file_even_under_feed_slot_failed() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "dir-id-regular-file");
+
+    let file = home.path().join("plain.txt");
+    std::fs::write(&file, b"plain").unwrap();
+    assert_eq!(
+        feed::dir_identity(&file)
+            .expect_err("dir_identity must reject a regular file")
+            .kind(),
+        io::ErrorKind::NotADirectory
+    );
+
+    reg.fail_feed_start
+        .lock()
+        .unwrap()
+        .insert(ws.clone(), "injected start failure".to_owned());
+    let (arrived, mut release) = arm(&reg.pause_in_feed_start, &ws);
+    let sub = reg.subscribe(&ws);
+    let outcome = std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let ring_ref = sub.ring();
+        let entry = s.spawn(move || reg_ref.domain_cache_for_ring(ws_ref, ring_ref));
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::write(&ws, b"replaced mid start_cold_feed").unwrap();
+        release.now();
+        entry.join().unwrap()
+    });
+
+    assert!(
+        matches!(outcome, RingMemo::IoError(ref e) if e.kind() == io::ErrorKind::NotADirectory),
+        "regular-file replacement mid start_cold_feed must return IoError(NotADirectory), got {outcome:?}"
+    );
+    assert!(
+        !reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "must not publish memo for regular-file workspace root"
+    );
+    assert!(
+        !reg.feeds.lock().unwrap().contains_key(&ws),
+        "must not persist sticky FeedSlot::Failed for regular-file workspace root"
+    );
+}

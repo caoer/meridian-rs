@@ -112,9 +112,9 @@ impl Sandbox {
     }
 
     /// Where the daemon this sandbox spawns speaks while the mode is on —
-    /// `<socket-stem>.log`, the same stem the socket and the pidfile key off.
+    /// `<cache-root>/registry/daemon.log`.
     fn voice(&self) -> PathBuf {
-        common::child_socket_path(&self.home, &self.cache_home).with_extension("log")
+        common::child_daemon_log(&self.cache_home)
     }
 
     /// `mrd script --json` against `ws`, with `MRD_TIMING` set to `timing`.

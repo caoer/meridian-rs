@@ -33,9 +33,10 @@ pub struct Host {
     floor: Mutex<HostFloor>,
     /// The last census ticket handed out.
     tickets: AtomicU64,
-    /// Every generation published through this host, held weakly, so a
-    /// census reaches the older ones an operation still holds.
-    generations: Mutex<Vec<Weak<crate::engine::WorkspaceEngine>>>,
+    /// Every generation published through this host, held weakly alongside its
+    /// workspace key, so a census reaches the older ones an operation still
+    /// holds and groups shared generations per workspace.
+    generations: Mutex<Vec<(std::path::PathBuf, Weak<crate::engine::WorkspaceEngine>)>>,
     /// What the last census that reached each workspace's memo and ring
     /// measured there: what a census charges for one whose lock is busy.
     measured: Mutex<Measured>,
@@ -105,22 +106,44 @@ impl Host {
     }
 
     /// Record a generation published through this host.
-    pub(crate) fn published(&self, generation: &Arc<crate::engine::WorkspaceEngine>) {
-        lock(&self.generations).push(Arc::downgrade(generation));
+    pub(crate) fn published(
+        &self,
+        workspace: std::path::PathBuf,
+        generation: &Arc<crate::engine::WorkspaceEngine>,
+    ) {
+        lock(&self.generations).push((workspace, Arc::downgrade(generation)));
     }
 
     /// The published generations still alive, the dead pruned, and the heap
     /// of the tracking buffer itself.
-    pub(crate) fn live_generations(&self) -> (Vec<Arc<crate::engine::WorkspaceEngine>>, usize) {
+    pub(crate) fn live_generations(
+        &self,
+    ) -> (
+        Vec<(std::path::PathBuf, Arc<crate::engine::WorkspaceEngine>)>,
+        usize,
+    ) {
         let mut generations = lock(&self.generations);
-        generations.retain(|generation| generation.strong_count() > 0);
+        generations.retain(|(_, generation)| generation.strong_count() > 0);
         if generations.len().saturating_mul(4) < generations.capacity() {
             generations.shrink_to_fit();
         }
-        let live = generations.iter().filter_map(Weak::upgrade).collect();
+        let live = generations
+            .iter()
+            .filter_map(|(workspace, generation)| {
+                generation
+                    .upgrade()
+                    .map(|upgraded| (workspace.clone(), upgraded))
+            })
+            .collect();
         let tracking = generations
             .capacity()
-            .saturating_mul(size_of::<Weak<crate::engine::WorkspaceEngine>>());
+            .saturating_mul(size_of::<(
+                std::path::PathBuf,
+                Weak<crate::engine::WorkspaceEngine>,
+            )>())
+            .saturating_add(generations.iter().fold(0usize, |bytes, (workspace, _)| {
+                bytes.saturating_add(workspace.capacity())
+            }));
         (live, tracking)
     }
 

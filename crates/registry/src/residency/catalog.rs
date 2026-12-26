@@ -275,6 +275,23 @@ impl Slots {
             }
         })
     }
+
+    /// Heap these slots add beyond `prior` slot maps (merkle-spec §6.4),
+    /// matching [`Self::heap_bytes`] byte-for-byte for incremental publishes
+    /// (and falling back on bulk edits past the detached-leaf budget to cached
+    /// leaf `subtree_bytes` as a conservative upper bound) in O(1) for cached
+    /// subtrees and O(|touched| log N) across incremental generations.
+    #[must_use]
+    pub fn heap_bytes_delta(&self, prior: &[&Self]) -> usize {
+        let prior_maps: Vec<&model::GenerationMap<String, Arc<Slot>>> =
+            prior.iter().map(|slots| &slots.0).collect();
+        self.0.heap_bytes_delta(
+            &prior_maps,
+            String::capacity,
+            |slot| model::allocation::arc_bytes::<Slot>().saturating_add(slot.heap_bytes()),
+            Arc::ptr_eq,
+        )
+    }
 }
 
 impl FromIterator<(String, Arc<Slot>)> for Slots {
@@ -410,6 +427,12 @@ impl Catalog {
     #[must_use]
     pub fn slots(&self) -> &Slots {
         &self.entries
+    }
+
+    /// The generation's shared name index.
+    #[must_use]
+    pub(crate) fn index(&self) -> &Arc<CorpusIndex> {
+        &self.index
     }
 
     /// Workspace-relative paths whose ambient referrer Bloom filter matches at
