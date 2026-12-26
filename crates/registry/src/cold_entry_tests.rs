@@ -2136,3 +2136,45 @@ fn look_timed_out_on_unseeded_memo_after_invalidate_for_reobserve_does_not_error
         "steady detect must stamp last_detect"
     );
 }
+
+/// PR #643 Row 8: concurrent `write_door_pair` callers on the same workspace
+/// must coalesce their pre-flock 100 ms `door_observation_vouched` probe
+/// instead of each writing its own cookie sentinel and stalling independently.
+#[test]
+fn concurrent_write_door_pair_coalesces_cookie_probes() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = Arc::new(registry_in(home.path()));
+    let ws = workspace(&reg, home.path(), "coalesce-probe");
+    // Warm and publish the workspace pair first.
+    let (_ring, cache) = crate::server::write_door_pair(&reg, &ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    let feed = reg.live_feed(&ws).expect("live feed");
+    let cookies_before = feed.cookie_written();
+
+    // Hold `cache` past `DOOR_PROBE_BUDGET` (100 ms) so the first probe's
+    // `apply_pending_and_lock` keeps the wave in flight while 6 concurrent
+    // write-door callers arrive simultaneously.
+    let held = cache.lock().unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(7));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let reg = Arc::clone(&reg);
+        let ws = ws.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            crate::server::write_door_pair(&reg, &ws, Duration::from_secs(2)).unwrap();
+        }));
+    }
+    barrier.wait();
+    std::thread::sleep(Duration::from_millis(160));
+    drop(held);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let written = feed.cookie_written().saturating_sub(cookies_before);
+    assert!(
+        written <= 2,
+        "6 concurrent write_door_pair callers must coalesce their 100 ms cookie probes into at most 2 waves, wrote {written} cookies"
+    );
+}

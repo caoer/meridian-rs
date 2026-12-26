@@ -190,6 +190,12 @@ pub(crate) fn child_daemon_pidfile(home: &Path, cache_home: &Path) -> PathBuf {
     child_socket_path(home, cache_home).with_extension("pid")
 }
 
+/// The persistent daemon log path a child spawned with `XDG_CACHE_HOME=<cache_home>`
+/// writes: `<cache-root>/registry/daemon.log`.
+pub(crate) fn child_daemon_log(cache_home: &Path) -> PathBuf {
+    registry::voice_path_for_cache_root(&cache_home.join("meridian"))
+}
+
 /// How long [`reap_daemon`] waits for a terminated (SIGTERM) daemon to exit before
 /// escalating to SIGKILL, and again after the kill. A daemon shuts down in
 /// milliseconds; this only bounds a wedged one.
