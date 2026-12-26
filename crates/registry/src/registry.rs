@@ -22999,6 +22999,9 @@ mod engine_tests {
         reg.register(&ws);
 
         let dropped_under_lock = Arc::new(AtomicBool::new(false));
+        // This thread holds no registry lock when it drops `s1`; a failed
+        // `try_lock` in the hook then only says that the caller is mid-scan.
+        let test_thread = std::thread::current().id();
         for _ in 0..4 {
             let s1 = reg.sql_store(&ws).expect("open s1");
             let reg_hook = Arc::clone(&reg);
@@ -23006,8 +23009,9 @@ mod engine_tests {
             s1.lock()
                 .unwrap()
                 .set_before_close_hook(view::store::SqlCloseHook::new(move || {
-                    if reg_hook.sql_stores.try_lock().is_err()
-                        || reg_hook.sql_closing.try_lock().is_err()
+                    if std::thread::current().id() != test_thread
+                        && (reg_hook.sql_stores.try_lock().is_err()
+                            || reg_hook.sql_closing.try_lock().is_err())
                     {
                         flag_hook.store(true, Ordering::SeqCst);
                     }
