@@ -3764,12 +3764,10 @@ fn slow_op_ledger_times_dir_sync_inside_flock_across_write_doors() {
     let next_body = "# Target\n\nreplicated body.\n";
     let rev_of = |body: &str| {
         wire::NodeRev(
-            model::candidate_of_body("area/target.md", body.to_owned())
-                .document()
+            super::build_doc(&Path("area/target.md".into()), body)
                 .root
                 .node_rev
-                .0
-                .clone(),
+                .0,
         )
     };
     let rargs = super::ReplicateArgs {
