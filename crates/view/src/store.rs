@@ -4478,6 +4478,17 @@ impl SqlStore {
         self.body_text_rg_state == BodyTextRgState::Persisted
     }
 
+    fn retire_invalidated(&mut self, reason: &str) {
+        self.prepare_close_without_checkpoint();
+        InstancePolicy::retire(&self.policy, reason);
+        self.snapshots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .source
+            .take();
+    }
+
     /// Flush the WAL into the database file explicitly so a caller (such as
     /// background compaction before closing its temporary file, or pre-quiesce
     /// handover preparation) can run checkpoint compression under its own
@@ -4493,30 +4504,42 @@ impl SqlStore {
     /// # Errors
     /// `DuckDB` checkpoint failure (including memory-limit refusals).
     pub fn checkpoint(&mut self) -> Result<(), ViewError> {
-        if self.body_text_rg_state == BodyTextRgState::MeasuredUnpersisted
-            && let Ok(Some(pin)) = self.raw_pin()
-        {
-            self.conn.execute_batch("BEGIN")?;
-            let wrote = write_body_text_rg(&self.conn, pin.generation, self.body_text_rg);
-            match wrote {
-                Ok(()) => self.conn.execute_batch("COMMIT")?,
+        if self.body_text_rg_state == BodyTextRgState::MeasuredUnpersisted {
+            let pin = match self.raw_pin() {
+                Ok(pin) => pin,
                 Err(err) => {
-                    let _ = self.conn.execute_batch("ROLLBACK");
+                    if is_invalidated_view_error(&err) {
+                        self.retire_invalidated("sql cache invalidated before checkpoint");
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(pin) = pin {
+                if let Err(err) = self.conn.execute_batch("BEGIN") {
+                    if is_invalidated_error(&err) {
+                        self.retire_invalidated("sql cache invalidated before checkpoint");
+                    }
                     return Err(err.into());
                 }
+                if let Err(err) = write_body_text_rg(&self.conn, pin.generation, self.body_text_rg)
+                {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    if is_invalidated_error(&err) {
+                        self.retire_invalidated("sql cache invalidated during checkpoint");
+                    }
+                    return Err(err.into());
+                }
+                if let Err(err) = self.conn.execute_batch("COMMIT") {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    self.retire_invalidated("sql cache checkpoint commit failed");
+                    return Err(err.into());
+                }
+                self.body_text_rg_state = BodyTextRgState::Persisted;
+                self.uncheckpointed = true;
             }
-            self.body_text_rg_state = BodyTextRgState::Persisted;
-            self.uncheckpointed = true;
         }
         if let Err(err) = self.conn.execute_batch("CHECKPOINT") {
-            self.prepare_close_without_checkpoint();
-            InstancePolicy::retire(&self.policy, "sql cache checkpoint failed");
-            self.snapshots
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .source
-                .take();
+            self.retire_invalidated("sql cache checkpoint failed");
             return Err(err.into());
         }
         self.uncheckpointed = wal_nonempty(&self.file);
@@ -5002,6 +5025,24 @@ pub fn is_memory_limit_message(text: &str) -> bool {
 /// instance's `memory_limit`?
 pub(crate) fn is_memory_limit_error(e: &duckdb::Error) -> bool {
     is_memory_limit_message(&e.to_string())
+}
+
+/// Is this `DuckDB` error reporting that an `ATTACH`ed catalog was invalidated
+/// by an earlier fatal error (such as a failed checkpoint or autocheckpoint)
+/// and must be detached and reattached before reuse?
+fn is_invalidated_message(text: &str) -> bool {
+    text.contains("has been invalidated") || text.contains("Detach and reattach")
+}
+
+fn is_invalidated_error(e: &duckdb::Error) -> bool {
+    is_invalidated_message(&e.to_string())
+}
+
+fn is_invalidated_view_error(e: &ViewError) -> bool {
+    match e {
+        ViewError::Duckdb(err) => is_invalidated_error(err),
+        ViewError::Io(_) | ViewError::Busy(_) => false,
+    }
 }
 
 /// Whether a `DuckDB` error indicates missing/incompatible schema objects or
@@ -9169,6 +9210,85 @@ mod escalation_tests {
             .unwrap()
             .expect("snapshot reader restored after reopen");
         let (_, rows) = snap.run("SELECT count(*) FROM doc").unwrap().unwrap();
+        assert_eq!(rows[0][0], serde_json::json!(200));
+    }
+
+    #[test]
+    fn failed_checkpoint_body_text_rg_commit_retires_invalidated_attachment_for_retry() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sql.duckdb");
+        let mut docs = model::Docs::new();
+        for i in 0_u64..200 {
+            let mut body = format!("# Doc {i}\n\n");
+            for line in 0_u64..400 {
+                let _ = writeln!(
+                    body,
+                    "row-{i}-{line}-payload-{:016x}-{:016x}",
+                    i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(line),
+                    line.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ i,
+                );
+            }
+            let parsed = syntax::parse(&body);
+            docs.insert(format!("d{i:03}.md"), Arc::new(model::build(body, parsed)));
+        }
+        let corpus = model::RootedCorpus::ambient(&docs);
+        {
+            let mut seed = SqlStore::open_limited(&file, Some(64 << 20)).unwrap();
+            seed.conn
+                .execute_batch("PRAGMA checkpoint_threshold = '1GB'")
+                .unwrap();
+            seed.sync(&docs, &corpus, None, None, "b3b:g1", None)
+                .unwrap();
+            seed.conn
+                .execute_batch("UPDATE hist.body_text_rg SET gen = 0")
+                .unwrap();
+            seed.prepare_close_without_checkpoint();
+        }
+        assert!(
+            wal_nonempty(&file),
+            "seed must leave a multi-MiB WAL on disk"
+        );
+
+        let mut store = SqlStore::open_limited(&file, Some(16 << 20)).unwrap();
+        assert!(
+            store.needs_body_text_rg_persist(),
+            "stale hist.body_text_rg must leave store in MeasuredUnpersisted"
+        );
+        // Force DuckDB's COMMIT autocheckpoint to run on the multi-MiB WAL
+        // while persisting hist.body_text_rg under a tight 4 MiB memory limit.
+        store
+            .conn
+            .execute_batch("SET memory_limit = '4MiB'; PRAGMA checkpoint_threshold = '1KB';")
+            .unwrap();
+
+        let err = store
+            .checkpoint()
+            .expect_err("COMMIT autocheckpoint on multi-MiB WAL must OOM under 4 MiB limit");
+        assert!(
+            err.is_memory_limit(),
+            "expected memory-limit failure at COMMIT, got: {err}"
+        );
+        assert!(
+            store.is_retired(),
+            "failed COMMIT autocheckpoint in checkpoint() must retire the invalidated attachment"
+        );
+
+        store
+            .recover_retired()
+            .expect("recover_retired must reopen cleanly after failed COMMIT autocheckpoint");
+        assert!(!store.is_retired());
+        {
+            let mut raised = store
+                .raise_memory_limit(64 << 20, None::<()>)
+                .expect("raise memory_limit for retry");
+            raised.checkpoint().expect(
+                "escalated retry checkpoint must succeed after reopening invalidated attachment",
+            );
+            assert!(raised.has_persisted_body_text_rg());
+        }
+        let (_, rows) = store.query("SELECT count(*) FROM doc").unwrap().unwrap();
         assert_eq!(rows[0][0], serde_json::json!(200));
     }
 }

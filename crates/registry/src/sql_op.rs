@@ -190,18 +190,18 @@ fn lock_store_bounded<'s, T>(
     ws: &StdPath,
     wait: Duration,
 ) -> Result<MutexGuard<'s, T>, Box<ErrorBody>> {
-    lock_store_bounded_for_caller(store, ws, wait, &|| false, false)
+    lock_store_bounded_for_caller(store, ws, Instant::now() + wait, wait, &|| false, false)
         .map(|guard| guard.expect("an unwatched sql store wait never drops early"))
 }
 
 fn lock_store_bounded_for_caller<'s, T>(
     store: &'s Mutex<T>,
     ws: &StdPath,
-    wait: Duration,
+    deadline: Instant,
+    bound: Duration,
     caller_left: &(dyn Fn() -> bool + Sync),
     door_deadline: bool,
 ) -> Result<Option<MutexGuard<'s, T>>, Box<ErrorBody>> {
-    let deadline = Instant::now() + wait;
     loop {
         match store.try_lock() {
             Ok(guard) => return Ok(Some(guard)),
@@ -230,7 +230,7 @@ fn lock_store_bounded_for_caller<'s, T>(
                          The other call is still running and was not disturbed; its own \
                          answer is unaffected. Transient — the same request may succeed. \
                          Workspace: {}",
-                        wait.as_secs_f32(),
+                        bound.as_secs_f32(),
                         ws.display()
                     ));
                     return Err(Box::new(e));
@@ -700,6 +700,47 @@ fn sync_and_open_read_checked(
     )
 }
 
+enum OpenStoreOutcome {
+    Store(std::sync::Arc<Mutex<view::store::SqlStore>>),
+    CallerLeft,
+}
+
+fn open_sql_store_for_caller(
+    registry: &Registry,
+    ws: &Path,
+    caller_left: &(dyn Fn() -> bool + Sync),
+    wait_deadline: Instant,
+    by_door_deadline: bool,
+) -> Result<OpenStoreOutcome, Box<ErrorBody>> {
+    match registry.sql_store_until(ws, caller_left, Some(wait_deadline)) {
+        Ok(store) => Ok(OpenStoreOutcome::Store(store)),
+        Err(crate::registry::SqlStoreError::CallerLeft) => Ok(OpenStoreOutcome::CallerLeft),
+        Err(crate::registry::SqlStoreError::TimedOut) => {
+            if by_door_deadline {
+                let mut e = ErrorBody::new(ErrorCode::WorkspaceBusy);
+                e.message = Some(
+                    "splice deadline elapsed before commit — nothing was committed; retry"
+                        .to_owned(),
+                );
+                return Err(Box::new(e));
+            }
+            let mut e = ErrorBody::new(ErrorCode::LockTimeout);
+            e.message = Some(format!(
+                "another sql call has been opening this workspace's projection cache for \
+                 longer than the {:.1}s service bound, so this call gave up its turn \
+                 rather than hold the connection past the host's request deadline. \
+                 Transient — the same request may succeed. Workspace: {}",
+                SQL_STORE_WAIT.as_secs_f32(),
+                ws.display()
+            ));
+            Err(Box::new(e))
+        }
+        Err(crate::registry::SqlStoreError::View(e)) => {
+            Err(io_error(format!("cannot open the sql cache: {e}")))
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal sync gate carrying the caller's check, admission deadline, generation seq, and retry policy"
@@ -719,13 +760,28 @@ fn sync_and_open_read_checked_with_wait(
     if caller_left() {
         return Ok(SyncReadOutcome::CallerLeft);
     }
+    // Share ONE wait horizon across opening `sql.duckdb` and acquiring its
+    // mutex so an open-wait + lock-wait cannot stack past `SQL_STORE_WAIT`
+    // (or the caller's tighter door deadline).
+    let service_end = Instant::now() + SQL_STORE_WAIT;
+    let (wait_deadline, by_door_deadline) = match deadline {
+        Some(end) if end < service_end => (end, true),
+        _ => (service_end, false),
+    };
     // The registry's least-recently-used close counts a query as holding
     // the cache through this `Arc`. The read below takes its own clone of
     // it (`begin_held_read_for`), so the cache stays held until the read
     // ends (merkle-spec §6.4).
-    let store = registry
-        .sql_store(ws)
-        .map_err(|e| io_error(format!("cannot open the sql cache: {e}")))?;
+    let store = match open_sql_store_for_caller(
+        registry,
+        ws,
+        caller_left,
+        wait_deadline,
+        by_door_deadline,
+    )? {
+        OpenStoreOutcome::Store(store) => store,
+        OpenStoreOutcome::CallerLeft => return Ok(SyncReadOutcome::CallerLeft),
+    };
     let wait_span = timing::op::phase("sql.store.wait");
     let mut guard = if snapshot {
         match store.try_lock() {
@@ -738,18 +794,14 @@ fn sync_and_open_read_checked_with_wait(
             }
         }
     } else {
-        let (wait, by_door_deadline) = match deadline {
-            Some(end) => {
-                let rem = end.saturating_duration_since(Instant::now());
-                if rem < SQL_STORE_WAIT {
-                    (rem, true)
-                } else {
-                    (SQL_STORE_WAIT, false)
-                }
-            }
-            None => (SQL_STORE_WAIT, false),
-        };
-        match lock_store_bounded_for_caller(&store, ws, wait, caller_left, by_door_deadline) {
+        match lock_store_bounded_for_caller(
+            &store,
+            ws,
+            wait_deadline,
+            SQL_STORE_WAIT,
+            caller_left,
+            by_door_deadline,
+        ) {
             Ok(Some(guard)) => guard,
             Ok(None) => {
                 wait_span.stop();
@@ -1729,6 +1781,104 @@ mod tests {
         assert_eq!(
             refreshed.sampled_mono, s4.sampled_mono,
             "newer SampleStamp for the same back fingerprint must refresh the stored stamp"
+        );
+    }
+
+    /// PR #674 R2 P1 #1: production `sql_op` paths run inside
+    /// `fs::caller::hold()`, where `fs::caller::check()` always returns `Ok`.
+    /// A waiter parked on an in-flight `SqlOpenFlight` must still honor
+    /// `caller_left` (returning `None` / `CallerLeft`) and middleware
+    /// `deadline` (returning `ErrorCode::WorkspaceBusy`).
+    #[test]
+    fn sql_op_open_wait_honors_caller_left_and_deadline_inside_caller_hold() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        ));
+        reg.register(&ws);
+        reg.warm_or_build(&ws).unwrap();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_sql_open.lock().unwrap() = Some((ws.clone(), arrived_tx, release_rx));
+
+        let reg_leader = Arc::clone(&reg);
+        let ws_leader = ws.clone();
+        let leader = std::thread::spawn(move || reg_leader.sql_store(&ws_leader));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader parked in sql_store");
+
+        // 1. Middleware splice deadline inside `fs::caller::hold()` -> WorkspaceBusy.
+        let mw_deadline = Instant::now() + Duration::from_millis(80);
+        let mw_err = super::warm_and_open_read_for_middleware_until(&reg, &ws, Some(mw_deadline))
+            .expect_err("middleware waiter must fail when splice deadline expires");
+        assert_eq!(
+            mw_err.code,
+            ErrorCode::WorkspaceBusy,
+            "expected WorkspaceBusy on middleware deadline, got {mw_err:?}"
+        );
+
+        // 2. Peer departure (`caller_left`) inside `fs::caller::hold()` -> Ok(None).
+        let left_at = Instant::now() + Duration::from_millis(80);
+        let left_check = move || Instant::now() >= left_at;
+        let read_res = super::warm_and_open_read(&reg, &ws, &left_check, None)
+            .expect("caller_left must not surface as IoError");
+        assert!(
+            read_res.is_none(),
+            "caller_left during sql open wait must return None (CallerLeft)"
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(leader.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn sql_store_until_rejects_expired_deadline_and_departed_caller_before_cold_open() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(home.path().join("state.json")),
+            cache,
+            Vec::new(),
+        );
+        reg.register(&ws);
+
+        let left_err = reg
+            .sql_store_until(&ws, &|| true, None)
+            .expect_err("departed caller must not become a cold-open leader");
+        assert!(
+            matches!(left_err, crate::registry::SqlStoreError::CallerLeft),
+            "expected CallerLeft, got {left_err:?}"
+        );
+        assert!(
+            reg.open_sql_store(&ws).is_none(),
+            "departed caller must not leave sql store open"
+        );
+
+        let expired_err = reg
+            .sql_store_until(&ws, &|| false, Some(Instant::now()))
+            .expect_err("expired deadline must not become a cold-open leader");
+        assert!(
+            matches!(expired_err, crate::registry::SqlStoreError::TimedOut),
+            "expected TimedOut, got {expired_err:?}"
+        );
+        assert!(
+            reg.open_sql_store(&ws).is_none(),
+            "expired deadline must not leave sql store open"
         );
     }
 }
