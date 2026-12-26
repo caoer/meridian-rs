@@ -4243,15 +4243,14 @@ pub(crate) fn commit_paths_apply(
         cache
             .feed_gen()
             .note_loss(RescanCause::UnreadableMember.name());
-        let requeue_prefixes = if requeue_dirty.is_empty() {
-            Vec::new()
-        } else {
-            out.original_prefixes
-        };
         return CommitPathsOutcome::Done {
             applied: Applied::Sweep(RescanCause::UnreadableMember),
+            requeue_prefixes: if requeue_dirty.is_empty() {
+                Vec::new()
+            } else {
+                out.original_prefixes
+            },
             requeue_dirty,
-            requeue_prefixes,
         };
     }
 
@@ -4274,11 +4273,7 @@ pub(crate) fn commit_paths_apply(
         }
     }
 
-    CommitPathsOutcome::Done {
-        applied: Applied::Members(applied),
-        requeue_dirty,
-        requeue_prefixes: Vec::new(),
-    }
+    done_paths_outcome(cache, applied, requeue_dirty, Vec::new())
 }
 
 /// Intersect concurrent write-door overlays against `original_prefixes`: a
