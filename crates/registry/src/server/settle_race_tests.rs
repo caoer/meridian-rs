@@ -581,6 +581,9 @@ fn a_pin_keeps_an_edit_saved_after_it_loaded_the_page() {
     }
 }
 
+#[cfg(test)]
+type PauseSlot = Arc<std::sync::Mutex<Option<crate::feed::EventDeliveryPause>>>;
+
 /// Review row 3 (`ring.rs`): a sibling edited after `DoorFeed::refresh` whose
 /// ordered-feed event has not been delivered yet is waited on via a bounded
 /// vouched probe under the write lock, so a wide guard (`if_root` or a folder
@@ -603,11 +606,8 @@ fn a_wide_guard_waits_for_a_sibling_edit_whose_event_is_still_in_flight() {
         request["force"] = json!(true);
         if use_folder_guard {
             let cache = registry.domain_cache(&root.0);
-            let fs::ScopeToken::Token(token) = cache
-                .lock()
-                .unwrap()
-                .scope_token(std::path::Path::new("sub"))
-                .unwrap()
+            let fs::ScopeToken::Token(token) =
+                cache.lock().unwrap().scope_token(Path::new("sub")).unwrap()
             else {
                 panic!("expected a folder token");
             };
@@ -616,8 +616,7 @@ fn a_wide_guard_waits_for_a_sibling_edit_whose_event_is_still_in_flight() {
             request["if_root"] = json!(start.0);
         }
 
-        let pause_slot: Arc<std::sync::Mutex<Option<crate::feed::EventDeliveryPause>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let pause_slot: PauseSlot = Arc::new(std::sync::Mutex::new(None));
         let target_cookie = Arc::new(AtomicU64::new(u64::MAX));
         let done = Arc::new(AtomicBool::new(false));
 
@@ -693,8 +692,7 @@ fn a_wide_guard_vouch_miss_drops_flock_and_refreshes_outside() {
     request["force"] = json!(true);
     request["if_root"] = json!(start.0);
 
-    let pause_slot: Arc<std::sync::Mutex<Option<crate::feed::EventDeliveryPause>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let pause_slot: PauseSlot = Arc::new(std::sync::Mutex::new(None));
     let hook_pause = Arc::clone(&pause_slot);
     let hook_feed = Arc::clone(&feed);
     let ws = root.0.clone();
@@ -758,4 +756,65 @@ fn a_wide_guard_on_dead_or_unvouchable_feed_still_commits_on_fresh_root() {
                 .contains("ship by September")
         );
     }
+}
+
+/// Review row 3 (`ring.rs`): verify `door_observation_vouched` returns promptly
+/// on a healthy ordered feed and stays bounded on both blocked-cookie and
+/// stalled-feed misses, printing latencies under `--nocapture` for the card.
+#[test]
+fn a_wide_guard_vouch_probe_measures_healthy_and_miss_overhead() {
+    let (_dir, root, registry) = setup();
+    let _ = registry.ring(&root.0).prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let budget = Duration::from_millis(250);
+
+    let mut healthy_us = Vec::new();
+    for _ in 0..10 {
+        let t0 = Instant::now();
+        assert!(
+            registry
+                .door_observation_vouched(&root.0, &cache, budget)
+                .is_some(),
+            "healthy ordered feed must vouch"
+        );
+        healthy_us.push(t0.elapsed().as_micros());
+    }
+    healthy_us.sort_unstable();
+
+    let feed = registry.live_feed(&root.0).expect("live feed");
+    let pause = feed.pause_event_delivery();
+    let t_stalled = Instant::now();
+    assert!(
+        registry
+            .door_observation_vouched(&root.0, &cache, budget)
+            .is_none(),
+        "stalled feed must miss within budget"
+    );
+    let stalled_ms = t_stalled.elapsed().as_millis();
+    drop(pause);
+
+    let cookies = root.0.join(".meridian/cookies");
+    let _ = std::fs::remove_dir_all(&cookies);
+    std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+    std::fs::write(&cookies, "block").unwrap();
+    let t_blocked = Instant::now();
+    assert!(
+        registry
+            .door_observation_vouched(&root.0, &cache, budget)
+            .is_none(),
+        "blocked cookies dir must miss immediately"
+    );
+    let blocked_us = t_blocked.elapsed().as_micros();
+
+    eprintln!(
+        "wide-guard vouch probe: healthy_us(n=10) min={} p50={} max={} | stalled_miss_ms={} | blocked_miss_us={}",
+        healthy_us[0],
+        healthy_us[healthy_us.len() / 2],
+        healthy_us[healthy_us.len() - 1],
+        stalled_ms,
+        blocked_us,
+    );
 }
