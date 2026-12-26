@@ -254,7 +254,11 @@ struct Hole {
 impl RingState {
     /// Whether `checked` still matches disk AND (when this ring is primed)
     /// matches this ring's recorded root identity.
-    fn matches_checked(&self, checked: &crate::registry::CheckedRoot, workspace: &Path) -> bool {
+    fn matches_checked(
+        &self,
+        checked: &crate::registry::CheckedRoot,
+        workspace: &std::path::Path,
+    ) -> bool {
         if !checked.still_matches(workspace) {
             return false;
         }
@@ -847,7 +851,7 @@ impl WorkspaceRing {
     /// Whether the workspace directory currently on disk matches this primed
     /// ring's recorded root identity (Unix `(dev, ino)` equality; non-Unix
     /// directory presence).
-    fn disk_matches_ring_root(&self, workspace: &Path) -> bool {
+    fn disk_matches_ring_root(&self, workspace: &std::path::Path) -> bool {
         #[cfg(unix)]
         {
             let state = self.state();
@@ -1189,8 +1193,12 @@ impl WorkspaceRing {
         registry: &crate::Registry,
     ) -> Result<(Arc<Mutex<fs::DomainCache>>, crate::registry::CheckedRoot), Box<ErrorBody>> {
         let mut cache = registry.domain_cache(&ws_root.0);
-        match self.require_published_pair_root(ws_root, registry, &cache, "pre-quiesce subscribe prep")
-        {
+        match self.require_published_pair_root(
+            ws_root,
+            registry,
+            &cache,
+            "pre-quiesce subscribe prep",
+        ) {
             Ok(checked) => Ok((cache, checked)),
             Err(_) => {
                 // `domain_cache` retires a `root_lost` feed (or a feed just
@@ -1433,8 +1441,7 @@ impl WorkspaceRing {
         // Stage movers unlocked before acquiring `.meridian/write.lock` (matching
         // `WorkspaceRing::cycle`) only when no untold hole is open: staging
         // while `state.holes` is non-empty would mint against pre-drain state.
-        let staged =
-            self.stage_unquiesced_if_settled(ws_root, registry, &cache, &prep_checked)?;
+        let staged = self.stage_unquiesced_if_settled(ws_root, registry, &cache, &prep_checked)?;
         let write_lock = Self::acquire_handover_write_lock(
             ws_root,
             crate::registry::DOOR_COOKIE_TIMEOUT,
@@ -1479,15 +1486,8 @@ impl WorkspaceRing {
         if let Some((step, minted)) = staged
             && let Some(checked) =
                 self.staged_matches_memo(ws_root, registry, &cache, &prep_checked, &step)?
-            && let Some((retired, settled)) = self.publish_staged_checked(
-                ws_root,
-                registry,
-                &cache,
-                &checked,
-                &step,
-                minted,
-                true,
-            )?
+            && let Some((retired, settled)) = self
+                .publish_staged_checked(ws_root, registry, &cache, &checked, &step, minted, true)?
         {
             drop(retired);
             if settled {
@@ -1522,8 +1522,7 @@ impl WorkspaceRing {
         }
         let (seen, checked) =
             self.published_memo_observation(ws_root, registry, &cache, &prep_checked)?;
-        let _ =
-            self.reconcile_seen_checked(ws_root, registry, &cache, &checked, &seen, true)?;
+        let _ = self.reconcile_seen_checked(ws_root, registry, &cache, &checked, &seen, true)?;
         let mut state = self.state();
         if !state.watch.stands_at(&seen.root.0, &seen.scope)
             || !state.holes.is_empty()

@@ -6682,20 +6682,19 @@ impl Registry {
                     }
                     Err(e) => {
                         drop(applying);
-                        if e.kind() == io::ErrorKind::WouldBlock {
-                            if self.retire_if_root_invalid(workspace, &cache, Some(feed))
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && (self.retire_if_root_invalid(workspace, &cache, Some(feed))
                                 || !checked.still_matches(workspace)
                                 || budget.is_none()
                                 || self
                                     .published_memo(workspace)
-                                    .is_none_or(|(p, _)| !Arc::ptr_eq(&p, &cache))
-                            {
-                                Self::mark_retired_cache_untrusted(&cache, &left)?;
-                                return Ok((
-                                    Arc::clone(&cache),
-                                    Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
-                                ));
-                            }
+                                    .is_none_or(|(p, _)| !Arc::ptr_eq(&p, &cache)))
+                        {
+                            Self::mark_retired_cache_untrusted(&cache, &left)?;
+                            return Ok((
+                                Arc::clone(&cache),
+                                Some(feed::Applied::Sweep(feed::RescanCause::MissedEvent)),
+                            ));
                         }
                         return Err(e);
                     }
@@ -8419,8 +8418,10 @@ impl Registry {
             let _ = self.require_published_cache_root(workspace, &cache);
             return Ok(false);
         }
-        Ok(matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
-            && memo.served_cached() == Some(at))
+        Ok(
+            matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
+                && memo.served_cached() == Some(at),
+        )
     }
 
     /// [`Self::vouched_quiet`] for the detect pre-check: a config can move

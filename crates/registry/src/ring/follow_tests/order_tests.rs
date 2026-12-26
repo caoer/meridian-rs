@@ -2875,7 +2875,9 @@ fn handover_replaced_root_r3_p1_2a_direct_retry_after_retire_does_not_wedge_on_d
     let err_h1 = world_h
         .ring
         .prepare_unvouchable_unquiesced(&world_h.root, &world_h.registry)
-        .expect_err("first prepare_unvouchable_unquiesced must refuse replaced root with open hole");
+        .expect_err(
+            "first prepare_unvouchable_unquiesced must refuse replaced root with open hole",
+        );
     assert_eq!(err_h1.code, ErrorCode::WorkspaceBusy, "{err_h1:?}");
     assert!(
         world_h.ring.frames_after(seq_h_before).is_empty(),
@@ -2917,7 +2919,10 @@ fn handover_replaced_root_r3_p1_2b_concurrent_r2_warm_never_drains_r1_debt_off_r
         for _ in 0..=LATE_WAITS {
             world.ring.drain(&world.root, None, false);
         }
-        assert!(world.ring.has_debt(), "{mode}: precondition R1 debt pending");
+        assert!(
+            world.ring.has_debt(),
+            "{mode}: precondition R1 debt pending"
+        );
         let seq_before = world.ring.seq();
 
         replace_root_with_r2_returning_theirs(&world, &format!("warm-{mode}"), &numbered);
@@ -2925,7 +2930,9 @@ fn handover_replaced_root_r3_p1_2b_concurrent_r2_warm_never_drains_r1_debt_off_r
         // Retire R1's stale memo, then simulate a concurrent reader warming R2
         // so `domain_caches` now publishes a valid `Cache(R2)` matching disk.
         assert!(
-            world.registry.retire_if_published_root_invalid(&world.root.0),
+            world
+                .registry
+                .retire_if_published_root_invalid(&world.root.0),
             "{mode}: stale R1 memo must retire"
         );
         let cache_r2 = world.registry.domain_cache(&world.root.0);
