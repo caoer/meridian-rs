@@ -43,8 +43,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -60,7 +60,7 @@ use crate::registry::{
     ColdGate, DOOR_COOKIE_TIMEOUT, NamedReadFastPath, NamedReadPins, PinOutcome, RegisterOutcome,
     Registry, ResolveOutcome,
 };
-use crate::ring::{SubGuard, SyncOutcome, WorkspaceRing};
+use crate::ring::{SubGuard, SyncOutcome};
 use crate::state::StateStore;
 use crate::succession::{
     self, AdoptDecision, Offer, Parked, Pushing, Reading, SubscribedState, Succession,
@@ -2411,8 +2411,8 @@ struct ConnCtx {
 /// workers boundedly before teardown.
 #[derive(Debug, Default)]
 struct DetectWorkers {
-    state: Mutex<DetectWorkerState>,
-    changed: Condvar,
+    state: std::sync::Mutex<DetectWorkerState>,
+    changed: std::sync::Condvar,
 }
 
 #[derive(Debug, Default)]
@@ -2424,7 +2424,10 @@ struct DetectWorkerState {
 
 impl DetectWorkers {
     fn try_enter(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.stopping {
             return false;
         }
@@ -2433,20 +2436,29 @@ impl DetectWorkers {
     }
 
     fn leave(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.active = state.active.saturating_sub(1);
         self.changed.notify_all();
     }
 
     fn stop(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.stopping = true;
         state.woken = state.woken.wrapping_add(1);
         self.changed.notify_all();
     }
 
     fn sleep_unless(&self, dur: Duration, stop: impl Fn() -> bool) {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.stopping || stop() {
             return;
         }
@@ -2457,11 +2469,14 @@ impl DetectWorkers {
     }
 
     fn drain(&self, timeout: Duration) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_state, timed) = self
             .changed
             .wait_timeout_while(state, timeout, |s| s.active > 0)
-            .unwrap_or_else(PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         !timed.timed_out()
     }
 }
@@ -2469,7 +2484,7 @@ impl DetectWorkers {
 /// Ensures the per-ring background detect worker slot and active count are
 /// released on normal exit or panic.
 struct DetectWorkerGuard {
-    ring: Arc<WorkspaceRing>,
+    ring: Arc<crate::ring::WorkspaceRing>,
     workers: Arc<DetectWorkers>,
 }
 
@@ -2486,7 +2501,7 @@ impl Drop for DetectWorkerGuard {
 /// waiting on a floor walk.
 fn ensure_detect_worker(
     ws_root: &fs::WorkspaceRoot,
-    ring: &Arc<WorkspaceRing>,
+    ring: &Arc<crate::ring::WorkspaceRing>,
     registry: &Arc<Registry>,
     shutdown: &Arc<AtomicBool>,
     succession: &Arc<Succession>,
@@ -2502,47 +2517,54 @@ fn ensure_detect_worker(
         ring.release_detect_worker();
         return;
     }
-    let ws_root = ws_root.clone();
-    let ring = Arc::clone(ring);
-    let registry = Arc::clone(registry);
-    let shutdown = Arc::clone(shutdown);
-    let succession = Arc::clone(succession);
-    let workers = Arc::clone(detect_workers);
+    let worker_ws = ws_root.clone();
+    let worker_ring = Arc::clone(ring);
+    let worker_reg = Arc::clone(registry);
+    let worker_shutdown = Arc::clone(shutdown);
+    let worker_succession = Arc::clone(succession);
+    let worker_pool = Arc::clone(detect_workers);
     let spawn = thread::Builder::new()
         .name("mrd-detect".to_owned())
         .spawn(move || {
             let _guard = DetectWorkerGuard {
-                ring: Arc::clone(&ring),
-                workers: Arc::clone(&workers),
+                ring: Arc::clone(&worker_ring),
+                workers: Arc::clone(&worker_pool),
             };
-            let stopping = Arc::clone(&shutdown);
-            let quiescing = Arc::clone(&succession);
+            let stopping = Arc::clone(&worker_shutdown);
+            let quiescing = Arc::clone(&worker_succession);
             let _watch = fs::caller::watch(move || {
                 (stopping.load(Ordering::SeqCst) || quiescing.quiescing())
                     .then_some(fs::caller::Gone::Stopping)
             });
             loop {
-                if shutdown.load(Ordering::SeqCst) || succession.handed() || !ring.has_subscribers()
+                if worker_shutdown.load(Ordering::SeqCst)
+                    || worker_succession.handed()
+                    || !worker_ring.has_subscribers()
                 {
                     break;
                 }
-                if !succession.quiescing()
-                    && let Err(e) = ring.detect_unless(&ws_root, &registry, || {
-                        shutdown.load(Ordering::SeqCst) || succession.quiescing()
+                if !worker_succession.quiescing()
+                    && let Err(e) = worker_ring.detect_unless(&worker_ws, &worker_reg, || {
+                        worker_shutdown.load(Ordering::SeqCst) || worker_succession.quiescing()
                     })
-                    && !shutdown.load(Ordering::SeqCst)
-                    && !succession.quiescing()
+                    && !worker_shutdown.load(Ordering::SeqCst)
+                    && !worker_succession.quiescing()
                 {
-                    timing::say!("registry: watch reconcile ({}): {e:?}", ws_root.0.display());
+                    timing::say!(
+                        "registry: watch reconcile ({}): {e:?}",
+                        worker_ws.0.display()
+                    );
                 }
-                if shutdown.load(Ordering::SeqCst) || succession.handed() || !ring.has_subscribers()
+                if worker_shutdown.load(Ordering::SeqCst)
+                    || worker_succession.handed()
+                    || !worker_ring.has_subscribers()
                 {
                     break;
                 }
-                workers.sleep_unless(PUSH_TICK, || {
-                    shutdown.load(Ordering::SeqCst)
-                        || succession.handed()
-                        || !ring.has_subscribers()
+                worker_pool.sleep_unless(PUSH_TICK, || {
+                    worker_shutdown.load(Ordering::SeqCst)
+                        || worker_succession.handed()
+                        || !worker_ring.has_subscribers()
                 });
             }
         });
