@@ -40,6 +40,10 @@ mod cold_entry_tests;
 #[path = "replaced_root_handover_tests.rs"]
 mod replaced_root_handover_tests;
 
+#[cfg(test)]
+#[path = "requeue_vouch_tests.rs"]
+mod requeue_vouch_tests;
+
 /// The outcome of a [`Registry::register`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisterOutcome {
@@ -2279,6 +2283,8 @@ fn apply_paths_unlocked_inner<'a>(
             } => {
                 if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
+                } else if matches!(applied, feed::Applied::Requeued(_)) {
+                    feed.restore_unwatched_looked(looked);
                 }
                 feed.requeue_dirty(requeue_dirty);
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
@@ -2348,6 +2354,16 @@ fn record_apply_outcome(
             feed.note_applied(*n);
             timing::say!(
                 "feed: applied {n} dirty member(s) into the resident memo for {}",
+                workspace.display()
+            );
+        }
+        feed::Applied::Requeued(n) => {
+            if *n > 0 {
+                feed.note_applied(*n);
+            }
+            timing::say!(
+                "feed: applied {n} dirty member(s) and re-queued concurrently overlaid \
+                 path(s) for {} — root not vouched current",
                 workspace.display()
             );
         }
@@ -9365,7 +9381,7 @@ impl Registry {
                     Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
-                    None,
+                    Some(&self.pause_in_feed_apply),
                 ) else {
                     return false;
                 };
@@ -9399,7 +9415,7 @@ impl Registry {
                     Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
-                    None,
+                    Some(&self.pause_in_feed_apply),
                 ) else {
                     return false;
                 };
@@ -17693,11 +17709,16 @@ mod engine_tests {
         let b2_digest = model::leaf_digest(&b2_bytes);
         let b2_root = out.committed.expect("real splice").delta.root_after.0;
 
-        // Release Caller A: commit must detect x.md in recent_overlays_since
-        // and drop stale B1 rather than regressing B2.
+        // Release Caller A: commit must detect x.md in recent_overlays_since,
+        // drop stale B1 rather than regressing B2, and refuse to vouch the
+        // partial/requeued pass as current (`!vouched_a`), falling through to
+        // observe B2 on disk.
         let _ = release_tx.send(());
         let (after_a_root, vouched_a) = caller_a.join().unwrap().unwrap();
-        assert!(vouched_a);
+        assert!(
+            !vouched_a,
+            "requeueing skipped x.md must not vouch the pass as current"
+        );
         assert_eq!(
             after_a_root.0, b2_root,
             "memo root must remain at splice B2 after stale off-lock apply resumes"

@@ -1146,8 +1146,13 @@ pub(crate) enum Pending {
 /// One apply's outcome.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Applied {
-    /// This many dirty members were re-derived against disk.
+    /// This many dirty members were re-derived against disk and the batch
+    /// completed with no paths re-queued.
     Members(u64),
+    /// This many dirty members were re-derived, while one or more paths were
+    /// skipped for a concurrent write-door overlay and re-queued into the feed;
+    /// this apply did not bring the root current.
+    Requeued(u64),
     /// Rescan, sweep rung: the memo is kept; the next observation is the
     /// full stat sweep and absorbs the noted loss.
     Sweep(RescanCause),
@@ -1157,12 +1162,12 @@ pub(crate) enum Applied {
 }
 
 impl Applied {
-    /// The memo lost its vouched baseline: no cookie may vouch for it until
-    /// an observation lands.
+    /// The memo lost its vouched baseline or this apply re-queued skipped
+    /// paths: no caller may vouch this pass as having brought the root current.
     pub(crate) fn collapses_doubt(&self) -> bool {
         match self {
             Self::Members(_) => false,
-            Self::Sweep(_) | Self::Rebaselined(_) => true,
+            Self::Requeued(_) | Self::Sweep(_) | Self::Rebaselined(_) => true,
         }
     }
 }
@@ -4206,18 +4211,16 @@ pub(crate) fn commit_paths_apply(
 
     let mut applied = 0u64;
     let mut requeue_dirty = Vec::new();
-    if !apply_commit_entries(
+    let complete = apply_commit_entries(
         cache,
         out.direct_removes,
         out.reads,
         skip.as_ref(),
         &mut applied,
         &mut requeue_dirty,
-    ) {
-        return CommitPathsOutcome::Done {
-            applied: Applied::Members(applied),
-            requeue_dirty,
-        };
+    );
+    if !complete {
+        return done_paths_outcome(applied, requeue_dirty);
     }
 
     if out.unreadable_path.is_some() {
@@ -4226,6 +4229,16 @@ pub(crate) fn commit_paths_apply(
             .note_loss(RescanCause::UnreadableMember.name());
         return CommitPathsOutcome::Done {
             applied: Applied::Sweep(RescanCause::UnreadableMember),
+            requeue_dirty,
+        };
+    }
+
+    // Any skipped path leaves the overlay unverified against disk: do not note
+    // `original_prefixes` and never return `Applied::Members`, so no caller
+    // vouches this pass as having brought the root current.
+    if !requeue_dirty.is_empty() {
+        return CommitPathsOutcome::Done {
+            applied: Applied::Requeued(applied),
             requeue_dirty,
         };
     }
@@ -4241,6 +4254,18 @@ pub(crate) fn commit_paths_apply(
 
     CommitPathsOutcome::Done {
         applied: Applied::Members(applied),
+        requeue_dirty,
+    }
+}
+
+fn done_paths_outcome(applied: u64, requeue_dirty: Vec<PathBuf>) -> CommitPathsOutcome {
+    let outcome = if requeue_dirty.is_empty() {
+        Applied::Members(applied)
+    } else {
+        Applied::Requeued(applied)
+    };
+    CommitPathsOutcome::Done {
+        applied: outcome,
         requeue_dirty,
     }
 }
