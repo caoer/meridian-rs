@@ -1260,7 +1260,8 @@ pub fn splice_until(
     // It is asked here, before the flock, so the hold below never contains a
     // filter's run time; the mint under the flock takes this answer or refuses.
     let minting = args.pin.as_ref().filter(|spec| spec.retire != Some(true));
-    let git_blob = minting.and_then(|spec| pin_blob(root, spec, args.actor.as_deref(), args.force));
+    let mut git_blob =
+        minting.and_then(|spec| pin_blob(root, spec, args.actor.as_deref(), args.force));
 
     let mut door = door_cache(root, supplied);
     door.deadline = deadline;
@@ -1321,6 +1322,10 @@ pub fn splice_until(
 
     for attempt in 0..=MAX_MW_RETRIES {
         door.check_deadline()?;
+        if attempt > 0 {
+            git_blob =
+                minting.and_then(|spec| pin_blob(root, spec, args.actor.as_deref(), args.force));
+        }
         let mut armed_snapshot = match initial_law.take() {
             Some(law) => law,
             None => timed_op("write.resolve", || {
@@ -1713,7 +1718,8 @@ pub fn splice_until(
                 }
 
                 Ok((Some(primary_guard), staged_promo, members, births))
-            })?
+            })
+            .map_err(with_guard_precedence)?
         };
 
         #[cfg(test)]
@@ -1762,9 +1768,11 @@ pub fn splice_until(
         // Cross-root pin: honor wider guards before taking the target root's
         // non-blocking flock, then acquire `target_flock` BEFORE `door.hold`
         // (never while holding `Mutex<DomainCache>`).
+        let mut guards_checked_off_memo = false;
         if pin.as_ref().is_some_and(|m| m.target_mount.is_some()) {
             if !guards.is_empty() {
                 drop(door.hold(root, guards, &targets)?);
+                guards_checked_off_memo = true;
             }
             if let Some(minted) = pin.as_mut()
                 && let Some(name) = minted.target_mount.as_ref()
@@ -1782,6 +1790,118 @@ pub fn splice_until(
             }
         }
 
+        // Check whether any birth needs in-lock staging under `flock` (either
+        // parent was absent pre-lock, or a concurrent rename/removal cleared it
+        // between pre-lock staging and `flock`).
+        let needs_birth_stage = !args.dry
+            && staged_births.iter().zip(&mw.births).any(|(sb, (path, _))| {
+                sb.is_none()
+                    || root
+                        .0
+                        .join(&path.0)
+                        .parent()
+                        .is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir())
+            });
+        let needs_in_lock_stage = !args.dry && (args.receipt.is_some() || needs_birth_stage);
+
+        // Before creating any missing receipt/birth parent dir or fsyncing
+        // under `flock`, check guards + cheap live-byte/drift pre-checks off
+        // `Mutex<DomainCache>` so a refused or retrying splice never leaves
+        // empty parent directories on disk or wastes an in-lock fsync.
+        if needs_in_lock_stage {
+            if !guards.is_empty() && !guards_checked_off_memo {
+                drop(door.hold(root, guards, &targets)?);
+            }
+            let live_bytes = read_live_bytes(root, &args.path)?;
+            if live_bytes.as_deref() != Some(disk_doc.raw.as_bytes()) {
+                return Err(commit_io_to_wire(
+                    &fs::write_conflict(FsPath::new(&args.path.0)),
+                    &args.path,
+                ));
+            }
+            if let Some(minted) = pin.as_ref() {
+                let live_target = read_live_bytes(&minted.target_root, &minted.target_rel)?;
+                if live_target.as_deref() != Some(minted.target_raw.as_slice()) {
+                    drop(pin);
+                    drop(flock);
+                    drop(staged);
+                    drop(staged_promo);
+                    drop(staged_members);
+                    drop(staged_births);
+                    if attempt < MAX_MW_RETRIES {
+                        continue;
+                    }
+                    return Err(commit_io_to_wire(
+                        &fs::write_conflict(FsPath::new(&args.path.0)),
+                        &args.path,
+                    ));
+                }
+            }
+            let mut pre_drift: Option<RetryDrift> = None;
+            if !armed_snapshot.matches_disk(root)
+                || pin
+                    .as_ref()
+                    .and_then(|m| m.promotion.as_ref())
+                    .is_some_and(|p| !p.armed_snapshot.matches_disk(&p.root))
+            {
+                pre_drift = Some(RetryDrift::ArmedLaw);
+            }
+            if pre_drift.is_none() {
+                for (rel, expected) in &mw.read_files {
+                    if rel == &args.path.0 {
+                        continue;
+                    }
+                    let p = Path(rel.clone());
+                    let live = read_live_bytes(root, &p)?;
+                    if &live != expected {
+                        pre_drift = Some(RetryDrift::Auxiliary(p));
+                        break;
+                    }
+                }
+            }
+            if pre_drift.is_none() {
+                for (idx, entry) in mw_entries.iter().enumerate() {
+                    let live = read_live_bytes(root, &entry.path)?;
+                    let expected = pin
+                        .as_ref()
+                        .and_then(|m| m.promotion.as_ref())
+                        .filter(|_| entry_promo_idx == Some(idx))
+                        .map_or(entry.doc.raw.as_bytes(), |p| p.before.raw.as_bytes());
+                    if live.as_deref() != Some(expected) {
+                        pre_drift = Some(RetryDrift::Auxiliary(entry.path.clone()));
+                        break;
+                    }
+                }
+            }
+            if pre_drift.is_none() {
+                for (birth_path, _) in &mw.births {
+                    if std::fs::symlink_metadata(root.0.join(&birth_path.0)).is_ok() {
+                        if attempt < MAX_MW_RETRIES {
+                            pre_drift = Some(RetryDrift::Auxiliary(birth_path.clone()));
+                            break;
+                        }
+                        let actual = occupant_rev(root, birth_path)?.unwrap_or_else(absent_rev);
+                        return Err(mw_member_refusal(
+                            birth_path,
+                            cas_mismatch(&absent_rev(), &actual),
+                        ));
+                    }
+                }
+            }
+            if let Some(conflict) = pre_drift {
+                drop(pin);
+                drop(flock);
+                drop(staged);
+                drop(staged_promo);
+                drop(staged_members);
+                drop(staged_births);
+                if attempt < MAX_MW_RETRIES {
+                    continue;
+                }
+                return Err(mw_retry_exhausted_refusal(&conflict));
+            }
+        }
+
         // The receipt line carries commit-instant `root_before`, so it is
         // staged here, before `door.hold` (off `Mutex<DomainCache>`), and any
         // error waits below until guards and drift checks have answered.
@@ -1791,7 +1911,7 @@ pub fn splice_until(
                 let promo_len = pin
                     .as_ref()
                     .and_then(|m| m.promotion.as_ref())
-                    .filter(|p| same_physical_file(&p.root, &p.target, root, &addr.path))
+                    .filter(|_| receipt_promo)
                     .map(|p| p.candidate.raw().len());
                 let (rp, append) = receipt_input_with_len(
                     root,
@@ -1857,9 +1977,32 @@ pub fn splice_until(
             _ => Ok(None),
         };
 
-        if !args.dry && !mw.births.is_empty() {
+        // Stage missing-parent (or vanished-parent) middleware births under
+        // `flock` BEFORE `door.hold`, keeping `create_dir_all` + `fsync(2)` off
+        // `Mutex<DomainCache>`.
+        if needs_birth_stage {
             crate::relocate::prune_stale_move_journals(root);
         }
+        let births: Vec<fs::StagedCreate> = if args.dry {
+            Vec::new()
+        } else {
+            let mut out = Vec::with_capacity(staged_births.len());
+            for (staged_birth, (path, candidate)) in staged_births.into_iter().zip(&mw.births) {
+                let parent_missing = root
+                    .0
+                    .join(&path.0)
+                    .parent()
+                    .is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir());
+                out.push(match staged_birth {
+                    Some(sb) if !parent_missing => sb,
+                    _ => timed_op("write.stage.in_lock", || {
+                        fs::stage_create(root, FsPath::new(&path.0), candidate)
+                    })
+                    .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
+                });
+            }
+            out
+        };
 
         // Declare before `memo` so even on an early error after rename, `memo`
         // drops first (releasing `Mutex<DomainCache>`) and `pending_syncs`
@@ -1889,7 +2032,7 @@ pub fn splice_until(
             drop(staged);
             drop(staged_promo);
             drop(staged_members);
-            drop(staged_births);
+            drop(births);
             if attempt < MAX_MW_RETRIES {
                 continue;
             }
@@ -1967,7 +2110,7 @@ pub fn splice_until(
             drop(staged);
             drop(staged_promo);
             drop(staged_members);
-            drop(staged_births);
+            drop(births);
             if attempt < MAX_MW_RETRIES {
                 continue;
             }
@@ -2022,17 +2165,6 @@ pub fn splice_until(
             }
             commit_io_to_wire_in_root(root, &err, &args.path)
         };
-
-        let mut births = Vec::with_capacity(staged_births.len());
-        for (staged_birth, (path, candidate)) in staged_births.into_iter().zip(&mw.births) {
-            births.push(match staged_birth {
-                Some(staged_birth) => staged_birth,
-                None => timed_op("write.stage.in_lock", || {
-                    fs::stage_create(root, FsPath::new(&path.0), candidate)
-                })
-                .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
-            });
-        }
 
         let promo_path_for_pre = if promo_standalone
             && let Some(p) = &pending_promotion
@@ -2627,13 +2759,56 @@ fn splice_commit_only_lock(
             _ => Ok(None),
         };
 
-        if !args.dry && !mw.births.is_empty() {
+        let needs_birth_stage = !args.dry
+            && staged_births.iter().zip(&mw.births).any(|(sb, (path, _))| {
+                sb.is_none()
+                    || root
+                        .0
+                        .join(&path.0)
+                        .parent()
+                        .is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir())
+            });
+        if needs_birth_stage {
+            if !guards.is_empty() {
+                drop(door.hold(root, guards, &targets)?);
+            }
+            let live_bytes = read_live_bytes(root, &args.path)?;
+            if live_bytes.as_deref() != Some(doc.raw.as_bytes()) {
+                return Err(commit_io_to_wire(
+                    &fs::write_conflict(FsPath::new(&args.path.0)),
+                    &args.path,
+                ));
+            }
             // Prune stale move journals under write.lock BEFORE door.hold and
             // BEFORE fs::stage_create (which runs create_dir_all(parent)) so
             // recreating an externally deleted OLD dir cannot inherit a stale
             // recovery journal and daemon readers are not held (`move.md` §9).
             crate::relocate::prune_stale_move_journals(root);
         }
+
+        // Stage missing-parent (or vanished-parent) middleware births under
+        // `flock` BEFORE `door.hold`, keeping `create_dir_all` + `fsync(2)` off
+        // `Mutex<DomainCache>`.
+        let births: Vec<fs::StagedCreate> = if args.dry {
+            Vec::new()
+        } else {
+            let mut out = Vec::with_capacity(staged_births.len());
+            for (staged_birth, (path, candidate)) in staged_births.into_iter().zip(&mw.births) {
+                let parent_missing = root
+                    .0
+                    .join(&path.0)
+                    .parent()
+                    .is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir());
+                out.push(match staged_birth {
+                    Some(sb) if !parent_missing => sb,
+                    _ => timed_op("write.stage.in_lock", || {
+                        fs::stage_create(root, FsPath::new(&path.0), candidate)
+                    })
+                    .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
+                });
+            }
+            out
+        };
 
         // Declare before `memo` so even on an early error after rename, `memo`
         // drops first (releasing `Mutex<DomainCache>`) and `pending_syncs`
@@ -2720,7 +2895,7 @@ fn splice_commit_only_lock(
             drop(flock);
             drop(staged);
             drop(staged_members);
-            drop(staged_births);
+            drop(births);
             if attempt < MAX_MW_RETRIES {
                 continue;
             }
@@ -2758,16 +2933,6 @@ fn splice_commit_only_lock(
         let mut guard = staged.take().expect("non-dry splice staged content");
         // Atomic rename of pre-staged+fsynced temp file(s): primary target,
         // then secondary members, then secondary births, then receipt LAST.
-        let mut births = Vec::with_capacity(staged_births.len());
-        for (staged_birth, (path, candidate)) in staged_births.into_iter().zip(&mw.births) {
-            births.push(match staged_birth {
-                Some(staged_birth) => staged_birth,
-                None => timed_op("write.stage.in_lock", || {
-                    fs::stage_create(root, FsPath::new(&path.0), candidate)
-                })
-                .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
-            });
-        }
         crate::seq::pre_commit(seq, &flock, || {
             let mut list = vec![(args.path.0.as_str(), doc.raw.as_bytes())];
             list.extend(
@@ -5800,7 +5965,7 @@ struct PinMint {
     #[allow(dead_code)] // held for Drop — the lock IS the use
     target_flock: Option<fs::WriteLock>,
     /// Target coordinates and pre-image bytes observed during pre-lock minting
-    /// so `splice_pin_commit_only_lock` can re-verify them under the flock.
+    /// so `splice_until` can re-verify them under the flock.
     target_root: fs::WorkspaceRoot,
     target_rel: Path,
     target_mount: Option<addr::MountName>,
@@ -5830,7 +5995,7 @@ struct PendingPromotion {
     /// page.
     candidate: model::CandidateDocument,
     /// The armed-law disk snapshot that gated `candidate` in `plan_promotion`,
-    /// re-checked under the commit lock(s) in `splice_pin_commit_only_lock`.
+    /// re-checked under the commit lock(s) in `splice_until`.
     armed_snapshot: crate::armed_disk::ArmedLawSnapshot,
 }
 
