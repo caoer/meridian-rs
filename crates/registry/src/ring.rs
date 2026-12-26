@@ -1104,12 +1104,34 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
     ) -> Result<bool, Box<ErrorBody>> {
-        let write_lock = Self::acquire_handover_write_lock(
+        self.try_abandon_replaced_root_under_flock_within(
             ws_root,
             registry,
             crate::registry::DOOR_COOKIE_TIMEOUT,
-            "flock.hold.handover_abandon",
             "pre-quiesce subscribe abandon",
+        )
+    }
+
+    /// Bounded variant of [`Self::try_abandon_replaced_root_under_flock`]:
+    /// retires any stale old-root published cache before acquiring the live
+    /// replacement root's `.meridian/write.lock` with
+    /// [`HandoverRootExpectation::LiveOnly`] so a persistent `.meridian` fault
+    /// on a stable replacement root `R2` surfaces `IoError` immediately rather
+    /// than bouncing through `WorkspaceBusy`.
+    fn try_abandon_replaced_root_under_flock_within(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        budget: Duration,
+        context: &str,
+    ) -> Result<bool, Box<ErrorBody>> {
+        let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+        let write_lock = Self::acquire_handover_write_lock(
+            ws_root,
+            registry,
+            budget,
+            "flock.hold.handover_abandon",
+            context,
             HandoverRootExpectation::LiveOnly,
         )?;
         let abandoned = self.abandon_replaced_root_pending_under_flock(ws_root, &write_lock);
@@ -1812,12 +1834,23 @@ impl WorkspaceRing {
     /// Quiesced hole-only drain for a subscribed workspace whose pre-quiesce
     /// floor walk hit a persistent environmental I/O error (`skipped_io`):
     /// drains any untold door holes committed in the unquiesced gap under
-    /// `.meridian/write.lock` without walking disk or touching the memo,
-    /// gating on `require_published_prime_root` before reading disk.
+    /// Quiesced hole drain for a `skipped_io` workspace: drains open holes and
+    /// hook debt under `.meridian/write.lock` without walking disk or touching
+    /// the memo.
+    ///
+    /// When the root on disk no longer matches the ring's primed `root_id`
+    /// (`!disk_matches_ring_root`), attempts a bounded `LiveOnly` abandon under
+    /// the replacement root's flock BEFORE `require_published_cache`: a
+    /// persistently broken replacement `.meridian` surfaces `IoError` (so
+    /// `flush_subscribed_rings` does not wedge quiesce in `WorkspaceBusy`),
+    /// while a healthy replacement honestly abandons dead old-root holes/debt
+    /// and returns `WorkspaceBusy` so handover retries phase 1 cleanly.
     ///
     /// # Errors
-    /// `WorkspaceBusy` if `cycle_gate`, `write.lock`, root check, or hole
-    /// draining exceeds `budget` or detects a replaced root.
+    /// `IoError` on a persistently broken replacement `.meridian` or final
+    /// unreadable/disk-moved debt; `WorkspaceBusy` if `cycle_gate`,
+    /// `write.lock`, root check, or hole draining exceeds `budget` or detects a
+    /// healthy/transiently-absent replaced root.
     pub(crate) fn flush_drain_only(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -1828,6 +1861,28 @@ impl WorkspaceRing {
         let _flight = self.acquire_flush_gate(deadline)?;
         if self.state().watch.root().is_none() || !self.has_untold_or_debt() {
             return Ok(false);
+        }
+        if !self.disk_matches_ring_root(&ws_root.0) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Self::busy_err(
+                    "pre-handover hole drain exhausted budget before replaced-root abandon",
+                ));
+            }
+            if self.try_abandon_replaced_root_under_flock_within(
+                ws_root,
+                registry,
+                rem,
+                "pre-handover hole drain",
+            )? {
+                return Err(Self::busy_err(
+                    "pre-handover hole drain: workspace root replaced; abandoned stale root \
+                     holes and debt",
+                ));
+            }
+            if self.state().watch.root().is_none() || !self.has_untold_or_debt() {
+                return Ok(false);
+            }
         }
         let (cache, checked) =
             self.require_published_cache(ws_root, registry, "pre-handover hole drain")?;
