@@ -1701,9 +1701,11 @@ pub(crate) enum ApplyMode {
     SkipOnPendingLoss,
     NonCollapsing,
     /// Like [`Self::NonCollapsing`], and also refuses unbounded dirty-path
-    /// batches (`> MAX_VOUCH_DIRTY_PATHS`), `removed_prefixes` expansion, and
-    /// pending-loss memos before off-lock disk reads, requeuing pending state
-    /// intact (for calls under `.meridian/write.lock`).
+    /// batches (`> MAX_VOUCH_DIRTY_PATHS`) and `removed_prefixes` expansion
+    /// before off-lock disk reads, requeuing pending state intact (for calls
+    /// under `.meridian/write.lock`). Unlike [`Self::NonCollapsing`] (quiesce),
+    /// bounded non-collapsing updates still fold when `pending_losses() > 0`
+    /// while `vouch()` continues to reject untrusted memos.
     BoundedNonCollapsing,
 }
 
@@ -1851,6 +1853,7 @@ fn apply_pending_and_lock_inner<'a>(
     feed::ApplyCleanup,
 )> {
     let skip_on_pending_loss = mode == ApplyMode::SkipOnPendingLoss;
+    let refuse_pending_loss = mode == ApplyMode::NonCollapsing;
     let refuse_collapse = matches!(
         mode,
         ApplyMode::NonCollapsing | ApplyMode::BoundedNonCollapsing
@@ -1873,7 +1876,7 @@ fn apply_pending_and_lock_inner<'a>(
             ));
         }
         if memo.pending_losses() > 0 {
-            if refuse_collapse {
+            if refuse_pending_loss {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "refusing quiesced apply on memo with pending losses",
@@ -1940,7 +1943,7 @@ fn apply_pending_and_lock_inner<'a>(
                     "workspace root replaced before empty-pending apply return",
                 ));
             }
-            if refuse_collapse && memo.pending_losses() > 0 {
+            if refuse_pending_loss && memo.pending_losses() > 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "refusing quiesced apply on memo with pending losses",
@@ -2168,13 +2171,6 @@ fn apply_paths_unlocked_inner<'a>(
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "workspace root replaced before paths apply prepare",
-                ));
-            }
-            if bounded && memo.pending_losses() > 0 {
-                drop(memo);
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "refusing bounded apply on memo with pending losses",
                 ));
             }
             if skip_on_pending_loss && memo.pending_losses() > 0 {
@@ -9106,8 +9102,8 @@ impl Registry {
     /// - Caller disconnect (`fs::caller::check()` / `ConnectionAborted`)
     ///   propagates `Err` immediately so the door never drops the flock to
     ///   retry a dead caller.
-    /// - `Pending::All`, `removed_prefixes`, `paths.len() > MAX_VOUCH_DIRTY_PATHS`,
-    ///   or `pending_losses() > 0` are requeued intact and return
+    /// - `Pending::All`, `removed_prefixes`, or
+    ///   `paths.len() > MAX_VOUCH_DIRTY_PATHS` are requeued intact and return
     ///   `Ok(VouchWide::Missed)` so the door releases `.meridian/write.lock`
     ///   and refreshes outside it.
     pub(crate) fn door_observation_vouched_bounded(
