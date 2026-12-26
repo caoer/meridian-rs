@@ -9139,15 +9139,8 @@ impl Registry {
         let lock_wait_started = Instant::now();
         let wait_deadline = lock_wait_started + timeout;
         let (mut memo, applied, cleanup) = if let Some(feed) = &feed {
+            let mut rem = timeout;
             loop {
-                let rem = wait_deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "feed absorb deferred for retrying floor sweep",
-                    ));
-                }
                 match apply_pending_and_lock_inner(
                     workspace,
                     cache,
@@ -9167,6 +9160,14 @@ impl Registry {
                         if let Err(e) = waiter.wait_until_resumed(Some(wait_deadline)) {
                             floor_span.stop_as(DOOR_LOCK_CONTENDED);
                             return Err(e);
+                        }
+                        rem = wait_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            floor_span.stop_as(DOOR_LOCK_CONTENDED);
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "feed absorb deferred for retrying floor sweep",
+                            ));
                         }
                     }
                     Ok(res) => break res,
@@ -21072,6 +21073,12 @@ mod engine_tests {
         assert!(vouched, "unbounded refresh should vouch once guard drops");
         let door_root = door_handle.join().unwrap().unwrap();
         assert_eq!(door_root, expected_v2);
+        // R6 P1: timeout == Duration::ZERO must still execute attempt 0 when
+        // uncontended instead of returning a spurious deferral WouldBlock.
+        let zero_budget_root = reg
+            .door_observation_as(&canonical, &cache, Duration::ZERO, true)
+            .expect("zero-timeout door_observation must attempt once when uncontended");
+        assert_eq!(zero_budget_root, expected_v2);
         assert_eq!(
             cache.lock().unwrap().sweeps(),
             sweeps_before,
