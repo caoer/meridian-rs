@@ -1555,6 +1555,12 @@ pub struct RunningServer {
     /// and any detached `DuckDB` file handles atomically without running C++
     /// atexit destructors under the live `DuckDB` thread.
     sql_preopen_detached: bool,
+    /// True when non-handover `stop()` timed out draining foreground SQL reads,
+    /// `sql_compact`, or closing `sql_stores`: like `sql_preopen_detached`,
+    /// `stop()` keeps the singleton flock held and `stop_process()` exits via
+    /// `_exit(0)` so the kernel releases both the singleton flock and any
+    /// still-open `DuckDB` locks atomically.
+    sql_stop_detached: bool,
     saver: Option<JoinHandle<()>>,
     registry: Arc<Registry>,
     socket_path: PathBuf,
@@ -1929,6 +1935,7 @@ impl RunningServer {
             prewarm: Some(prewarm),
             sql_preopen,
             sql_preopen_detached: false,
+            sql_stop_detached: false,
             saver: Some(saver),
             registry,
             socket_path: config.socket_path,
@@ -2006,7 +2013,7 @@ impl RunningServer {
         // is settled after the stop.
         self.stop();
         before_exit();
-        if !self.handed_over() && !self.sql_preopen_detached {
+        if !self.handed_over() && !self.sql_preopen_detached && !self.sql_stop_detached {
             return;
         }
         self.registry.abort_residency_store();
@@ -2031,8 +2038,35 @@ impl RunningServer {
         self.succession.close_listener();
         self.shutdown.store(true, Ordering::SeqCst);
         self.stop_serving();
-        if !self.sql_preopen_detached {
+        if !self.handed_over() && !self.sql_preopen_detached {
+            self.drain_and_close_sql_for_stop();
+        }
+        if !self.sql_preopen_detached && !self.sql_stop_detached {
             self.succession.release_singleton();
+        }
+    }
+
+    /// Drain foreground SQL reads and `sql_compact`, then close all open
+    /// `sql_stores` BEFORE releasing the singleton flock on a non-handover
+    /// stop (`stop-releases-singleton-first`), so a replacement daemon never
+    /// acquires the singleton while this process still holds `DuckDB` file
+    /// locks. If any reader, compaction, or in-use handle remains past the
+    /// bound, marks `sql_stop_detached` so the singleton stays held until
+    /// process exit.
+    fn drain_and_close_sql_for_stop(&mut self) {
+        let _sql_read_drain = self.registry.begin_sql_read_drain();
+        let deadline = Instant::now() + self.drain_cold_builds;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let remaining_readers = self.succession.wait_reading_drained(rem);
+        while self.registry.sql_compaction().is_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let sql_closed = self.registry.close_sql_stores_for_stop(deadline);
+        if remaining_readers > 0 || self.registry.sql_compaction().is_running() || !sql_closed {
+            self.sql_stop_detached = true;
+            timing::say!(
+                "registry: shutdown while sql reads ({remaining_readers}), compaction, or stores remain active; keeping singleton until exit"
+            );
         }
     }
 
@@ -10267,5 +10301,44 @@ mod read_during_batch_apply_tests {
         );
         drop(old_dir_pin);
         server.shutdown();
+    }
+
+    /// Row 6 (`stop-releases-singleton-first P1`): if an in-use `SqlStore`
+    /// remains held past `drain_cold_builds` during a non-handover `stop()`,
+    /// `stop()` must keep the singleton flock held (`sql_stop_detached = true`)
+    /// rather than exposing a `DuckDB` lock conflict to a replacement daemon.
+    #[test]
+    fn non_handover_stop_keeps_singleton_when_sql_store_held_past_bound() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::for_cache_root(tmp.path().join("cache"));
+        cfg.socket_path = tmp.path().join("registry.sock");
+        cfg.state_path = tmp.path().join("state.json");
+        cfg.drain_cold_builds = Duration::from_millis(120);
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(&ws_dir).unwrap();
+
+        let mut server = RunningServer::start(cfg.clone()).unwrap();
+        server.registry.register(&ws);
+        let held = server.registry.sql_store(&ws).unwrap();
+
+        server.stop();
+        assert!(
+            server.sql_stop_detached,
+            "stop() must mark sql_stop_detached when a SqlStore stays held past bound"
+        );
+        let reg_dir = cfg.registry_dir().to_path_buf();
+        assert!(
+            cache::DrawerLock::try_acquire(&reg_dir).unwrap().is_none(),
+            "singleton flock must remain held while an in-use SqlStore is still open"
+        );
+
+        drop(held);
+        drop(server);
+        assert!(
+            cache::DrawerLock::try_acquire(&reg_dir).unwrap().is_some(),
+            "singleton flock releases once server drops"
+        );
     }
 }
