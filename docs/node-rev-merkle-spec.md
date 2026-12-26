@@ -604,7 +604,21 @@ engine-side.
   door pin on refusal; `RingSink::prepare_pair` falls through to a fresh pair
   outside the flock on the same condition); `WorkspaceRing::prime` checks the
   published pair under the flock so a subscribe overlapping an eviction never
-  primes from a dropped memo.
+  primes from a dropped memo. Every published-cache lock and apply goes through
+  one borrow-point rule (`CheckedRoot`, minted only by
+  `require_published_cache_root` — verifying published membership, live-feed
+  status, Unix `memo_root_ids`/`dir_identity`, and non-Unix directory presence,
+  collapsing any live feed via `force_lose_root` on mismatch): `lock_published_memo`,
+  `apply_pending_and_lock_checked` (checking `CheckedRoot::still_matches` under
+  `Mutex<DomainCache>` before every `enter_unlisted`, `Sweep`, `Rebaseline`,
+  `commit_paths_apply`, or empty-pending return so zero post-swap bytes ever
+  commit into an old-root cache), `published_pair_pinned`/`pin_published_pair`,
+  published floor-sweep commits (`door_floor_sweep` / `run_unlocked_floor_sweep_until`
+  distinguishing still-published replaced caches from evicted private handles),
+  and handover `drain_checked`/`publish_staged_checked`/`reconcile_seen_checked`
+  (checking `require_published_prime_root` before every drain including
+  `flush_drain_only` and verifying `CheckedRoot::still_matches` inside
+  `state_to_push` before mutating ring/watch).
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
@@ -657,10 +671,18 @@ engine-side.
   feed then collapses as a missed-event once, and every later barrier on it,
   a waiting one included, answers unproven at once and re-arms nothing. Every
   vouched observation (`door_observation_as`, `door_observation_probe` /
-  `door_observation_vouched`, and `door_observation_vouched_strict`) checks
-  `detect_root_lost()` after applying pending events and before vouching, so a
-  root replacement whose `DELETE_SELF` was dropped or that landed after a
-  cookie sighting never vouches the dead root. A
+  `door_observation_vouched`, `door_observation_vouched_strict`, and
+  `probe_subscribed_vouch`) enters through the same `CheckedRoot` borrow-point
+  rule (`apply_pending_and_lock_checked` / `lock_published_memo`, collapsing
+  any live feed via `force_lose_root` when `memo_root_ids` is missing or
+  disagrees with disk) and re-verifies `detect_root_lost()` and
+  `CheckedRoot::still_matches` under `Mutex<DomainCache>` before committing or
+  vouching, so a root replacement whose `DELETE_SELF` was dropped or that
+  landed after a cookie sighting never vouches or mutates the dead root;
+  `door_observation_as` skips `apply_pending_and_lock` when `require_published_cache_root`
+  already fails at entry and returns `WouldBlock` (or retires via
+  `retire_replaced_door_cache`) rather than sweeping an already-vouched
+  evicted cache or a dead published root. A
   cookie armed inside the replaced root would return through the stream and
   vouch a root whose member events nothing captures. The registry retires
   that feed at the next borrow, with the workspace's memo and checkpoint (the
@@ -2310,11 +2332,16 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   brought current by the incremental pass a read makes (§6.8), before the
   flock. Disk reads under the flock are then the movers alone — the members
   whose leaf moved past the generation since that pass, and the members
-  the generation serves no document for (§3 degradation). The byte snapshot
-  below is the source when no generation is resident (priming neither
-  builds a cold drawer nor waits for its build, which reads the corpus
-  too), when that pass fails, or when the generation's bodies are not the
-  watcher's provider's.
+  the generation serves no document for (§3 degradation). At the daemon wire
+  door (`Op::Sub`), an unprimed subscribe enters the §3.2 cold gate first:
+  while no generation is resident, one background drawer rebuild warms from
+  the §6.5 checkpoint and §6.9 parsed snapshot while `sub` refuses retryable
+  `corpus_warming` instead of piling up on the cycle gate or running a
+  concurrent full-corpus disk snapshot alongside the drawer rebuild; once
+  the drawer lands, `sub` primes from its resident generation. The byte
+  snapshot below remains the fallback for direct in-process `WorkspaceRing::prime`
+  callers with no resident generation, when that pass fails, or when the
+  generation's bodies are not the watcher's provider's.
   The byte snapshot is one streamed, budgeted read of the hash domain.
   Under a host retention provider the snapshot reads, digests and retains one
   member at a time and releases its bytes before reading the next, so it never

@@ -255,6 +255,14 @@ impl ResidentSqlWorld for ResidentSql<'_> {
             self.deadline,
         )
         .map_err(wire_or_fault)?;
+        if read.pinned_gen() <= 0 || read.fingerprint() != engine.at_fingerprint.0 {
+            return Err(SqlWorldError::Fault(format!(
+                "middleware sql snapshot pin mismatch: pinned_gen={} read_fp={} engine_fp={}",
+                read.pinned_gen(),
+                read.fingerprint(),
+                engine.at_fingerprint.0,
+            )));
+        }
         Ok(Some(Box::new(ResidentSnapshot {
             read,
             head: wire::Root(engine.at_fingerprint.0.clone()),
