@@ -1326,11 +1326,11 @@ trimmed contended 1,200-doc sync stretch from 1.41× to 1.37× (0.239 s to
 15–19%, and cut daemon `VmHWM` from 861.3 to 647.8 MiB (-24.8%) and
 post-contended `VmRSS` from 419.2 to 205.7 MiB (-50.9%) without changing
 `ROW_GROUP_SIZE`. Sizing L at B/16 (clamped to 512 MiB–2 GiB) pairs with
-128 MiB/thread so that each host retains at least the same thread count it
-had at 64 MiB/thread under B/32 (T = 4 at 6–8 GiB under 512 MiB, T = 6 at
-12 GiB under 768 MiB, T = 8 at 16 GiB under 1 GiB, T = 16 at 32+ GiB under
-2 GiB) while keeping 128 MiB per thread and preserving the steady open-cache
-pool sum of at most max(L, B/4).
+128 MiB/thread so that every host up to 32 GiB retains at least the same
+thread count it had at 64 MiB/thread under B/32 (T = 4 at 6–8 GiB under
+512 MiB, T = 6 at 12 GiB under 768 MiB, T = 8 at 16 GiB under 1 GiB,
+T = 16 at 32+ GiB under the 2 GiB ceiling) while keeping 128 MiB per thread
+and preserving the steady open-cache pool sum of at most max(L, B/4).
 
 L is a steady limit, not a bound on what an append needs. The append that
 brings a cache to the generation a call answers from runs before the
@@ -1406,12 +1406,12 @@ grow with the host: the largest store, a 6,562-page transcripts root with
 1.5 GB of body text bound only on a 55 GiB host, has live statements
 (a term's hits with their context, ordered by path; a `GROUP BY path HAVING
 bool_or(regexp_matches(text, …))` count) that are refused under 256 MiB and
-answer at 512 MiB in 1.6 to 3.4 s; under a 58.8 GiB host's 1.8 GiB L each
-answers, through `mrd sql` and through a one-statement face, and the two
-caches' pools reach 1.7 GiB each. The 256 MiB floor still bounds an
-8 GiB host's sessions root, whose pool otherwise reaches 358 MiB. The 256 MiB
-also holds the cache's own uncheckpointed pages after an append, so a
-statement near L can be refused on one call and answered on the next.
+answer at 512 MiB in 1.6 to 3.4 s; under a 58.8 GiB host's 2 GiB ceiling L
+each answers, through `mrd sql` and through a one-statement face, and the
+two caches' pools fit within the B/4 steady pool. The 512 MiB floor bounds
+small hosts (6–8 GiB) while keeping T = 4 at 128 MiB/thread. L also holds
+the cache's own uncheckpointed pages after an append, so a statement near L
+can be refused on one call and answered on the next.
 A statement already running when another call's append escalates shares
 the raised limit until that step ends.
 `DuckDB` refuses memory in three wordings ("failed to pin block of size",

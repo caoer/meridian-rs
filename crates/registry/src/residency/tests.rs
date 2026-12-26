@@ -971,8 +971,8 @@ fn the_sql_cache_limit_grows_with_the_budget_between_its_floor_and_ceiling() {
     // Paired with SQL_THREAD_MEMORY = 128 MiB: small (6 GiB), harness (12 GiB),
     // and default-ceiling (16 GiB) hosts retain T = 4, 6, 8 threads respectively
     // (sql-query-slow-on-main regression guard: B/32 gave T = 2, 3, 4).
-    let p = thread::available_parallelism()
-        .map_or(1, |n| u64::try_from(n.get()).unwrap_or(u64::MAX));
+    let p =
+        thread::available_parallelism().map_or(1, |n| u64::try_from(n.get()).unwrap_or(u64::MAX));
     assert_eq!(
         view::store::sql_threads(Some(at(6 * GIB).cache_limit)),
         p.min(4)
