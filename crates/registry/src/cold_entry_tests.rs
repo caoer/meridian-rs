@@ -1081,7 +1081,10 @@ fn unregister_during_cold_prime_entry_leaks_no_watcher_or_memo() {
         "must not leak a watcher into feeds"
     );
     assert!(
-        reg.domain_cache_for_ring(&ws, sub.ring()).is_none(),
+        matches!(
+            reg.domain_cache_for_ring(&ws, sub.ring()),
+            RingMemo::RingReplaced
+        ),
         "post-unregister domain_cache_for_ring must refuse without starting cold entry"
     );
     assert!(!reg.domain_caches.lock().unwrap().contains_key(&ws));
@@ -1666,6 +1669,280 @@ fn require_published_cache_root_collapses_live_feed_on_memo_root_id_none() {
     assert!(
         !Arc::ptr_eq(&cache, &cache2),
         "retry after collapsed feed publishes a fresh memo"
+    );
+}
+
+/// PR #634 R4 P1 #2 (failed feed): when a workspace under `FeedSlot::Failed`
+/// has its root replaced on disk (`rename`/`rm -rf` + `mkdir`),
+/// `domain_cache_for_ring` must detect `published_memo_root_replaced`, retire
+/// the stale memo, and enter cold on the new root so `WorkspaceRing::prime`
+/// primes cold on the new root (instead of failing `WorkspaceBusy` before its
+/// retry loop) and steady backstop `detect` emits the delta.
+#[cfg(unix)]
+#[test]
+fn replaced_root_with_failed_feed_primes_cold_on_new_root() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "ring-failed-replaced");
+    let root = fs::WorkspaceRoot(ws.clone());
+    reg.fail_feed(&ws);
+    let old_cache = reg.domain_cache(&ws);
+    assert!(
+        matches!(
+            reg.feeds.lock().unwrap().get(&ws),
+            Some(FeedSlot::Failed(_))
+        ),
+        "precondition: workspace is under FeedSlot::Failed"
+    );
+
+    let old_id = feed::dir_identity(&ws).unwrap();
+    std::fs::rename(&ws, home.path().join("ring-failed-replaced-old-1")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
+    std::fs::write(ws.join("a.md"), "# A replaced failed feed\n").unwrap();
+    let expected_v1 = fs::domain_snapshot(&root).unwrap().1;
+
+    let sub = reg.subscribe(&ws);
+    let (primed_root, seq1) = sub
+        .ring()
+        .prime(&root, &reg)
+        .expect("replaced root under FeedSlot::Failed must prime cold on the new root");
+    assert_eq!(primed_root.0, expected_v1.0);
+    let (cache_v1, feed_v1) = reg
+        .published_memo(&ws)
+        .expect("fresh memo published after prime");
+    assert!(feed_v1.is_none(), "FeedSlot::Failed remains sticky");
+    assert!(
+        !Arc::ptr_eq(&old_cache, &cache_v1),
+        "prime must publish a fresh memo for the replaced root"
+    );
+
+    // Steady backstop detect after a second root replacement under FeedSlot::Failed.
+    let id_v1 = feed::dir_identity(&ws).unwrap();
+    std::fs::rename(&ws, home.path().join("ring-failed-replaced-old-2")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), id_v1);
+    std::fs::write(ws.join("a.md"), "# A replaced failed feed v2\n").unwrap();
+    let expected_v2 = fs::domain_snapshot(&root).unwrap().1;
+
+    sub.ring().expire_detect_clocks_for_test();
+    let told = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect("backstop detect after failed-feed root replacement must succeed");
+    assert!(told, "backstop detect must emit a delta for the new root");
+    let frames = sub.ring().frames_after(seq1);
+    assert_eq!(
+        frames.last().map(|f| f.delta.root_after.0.as_str()),
+        Some(expected_v2.0.as_str()),
+        "delta frame must advance to the replaced root's snapshot"
+    );
+}
+
+/// PR #634 R4 P1 #2 (live feed): when a workspace with a live feed has its root
+/// replaced on disk, `domain_cache_for_ring` must retire the dead feed/memo and
+/// retry cold entry instead of returning the retired memo — so `prime` spends
+/// zero floor sweeps on the retired memo and steady backstop `detect` re-arms
+/// the live feed and emits the delta instead of hitting `Locked::StalePair`.
+#[cfg(unix)]
+#[test]
+fn replaced_root_with_live_feed_retires_and_rearms_in_domain_cache_for_ring() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "ring-live-replaced");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let _ = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    let (old_cache, old_feed) = reg.published_memo(&ws).unwrap();
+    let old_feed = old_feed.expect("live feed");
+    let old_sweeps = old_cache.lock().unwrap().sweeps();
+
+    let old_id = feed::dir_identity(&ws).unwrap();
+    std::fs::rename(&ws, home.path().join("ring-live-replaced-old-1")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
+    std::fs::write(ws.join("a.md"), "# A live replaced v1\n").unwrap();
+    let expected_v1 = fs::domain_snapshot(&root).unwrap().1;
+
+    let sub = reg.subscribe(&ws);
+    let (primed_root, seq1) = sub
+        .ring()
+        .prime(&root, &reg)
+        .expect("prime after live-feed root replacement must succeed");
+    assert_eq!(primed_root.0, expected_v1.0);
+    assert_eq!(
+        old_cache.lock().unwrap().sweeps(),
+        old_sweeps,
+        "prime must not spend a wasted floor sweep on the retired memo"
+    );
+    let (cache1, feed1) = reg
+        .published_memo(&ws)
+        .expect("fresh memo published after prime");
+    let feed1 = feed1.expect("fresh live feed armed after prime");
+    assert!(!Arc::ptr_eq(&old_cache, &cache1));
+    assert!(!Arc::ptr_eq(&old_feed, &feed1));
+
+    // Steady backstop detect after a second live-feed root replacement.
+    let cache1_sweeps = cache1.lock().unwrap().sweeps();
+    let id1 = feed::dir_identity(&ws).unwrap();
+    std::fs::rename(&ws, home.path().join("ring-live-replaced-old-2")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), id1);
+    std::fs::write(ws.join("a.md"), "# A live replaced v2\n").unwrap();
+    let expected_v2 = fs::domain_snapshot(&root).unwrap().1;
+
+    sub.ring().expire_detect_clocks_for_test();
+    let told = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect("backstop detect after live-feed root replacement must succeed");
+    assert!(
+        told,
+        "steady backstop detect must retire, re-arm, and emit the delta rather than returning Ok(false) on StalePair"
+    );
+    assert_eq!(
+        cache1.lock().unwrap().sweeps(),
+        cache1_sweeps,
+        "backstop detect must not run a wasted floor sweep on the retired memo"
+    );
+    let (cache2, feed2) = reg
+        .published_memo(&ws)
+        .expect("fresh memo published after backstop detect");
+    let feed2 = feed2.expect("fresh live feed armed after backstop detect");
+    assert!(!Arc::ptr_eq(&cache1, &cache2));
+    assert!(!Arc::ptr_eq(&feed1, &feed2));
+    let frames = sub.ring().frames_after(seq1);
+    assert_eq!(
+        frames.last().map(|f| f.delta.root_after.0.as_str()),
+        Some(expected_v2.0.as_str()),
+        "delta frame must advance to the second replaced root's snapshot"
+    );
+}
+
+/// PR #634 R4 P1 #3 (prime): a deleted workspace (`NotFound`) must be
+/// distinguished from an unregistered or replaced ring in
+/// `resident_memo_for_ring` and `domain_cache_for_ring` so
+/// `WorkspaceRing::prime` returns `IoError` (not retryable `WorkspaceBusy`)
+/// without resurrecting the directory.
+#[test]
+fn deleted_workspace_returns_not_found_on_prime() {
+    // Part A: cold prime on a deleted workspace returns IoError (NotFound), not WorkspaceBusy.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "deleted-cold-prime");
+        let root = fs::WorkspaceRoot(ws.clone());
+        let sub = reg.subscribe(&ws);
+        std::fs::remove_dir_all(&ws).unwrap();
+
+        let err = sub
+            .ring()
+            .prime(&root, &reg)
+            .expect_err("prime on deleted workspace must fail");
+        assert_eq!(
+            err.code,
+            wire::ErrorCode::IoError,
+            "deleted workspace prime must return IoError (NotFound), not WorkspaceBusy: {err:?}"
+        );
+        assert!(
+            !ws.exists(),
+            "prime on deleted workspace must not resurrect the directory"
+        );
+        assert!(!reg.domain_caches.lock().unwrap().contains_key(&ws));
+        assert!(!reg.feeds.lock().unwrap().contains_key(&ws));
+    }
+
+    // Part B: previously warm workspace deleted, then fresh unprimed ring primes -> IoError.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace(&reg, home.path(), "deleted-warm-prime");
+        let root = fs::WorkspaceRoot(ws.clone());
+        let _ = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+        let sub = reg.subscribe(&ws);
+        std::fs::remove_dir_all(&ws).unwrap();
+
+        let err = sub
+            .ring()
+            .prime(&root, &reg)
+            .expect_err("prime on deleted previously-warm workspace must fail");
+        assert_eq!(
+            err.code,
+            wire::ErrorCode::IoError,
+            "deleted warm workspace prime must return IoError (NotFound), not WorkspaceBusy: {err:?}"
+        );
+        assert!(!ws.exists());
+        assert!(!reg.domain_caches.lock().unwrap().contains_key(&ws));
+        assert!(!reg.feeds.lock().unwrap().contains_key(&ws));
+    }
+}
+
+/// PR #634 R4 P1 #3 (detect): steady `WorkspaceRing::detect` on a deleted
+/// workspace returns `IoError` AND stamps `last_detect` so the 250 ms
+/// `DETECT_CADENCE` throttles subsequent ticks, while leaving `last_floor`
+/// unanchored so recreation recovers on the next cadence tick.
+#[test]
+fn deleted_workspace_detect_returns_not_found_and_honors_cadence() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "deleted-steady-detect");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    let (_baseline, seq0) = sub.ring().prime(&root, &reg).unwrap();
+    std::fs::remove_dir_all(&ws).unwrap();
+
+    // First detect after deletion (retires the published memo/feed):
+    sub.ring().expire_detect_clocks_for_test();
+    let err1 = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect_err("detect on deleted workspace must return IoError");
+    assert_eq!(err1.code, wire::ErrorCode::IoError);
+    assert!(
+        sub.ring().has_last_detect_for_test(),
+        "detect on deleted workspace must stamp last_detect"
+    );
+    assert!(
+        !sub.ring()
+            .detect(&root, &reg)
+            .expect("follow-up detect within DETECT_CADENCE must be throttled"),
+        "throttled tick emits nothing"
+    );
+
+    // Second detect after cadence expires (already retired -> enter_cold_inner NotFound):
+    sub.ring().expire_detect_cadence_for_test();
+    let err2 = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect_err("detect on already-retired deleted workspace must return IoError");
+    assert_eq!(err2.code, wire::ErrorCode::IoError);
+    assert!(
+        sub.ring().has_last_detect_for_test(),
+        "cold NotFound detect must also stamp last_detect to preserve 250ms cadence"
+    );
+    assert!(
+        !sub.ring()
+            .detect(&root, &reg)
+            .expect("follow-up detect after cold NotFound must be throttled"),
+        "throttled tick emits nothing"
+    );
+
+    // Recreation recovers on the very next cadence tick because last_floor was not anchored.
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), "# A recreated after delete\n").unwrap();
+    let expected_recreated = fs::domain_snapshot(&root).unwrap().1;
+    sub.ring().expire_detect_cadence_for_test();
+    let told = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect("detect after workspace recreation must recover");
+    assert!(
+        told,
+        "recreated workspace must floor and emit delta immediately once cadence expires"
+    );
+    let frames = sub.ring().frames_after(seq0);
+    assert_eq!(
+        frames.last().map(|f| f.delta.root_after.0.as_str()),
+        Some(expected_recreated.0.as_str())
     );
 }
 
