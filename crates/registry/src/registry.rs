@@ -3952,6 +3952,11 @@ impl Registry {
                     .sql_opening
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                let mut closing = self
+                    .sql_closing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                Self::prune_sql_closing(&mut closing);
                 for flight in opening.values() {
                     flight.cancelled.store(true, Ordering::Release);
                 }
@@ -3960,11 +3965,16 @@ impl Registry {
                     .filter(|(_, handle)| Arc::strong_count(&handle.store) == 1)
                     .map(|(key, _)| key.clone())
                     .collect();
+                let other_closing_empty = closing.is_empty();
                 let removed: Vec<SqlHandle> = idle_keys
                     .into_iter()
-                    .filter_map(|key| stores.remove(&key))
+                    .filter_map(|key| {
+                        let handle = stores.remove(&key)?;
+                        Self::push_closing_barrier(&mut closing, key, &handle);
+                        Some(handle)
+                    })
                     .collect();
-                let done = opening.is_empty() && stores.is_empty();
+                let done = opening.is_empty() && stores.is_empty() && other_closing_empty;
                 (done, removed)
             };
             // Skip DuckDB's unbounded implicit shutdown checkpoint on dirty or
