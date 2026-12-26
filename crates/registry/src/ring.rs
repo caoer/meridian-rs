@@ -5160,12 +5160,24 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
             .door_observation_vouched_strict(&self.ws_root.0, self.cache, budget, expected)
     }
 
-    fn note_dirty(&self, paths: &[&std::path::Path]) {
-        if let Some((published, Some(feed))) = self.registry.published_memo(&self.ws_root.0)
-            && Arc::ptr_eq(&published, self.cache)
-        {
-            feed.note_dirty(paths.iter().copied());
+    fn barrier_dirty_hint(&self) -> Option<Box<dyn wire_serve::write::BarrierDirtyHint>> {
+        struct FeedDirtyHint(Arc<crate::feed::WorkspaceFeed>);
+
+        impl wire_serve::write::BarrierDirtyHint for FeedDirtyHint {
+            // Runs under `.meridian/write.lock` + `Mutex<DomainCache>` in
+            // `close_hold_after_commit`: acquires ONLY `feed.sync.state`,
+            // strictly obeying `(optional write flock) -> apply_gate ->
+            // Mutex<DomainCache> -> sync.state` (never touching registry maps).
+            fn note_dirty_under_memo(&self, paths: &[&std::path::Path]) {
+                self.0.note_barrier_dirty(paths.iter().copied());
+            }
         }
+
+        self.registry
+            .feed_of(&self.ws_root.0, self.cache)
+            .map(|feed| {
+                Box::new(FeedDirtyHint(feed)) as Box<dyn wire_serve::write::BarrierDirtyHint>
+            })
     }
 }
 
@@ -6700,6 +6712,202 @@ mod tests {
                 "{scenario}: watch root must match disk after ordinary detect cycle"
             );
         }
+    }
+
+    /// PR #728 R1 P0 regression: a reader parked on `Mutex<DomainCache>` in
+    /// `apply_pending_and_lock_inner` AFTER calling `feed.take() -> Pending::Clean`
+    /// must NOT vouch a stale `V_commit` root overwritten by `overlay_reserved`
+    /// when `BarrierDirtyHint::note_dirty_under_memo` queues dirty paths under
+    /// `Mutex<DomainCache>` before unlock.
+    #[test]
+    fn parked_reader_after_clean_take_sees_under_memo_barrier_note_dirty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("area/target.md", "# Target\n\ninitial\n")]);
+        let reg = Arc::new(registry_in(tmp.path()));
+        reg.register(&ws.0);
+        let (ring, cache) = reg
+            .door_pair_within(&ws.0, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)
+            .unwrap();
+        let _sub = ring.subscribe();
+        let _ = ring.prime(&ws, &reg).unwrap();
+        let feed = reg.live_feed(&ws.0).expect("live feed");
+
+        // Outside edit absorbed into memo so feed is Clean and disk holds outsider bytes.
+        let outsider = "# Target\n\noutsider during barrier\n";
+        write(&ws.0, "area/target.md", outsider);
+        assert_eq!(
+            feed.cookie_barrier(&ws.0, crate::registry::DOOR_COOKIE_TIMEOUT),
+            crate::feed::CookieOutcome::Seen
+        );
+        let _ = reg.domain_cache(&ws.0);
+        assert_eq!(
+            cache
+                .lock()
+                .unwrap()
+                .leaf_digest(Path::new("area/target.md")),
+            Some(model::leaf_digest(outsider.as_bytes()))
+        );
+
+        // Hold `Mutex<DomainCache>` and clobber `area/target.md` back to stale `V_commit`
+        // (matching `overlay_reserved` after a contended Barrier), while feed is Clean.
+        let mut memo = cache.lock().unwrap();
+        let committed = b"# Target\n\ncommitted body\n";
+        memo.overlay_leaf(Path::new("area/target.md"), model::leaf_digest(committed))
+            .expect("overlay_leaf");
+        let clobbered_root = memo.overlay_root().expect("clobbered root");
+        let scope = memo.overlay_scope().expect("scope").clone();
+
+        // Spawn concurrent reader calling `vouched_quiet_under`: it acquires
+        // `apply_gate`, runs `feed.take() -> Pending::Clean`, and parks on `cache`.
+        let reg_r = Arc::clone(&reg);
+        let ws_r = ws.clone();
+        let root_r = clobbered_root.clone();
+        let scope_r = scope.clone();
+        let reader =
+            std::thread::spawn(move || reg_r.vouched_quiet_under(&ws_r.0, &root_r, &scope_r));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while feed.try_lock_apply().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            feed.try_lock_apply().is_none(),
+            "reader must hold apply_gate and park on cache"
+        );
+        // Allow reader to complete `feed.take() -> Clean` and enter `fs::lock_within(cache)`.
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Exact `BarrierDirtyHint::note_dirty_under_memo` action under `Mutex<DomainCache>`:
+        feed.note_barrier_dirty([Path::new("area/target.md")]);
+        drop(memo);
+
+        let vouched = reader.join().expect("reader thread");
+        assert!(
+            !vouched,
+            "parked reader that took Pending::Clean before note_dirty_under_memo must NOT vouch clobbered V_commit root"
+        );
+        assert_eq!(
+            cache
+                .lock()
+                .unwrap()
+                .leaf_digest(Path::new("area/target.md")),
+            Some(model::leaf_digest(outsider.as_bytes())),
+            "parked reader must apply late dirty hint and restore outsider bytes from disk"
+        );
+    }
+
+    /// PR #728 R3 P1 #1 (`registry.rs:2405`) + `lock_current` `WorkspaceBusy` rate:
+    /// an ordinary watcher event arriving while `apply_paths_unlocked_inner` is
+    /// off-lock in `read_paths_off_lock` must NOT downgrade `Applied::Members(1)`
+    /// into `Applied::Requeued(1)` and cause `lock_current` to answer `WouldBlock`
+    /// (which the write door maps to `ErrorCode::WorkspaceBusy`).
+    #[test]
+    fn lock_current_does_not_refuse_workspace_busy_on_ordinary_watcher_event_during_apply() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        const DET_RUNS: usize = 20;
+        const LIVE_RUNS: usize = 200;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(
+            tmp.path(),
+            &[
+                ("area/a.md", "# A\n\ninitial\n"),
+                ("area/b.md", "# B\n\ninitial\n"),
+            ],
+        );
+        let reg = Arc::new(registry_in(tmp.path()));
+        reg.register(&ws.0);
+        let (ring, cache) = reg
+            .door_pair_within(&ws.0, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)
+            .unwrap();
+        let _sub = ring.subscribe();
+        let _ = ring.prime(&ws, &reg).unwrap();
+        let feed = reg.live_feed(&ws.0).expect("live feed");
+        let _ = reg.domain_cache(&ws.0);
+
+        // Part 1 (deterministic parked): ordinary watcher event on `area/b.md`
+        // arrives while `lock_current` is off-lock applying `area/a.md`.
+        let (mut det_busy, mut det_ok) = (0usize, 0usize);
+        for i in 0..DET_RUNS {
+            write(&ws.0, "area/a.md", &format!("# A\n\ndet-{i}\n"));
+            feed.note_dirty([Path::new("area/a.md")]);
+            let (arrived_tx, arrived_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *reg.pause_in_feed_apply.lock().unwrap() = Some((ws.0.clone(), arrived_tx, release_rx));
+            let (reg_bg, ws_bg, cache_bg, feed_bg) = (
+                Arc::clone(&reg),
+                ws.clone(),
+                Arc::clone(&cache),
+                Arc::clone(&feed),
+            );
+            let h = std::thread::spawn(move || {
+                lock_current(
+                    &reg_bg,
+                    &ws_bg,
+                    &cache_bg,
+                    &cache_bg,
+                    Some(&feed_bg),
+                    crate::registry::DOOR_COOKIE_TIMEOUT,
+                )
+                .map(|_| ())
+            });
+            arrived_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("lock_current must park in apply_paths_unlocked_inner");
+            write(&ws.0, "area/b.md", &format!("# B\n\ndet-bg-{i}\n"));
+            feed.note_dirty([Path::new("area/b.md")]);
+            let _ = release_tx.send(());
+            match h.join().unwrap() {
+                Ok(()) => det_ok += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => det_busy += 1,
+                Err(e) => panic!("unexpected lock_current error on det iter {i}: {e}"),
+            }
+            let _ = reg.domain_cache(&ws.0);
+        }
+
+        // Part 2 (unpaused live concurrent load): `lock_current` calls while a
+        // background thread continuously writes `area/b.md` + `feed.note_dirty`.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop_bg, ws_bg, feed_bg) = (Arc::clone(&stop), ws.clone(), Arc::clone(&feed));
+        let bg_writer = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                n += 1;
+                write(&ws_bg.0, "area/b.md", &format!("# B\n\nlive-bg-{n}\n"));
+                feed_bg.note_dirty([Path::new("area/b.md")]);
+            }
+        });
+        let (mut live_busy, mut live_ok) = (0usize, 0usize);
+        for i in 0..LIVE_RUNS {
+            write(&ws.0, "area/a.md", &format!("# A\n\nlive-{i}\n"));
+            feed.note_dirty([Path::new("area/a.md")]);
+            match lock_current(
+                &reg,
+                &ws,
+                &cache,
+                &cache,
+                Some(&feed),
+                crate::registry::DOOR_COOKIE_TIMEOUT,
+            ) {
+                Ok((memo, cleanup)) => {
+                    drop(memo);
+                    drop(cleanup);
+                    live_ok += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => live_busy += 1,
+                Err(e) => panic!("unexpected lock_current error on live iter {i}: {e}"),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        bg_writer.join().unwrap();
+
+        eprintln!(
+            "lock_current WorkspaceBusy rate: det={det_busy}/{DET_RUNS} (ok={det_ok}), live={live_busy}/{LIVE_RUNS} (ok={live_ok})"
+        );
+        assert_eq!(det_busy, 0, "spurious det WorkspaceBusy in lock_current");
+        assert_eq!(live_busy, 0, "spurious live WorkspaceBusy in lock_current");
     }
 }
 

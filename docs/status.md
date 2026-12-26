@@ -711,6 +711,28 @@ guardless put needs § A.1's fingerprint-or-force: `--force` or `if_node_rev`.
 `--dry` is the daemon rehearsal, no in-process candidate diff. A commit rides
 the daemon epoch, so `seq` is the ring's, never `0`.
 
+**CLI write retry on `workspace_busy`.** Every verb routed through `write_ipc`
+(`mrd put`, `mrd rm`, `mrd pin`, `mrd pin --retire`, `mrd pin --refresh`,
+`mrd retire mark`) retries a `workspace_busy` refusal with jittered exponential
+backoff (2 ms floor, 128 ms ceiling within 2 s, 500 ms ceiling past 2 s) inside
+a 2 s default budget (matching the daemon's ordinary write budget), overridden
+by `MERIDIAN_BUSY_WAIT_MS` (`0` disables retries for pure non-blocking
+refusal). Multi-row `mrd pin --refresh` shares one busy-retry budget across the whole
+refresh (debited only on `workspace_busy` waits, never on connect time or
+healthy RPCs) and stops rehearsal on `workspace_busy` so an N-pin page never
+multiplies the wait by N. Only `workspace_busy` is retried — a busy
+refusal commits nothing and
+the engine re-checks every guard (`--if-fingerprint`, `--scope`, `if_node_rev`,
+`if_file_rev`, pin proof) on each attempt, so a retry never lands on a moved
+premise. When the budget runs out, the refusal text (stderr and `--json`'s
+`error.message`) keeps the engine's words intact and appends
+`[client waited <dur> over <N> attempt(s) against a <budget> busy-retry budget]`.
+Other write verbs keep their own policies: `mrd script` is single-attempt by
+spec (retry belongs to the host), `mrd move` already waits 5 s for the write
+lock (`relocate::LOCK_WAIT`), `mrd run` already retries `workspace_busy` under
+`MERIDIAN_BUSY_WAIT_MS` (default 10 s), and `mrd arm` / `mrd repair` /
+`mrd new` are in-process operator or preset verbs outside `write_ipc`.
+
 **A `--json` face answers `{workspace, error}` on EVERY leg that can refuse.**
 `mrd read --json` answers it on all-fail, ambiguous, duplicate-anchor,
 unaddressable-host, §2.4 charset and ambiguous-domain, like `mrd put --json`.

@@ -137,6 +137,170 @@ pub(crate) fn log_slow_op_with_meta(
     }
 }
 
+/// Test-only: every refused-write line of this process; a test finds its own by
+/// its workspace path.
+#[cfg(test)]
+static REFUSED_WRITE_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Optional attribution fields carried onto a `refused write` log line.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct RefusedWriteMeta<'a> {
+    pub(crate) peer_pid: Option<u32>,
+    pub(crate) actor: Option<&'a str>,
+}
+
+/// The refused-write line (`docs/run-plane.md` § The slow-op line), printed
+/// whenever the engine refuses a wire write op (`splice`, `splice_set`,
+/// `create`, `remove`, `replicate`, `replicate_batch`, `script`), so every
+/// desk's daemon log can be counted by verb, error code, path, and lock holder.
+pub(crate) fn log_refused_write(
+    verb: &str,
+    path: &str,
+    error: &ErrorBody,
+    rev: Rev,
+    elapsed: Duration,
+    attached: Option<&Path>,
+    meta: RefusedWriteMeta<'_>,
+) {
+    // `WriteLock::acquire_within` records `LAST_BUSY_LOCK_HOLDER` on every
+    // `WouldBlock` and clears it on `Ok`, so `None` here means a non-flock
+    // `WorkspaceBusy` (memo wait, admission deadline, ctx.sql drift, etc.)
+    // and must render `lock_holder=none` rather than peeking an unrelated hold.
+    let busy_holder = if error.code == ErrorCode::WorkspaceBusy {
+        fs::WriteLock::take_last_busy_holder()
+    } else {
+        fs::WriteLock::clear_last_busy_holder();
+        None
+    };
+    let line = refused_write_line(
+        verb,
+        path,
+        error.code,
+        rev,
+        elapsed,
+        attached,
+        meta,
+        busy_holder,
+        SystemTime::now(),
+    );
+    #[cfg(test)]
+    REFUSED_WRITE_LINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(line.clone());
+    timing::say!("{line}");
+}
+
+fn error_code_for_log(code: ErrorCode, rev: Rev) -> String {
+    let raw = serde_json::to_value(code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{code:?}"));
+    if rev == Rev::V3 {
+        match raw.as_str() {
+            "root_mismatch" => return "fingerprint_mismatch".to_owned(),
+            "root_unknown" => return "fingerprint_unknown".to_owned(),
+            _ => {}
+        }
+    }
+    raw
+}
+
+fn push_escaped(out: &mut String, text: &str) {
+    use std::fmt::Write as _;
+
+    for c in text.chars() {
+        if c.is_ascii_graphic() {
+            out.push(c);
+        } else {
+            let _ = write!(out, "\\u{{{:x}}}", c as u32);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure formatter separated from clock/env/logging for deterministic unit tests"
+)]
+fn refused_write_line(
+    verb: &str,
+    path: &str,
+    code: ErrorCode,
+    rev: Rev,
+    elapsed: Duration,
+    attached: Option<&Path>,
+    meta: RefusedWriteMeta<'_>,
+    busy_holder: Option<fs::BusyLockHolder>,
+    now: SystemTime,
+) -> String {
+    use std::fmt::Write as _;
+
+    let duration_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    let started_unix_ms = now
+        .checked_sub(elapsed)
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let code_str = error_code_for_log(code, rev);
+    let mut line = format!("registry: refused write {verb} code={code_str} path=");
+    if path.is_empty() {
+        line.push_str("<none>");
+    } else {
+        push_escaped(&mut line, path);
+    }
+    let _ = write!(
+        line,
+        " on {} duration_us={duration_us} started_unix_ms={started_unix_ms}",
+        attached.map_or_else(|| "<unattached>".to_owned(), |p| p.display().to_string()),
+    );
+    if let Some(pid) = meta.peer_pid {
+        let _ = write!(line, " peer_pid={pid}");
+    }
+    if let Some(actor) = meta.actor {
+        line.push_str(" actor=");
+        push_escaped(&mut line, actor);
+    }
+    match busy_holder {
+        Some(fs::BusyLockHolder::InProcess { holder, held }) => {
+            let held_us = u64::try_from(held.as_micros()).unwrap_or(u64::MAX);
+            let _ = write!(line, " lock_holder={holder} lock_held_us={held_us}");
+        }
+        Some(fs::BusyLockHolder::External) => {
+            line.push_str(" lock_holder=external");
+        }
+        None if code == ErrorCode::WorkspaceBusy => {
+            line.push_str(" lock_holder=none");
+        }
+        None => {}
+    }
+    line
+}
+
+fn write_op_meta(op: &Op) -> Option<(&'static str, String)> {
+    match op {
+        Op::Splice { path, .. } => Some(("splice", path.0.clone())),
+        Op::SpliceSet { files, .. } => {
+            let summary = match files.as_slice() {
+                [] => "<empty>".to_owned(),
+                [only] => only.path.0.clone(),
+                [first, rest @ ..] => format!("{}(+{})", first.path.0, rest.len()),
+            };
+            Some(("splice_set", summary))
+        }
+        Op::Create { path, .. } => Some(("create", path.0.clone())),
+        Op::Remove { path, .. } => Some(("remove", path.0.clone())),
+        Op::Replicate { path, .. } => Some(("replicate", path.0.clone())),
+        Op::ReplicateBatch { files, .. } => {
+            let summary = match files.as_slice() {
+                [] => "<empty>".to_owned(),
+                [only] => only.path.0.clone(),
+                [first, rest @ ..] => format!("{}(+{})", first.path.0, rest.len()),
+            };
+            Some(("replicate_batch", summary))
+        }
+        _ => None,
+    }
+}
+
 /// Test-only: every dropped line of this process; a test finds its own by its
 /// workspace path.
 #[cfg(test)]
@@ -4197,11 +4361,29 @@ fn serve_wire(
                     | Op::Sub { .. }
             )
             .then(fs::caller::hold);
+            let write_meta = write_op_meta(&op);
+            if write_meta.is_some() {
+                fs::WriteLock::clear_last_busy_holder();
+            }
             let ledger = timing::op::begin();
             let started = Instant::now();
             let body = dispatch_read(registry, attached, armed, id, op, rev == Rev::V3, peer);
             let elapsed = started.elapsed();
             let duration_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+            if let (Some((verb, path)), Err(error)) = (&write_meta, &body) {
+                log_refused_write(
+                    verb,
+                    path,
+                    error,
+                    rev,
+                    elapsed,
+                    attached,
+                    RefusedWriteMeta {
+                        peer_pid: client_pid,
+                        actor,
+                    },
+                );
+            }
             log_dropped(
                 obj.get("op").and_then(Value::as_str).unwrap_or("?"),
                 attached,
@@ -11411,5 +11593,201 @@ mod push_loop_floor_tests {
         );
 
         server.shutdown();
+    }
+
+    #[test]
+    fn refused_write_logs_in_process_holder_and_hold_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("MERIDIAN.md"), "---\n---\n# Root\n").unwrap();
+        std::fs::write(ws.join("doc.md"), "# Doc\n\nhello\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&dir)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        let mut conn = Conn::open(&sock);
+        assert_eq!(
+            conn.call(&json!({
+                "op": "hello",
+                "proto": 1,
+                "contract": "v3",
+                "workspace": ws.to_str().unwrap(),
+            }))["ok"],
+            json!(true)
+        );
+        // Pre-warm the workspace so the refusal comes from write.lock, not cold entry.
+        assert_eq!(
+            conn.call(&json!({"op": "toc", "path": "doc.md"}))["ok"],
+            json!(true)
+        );
+
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+        let held_lock = fs::WriteLock::acquire(&ws_root)
+            .expect("acquire write.lock")
+            .timed("flock.hold.door");
+        std::thread::sleep(Duration::from_millis(60));
+
+        let resp = conn.call(&json!({
+            "op": "splice",
+            "path": "doc.md",
+            "actor": "tester",
+            "force": true,
+            "edits": [{
+                "target": {"hpath": [{"h": "Doc"}]},
+                "edit": {"match": {"old": "hello", "new": "world"}},
+            }],
+        }));
+        drop(held_lock);
+
+        assert_eq!(resp["ok"], json!(false), "expected workspace_busy: {resp}");
+        assert_eq!(resp["error"]["code"], json!("workspace_busy"));
+
+        let ws_str = ws.display().to_string();
+        let matched = {
+            let lines = super::REFUSED_WRITE_LINES.lock().unwrap();
+            lines
+                .iter()
+                .rev()
+                .find(|line| line.contains(&ws_str) && line.contains("code=workspace_busy"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!("expected refused write line for {ws_str}, got: {lines:?}")
+                })
+        };
+        assert!(
+            matched.contains("registry: refused write splice code=workspace_busy path=doc.md"),
+            "unexpected line: {matched}"
+        );
+        assert!(
+            matched.contains("actor=tester"),
+            "missing actor on line: {matched}"
+        );
+        assert!(
+            matched.contains("lock_holder=door lock_held_us="),
+            "missing in-process lock holder/duration on line: {matched}"
+        );
+        let held_us: u64 = matched
+            .split("lock_held_us=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            held_us >= 40_000,
+            "expected lock_held_us >= 40000 for 60 ms hold, got {held_us} in: {matched}"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn refused_write_logs_non_busy_refusal_code_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("MERIDIAN.md"), "---\n---\n# Root\n").unwrap();
+        std::fs::write(ws.join("doc.md"), "# Doc\n\nhello\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&dir)).unwrap();
+        let sock = server.socket_path().to_path_buf();
+        let mut conn = Conn::open(&sock);
+        assert_eq!(
+            conn.call(&json!({
+                "op": "hello",
+                "proto": 1,
+                "contract": "v3",
+                "workspace": ws.to_str().unwrap(),
+            }))["ok"],
+            json!(true)
+        );
+        assert_eq!(
+            conn.call(&json!({"op": "toc", "path": "doc.md"}))["ok"],
+            json!(true)
+        );
+
+        let resp = conn.call(&json!({
+            "op": "splice",
+            "path": "doc.md",
+            "if_fingerprint": "b3a:0000000000000000000000000000000000000000000000000000000000000000",
+            "edits": [{
+                "target": {"hpath": [{"h": "Doc"}]},
+                "edit": {"match": {"old": "hello", "new": "world"}},
+            }],
+        }));
+        assert_eq!(resp["ok"], json!(false), "expected refusal: {resp}");
+        assert_eq!(resp["error"]["code"], json!("fingerprint_mismatch"));
+
+        let ws_str = ws.display().to_string();
+        let matched = {
+            let lines = super::REFUSED_WRITE_LINES.lock().unwrap();
+            lines
+                .iter()
+                .rev()
+                .find(|line| line.contains(&ws_str) && line.contains("code=fingerprint_mismatch"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!("expected refused write line for {ws_str}, got: {lines:?}")
+                })
+        };
+        assert!(
+            matched
+                .contains("registry: refused write splice code=fingerprint_mismatch path=doc.md"),
+            "unexpected line: {matched}"
+        );
+        assert!(
+            !matched.contains("lock_holder="),
+            "non-busy refusal must not invent a lock_holder: {matched}"
+        );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn refused_write_logs_lock_holder_none_for_non_flock_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let ws_root = fs::WorkspaceRoot(ws.clone());
+        let _unrelated_hold = fs::WriteLock::acquire(&ws_root)
+            .expect("acquire write.lock")
+            .timed("flock.hold.door");
+        fs::WriteLock::clear_last_busy_holder();
+
+        let err = wire::ErrorBody::new(wire::ErrorCode::WorkspaceBusy);
+        super::log_refused_write(
+            "splice",
+            "doc.md",
+            &err,
+            wire_serve::rev::Rev::V3,
+            Duration::from_millis(5),
+            Some(&ws),
+            super::RefusedWriteMeta::default(),
+        );
+
+        let ws_str = ws.display().to_string();
+        let matched = {
+            let lines = super::REFUSED_WRITE_LINES.lock().unwrap();
+            lines
+                .iter()
+                .rev()
+                .find(|line| line.contains(&ws_str) && line.contains("code=workspace_busy"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!("expected refused write line for {ws_str}, got: {lines:?}")
+                })
+        };
+        assert!(
+            matched.contains("lock_holder=none"),
+            "non-flock workspace_busy must log lock_holder=none even while another lock is held: \
+             {matched}"
+        );
+        assert!(
+            !matched.contains("lock_holder=door"),
+            "non-flock workspace_busy must not fabricate lock_holder=door: {matched}"
+        );
     }
 }

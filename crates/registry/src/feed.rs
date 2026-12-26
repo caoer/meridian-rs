@@ -1053,6 +1053,12 @@ struct FeedState {
     /// out-of-band dirty insertions (`note_dirty`) admit a path with
     /// `Instant::now()`, invalidating pre-existing [`FeedAgeMark`]s.
     age_invalidation_epoch: u64,
+    /// Monotonic generation bumped ONLY by [`WorkspaceFeed::note_barrier_dirty`]
+    /// (called exclusively by `BarrierDirtyHint::note_dirty_under_memo` under
+    /// `Mutex<DomainCache>` after a mid-commit durability barrier clobbered the
+    /// memo via `overlay_reserved`). Ordinary OS watcher events and general
+    /// `note_dirty` hints never bump this counter.
+    barrier_dirty_gen: u64,
     /// The `.base` plane's kept snapshot, incremental dirty queue, and counters
     /// (`base-projection.md` §7).
     base: PlaneCache<fs::base::BaseSnapshot>,
@@ -2317,10 +2323,50 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let before = s.events;
+        let had_doubt = s.doubt.is_some();
         for path in paths {
-            s.insert(path);
+            if path == Path::new(fs::domain::CONFIG_FILE_NAME) {
+                s.collapse(RescanCause::DomainConfig);
+            } else {
+                s.insert(path);
+            }
         }
-        if s.events > before {
+        if s.events > before || (!had_doubt && s.doubt.is_some()) {
+            s.age_invalidation_epoch = s.age_invalidation_epoch.wrapping_add(1);
+        }
+        self.sync.answer_parked(&s);
+    }
+
+    /// Record dirty paths from a write-door mid-commit durability barrier
+    /// (`BarrierDirtyHint::note_dirty_under_memo`, called while holding
+    /// `Mutex<DomainCache>` right after `overlay_reserved`).
+    ///
+    /// Like [`Self::note_dirty`], and ALSO bumps `barrier_dirty_gen` whenever
+    /// any path is passed, so a concurrent `apply_pending_and_lock_inner` /
+    /// `apply_paths_unlocked_inner` that called `take_with_barrier_gen` before
+    /// the under-memo overlay sees the generation advance under
+    /// `Mutex<DomainCache>` without downgrading on ordinary OS watcher events.
+    pub(crate) fn note_barrier_dirty<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = s.events;
+        let had_doubt = s.doubt.is_some();
+        let mut any = false;
+        for path in paths {
+            any = true;
+            if path == Path::new(fs::domain::CONFIG_FILE_NAME) {
+                s.collapse(RescanCause::DomainConfig);
+            } else {
+                s.insert(path);
+            }
+        }
+        if any {
+            s.barrier_dirty_gen = s.barrier_dirty_gen.wrapping_add(1);
+        }
+        if s.events > before || (!had_doubt && s.doubt.is_some()) {
             s.age_invalidation_epoch = s.age_invalidation_epoch.wrapping_add(1);
         }
         self.sync.answer_parked(&s);
@@ -2360,18 +2406,19 @@ impl WorkspaceFeed {
 
     /// Off inotify no directory is unwatched.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    pub(crate) fn enter_unlisted_and_take_bounded(
+    pub(crate) fn enter_unlisted_and_take_bounded_with_barrier_gen(
         &self,
         _memo: &mut fs::DomainCache,
         refuse_collapse: bool,
         max_dirty: Option<usize>,
-    ) -> std::io::Result<(UnwatchedLooked, Pending, Vec<PathBuf>)> {
-        let pending = self.take_bounded(refuse_collapse, max_dirty)?;
+    ) -> std::io::Result<(UnwatchedLooked, Pending, Vec<PathBuf>, u64)> {
+        let (pending, barrier_gen) =
+            self.take_bounded_with_barrier_gen(refuse_collapse, max_dirty)?;
         let watcher_paths = match &pending {
             Pending::Paths(p) | Pending::Updates { paths: p, .. } => p.clone(),
             Pending::Clean | Pending::All(_) => Vec::new(),
         };
-        Ok((UnwatchedLooked, pending, watcher_paths))
+        Ok((UnwatchedLooked, pending, watcher_paths, barrier_gen))
     }
 
     /// Off inotify no directory is unwatched.
@@ -2505,12 +2552,14 @@ impl WorkspaceFeed {
     /// Take whatever is pending, leaving the set clean.
     #[cfg(test)]
     pub(crate) fn take(&self) -> Pending {
-        self.take_bounded(false, None)
+        self.take_bounded_with_barrier_gen(false, None)
             .expect("unbounded take never refuses")
+            .0
     }
 
     /// Atomically inspect `sync.state` against bounded / non-collapsing limits
-    /// and take whatever is pending under ONE `sync.state` lock.
+    /// and take whatever is pending alongside the `barrier_dirty_gen` snapshot
+    /// under ONE `sync.state` lock.
     ///
     /// On refusal (`s.doubt.is_some()` under `refuse_collapse`, or
     /// `!s.removed_prefixes.is_empty()` / `s.dirty.len() > cap` under
@@ -2522,11 +2571,11 @@ impl WorkspaceFeed {
     /// repeats the previous one, and the mark puts an event of this process
     /// after every event the take consumes, so a later write to a taken
     /// member is announced (`docs/fsevents-helper.md` §4).
-    pub(crate) fn take_bounded(
+    pub(crate) fn take_bounded_with_barrier_gen(
         &self,
         refuse_collapse: bool,
         max_dirty: Option<usize>,
-    ) -> std::io::Result<Pending> {
+    ) -> std::io::Result<(Pending, u64)> {
         let mut s = self
             .sync
             .state
@@ -2556,7 +2605,19 @@ impl WorkspaceFeed {
         {
             let _ = std::fs::write(&self.take_mark, b"1");
         }
-        Ok(s.take())
+        let barrier_gen = s.barrier_dirty_gen;
+        Ok((s.take(), barrier_gen))
+    }
+
+    /// Read the current `barrier_dirty_gen` under `sync.state` only — zero disk
+    /// I/O, zero mutation. Acquires ONLY `sync.state` (strict lock order
+    /// `apply_gate -> Mutex<DomainCache> -> sync.state`).
+    pub(crate) fn barrier_dirty_gen(&self) -> u64 {
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .barrier_dirty_gen
     }
 
     /// Record an APPLY-BORN rescan ([`RescanCause::DomainConfig`], [`RescanCause::UnreadableMember`])

@@ -40,6 +40,7 @@ pub(super) fn run(args: &[String]) -> Result<(), Fail> {
         dry: parsed.dry,
         format: parsed.format,
         rows: Vec::new(),
+        busy_budget: write_ipc::BusyBudget::from_env(),
     };
     let pins = match lock_pins(
         &workspace,
@@ -355,9 +356,15 @@ struct Run<'a> {
     dry: bool,
     format: Format,
     rows: Vec<Outcome>,
+    /// One shared busy-retry budget for the whole `mrd pin --refresh` run
+    /// (pass 0 rehearsal + pass 1 live + pass 2 final-blob re-pin), debited
+    /// ONLY on `workspace_busy` waits so connect time and healthy RPCs never
+    /// drain it, while an N-pin page never multiplies the busy wait by N.
+    busy_budget: write_ipc::BusyBudget,
 }
 
-/// One pin splice for a refresh row. Success is the engine's pin fact.
+/// One pin splice for a refresh row inside `busy_budget`. Success is the
+/// engine's pin fact.
 fn splice_pin(
     door: &mut SocketDoor,
     page: &str,
@@ -365,6 +372,7 @@ fn splice_pin(
     selector: &ReadSel,
     proof: Option<&str>,
     dry: bool,
+    busy_budget: &mut write_ipc::BusyBudget,
 ) -> Result<PinFact, Box<ErrorBody>> {
     let pin = PinSpec {
         target: WirePath(row.target.clone()),
@@ -374,7 +382,8 @@ fn splice_pin(
         sec_rev: None,
         retire: None,
     };
-    let body = write_ipc::call(door, &pin_request(page, &pin, dry))?;
+    let body =
+        write_ipc::call_with_shared_budget(door, &pin_request(page, &pin, dry), busy_budget)?;
     let body = write_ipc::project_body(&body);
     body.get("pin")
         .cloned()
@@ -408,9 +417,11 @@ fn key_mismatch(row: &Row, selector: &ReadSel, fact: &PinFact) -> Option<String>
 impl Run<'_> {
     /// Pass 0: one dry pin per row carrying its recorded fingerprint. `pin_proof_required` is the
     /// drift signal; the drifted row is rehearsed again proofless, so a refusal it would meet at
-    /// the live pass is reported now. Writes nothing.
+    /// the live pass is reported now. Writes nothing. Shares one busy-retry budget across all
+    /// rows and stops immediately on `workspace_busy` so an N-pin page never multiplies the wait.
     fn rehearse(&mut self, door: &mut SocketDoor) {
-        for o in &mut self.rows {
+        let mut busy_stop: Option<usize> = None;
+        for (i, o) in self.rows.iter_mut().enumerate() {
             let selector = match &o.row.selector {
                 Ok(selector) => selector,
                 Err(reason) => {
@@ -420,29 +431,56 @@ impl Run<'_> {
                 }
             };
             let recorded = Some(o.row.recorded.as_str());
-            let proved = splice_pin(door, self.page, &o.row, selector, recorded, true);
+            let proved = splice_pin(
+                door,
+                self.page,
+                &o.row,
+                selector,
+                recorded,
+                true,
+                &mut self.busy_budget,
+            );
             let (state, answer) = match proved {
                 Err(e) if e.code == ErrorCode::PinProofRequired => (
                     State::Drifted,
-                    splice_pin(door, self.page, &o.row, selector, None, true),
+                    splice_pin(
+                        door,
+                        self.page,
+                        &o.row,
+                        selector,
+                        None,
+                        true,
+                        &mut self.busy_budget,
+                    ),
                 ),
                 answer => (State::Ok, answer),
             };
-            let refusal = match answer {
+            match answer {
                 Ok(fact) => {
-                    let mismatch = key_mismatch(&o.row, selector, &fact);
-                    if mismatch.is_none() {
+                    if let Some(reason) = key_mismatch(&o.row, selector, &fact) {
+                        o.state = State::Refused;
+                        o.reason = Some(reason);
+                    } else {
                         o.state = state;
                         o.promoted = fact.promoted;
                         o.fact = Some(fact);
                     }
-                    mismatch
                 }
-                Err(e) => Some(engine::refusal_text(&e)),
-            };
-            if let Some(reason) = refusal {
-                o.state = State::Refused;
-                o.reason = Some(reason);
+                Err(e) => {
+                    let is_busy = e.code == ErrorCode::WorkspaceBusy;
+                    o.state = State::Refused;
+                    o.reason = Some(engine::refusal_text(&e));
+                    if is_busy {
+                        busy_stop = Some(i);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(i) = busy_stop {
+            for o in &mut self.rows[i + 1..] {
+                o.state = State::NotRun;
+                o.fact = None;
             }
         }
     }
@@ -508,7 +546,15 @@ impl Run<'_> {
             };
             let accepting = o.state == State::Drifted;
             let proof = (!accepting).then_some(o.row.recorded.as_str());
-            match splice_pin(door, self.page, &o.row, selector, proof, false) {
+            match splice_pin(
+                door,
+                self.page,
+                &o.row,
+                selector,
+                proof,
+                false,
+                &mut self.busy_budget,
+            ) {
                 Ok(fact) => {
                     o.state = if accepting {
                         State::Accepted
@@ -575,6 +621,7 @@ impl Run<'_> {
                 selector,
                 Some(proof.as_str()),
                 false,
+                &mut self.busy_budget,
             ) {
                 Ok(fact) => {
                     if o.state == State::Ok {
