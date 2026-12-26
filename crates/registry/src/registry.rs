@@ -21040,7 +21040,8 @@ mod engine_tests {
                 Some(Instant::now() + Duration::from_millis(80)),
                 |_| (),
             )
-            .expect_err("deadline currency_pass must return WouldBlock when guard stays held");
+            .err()
+            .expect("deadline currency_pass must return WouldBlock when guard stays held");
         assert_eq!(deadline_err.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(
             cache.lock().unwrap().sweeps(),
