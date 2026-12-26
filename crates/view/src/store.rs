@@ -1637,27 +1637,57 @@ impl SqlFileIdentity {
     }
 }
 
-/// Lock-free fence handle for a [`SqlStore`]: allows the registry to retire a
-/// detached handle and interrupt its active reads without acquiring
-/// `Mutex<SqlStore>`, and prevents `recover_retired` from touching `&self.file`
-/// after the handle has been fenced.
+#[derive(Debug)]
+struct SqlFencerState {
+    fenced: Option<String>,
+    policy: std::sync::Weak<InstancePolicy>,
+    read_gate: std::sync::Weak<ReadGate>,
+}
+
+/// Lock-free fence and read-drain handle for a [`SqlStore`]: allows the
+/// registry to retire a detached handle and interrupt its active reads, or
+/// begin a read drain without acquiring `Mutex<SqlStore>` or holding a strong
+/// `Arc<Mutex<SqlStore>>` on the quiesce thread, and prevents
+/// `recover_retired` / `recreate` / `swap_in` from touching `&self.file` after
+/// the handle has been fenced.
 #[derive(Clone, Debug)]
-pub struct SqlFencer(Arc<(AtomicBool, Mutex<std::sync::Weak<InstancePolicy>>)>);
+pub struct SqlFencer(Arc<(AtomicBool, Mutex<SqlFencerState>)>);
 
 impl SqlFencer {
     fn new(policy: &Arc<InstancePolicy>) -> Self {
         Self(Arc::new((
             AtomicBool::new(false),
-            Mutex::new(Arc::downgrade(policy)),
+            Mutex::new(SqlFencerState {
+                fenced: None,
+                policy: Arc::downgrade(policy),
+                read_gate: Arc::downgrade(&policy.read_gate),
+            }),
         )))
     }
 
-    fn update_policy(&self, policy: &Arc<InstancePolicy>) {
-        *self
-            .0
-            .1
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(policy);
+    /// Atomically install `policy` (and its `read_gate`) if this fencer has
+    /// not been fenced. If already fenced, retires `policy` and returns `Err`
+    /// without overwriting the fencer's state.
+    fn try_update_policy(&self, policy: &Arc<InstancePolicy>) -> Result<(), ViewError> {
+        let fenced_reason = {
+            let mut state = self
+                .0
+                .1
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(reason) = &state.fenced {
+                Some(reason.clone())
+            } else {
+                state.policy = Arc::downgrade(policy);
+                state.read_gate = Arc::downgrade(&policy.read_gate);
+                None
+            }
+        };
+        if let Some(reason) = fenced_reason {
+            InstancePolicy::retire(policy, &reason);
+            return Err(policy_error(reason));
+        }
+        Ok(())
     }
 
     /// Whether this store has been fenced by the registry.
@@ -1668,16 +1698,36 @@ impl SqlFencer {
 
     /// Fence this store and retire/interrupt its active `InstancePolicy`.
     pub fn fence(&self, reason: &str) {
-        self.0.0.store(true, Ordering::Release);
-        let policy = self
+        let policy = {
+            let mut state = self
+                .0
+                .1
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.fenced.is_none() {
+                state.fenced = Some(reason.to_owned());
+            }
+            self.0.0.store(true, Ordering::Release);
+            state.policy.upgrade()
+        };
+        if let Some(policy) = policy {
+            InstancePolicy::retire(&policy, reason);
+        }
+    }
+
+    /// Begin a read drain on the store's shared [`ReadGate`] without locking
+    /// or holding a strong `Arc<Mutex<SqlStore>>` (or bumping
+    /// `InstancePolicy`'s refcount). Returns `None` once the store has dropped.
+    #[must_use]
+    pub fn begin_read_drain(&self) -> Option<ReadDrainGuard> {
+        let gate = self
             .0
             .1
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read_gate
             .upgrade();
-        if let Some(policy) = policy {
-            InstancePolicy::retire(&policy, reason);
-        }
+        gate.map(ReadDrainGuard::new)
     }
 }
 
@@ -2031,6 +2081,24 @@ struct ReadGate {
     cv: Condvar,
 }
 
+impl ReadGate {
+    fn limit(&self) -> Option<usize> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .limit
+    }
+
+    fn set_limit(&self, limit: Option<usize>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.limit = limit;
+        self.cv.notify_all();
+    }
+}
+
 /// Scoped guard that wakes and turns away reads queued on a bloated cache's
 /// execution gate while compaction swap or handover drain waits for currently
 /// executing reads to finish. Holds only the gate (never [`InstancePolicy`] or
@@ -2205,13 +2273,7 @@ impl InstancePolicy {
     }
 
     fn set_read_limit(&self, limit: Option<usize>) {
-        let mut guard = self
-            .read_gate
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.limit = limit;
-        self.read_gate.cv.notify_all();
+        self.read_gate.set_limit(limit);
     }
 
     fn serializes_reads(&self) -> bool {
@@ -2952,13 +3014,32 @@ impl SqlStore {
     }
 
     fn replace_instance(&mut self, mut next: Self) -> Result<(), ViewError> {
+        // Preserve the shared `ReadGate` across instance replacement so any
+        // active `ReadDrainGuard` obtained via `SqlFencer::begin_read_drain`
+        // (or `SqlStore::begin_read_drain`) stays attached to the live gate.
+        let next_limit = next.policy.read_gate.limit();
+        if let Some(next_policy) = Arc::get_mut(&mut next.policy) {
+            next_policy.read_gate = Arc::clone(&self.policy.read_gate);
+        }
+        if let Err(err) = self.fencer.try_update_policy(&next.policy) {
+            // Fenced concurrently during reopen/recreate/swap: skip implicit
+            // shutdown checkpoint on the unpublished replacement before drop.
+            next.opened_file_id = SqlFileIdentity::new(None);
+            next.prepare_close_without_checkpoint();
+            return Err(err);
+        }
+        self.policy.read_gate.set_limit(next_limit);
         next.snapshots = std::mem::take(&mut self.snapshots);
         next.synced_seq = self.synced_seq;
-        // Refresh the shared live file identity and fencer policy so registry
-        // handles always observe the post-swap/post-reopen inode and policy.
-        self.opened_file_id.set(next.opened_file_id.get());
-        next.opened_file_id = self.opened_file_id.clone();
-        self.fencer.update_policy(&next.policy);
+        // Detach the displaced `self` from the shared identity cell BEFORE
+        // publishing `next`'s inode, so old `SqlStore::drop` never observes
+        // `next`'s inode as its own and never runs a path-based shutdown
+        // checkpoint against `next`'s WAL.
+        let shared_file_id = self.opened_file_id.clone();
+        let next_file_id = next.opened_file_id.get();
+        self.opened_file_id = SqlFileIdentity::new(None);
+        shared_file_id.set(next_file_id);
+        next.opened_file_id = shared_file_id;
         next.fencer = self.fencer.clone();
         next.on_closed = self.on_closed.take();
         next.before_close = self.before_close.take();
@@ -3551,7 +3632,22 @@ impl SqlStore {
         if let Some(p) = &pin
             && fingerprint_version(&p.fingerprint) != fingerprint_version(fingerprint)
         {
+            if self.fencer.is_fenced() {
+                return Err(policy_error(
+                    "sql cache handle detached from registry; refusing domain recreate",
+                ));
+            }
             self.detach_reader("sql cache domain change awaits outstanding reads")?;
+            // Retire and close the old disk connection BEFORE `Self::recreate`
+            // unlinks/replaces `&self.file`, so old and new inodes are never
+            // open together and any recreate/fence error leaves `self` cleanly
+            // retired with no open file fd.
+            InstancePolicy::retire(&self.policy, "sql cache domain change");
+            self.prepare_close_without_checkpoint();
+            drop(std::mem::replace(
+                &mut self.conn,
+                Connection::open_in_memory()?,
+            ));
             self.replace_instance(Self::recreate(
                 &self.file,
                 self.memory_limit,
@@ -4683,6 +4779,11 @@ impl SqlStore {
     /// next sync reopens whatever file stands at its path — the old one, with
     /// that WAL, in all but a failed reopen.
     pub fn swap_in(&mut self, built: &Path) -> Result<(), ViewError> {
+        if self.fencer.is_fenced() {
+            return Err(policy_error(
+                "sql cache handle detached from registry; refusing compaction swap",
+            ));
+        }
         if wal_path(built).exists() {
             return Err(policy_error(format!(
                 "the rebuilt cache {} has a WAL beside it; its writer has not closed it",

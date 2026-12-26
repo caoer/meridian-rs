@@ -250,33 +250,55 @@ struct SqlHandle {
 /// `SqlStore`'s final `on_closed` field after `DuckDB` finishes shutdown
 /// `CHECKPOINT`, database close, and OS file unlock.
 #[derive(Debug, Default)]
+struct SqlCloseState {
+    done: bool,
+    repromote_seq: u64,
+}
+
+#[derive(Debug, Default)]
 struct SqlCloseFlight {
-    done: Mutex<bool>,
+    state: Mutex<SqlCloseState>,
     cv: Condvar,
 }
 
 impl SqlCloseFlight {
     fn is_done(&self) -> bool {
-        *self.done.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .done
+    }
+
+    fn repromote_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .repromote_seq
     }
 
     fn mark_done(&self) {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        *done = true;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.done = true;
         self.cv.notify_all();
     }
 
-    fn wait_until(&self, deadline: Instant) -> bool {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*done {
+    fn note_repromoted(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.repromote_seq = state.repromote_seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn wait_until_closed_or_repromoted(&self, seen_seq: u64, deadline: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.done && state.repromote_seq == seen_seq {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
             let (guard, _) = self
                 .cv
-                .wait_timeout(done, rem)
+                .wait_timeout(state, rem)
                 .unwrap_or_else(PoisonError::into_inner);
-            done = guard;
+            state = guard;
         }
         true
     }
@@ -286,8 +308,8 @@ impl SqlCloseFlight {
         caller_left: &(dyn Fn() -> bool + Sync),
         deadline: Option<Instant>,
     ) -> Result<(), SqlStoreError> {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*done {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.done {
             if caller_left() || fs::caller::check().is_err() {
                 return Err(SqlStoreError::CallerLeft);
             }
@@ -302,9 +324,9 @@ impl SqlCloseFlight {
             };
             let (guard, _) = self
                 .cv
-                .wait_timeout(done, step)
+                .wait_timeout(state, step)
                 .unwrap_or_else(PoisonError::into_inner);
-            done = guard;
+            state = guard;
         }
         Ok(())
     }
@@ -3767,13 +3789,19 @@ impl Registry {
     /// `store -> sql_stores` lock order, and holds no `Arc<Mutex<SqlStore>>`
     /// in the returned guards so [`Self::close_sql_stores`] still sees exact
     /// outstanding-handle counts.
+    /// Drains queued reads on every live SQL store (both `sql_stores` and
+    /// detached handles in `sql_closing`) through their lightweight
+    /// [`view::store::SqlFencer`] without cloning or upgrading
+    /// `Arc<Mutex<SqlStore>>` (so the quiesce/handover thread never becomes
+    /// the final `Arc` owner and never runs `SqlStore::drop` / shutdown
+    /// `CHECKPOINT`).
     pub(crate) fn begin_sql_read_drain(&self) -> Vec<view::store::ReadDrainGuard> {
-        let mut stores: Vec<Arc<Mutex<view::store::SqlStore>>> = self
+        let mut fencers: Vec<view::store::SqlFencer> = self
             .sql_stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .map(|handle| Arc::clone(&handle.store))
+            .map(|handle| handle.fencer.clone())
             .collect();
         {
             let mut closing = self
@@ -3783,15 +3811,13 @@ impl Registry {
             Self::prune_sql_closing(&mut closing);
             for entries in closing.values() {
                 for entry in entries {
-                    if let Some(live) = entry.store.upgrade() {
-                        stores.push(live);
-                    }
+                    fencers.push(entry.fencer.clone());
                 }
             }
         }
-        stores
+        fencers
             .into_iter()
-            .filter_map(|store| store.try_lock().ok().map(|guard| guard.begin_read_drain()))
+            .filter_map(|fencer| fencer.begin_read_drain())
             .collect()
     }
 
@@ -3902,7 +3928,7 @@ impl Registry {
                 return false;
             }
         }
-        let closing_flights: Vec<Arc<SqlCloseFlight>> = {
+        let closing_flights: Vec<(Arc<SqlCloseFlight>, u64)> = {
             let mut closing = self
                 .sql_closing
                 .lock()
@@ -3910,11 +3936,15 @@ impl Registry {
             Self::prune_sql_closing(&mut closing);
             closing
                 .values()
-                .flat_map(|entries| entries.iter().map(|entry| Arc::clone(&entry.flight)))
+                .flat_map(|entries| {
+                    entries
+                        .iter()
+                        .map(|entry| (Arc::clone(&entry.flight), entry.flight.repromote_seq()))
+                })
                 .collect()
         };
-        for flight in closing_flights {
-            if !flight.wait_until(overall_deadline) {
+        for (flight, seen_seq) in closing_flights {
+            if !flight.wait_until_closed_or_repromoted(seen_seq, overall_deadline) {
                 timing::say!(
                     "registry: pre-handover sql checkpoint timed out waiting for detached/closing sql store"
                 );
@@ -6287,7 +6317,9 @@ impl Registry {
                     let single_same_inode = if entries.len() == 1 {
                         let entry = &entries[0];
                         entry.store.upgrade().filter(|_| {
-                            current_file_id.is_some() && entry.file_id.get() == current_file_id
+                            !entry.fencer.is_fenced()
+                                && current_file_id.is_some()
+                                && entry.file_id.get() == current_file_id
                         })
                     } else {
                         None
@@ -6306,6 +6338,7 @@ impl Registry {
                                 .expect("closing entry present")
                                 .pop()
                                 .expect("single entry present");
+                            entry.flight.note_repromoted();
                             stores.insert(
                                 workspace.to_path_buf(),
                                 SqlHandle {
@@ -20408,5 +20441,250 @@ mod engine_tests {
             .query_row("SELECT v FROM s2_sentinel", [], |r| r.get(0))
             .expect("s2_sentinel must survive WAL replay");
         assert_eq!(val, 42);
+    }
+
+    /// PR #701 R3 P1 #1: once a detached handle in `sql_closing` is fenced,
+    /// Branch 2 (`single_same_inode`) must never re-promote it into
+    /// `sql_stores`, and `sync_catalog_at` must refuse domain recreate.
+    #[test]
+    fn fenced_detached_handle_never_repromotes_or_recreates() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        let docs_v1: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# A\n".to_owned(), syntax::parse("# A\n"))),
+        )]
+        .into_iter()
+        .collect();
+        s1.lock()
+            .unwrap()
+            .sync(
+                &docs_v1,
+                &model::RootedCorpus::ambient(&docs_v1),
+                None,
+                None,
+                "b3a:v1",
+                None,
+            )
+            .expect("seed b3a");
+        let fencer = s1.lock().unwrap().fencer();
+
+        assert!(reg.unregister(&ws));
+        reg.register(&ws);
+        fencer.fence("test fence before re-promote");
+        assert!(fencer.is_fenced());
+
+        // Domain-version recreate must refuse when fenced.
+        let recreate_err = s1.lock().unwrap().sync(
+            &docs_v1,
+            &model::RootedCorpus::ambient(&docs_v1),
+            None,
+            None,
+            "b3b:v2",
+            None,
+        );
+        assert!(
+            recreate_err.is_err(),
+            "fenced store must refuse domain-version recreate"
+        );
+
+        // Even though the file on disk has the same inode, Branch 2 must NOT
+        // re-promote a fenced handle into `sql_stores` — it waits for drop.
+        let blocked = reg.sql_store_until(
+            &ws,
+            &|| false,
+            Some(Instant::now() + Duration::from_millis(120)),
+        );
+        assert!(
+            matches!(blocked, Err(SqlStoreError::TimedOut)),
+            "fenced detached handle must wait for drop instead of re-promoting, got {blocked:?}"
+        );
+        assert!(
+            !reg.sql_stores.lock().unwrap().contains_key(&ws),
+            "fenced handle must never re-enter sql_stores"
+        );
+
+        drop(s1);
+        let s2 = reg.sql_store(&ws).expect("fresh s2 opens after fenced s1 drops");
+        assert!(!s2.lock().unwrap().fencer().is_fenced());
+    }
+
+    /// PR #701 R3 P1 #2: domain-version recreate closes the old connection
+    /// before `Self::recreate` and detaches the displaced `SqlFileIdentity` so
+    /// the displaced `SqlStore::drop` never unlinks the new store's WAL.
+    #[test]
+    fn domain_version_recreate_closes_old_conn_and_preserves_new_wal() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let docs_v1: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# V1\n".to_owned(), syntax::parse("# V1\n"))),
+        )]
+        .into_iter()
+        .collect();
+        let docs_v2: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# V2\n".to_owned(), syntax::parse("# V2\n"))),
+        )]
+        .into_iter()
+        .collect();
+
+        let store = reg.sql_store(&ws).expect("open store");
+        let file_id_cell = store.lock().unwrap().file_identity();
+        let old_id = file_id_cell.get();
+        store
+            .lock()
+            .unwrap()
+            .sync(
+                &docs_v1,
+                &model::RootedCorpus::ambient(&docs_v1),
+                None,
+                None,
+                "b3a:v1",
+                None,
+            )
+            .expect("sync v1");
+        store
+            .lock()
+            .unwrap()
+            .sync(
+                &docs_v2,
+                &model::RootedCorpus::ambient(&docs_v2),
+                None,
+                None,
+                "b3b:v2",
+                None,
+            )
+            .expect("domain recreate + sync v2");
+        let new_id = file_id_cell.get();
+        let disk_id = reg.sql_file_identity(&ws);
+        #[cfg(unix)]
+        assert_eq!(new_id, disk_id, "shared SqlFileIdentity must match recreated inode");
+        let _ = old_id;
+
+        // Close without checkpoint so WAL replay proves new WAL survived old drop.
+        store.lock().unwrap().prepare_close_without_checkpoint();
+        drop(store);
+        let _ = reg.unregister(&ws);
+
+        let drawer = cache::drawer_dir(&reg.cache_root, &ws);
+        let reopened = view::store::SqlStore::open_limited(
+            &drawer.join(view::store::SQL_CACHE_FILENAME),
+            None,
+        )
+        .expect("reopen recreated store");
+        assert_eq!(
+            reopened.pin().unwrap().map(|p| p.fingerprint).as_deref(),
+            Some("b3b:v2")
+        );
+    }
+
+    /// PR #701 R3 P1 #3: `checkpoint_dirty_sql_stores_unquiesced` must wake
+    /// immediately when a detached same-inode handle in `sql_closing` is
+    /// re-promoted into `sql_stores` rather than stalling for `overall_deadline`.
+    #[test]
+    fn checkpoint_dirty_sql_stores_unquiesced_wakes_on_repromotion() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        let docs: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# A\n".to_owned(), syntax::parse("# A\n"))),
+        )]
+        .into_iter()
+        .collect();
+        s1.lock()
+            .unwrap()
+            .sync(
+                &docs,
+                &model::RootedCorpus::ambient(&docs),
+                None,
+                None,
+                "b3b:v1",
+                None,
+            )
+            .expect("seed dirty store");
+
+        // Detach live s1 into `sql_closing`, then re-register so Branch 2 can re-promote it.
+        assert!(reg.unregister(&ws));
+        reg.register(&ws);
+
+        let reg_bg = Arc::clone(&reg);
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || {
+            reg_bg.checkpoint_dirty_sql_stores_unquiesced(
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        let promoted = reg.sql_store(&ws).expect("re-promote s1 into sql_stores");
+        assert!(Arc::ptr_eq(&s1, &promoted));
+        drop(promoted);
+        drop(s1);
+
+        let ok = handle.join().expect("checkpoint thread joined");
+        let elapsed = start.elapsed();
+        assert!(ok, "checkpoint_dirty_sql_stores_unquiesced must succeed");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "must wake on re-promotion instead of stalling for 5s deadline (took {elapsed:?})"
+        );
+    }
+
+    /// PR #701 R3 P1 #4: `begin_sql_read_drain` must drain detached handles
+    /// through `SqlFencer` without upgrading `Weak<Mutex<SqlStore>>` on the
+    /// quiesce thread (never bumping `Arc::strong_count` or running
+    /// `SqlStore::drop` on the quiesce thread).
+    #[test]
+    fn begin_sql_read_drain_never_holds_strong_store_arc_on_detached_handle() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        assert!(reg.unregister(&ws));
+        assert_eq!(Arc::strong_count(&s1), 1);
+
+        let drop_thread = Arc::new(Mutex::new(None));
+        let drop_thread_hook = Arc::clone(&drop_thread);
+        s1.lock()
+            .unwrap()
+            .set_before_close_for_test(Box::new(move || {
+                *drop_thread_hook.lock().unwrap() = Some(std::thread::current().id());
+            }));
+
+        let guards = reg.begin_sql_read_drain();
+        assert_eq!(guards.len(), 1, "detached handle must yield a ReadDrainGuard");
+        assert_eq!(
+            Arc::strong_count(&s1),
+            1,
+            "begin_sql_read_drain must not hold a strong Arc<Mutex<SqlStore>>"
+        );
+
+        let worker_tid = std::thread::spawn(move || {
+            let tid = std::thread::current().id();
+            drop(s1);
+            tid
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            *drop_thread.lock().unwrap(),
+            Some(worker_tid),
+            "SqlStore::drop must run on the owner thread, never on the quiesce thread"
+        );
+        drop(guards);
     }
 }
