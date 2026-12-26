@@ -492,6 +492,28 @@ impl WorkspaceRing {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Test seam: clear `last_detect` and `last_floor` so the next `detect`
+    /// runs an immediate backstop (`force_floor = true`) cycle without sleeping.
+    #[cfg(test)]
+    pub(crate) fn expire_detect_clocks_for_test(&self) {
+        let mut state = self.state();
+        state.last_detect = None;
+        state.last_floor = None;
+    }
+
+    /// Test seam: clear `last_detect` only so the next `detect` runs without
+    /// sleeping `DETECT_CADENCE` while keeping `last_floor` intact.
+    #[cfg(test)]
+    pub(crate) fn expire_detect_cadence_for_test(&self) {
+        self.state().last_detect = None;
+    }
+
+    /// Test seam: whether `last_detect` is currently stamped.
+    #[cfg(test)]
+    pub(crate) fn has_last_detect_for_test(&self) -> bool {
+        self.state().last_detect.is_some()
+    }
+
     /// Requested heap this ring's state owns: its frames
     /// ([`RootRing::heap_bytes`]) and its watch state
     /// ([`WatchState::heap_bytes`]); the host floor's census of a ring
