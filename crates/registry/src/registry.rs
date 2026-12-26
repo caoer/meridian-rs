@@ -3816,6 +3816,18 @@ impl Registry {
         keys
     }
 
+    /// Whether `workspace` already holds a resident warm engine (O(1) read
+    /// lock, no disk I/O), used during pre-quiesce handover draining to keep
+    /// named-document reads serving on already-warm workspaces without kicking
+    /// a cold build on an unclaimed workspace.
+    #[must_use]
+    pub(crate) fn is_warm(&self, workspace: &Path) -> bool {
+        self.engines
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(workspace)
+    }
+
     /// The directory of this daemon's residency store, when it has a host.
     pub(crate) fn residency_store_dir(&self) -> Option<PathBuf> {
         self.residency

@@ -3208,11 +3208,136 @@ fn park_for_handover(
     Ok(())
 }
 
+/// Whether `line` is a fast, read-only op that stays open during pre-quiesce
+/// heavy draining (`docs/wire-contract.md` §A.3): config-grade ops are always
+/// fast; named-document reads (`read`, `toc`, `cat`, `extract`) are fast when
+/// the connection's bound workspace is already warm in `registry`.
+fn is_fast_handover_op(line: &str, session: &Session, registry: &Registry) -> bool {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    match obj.get("op").and_then(Value::as_str) {
+        Some("hello" | "mounts" | "ping" | "list" | "resolve_ws" | "residency") => true,
+        Some("read" | "toc" | "cat" | "extract") => session
+            .attached
+            .as_deref()
+            .is_some_and(|ws| registry.is_warm(ws)),
+        _ => false,
+    }
+}
+
+/// Exact prefix check for an oversized (>4 KiB) `handover` request line so a
+/// second concurrent successor still gets an immediate busy refusal without
+/// misclassifying a long heavy request (e.g. a `sql` query mentioning
+/// `"handover"`).
+fn looks_like_handover_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_start();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Some(pos) = trimmed.find("\"op\"") else {
+        return false;
+    };
+    let after_key = trimmed[pos + 4..].trim_start();
+    let Some(after_colon) = after_key.strip_prefix(':') else {
+        return false;
+    };
+    after_colon.trim_start().starts_with("\"handover\"")
+}
+
+/// Poll `stream` for readability (or hangup/error) up to `timeout`.
+fn poll_stream_readable(stream: &UnixStream, timeout: Duration) -> io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = i32::try_from(timeout.as_micros().div_ceil(1000).max(1)).unwrap_or(i32::MAX);
+    // SAFETY: `pfd` is one valid, initialised `pollfd` on the stack, `nfds` is
+    // 1, and `stream` outlives the call so its fd stays open throughout.
+    let ready = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+    if ready < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(ready > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+}
+
+enum PeekLine {
+    Eof,
+    WouldBlock,
+    FastLine(usize),
+    Handover,
+    HoldHeavy,
+}
+
+/// Non-destructively peek `stream` during pre-quiesce heavy draining so fast
+/// config/warm-read ops can be read to their exact newline (without over-read
+/// into `BufReader`) while heavy/mutating/SQL ops stay unread in the kernel
+/// socket buffer.
+fn peek_stream_during_heavy_drain(
+    stream: &UnixStream,
+    session: &Session,
+    registry: &Registry,
+) -> io::Result<PeekLine> {
+    let mut buf = [0u8; 4096];
+    // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes and
+    // `stream` owns an open Unix stream descriptor.
+    let got = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if got == 0 {
+        return Ok(PeekLine::Eof);
+    }
+    if got < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) {
+            return Ok(PeekLine::WouldBlock);
+        }
+        return Err(err);
+    }
+    let slice = &buf[..usize::try_from(got).unwrap_or(0)];
+    if let Some(end) = slice.iter().position(|b| *b == b'\n') {
+        let Ok(line) = std::str::from_utf8(&slice[..end]) else {
+            return Ok(PeekLine::HoldHeavy);
+        };
+        let trimmed = line.strip_suffix('\r').unwrap_or(line);
+        if succession::is_handover(trimmed) {
+            return Ok(PeekLine::Handover);
+        }
+        if is_fast_handover_op(trimmed, session, registry) {
+            return Ok(PeekLine::FastLine(end + 1));
+        }
+        return Ok(PeekLine::HoldHeavy);
+    }
+    // A `handover` line with a very large `warm` list can exceed 4 KiB; detect
+    // its prefix so a second concurrent successor still gets an immediate busy
+    // refusal instead of waiting on `draining_heavy`.
+    if let Ok(prefix) = std::str::from_utf8(slice)
+        && looks_like_handover_prefix(prefix)
+    {
+        return Ok(PeekLine::Handover);
+    }
+    Ok(PeekLine::HoldHeavy)
+}
+
 /// Serve one connection: the request-line loop over the accepted socket, then —
 /// if a `sub` armed the connection — the push plane.
+#[allow(clippy::too_many_lines)]
 fn serve_conn(
     ctx: &Arc<ConnCtx>,
-    stream: UnixStream,
+    mut stream: UnixStream,
     mut session: Session,
     reading: Reading,
 ) -> io::Result<()> {
@@ -3224,13 +3349,18 @@ fn serve_conn(
     // One request line, kept across ticks: `read_until` appends what it
     // consumed before a timeout, so nothing read is lost.
     let mut pending: Vec<u8> = Vec::new();
+    // Tracks an in-flight heavy/mutating/SQL op (or incomplete mid-line read)
+    // across loop iterations so pre-quiesce drain waits outside `quiesce`.
+    let mut heavy: Option<succession::HeavyOp> = None;
     loop {
         // A request boundary: no byte of a next request has been read here,
         // so whoever reads this socket next reads it whole. A handover parks
         // the connection exactly here — between two requests of a busy
         // caller as well as in an idle one's wait. On a non-handover stop,
         // exit promptly so `stop()` can drain in-flight requests cleanly.
+        let mut fast_exact_read = false;
         if pending.is_empty() && reader.buffer().is_empty() {
+            heavy = None;
             if ctx.succession.quiescing() {
                 drop(reader);
                 drop(writer);
@@ -3239,19 +3369,56 @@ fn serve_conn(
             if ctx.shutdown.load(Ordering::SeqCst) {
                 return Ok(());
             }
-        }
-        let eof = match reader.read_until(b'\n', &mut pending) {
-            Ok(0) => true,
-            Ok(_) => !pending.ends_with(b"\n"),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
+            if !poll_stream_readable(&stream, succession::PARK_TICK)? {
                 continue;
             }
-            Err(e) => return Err(e),
+            match ctx.succession.begin_request_or_gate() {
+                succession::RequestGate::Quiescing => {
+                    drop(reader);
+                    drop(writer);
+                    return park_for_handover(ctx, stream, session, reading);
+                }
+                succession::RequestGate::DrainingHeavy => {
+                    match peek_stream_during_heavy_drain(&stream, &session, &ctx.registry)? {
+                        PeekLine::Eof => return Ok(()),
+                        PeekLine::WouldBlock => continue,
+                        PeekLine::FastLine(len) => {
+                            let mut buf = vec![0u8; len];
+                            stream.read_exact(&mut buf)?;
+                            pending = buf;
+                            fast_exact_read = true;
+                        }
+                        PeekLine::Handover => {}
+                        PeekLine::HoldHeavy => {
+                            ctx.succession
+                                .wait_while_draining_heavy(succession::PARK_TICK);
+                            continue;
+                        }
+                    }
+                }
+                succession::RequestGate::Admitted(guard) => {
+                    heavy = Some(guard);
+                }
+            }
+        } else if heavy.is_none() {
+            heavy = Some(ctx.succession.enter_heavy_held());
+        }
+        let eof = if fast_exact_read {
+            false
+        } else {
+            match reader.read_until(b'\n', &mut pending) {
+                Ok(0) => true,
+                Ok(_) => !pending.ends_with(b"\n"),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         };
         let line = String::from_utf8(std::mem::take(&mut pending))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -3261,11 +3428,15 @@ fn serve_conn(
             if succession::is_handover(line) {
                 // The driver is not a request in flight: the drain waits for
                 // every other connection, never for this one.
+                drop(heavy);
                 drop(reading);
                 stream.set_read_timeout(None)?;
                 let resume = |parked: Parked| resume_conn(ctx, parked);
                 succession::grant(&ctx.succession, &ctx.registry, &stream, line, &resume)?;
                 return Ok(());
+            }
+            if is_fast_handover_op(line, &session, &ctx.registry) && reader.buffer().is_empty() {
+                heavy = None;
             }
             let armed = match serve_one(
                 &ctx.registry,
@@ -3289,6 +3460,9 @@ fn serve_conn(
                     return Err(err);
                 }
             };
+            if reader.buffer().is_empty() {
+                heavy = None;
+            }
             // U20b framing: the request loop is left for good; the connection
             // is push-only from here. Desync is unrepresentable. Dual planes ⇒
             // two connections.
@@ -3303,6 +3477,7 @@ fn serve_conn(
                     .succession
                     .enter_push(Arc::clone(guard.ring()), from_seq);
                 // A push connection is no request in flight either.
+                drop(heavy);
                 drop(reading);
                 return push_loop(
                     &workspace,
@@ -3318,6 +3493,8 @@ fn serve_conn(
                     ctx.deadlines,
                 );
             }
+        } else if reader.buffer().is_empty() {
+            heavy = None;
         }
         if eof {
             return Ok(());

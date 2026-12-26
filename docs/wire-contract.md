@@ -1457,50 +1457,45 @@ it is `mrd daemon`.
     "rev":"v2"|"v3"}` — a client connection between two requests with the two
     words its `hello` negotiated. Descriptors past the first message's ride
     one-byte continuation messages.
-- **The drain.** Before raising `quiesce` (while callers keep being served
-  and the listener keeps accepting), the resident takes its background-pass
-  lock, waits out any `sql_compaction` look, prepares every subscribed or
-  un-redialed handover workspace using a non-collapsing cookie probe
-  (`cookie_probe` / `doubt_on_timeout: false`, never starting a new §6.7
-  holdoff) — refusing the try BEFORE `quiesce` (`busy: "flushing subscribed
-  workspace changes"`, zero callers held) if a live ordered feed is in
-  transient §6.7 cookie holdoff or its probe times out transiently, and running
-  the floor walk plus watch-ring reconcile OUTSIDE `quiesce` for any workspace
-  whose feed cannot vouch (absent or failed watcher, unordered stream, unwatched
-  or lost root, standing doubt without holdoff, or unwritable
-  `.meridian/cookies`) — checkpoints every open sql
-  cache that is retired or has uncheckpointed writes or a non-empty WAL (one
-  store at a time outside `sql_stores`, pausing snapshot reads on that store
-  only while draining its active reads up to `DRAIN_BOUND` so overlapping SQL
-  queries cannot livelock, and running `CHECKPOINT` under the SQL memory
-  escalation policy without holding non-SQL callers or other workspaces' SQL
-  queries), and then closes currently idle clean sql caches. If a pre-quiesce
-  `CHECKPOINT` fails (for example under a tight memory limit or full disk),
-  `DuckDB` invalidates the attached database; the resident retires and reopens
-  the cache (replaying the intact WAL so live `sql` calls keep serving if the
-  handover is abandoned and escalated checkpoint retries run on a live
-  attachment) and marks it to close with `PRAGMA disable_checkpoint_on_shutdown`, so a
-  failed checkpoint never refuses the handover and leaves the intact WAL for the
-  successor to replay. It then raises
-  `quiesce`: stops accepting and stops reading new request lines; each
-  connection parks when its request in flight is answered. A caller in that
-  span is held, never refused: a connect waits in the listener's queue and a
-  request line waits in its socket buffer. Under `quiesce`, the 5 s bound
-  (`DRAIN_BOUND`) strictly covers waiting for in-flight requests, the
-  subscribed-ring flush (bounded `cycle_gate` wait; pre-walked unvouchable
-  workspaces settle from their pre-quiesce memo and ring with no floor walk
-  under `quiesce`; vouched workspaces observe via `door_observation_as` with
-  `doubt_on_timeout: false`, never starting a §6.7 holdoff on a short remaining
-  deadline and never running an unbounded floor walk under `quiesce`), and push
-  flush; past 5 s the resident abandons the try and serves on. Closing open sql caches under
-  `quiesce` (`close_clean_sql_stores`) runs only when every open cache is idle
-  and either known clean (live, no uncheckpointed writes, empty or absent WAL)
-  or marked checkpoint-failed (closed with `checkpoint_on_shutdown = false`),
-  so no `DuckDB` checkpoint runs while callers are held. If a cache is still in
-  use or became dirty between preparation and `quiesce`, the resident refuses
-  (`busy: "a sql cache in use"`), resumes parked callers immediately,
-  checkpoints the dirty cache(s) outside `quiesce`, and lets the successor ask
-  again.
+- **The drain.** Before raising `quiesce` (while `accept()` stays open and
+  config-grade ops — `hello`, `mounts`, `ping`, `list`, `resolve_ws`,
+  `residency` — plus named-document reads `read`, `toc`, `cat`, `extract` on
+  already-warm workspaces keep answering in milliseconds), the resident runs a
+  bounded pre-quiesce heavy/mutating drain: it takes its background-pass lock,
+  waits out any `sql_compaction` look, raises `draining_heavy`, and wakes SQL
+  reads queued behind a bloated cache. While `draining_heavy` is raised, a
+  connection at a clean request boundary (`pending` and `BufReader` empty)
+  peeks its socket with `MSG_PEEK` without consuming bytes: fast ops above
+  (and `handover`) are read to their newline and served immediately, while
+  heavy, mutating, whole-tree, or SQL ops (`sql`, `sql_worktree`, `splice`,
+  `create`, `remove`, `replicate`, `run`, `script`, `sub`, `walk`, `pins`,
+  `links`, `diff`, `root`, `fingerprint`, etc.) stay unread in their kernel
+  socket buffers (held, never refused — served by the successor on commit or
+  resumed on abandon). The resident waits up to `DRAIN_BOUND` (5 s) outside `quiesce`
+  for already-executing heavy/mutating ops to finish (abandoning before
+  `quiesce` with zero silence to hooks if one outlasts the bound), then — with
+  new resident write doors and SQL queries held out by `draining_heavy` —
+  prepares and flushes every subscribed or un-redialed handover workspace
+  (both unvouchable floor walks and vouched rings via `cookie_probe` /
+  `doubt_on_timeout: false`, refusing transient §6.7 holdoff before `quiesce`,
+  and waiting up to 500 ms for `push_loop` delivery), checkpoints every open
+  dirty or retired sql cache outside `sql_stores` (under the SQL memory
+  escalation policy; if `CHECKPOINT` fails, reopens the invalidated attachment
+  replaying the intact WAL and marks it to close with
+  `PRAGMA disable_checkpoint_on_shutdown`), and closes every open clean (or
+  checkpoint-failed) sql cache while `draining_heavy` prevents any concurrent
+  `sql` or `splice` from re-dirtying it. It then raises `quiesce` for the
+  atomic descriptor flip: stops accepting, wakes connections waiting on
+  `draining_heavy`, and parks every connection at its next request boundary
+  (only idle connections and already-running fast ops remain). A caller in
+  that span is held, never refused: a connect waits in the listener's queue
+  and a request line waits in its socket buffer. Under `quiesce`, the 5 s
+  bound (`DRAIN_BOUND`) covers parking those connections, a fast incremental
+  subscribed-ring check (settling any last-millisecond external edit; no floor
+  walk and no `DuckDB` checkpoint runs under `quiesce`), push flush, and
+  verifying no open dirty sql cache remains (`close_clean_sql_stores`,
+  refusing `busy: "a sql cache in use"` and checkpointing outside `quiesce` if
+  one ever appeared); past 5 s the resident abandons the try and serves on.
 - **The commit.** The successor answers `{"adopted":true}`; the resident
   answers `{"released":true}` and exits 0 without saving and without removing
   the socket, pidfile or pointer. It ends the process without freeing its

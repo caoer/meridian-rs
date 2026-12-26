@@ -5,7 +5,7 @@
 //! the serving daemon serving.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1586,4 +1586,270 @@ fn non_handover_stop_closes_sql_stores_before_releasing_singleton() {
         checked = true;
     });
     assert!(checked, "before_exit closure ran");
+}
+
+#[test]
+fn fast_mounts_and_hello_answer_during_in_flight_slow_op_handover() {
+    let tmp = TempDir::new().unwrap();
+    let ws = write_ws(&tmp);
+    let old = RunningServer::start(test_config(&tmp, "old")).unwrap();
+    let socket = old.socket_path().to_path_buf();
+
+    let mut held = Conn::open(&socket);
+    assert_eq!(held.hello(&ws), "old");
+    held.toc_until_warm();
+    let warm = Conn::open(&socket).call(&json!({"op": "handover", "warm": []}))["warm"].clone();
+
+    // Hold a heavy/incomplete request in flight so handover must wait out
+    // `DRAIN_BOUND` in Stage 1 (`draining_heavy`, outside `quiesce`).
+    let mut stalled = Conn::open(&socket);
+    stalled.hello(&ws);
+    stalled.writer.write_all(br#"{"op": "sql", "#).unwrap();
+    thread::sleep(Duration::from_millis(250));
+
+    let handover_sock = socket.clone();
+    let handover_warm = warm.clone();
+    let handover_thread = thread::spawn(move || {
+        Conn::open(&handover_sock).call(&json!({"op": "handover", "warm": handover_warm}))
+    });
+
+    // Give `grant` a moment to enter `draining_heavy`, then probe `mounts` on
+    // the shared connection, `read` on the warm workspace, and fresh
+    // `hello`+`mounts` connections throughout the 5 s drain window.
+    thread::sleep(Duration::from_millis(300));
+    let probe_end = Instant::now() + Duration::from_secs(2);
+    let mut probes = 0usize;
+    let mut max_shared = Duration::ZERO;
+    let mut max_fresh = Duration::ZERO;
+    while Instant::now() < probe_end {
+        let t0 = Instant::now();
+        let m = held.call(&json!({"op": "mounts"}));
+        let dt_m = t0.elapsed();
+        assert_eq!(
+            m["ok"],
+            json!(true),
+            "shared mounts failed during drain: {m}"
+        );
+        max_shared = max_shared.max(dt_m);
+
+        let t1 = Instant::now();
+        let r = held.call(&json!({"op": "read", "path": "a.md"}));
+        let dt_r = t1.elapsed();
+        assert_eq!(r["ok"], json!(true), "shared read failed during drain: {r}");
+        max_shared = max_shared.max(dt_r);
+
+        let t2 = Instant::now();
+        let mut fresh = Conn::open(&socket);
+        assert_eq!(fresh.hello(&ws), "old");
+        let fm = fresh.call(&json!({"op": "mounts"}));
+        let dt_f = t2.elapsed();
+        assert_eq!(
+            fm["ok"],
+            json!(true),
+            "fresh mounts failed during drain: {fm}"
+        );
+        max_fresh = max_fresh.max(dt_f);
+
+        probes += 1;
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    assert!(
+        probes >= 5,
+        "expected multiple probes during drain, got {probes}"
+    );
+    assert!(
+        max_shared < Duration::from_millis(750),
+        "shared mounts/read froze during pre-quiesce heavy drain: max={max_shared:?}"
+    );
+    assert!(
+        max_fresh < Duration::from_millis(750),
+        "fresh hello+mounts froze during pre-quiesce heavy drain: max={max_fresh:?}"
+    );
+
+    // Handover finishes its 5 s bound cleanly with `busy: 1 request(s) in flight`.
+    let told = handover_thread.join().unwrap();
+    assert_eq!(told["grant"], json!(false), "{told}");
+    assert_eq!(told["reason"], json!("busy"), "{told}");
+    assert!(
+        told["busy"]
+            .as_str()
+            .is_some_and(|w| w.ends_with(" request(s) in flight")),
+        "{told}"
+    );
+
+    // Complete the stalled request so shutdown is clean.
+    drop(stalled);
+    old.shutdown();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn warm_succession_commits_under_continuous_sql_and_splice_without_sql_cache_dirty_livelock() {
+    let tmp = TempDir::new().unwrap();
+    let ws = write_ws(&tmp);
+    fs::write(
+        ws.join("card.md"),
+        "---\ntype: task\niter: init\n---\n# Card\n\n## Notes\nseed\n",
+    )
+    .unwrap();
+    let old = RunningServer::start(test_config(&tmp, "old")).unwrap();
+    let socket = old.socket_path().to_path_buf();
+
+    // Warm corpus + sql.duckdb.
+    let mut init = Conn::open(&socket);
+    assert_eq!(init.hello(&ws), "old");
+    init.toc_until_warm();
+    let sq = init.call(&json!({"op": "sql", "query": "SELECT count(*) FROM record"}));
+    assert_eq!(sq["ok"], json!(true), "{sq}");
+    drop(init);
+
+    // Keep an active v3 `sub` subscriber so subscribed-ring flush + adopt run.
+    let stop = Arc::new(AtomicBool::new(false));
+    let sub_sock = socket.clone();
+    let sub_ws = ws.clone();
+    let sub_stop = Arc::clone(&stop);
+    let sub_thread = thread::spawn(move || {
+        let mut c = Conn::open(&sub_sock);
+        c.hello(&sub_ws);
+        let ack = c.sub();
+        assert_eq!(ack["ok"], json!(true), "{ack}");
+        let _ = c
+            .reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(100)));
+        let mut buf = String::new();
+        while !sub_stop.load(Ordering::Relaxed) {
+            buf.clear();
+            match c.reader.read_line(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Continuous concurrent `sql` + `splice` (`set_property`) workers that
+    // previously triggered `SqlCacheDirty` handover livelock on every try.
+    let sql_ok = Arc::new(AtomicUsize::new(0));
+    let write_ok = Arc::new(AtomicUsize::new(0));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let sock = socket.clone();
+        let ws_p = ws.clone();
+        let stop_f = Arc::clone(&stop);
+        let ok_cnt = Arc::clone(&sql_ok);
+        workers.push(thread::spawn(move || {
+            let mut c = Conn::open(&sock);
+            let _ = c.hello(&ws_p);
+            while !stop_f.load(Ordering::Relaxed) {
+                let res = c.call(&json!({"op": "sql", "query": "SELECT count(*) FROM record"}));
+                if res["ok"] == json!(true) {
+                    ok_cnt.fetch_add(1, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }));
+    }
+    for wid in 0..2 {
+        let sock = socket.clone();
+        let ws_p = ws.clone();
+        let stop_f = Arc::clone(&stop);
+        let ok_cnt = Arc::clone(&write_ok);
+        workers.push(thread::spawn(move || {
+            let mut c = Conn::open(&sock);
+            let _ = c.hello(&ws_p);
+            let mut iter = 0usize;
+            while !stop_f.load(Ordering::Relaxed) {
+                iter += 1;
+                let res = c.call(&json!({
+                    "op": "splice",
+                    "path": "card.md",
+                    "force": true,
+                    "plan_edits": [{"set_property": {"key": "iter", "value": format!("w{wid}-{iter}")}}]
+                }));
+                if res["ok"] == json!(true) {
+                    ok_cnt.fetch_add(1, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }));
+    }
+
+    // Continuous 50 ms hook probes (`mounts` shared + fresh `hello`+`mounts`).
+    let max_probe_ms = Arc::new(AtomicUsize::new(0));
+    let probe_sock = socket.clone();
+    let probe_ws = ws.clone();
+    let probe_stop = Arc::clone(&stop);
+    let probe_max = Arc::clone(&max_probe_ms);
+    let probe_thread = thread::spawn(move || {
+        let mut shared = Conn::open(&probe_sock);
+        let _ = shared.hello(&probe_ws);
+        while !probe_stop.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            let m = shared.call(&json!({"op": "mounts"}));
+            assert_eq!(
+                m["ok"],
+                json!(true),
+                "shared mounts failed during swap: {m}"
+            );
+            let dt = usize::try_from(t0.elapsed().as_millis()).unwrap_or(usize::MAX);
+            probe_max.fetch_max(dt, Ordering::Relaxed);
+
+            let t1 = Instant::now();
+            let mut fresh = Conn::open(&probe_sock);
+            let _ = fresh.hello(&probe_ws);
+            let fm = fresh.call(&json!({"op": "mounts"}));
+            assert_eq!(
+                fm["ok"],
+                json!(true),
+                "fresh mounts failed during swap: {fm}"
+            );
+            let dtf = usize::try_from(t1.elapsed().as_millis()).unwrap_or(usize::MAX);
+            probe_max.fetch_max(dtf, Ordering::Relaxed);
+
+            thread::sleep(Duration::from_millis(40));
+        }
+    });
+
+    // Let continuous sql + splice traffic establish before triggering succession.
+    thread::sleep(Duration::from_millis(400));
+
+    let swap_start = Instant::now();
+    let new = RunningServer::succeed(test_config(&tmp, "new")).expect(
+        "succession must commit under continuous sql + splice without SqlCacheDirty livelock",
+    );
+    let swap_elapsed = swap_start.elapsed();
+    assert!(
+        old.handed_over(),
+        "resident must have handed over cleanly (elapsed={swap_elapsed:?})"
+    );
+
+    // Keep workers running briefly against the new daemon to prove carried
+    // connections (including heavy ops held during Stage 1) served cleanly.
+    thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    let _ = probe_thread.join();
+    for w in workers {
+        let _ = w.join();
+    }
+    let _ = sub_thread.join();
+
+    assert!(sql_ok.load(Ordering::Relaxed) > 0, "sql workers ran");
+    assert!(write_ok.load(Ordering::Relaxed) > 0, "splice workers ran");
+    let worst_ms = max_probe_ms.load(Ordering::Relaxed);
+    assert!(
+        worst_ms < 1500,
+        "hook mounts/hello probe stalled >= 1500 ms across swap: worst={worst_ms}ms (swap_elapsed={swap_elapsed:?})"
+    );
+
+    let mut verify = Conn::open(&socket);
+    assert_eq!(verify.hello(&ws), "new");
+    new.shutdown();
+    old.shutdown();
 }

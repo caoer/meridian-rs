@@ -277,6 +277,11 @@ struct PushTracker {
 struct Live {
     /// Connection threads in request mode, the accept loop's own pass included.
     reading: usize,
+    /// Connection threads executing (or reading mid-line) a heavy, mutating,
+    /// whole-tree, or SQL request that pre-quiesce handover must drain before
+    /// checkpointing SQL stores, flushing subscribed rings, and raising
+    /// `quiesce`.
+    heavy: usize,
     /// Connection threads in push mode (`push_loop`), tracked so a handed-over
     /// daemon waits for them to flush pre-handover frames before exiting.
     pushing: usize,
@@ -293,6 +298,12 @@ pub(crate) struct Succession {
     /// Raised while one handover is preparing or draining: keeps a second
     /// concurrent handover out without raising `quiesce` early.
     granting: AtomicBool,
+    /// Raised during pre-quiesce preparation (while `quiesce` is still false):
+    /// `accept()` stays open and fast config/warm-read ops keep answering,
+    /// while new heavy/mutating/SQL ops stay unread in their kernel socket
+    /// buffers so in-flight heavy ops drain, rings flush, and SQL stores
+    /// checkpoint+close with zero silence to hooks.
+    draining_heavy: AtomicBool,
     /// Raised by a handover in progress: nothing accepts, and a connection
     /// parks at its next request boundary.
     quiesce: AtomicBool,
@@ -318,6 +329,46 @@ pub(crate) struct Reading(Arc<Succession>);
 impl Drop for Reading {
     fn drop(&mut self) {
         self.0.live().reading -= 1;
+        self.0.moved.notify_all();
+    }
+}
+
+/// A connection thread's place in the in-flight heavy/mutating request count;
+/// dropping it leaves and wakes a pre-quiesce handover waiting to drain.
+#[derive(Debug)]
+pub(crate) struct HeavyOp(Arc<Succession>);
+
+impl Drop for HeavyOp {
+    fn drop(&mut self) {
+        self.0.live().heavy -= 1;
+        self.0.moved.notify_all();
+    }
+}
+
+/// Admission verdict at a clean request boundary (`pending` and `BufReader`
+/// empty) right after a socket becomes readable.
+#[derive(Debug)]
+pub(crate) enum RequestGate {
+    /// Full `quiesce` is raised: park this connection immediately without
+    /// reading from the socket.
+    Quiescing,
+    /// Pre-quiesce heavy drain is active: peek the socket with `MSG_PEEK` to
+    /// serve fast config/warm-read ops (and `handover`) directly, leaving
+    /// heavy/mutating/SQL ops unread in the kernel buffer.
+    DrainingHeavy,
+    /// Normal serving: caller holds [`HeavyOp`] until the line is read and
+    /// either classified fast (drop early) or finishes executing.
+    Admitted(HeavyOp),
+}
+
+/// Clears `draining_heavy` and wakes any connections waiting on heavy-op
+/// admission when pre-quiesce preparation fails, panics, or handover abandons.
+struct DrainHeavyGuard<'a>(&'a Succession);
+
+impl Drop for DrainHeavyGuard<'_> {
+    fn drop(&mut self) {
+        let _live = self.0.live();
+        self.0.draining_heavy.store(false, Ordering::SeqCst);
         self.0.moved.notify_all();
     }
 }
@@ -354,6 +405,7 @@ impl Succession {
     pub(crate) fn new(listener: UnixListener, singleton: DrawerLock) -> Self {
         Succession {
             granting: AtomicBool::new(false),
+            draining_heavy: AtomicBool::new(false),
             quiesce: AtomicBool::new(false),
             handed: AtomicBool::new(false),
             live: Mutex::new(Live::default()),
@@ -417,6 +469,66 @@ impl Succession {
                 .iter()
                 .any(|tracker| tracker.delivered.load(Ordering::SeqCst) < tracker.ring.seq())
         });
+    }
+
+    /// Atomically inspect `quiesce` / `draining_heavy` under `self.live()` and
+    /// record an in-flight heavy slot when admitting a normal read, closing any
+    /// race between reading a heavy request line and `begin_heavy_drain()`.
+    pub(crate) fn begin_request_or_gate(self: &Arc<Self>) -> RequestGate {
+        let mut live = self.live();
+        if self.quiesce.load(Ordering::SeqCst) {
+            return RequestGate::Quiescing;
+        }
+        if self.draining_heavy.load(Ordering::SeqCst) {
+            return RequestGate::DrainingHeavy;
+        }
+        live.heavy += 1;
+        RequestGate::Admitted(HeavyOp(Arc::clone(self)))
+    }
+
+    /// Record an in-flight heavy slot for a request already buffered in
+    /// userspace (`!pending.is_empty() || !reader.buffer().is_empty()`).
+    pub(crate) fn enter_heavy_held(self: &Arc<Self>) -> HeavyOp {
+        self.live().heavy += 1;
+        HeavyOp(Arc::clone(self))
+    }
+
+    /// Park a connection whose unread socket buffer begins with a heavy,
+    /// mutating, or SQL request until pre-quiesce drain ends (abandon) or
+    /// `quiesce` rises (park for `SCM_RIGHTS` transfer) or `bound` elapses.
+    pub(crate) fn wait_while_draining_heavy(&self, bound: Duration) {
+        let live = self.live();
+        let _ = self.moved.wait_timeout_while(live, bound, |_| {
+            self.draining_heavy.load(Ordering::SeqCst) && !self.quiesce.load(Ordering::SeqCst)
+        });
+    }
+
+    fn begin_heavy_drain(&self) -> DrainHeavyGuard<'_> {
+        let _live = self.live();
+        self.draining_heavy.store(true, Ordering::SeqCst);
+        DrainHeavyGuard(self)
+    }
+
+    /// Wait up to `bound` for all in-flight heavy/mutating/SQL requests to
+    /// finish outside `quiesce`. Returns the count still active when `bound`
+    /// elapses.
+    fn wait_heavy_drained(&self, bound: Duration) -> usize {
+        let live = self.live();
+        let (live, _) = self
+            .moved
+            .wait_timeout_while(live, bound, |live| live.heavy > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        live.heavy
+    }
+
+    /// Raise `quiesce` under `self.live()` and wake any connections parked in
+    /// [`Self::wait_while_draining_heavy`] so they park immediately for the fd
+    /// flip. Returns `true` if `quiesce` was already raised.
+    fn raise_quiesce(&self) -> bool {
+        let _live = self.live();
+        let already = self.quiesce.swap(true, Ordering::SeqCst);
+        self.moved.notify_all();
+        already
     }
 
     /// Wait up to `bound` for all active request-mode connections to leave.
@@ -602,6 +714,8 @@ fn resume_all(succession: &Succession, resume: &dyn Fn(Parked), why: &str) {
     let parked = {
         let mut live = succession.live();
         succession.quiesce.store(false, Ordering::SeqCst);
+        succession.draining_heavy.store(false, Ordering::SeqCst);
+        succession.moved.notify_all();
         std::mem::take(&mut live.parked)
     };
     timing::say!(
@@ -682,14 +796,21 @@ fn acquire_background(
     }
 }
 
-/// Prepare for handover OUTSIDE `quiesce` (while callers keep being served and
-/// the listener keeps accepting): take the background lock, wait out any
-/// `sql_compaction` look, prepare subscribed workspaces (refusing transient
-/// §6.7 cookie holdoff before `quiesce`, and running unvouchable floor walks +
-/// ring reconciles outside `quiesce`), checkpoint any retired or dirty open sql
-/// caches outside `sql_stores` (so `DuckDB` checkpointing never holds callers
-/// or other workspaces' SQL queries), and close currently idle clean sql
-/// caches.
+/// Prepare for handover OUTSIDE `quiesce` (while `accept()` stays open and
+/// fast config/warm-read ops keep answering in milliseconds):
+/// 1. take the background lock and wait out any `sql_compaction` look;
+/// 2. raise `draining_heavy` so new heavy/mutating/SQL ops stay unread in
+///    their kernel socket buffers (held, never refused), wake queued SQL reads,
+///    and drain already-executing heavy ops up to `DRAIN_BOUND` (abandoning
+///    with zero silence to hooks if one outlasts the bound);
+/// 3. prepare and flush all subscribed rings (both unvouchable floor walks and
+///    vouched rings, refusing transient §6.7 holdoff before `quiesce`) and wait
+///    for `push_loop` delivery while `draining_heavy` holds out resident write
+///    doors;
+/// 4. checkpoint any retired or dirty open sql caches outside `sql_stores` and
+///    close all clean/checkpoint-failed sql caches while `draining_heavy`
+///    prevents concurrent `sql`/`splice` ops from re-dirtying them (closing the
+///    `SqlCacheDirty` livelock).
 fn prepare_unquiesced<'a>(
     succession: &'a Succession,
     registry: &Registry,
@@ -698,17 +819,34 @@ fn prepare_unquiesced<'a>(
 ) -> Result<
     (
         std::sync::RwLockWriteGuard<'a, ()>,
+        DrainHeavyGuard<'a>,
         crate::registry::PreparedRings,
     ),
     Undrained,
 > {
-    let deadline = Instant::now() + DRAIN_BOUND;
-    let background = acquire_background(succession, deadline)?;
+    let bg_deadline = Instant::now() + DRAIN_BOUND;
+    let background = acquire_background(succession, bg_deadline)?;
     while registry.sql_compaction().is_running() {
-        if Instant::now() >= deadline {
+        if Instant::now() >= bg_deadline {
             return Err(Undrained::SqlRebuild);
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+    let heavy_guard = succession.begin_heavy_drain();
+    let _sql_read_drain = registry.begin_sql_read_drain();
+    let heavy = succession.wait_heavy_drained(DRAIN_BOUND);
+    if heavy > 0 {
+        return Err(Undrained::Requests(heavy));
+    }
+    let compact_deadline = Instant::now() + DRAIN_BOUND;
+    while registry.sql_compaction().is_running() {
+        if Instant::now() >= compact_deadline {
+            return Err(Undrained::SqlRebuild);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !covers(registry, claimed, primed) {
+        return Err(Undrained::Warm);
     }
     let prewalked = match registry.prepare_subscribed_rings_unquiesced() {
         Ok(prewalked) => prewalked,
@@ -717,17 +855,34 @@ fn prepare_unquiesced<'a>(
             return Err(Undrained::SubscribeFlush);
         }
     };
+    let flush_deadline = Instant::now() + DRAIN_BOUND;
+    if let Err(why) = registry.flush_subscribed_rings(flush_deadline, &prewalked) {
+        timing::say!(
+            "registry: pre-handover subscribe flush did not settle before quiesce ({why})"
+        );
+        return Err(Undrained::SubscribeFlush);
+    }
+    let push_budget = flush_deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(500));
+    succession.wait_push_flushed(push_budget);
     // Checkpoint dirty open sql caches LAST before `quiesce` (and outside
-    // `sql_stores`), then close clean idle caches so no sql call served during
-    // the observation warm leaves an uncheckpointed WAL ahead of the drain.
+    // `sql_stores`), then close all clean caches while `draining_heavy` holds
+    // out new `sql`/`splice` calls so nothing can re-dirty `sql.duckdb` before
+    // the quiesced flip.
     if !registry.checkpoint_dirty_sql_stores_unquiesced(DRAIN_BOUND) {
         return Err(Undrained::SqlCache);
     }
-    let _ = registry.close_idle_clean_sql_stores_locked();
+    if let Err(why) = registry.close_clean_sql_stores() {
+        return Err(match why {
+            crate::registry::SqlCloseRefused::InUse => Undrained::SqlCache,
+            crate::registry::SqlCloseRefused::Dirty => Undrained::SqlCacheDirty,
+        });
+    }
     if !covers(registry, claimed, primed) {
         return Err(Undrained::Warm);
     }
-    Ok((background, prewalked))
+    Ok((background, heavy_guard, prewalked))
 }
 
 /// The drain: every connection thread parks or ends, background work ends
@@ -865,10 +1020,11 @@ pub(crate) fn grant(
         return refuse(stream, registry, Undrained::Taken);
     }
     let _grant_guard = GrantGuard(succession);
-    // Prepare outside `quiesce`: take the background lock, wait out sql
-    // compaction, close idle sql caches (`DuckDB` checkpointing), and warm
-    // subscribed observations unlocked while callers continue being served.
-    let (background, prewalked) = match prepare_unquiesced(
+    // Prepare outside `quiesce`: take the background lock, drain in-flight
+    // heavy/mutating/SQL ops while fast config/warm-read ops keep answering,
+    // flush subscribed rings, and checkpoint+close sql caches while
+    // `draining_heavy` holds out new `sql`/`splice` calls.
+    let (background, heavy_guard, prewalked) = match prepare_unquiesced(
         succession,
         registry,
         &claimed.warm,
@@ -880,7 +1036,7 @@ pub(crate) fn grant(
             return refuse(stream, registry, why);
         }
     };
-    if succession.quiesce.swap(true, Ordering::SeqCst) {
+    if succession.raise_quiesce() {
         return refuse(stream, registry, Undrained::Taken);
     }
     let _resume_on_panic = ResumeOnPanic { succession, resume };
@@ -895,6 +1051,7 @@ pub(crate) fn grant(
         Ok(background) => background,
         Err(why) => {
             let needs_checkpoint = matches!(why, Undrained::SqlCacheDirty);
+            drop(heavy_guard);
             resume_all(succession, resume, &why.to_string());
             if needs_checkpoint {
                 timing::say!(
@@ -919,7 +1076,7 @@ pub(crate) fn grant(
         .unwrap_or_else(PoisonError::into_inner);
     let (Some(listening), Some(lock)) = (listener.as_ref(), singleton.as_ref()) else {
         // This daemon is stopping.
-        drop((listener, singleton, background));
+        drop((listener, singleton, background, heavy_guard));
         resume_all(succession, resume, "this daemon is stopping");
         return refuse(stream, registry, Undrained::Taken);
     };
@@ -942,7 +1099,7 @@ pub(crate) fn grant(
     let adopted = pass(stream, conns, subscribed, fds);
     if !matches!(adopted, Ok(true)) {
         let _ = put(stream, b"{\"aborted\":true}\n");
-        drop((listener, singleton, background));
+        drop((listener, singleton, background, heavy_guard));
         resume_all(succession, resume, "the successor did not adopt");
         return adopted.map(|_| Granted::Kept);
     }
@@ -957,8 +1114,9 @@ pub(crate) fn grant(
     }
     drop((listener, singleton));
     drop(std::mem::take(&mut succession.live().parked));
-    // Held for the rest of this process: no background pass runs again.
+    // Held for the rest of this process: no background pass or heavy op runs again.
     std::mem::forget(background);
+    std::mem::forget(heavy_guard);
     put(stream, b"{\"released\":true}\n")?;
     timing::say!("registry: handed over to a successor ({passed} connection(s) passed)");
     Ok(Granted::Handed)
