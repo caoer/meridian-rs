@@ -84,7 +84,7 @@ pub fn rebuild(
         {
             e.rev.clone_from(&sec.rev);
         }
-        let new_ops = plan_edit_resolved(&view, &e, resolved, &pending_nl, build_doc)?;
+        let new_ops = plan_edit_resolved(&view, &e, resolved, &pending_nl)?;
         for op in &new_ops {
             if op.start == op.end && op.replacement.last() == Some(&b'\n') {
                 pending_nl.insert(op.start);
@@ -134,6 +134,9 @@ struct SecX {
     title: Arc<str>,
     /// ATX heading level; 0 for the document and a block
     level: u8,
+    /// The heading text as parsed (marker included); empty for the document
+    /// and a block
+    heading_text: String,
     /// content span [start,end): heading line excluded, subtree-inclusive
     start: usize,
     end: usize,
@@ -225,6 +228,7 @@ impl<'a> DocView<'a> {
                 occ: occ_chain,
                 title,
                 level: sec.depth,
+                heading_text: sec.heading_text,
                 start: sec.content_span.start,
                 end: sec.content_span.end,
                 start_line: sec.start_line,
@@ -247,6 +251,7 @@ impl<'a> DocView<'a> {
             occ: Vec::new(),
             title: Arc::from("the document"),
             level: 0,
+            heading_text: String::new(),
             start: body_start,
             end: raw.len(),
             start_line: 1,
@@ -362,6 +367,7 @@ impl<'a> DocView<'a> {
                     occ: vec![1],
                     title: Arc::from(id),
                     level: 0,
+                    heading_text: String::new(),
                     start: b.start,
                     end: b.end,
                     start_line: b.line,
@@ -516,12 +522,11 @@ fn plan_edit_resolved(
     e: &PlanEdit,
     resolved: Result<(Option<SecX>, String), BodyError>,
     pending_nl: &std::collections::HashSet<usize>,
-    build_doc: &dyn Fn(&str) -> model::Document,
 ) -> Result<Vec<SpliceOp>, BodyError> {
     let (sec, section) = resolved?;
     match e.op.as_str() {
         "append" => plan_append(view, e, sec.as_ref(), &section, pending_nl),
-        "replace_section" => plan_replace_section(view, e, sec.as_ref(), &section, build_doc),
+        "replace_section" => plan_replace_section(view, e, sec.as_ref(), &section),
         "create_section" => plan_create_section(view, e),
         "set_property" => plan_set_property(view, e),
         "replace" => plan_anchored(view, e, sec.as_ref(), &section),
@@ -577,7 +582,6 @@ fn plan_replace_section(
     e: &PlanEdit,
     sec: Option<&SecX>,
     section: &str,
-    build_doc: &dyn Fn(&str) -> model::Document,
 ) -> Result<Vec<SpliceOp>, BodyError> {
     let sec = sec.expect("replace_section resolved a section");
     if e.rev.is_empty() {
@@ -626,34 +630,30 @@ fn plan_replace_section(
     if e.rev != sec.rev {
         return Err(conflict_err(section, &e.rev, sec));
     }
-    let body = strip_heading_echo(sec, &e.body, build_doc);
-    // The heading's own block id (wire-contract § A.3): own-line `^id` lines
-    // flush under the heading stay, and their echo at the head of the payload
-    // goes — the rule `wire_serve::plan::lower_replace_section` applies, so
-    // this pre-flight judges the bytes the splice commits.
-    let (kept, ids) = if sec.level > 0 {
-        model::heading_anchor::heading_anchor_run(view.raw, sec.start, sec.end)
+    // A heading section lowers through the splice's own lowering
+    // (`model::replace_section`, wire-contract § A.3), so this candidate is
+    // byte-for-byte what the splice commits, containment refusal included.
+    let payload = if sec.level > 0 {
+        model::replace_section::replace_section_content(
+            view.raw,
+            sec.start..sec.end,
+            u32::from(sec.level),
+            &sec.heading_text,
+            &e.body,
+        )
+        .map_err(|esc| BodyError {
+            code: "E_PAYLOAD_ESCAPES_SECTION".to_string(),
+            message: payload_escape_message(&esc, &hpath_display(&e.target), u32::from(sec.level)),
+            remedy: "the edit was refused; the file is unchanged. Keep payload headings below the \
+                     target's level, or write to the parent section"
+                .to_string(),
+            context: vec![("section".to_string(), section.to_string())],
+        })?
+        .into_bytes()
+    } else if e.body.is_empty() {
+        Vec::new()
     } else {
-        (sec.start, Vec::new())
-    };
-    let payload = if kept == sec.start {
-        if body.is_empty() {
-            Vec::new()
-        } else {
-            ensure_trailing_nl(body)
-        }
-    } else {
-        let rest = model::heading_anchor::strip_heading_anchor_echo(body, &ids);
-        let mut b = view.raw.as_bytes()[sec.start..kept].to_vec();
-        if b.last() != Some(&b'\n') {
-            b.push(b'\n');
-        }
-        let rest = rest.trim_start_matches(['\n', '\r', ' ', '\t']);
-        if !rest.trim().is_empty() {
-            b.push(b'\n');
-            b.extend_from_slice(&ensure_trailing_nl(rest));
-        }
-        b
+        ensure_trailing_nl(&e.body)
     };
     Ok(vec![SpliceOp {
         start: sec.start,
@@ -662,28 +662,42 @@ fn plan_replace_section(
     }])
 }
 
-/// The first-line address echo (wire-contract § A.3, containment law): a
-/// payload whose first line is the target's own heading — same level, same
-/// title — is the caller repeating the address, and the line goes.
-fn strip_heading_echo<'b>(
-    sec: &SecX,
-    body: &'b str,
-    build_doc: &dyn Fn(&str) -> model::Document,
-) -> &'b str {
-    if sec.level == 0 || !body.starts_with('#') {
-        return body;
+/// The `payload_escapes_section` teaching (wire-contract § A.3 containment
+/// law) for a `replace_section` payload heading that cannot nest under its
+/// target: the offending body line, both levels, the honest alternative.
+/// SHARED: the splice's refusal (`wire_serve::plan`) and the `check_write`
+/// candidate's speak these bytes; `target` is the address as displayed.
+#[must_use]
+pub fn payload_escape_message(
+    esc: &model::replace_section::PayloadEscape,
+    target: &str,
+    target_level: u32,
+) -> String {
+    let h = &esc.heading;
+    let mut msg = format!(
+        "payload_escapes_section — body line {} is a level-{} heading ({}{}); target {} is \
+         level {}, so payload headings must be level {}+. replace_section replaces the \
+         target's subtree only. To create a sibling, target the parent section or use \
+         create_section.",
+        h.line,
+        h.level,
+        go_quote(&h.text),
+        if esc.own_name {
+            " — the target's own name, so it would mint a duplicate sibling"
+        } else {
+            ""
+        },
+        go_quote(target),
+        target_level,
+        target_level + 1,
+    );
+    if esc.own_name {
+        msg.push_str(
+            " An echo of the target's heading is normalized away only as the payload's \
+             FIRST line.",
+        );
     }
-    let payload = build_doc(body);
-    let echo = payload.root.children.iter().any(|n| {
-        n.span.start == 0
-            && matches!(&n.kind, model::NodeKind::Section { heading_text, level }
-                if *level == sec.level && super::check::strip_title_marker(heading_text) == *sec.title)
-    });
-    if echo {
-        body.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        body
-    }
+    msg
 }
 
 fn plan_create_section(view: &DocView<'_>, e: &PlanEdit) -> Result<Vec<SpliceOp>, BodyError> {

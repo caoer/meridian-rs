@@ -37,6 +37,8 @@ pub struct Report {
 #[derive(Debug, Clone)]
 pub struct SecView {
     pub title: String,
+    /// The heading text as parsed, marker included (`title` strips it).
+    pub heading_text: String,
     pub depth: u8,
     pub content_span: std::ops::Range<usize>,
     pub start_line: usize,
@@ -60,6 +62,7 @@ fn collect_sections(node: &model::Node, raw: &str, out: &mut Vec<SecView>) {
         let content_span = content_start..node.span.end;
         out.push(SecView {
             title: strip_title_marker(heading_text),
+            heading_text: heading_text.clone(),
             depth: *level,
             start_line: line_of(raw, content_start),
             content_span,
@@ -89,7 +92,7 @@ fn line_of(raw: &str, offset: usize) -> usize {
 }
 
 /// Go `Section.Title`: heading text with a trailing ` ^id` marker stripped.
-pub(super) fn strip_title_marker(text: &str) -> String {
+fn strip_title_marker(text: &str) -> String {
     let trimmed = text.trim_end_matches([' ', '\t']);
     if let Some(pos) = trimmed.rfind(" ^") {
         let id = &trimmed[pos + 2..];

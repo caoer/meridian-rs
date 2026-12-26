@@ -785,6 +785,7 @@ pub fn backstop_movers(
     let on_disk = hash_domain(root, &snapshot.scope.domain)?;
     let mut movers = Vec::new();
     for rel in &on_disk {
+        caller::check()?;
         let Some(key) = StatKey::of_path(&root.0.join(rel))? else {
             movers.push(rel.clone());
             continue;
@@ -9948,6 +9949,26 @@ impl Watcher {
             }
         }
         PreparedBaseline(retired)
+    }
+
+    /// Remove any baseline entries excluded by `domain`, returning both the
+    /// removed paths and their retired handles (to drop off lock).
+    pub fn retain_domain(&mut self, domain: &domain::Domain) -> (Vec<String>, PreparedBaseline) {
+        let Some(baseline) = self.baseline.as_mut() else {
+            return (Vec::new(), PreparedBaseline::default());
+        };
+        let removed: Vec<String> = baseline
+            .keys()
+            .filter(|path| !domain.contains(Path::new(path.as_str())))
+            .cloned()
+            .collect();
+        let mut retired = BTreeMap::new();
+        for path in &removed {
+            if let Some(old) = baseline.remove(path) {
+                retired.insert(path.clone(), old);
+            }
+        }
+        (removed, PreparedBaseline(retired))
     }
 
     /// Lease a retained baseline body; absence means absent membership only.
