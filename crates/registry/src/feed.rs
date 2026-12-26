@@ -4283,7 +4283,7 @@ pub(crate) fn read_paths_off_lock(
         return off_lock_config_mismatch(snap, original_paths, original_prefixes);
     }
 
-    let Ok((reads, unreadable_path)) = read_members_off_lock(
+    let Some(member_reads) = read_members_off_lock(
         root,
         config_rel,
         &config_check,
@@ -4298,12 +4298,17 @@ pub(crate) fn read_paths_off_lock(
         config_check,
         prefix_escalation: None,
         enumerated_surviving,
-        unreadable_path,
+        unreadable_path: member_reads.unreadable_path,
         direct_removes,
-        reads,
+        reads: member_reads.reads,
         original_paths,
         original_prefixes,
     }
+}
+
+struct OffLockMemberReads {
+    reads: Vec<(PathBuf, OffLockMemberRead)>,
+    unreadable_path: Option<PathBuf>,
 }
 
 fn read_members_off_lock(
@@ -4312,7 +4317,7 @@ fn read_members_off_lock(
     config_check: &OffLockConfigCheck,
     leaves_snapshot: Option<&fs::LeafSnapshot>,
     expanded_paths: Vec<PathBuf>,
-) -> Result<(Vec<(PathBuf, OffLockMemberRead)>, Option<PathBuf>), ()> {
+) -> Option<OffLockMemberReads> {
     let mut reads = Vec::with_capacity(expanded_paths.len());
     let mut unreadable_path = None;
     for rel in expanded_paths {
@@ -4332,10 +4337,10 @@ fn read_members_off_lock(
                     ) {
                         reads.push((rel, OffLockMemberRead::Echo(digest)));
                     } else {
-                        return Err(());
+                        return None;
                     }
                 }
-                Ok(None) | Err(_) => return Err(()),
+                Ok(None) | Err(_) => return None,
             }
             continue;
         }
@@ -4355,7 +4360,10 @@ fn read_members_off_lock(
             }
         }
     }
-    Ok((reads, unreadable_path))
+    Some(OffLockMemberReads {
+        reads,
+        unreadable_path,
+    })
 }
 
 fn off_lock_config_mismatch(
@@ -10092,7 +10100,7 @@ mod tests {
         assert_eq!(case_a_applied, Applied::Sweep(RescanCause::DomainConfig));
         assert!(matches!(
             case_a_currency,
-            fs::stable::GuardCurrency::Untrusted
+            fs::stable::GuardCurrency::Untrusted { .. }
         ));
         assert!(!case_a_leaf_changed);
         assert!(!case_a_scope_changed);
@@ -10100,7 +10108,7 @@ mod tests {
         assert_eq!(case_b_applied, Applied::Sweep(RescanCause::DomainConfig));
         assert!(matches!(
             case_b_currency,
-            fs::stable::GuardCurrency::Untrusted
+            fs::stable::GuardCurrency::Untrusted { .. }
         ));
         assert!(!case_b_removed);
         assert!(case_b_scope_still_ignored);
@@ -10140,7 +10148,7 @@ mod tests {
             assert_eq!(applied, Applied::Sweep(RescanCause::DomainConfig));
             assert!(matches!(
                 cache.guard_currency(),
-                fs::stable::GuardCurrency::Untrusted
+                fs::stable::GuardCurrency::Untrusted { .. }
             ));
             assert_eq!(cache.fold_at(&config_rel).unwrap(), leaf_before);
         }
@@ -10189,9 +10197,12 @@ mod tests {
 }
 
 #[cfg(test)]
+type AfterConfigEchoHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
 thread_local! {
-    static TEST_AFTER_CONFIG_ECHO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        std::cell::RefCell::new(None);
-    static TEST_AFTER_SYNC_CONFIG_ECHO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        std::cell::RefCell::new(None);
+    static TEST_AFTER_CONFIG_ECHO: std::cell::RefCell<Option<AfterConfigEchoHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_AFTER_SYNC_CONFIG_ECHO: std::cell::RefCell<Option<AfterConfigEchoHook>> =
+        const { std::cell::RefCell::new(None) };
 }
