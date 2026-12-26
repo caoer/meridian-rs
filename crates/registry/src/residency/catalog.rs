@@ -209,6 +209,12 @@ impl Slot {
         &self.link_roots
     }
 
+    /// The aliases this version was entered into the name index under.
+    #[must_use]
+    pub(crate) fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+
     /// Requested heap this slot's facts own: its revision, link and lock
     /// roots and aliases. The member handle is inline; its descriptor and
     /// body are the controller's.
@@ -247,14 +253,57 @@ impl Slot {
         store: &RawStore,
     ) -> io::Result<Self> {
         let source = store.retain(doc.raw.as_bytes())?;
-        Ok(Self {
-            revision: doc.root.node_rev.clone(),
-            member: controller.retain(Arc::new(source)),
-            link_roots: model::catalog::link_roots(doc).into_iter().collect(),
-            lock_roots: view::walk::lock_fact(doc).map(|roots| roots.into_iter().collect()),
-            aliases: model::doc_aliases(doc).into(),
-            link_bloom: query::ambient_referrer_bloom(doc),
-        })
+        Ok(Self::from_facts(
+            extract_slot_facts(doc),
+            controller.retain(Arc::new(source)),
+        ))
+    }
+
+    /// [`Self::publish`] when the caller already verified `digest` for
+    /// `doc.raw.as_bytes()`, skipping the duplicate pre-write digest pass while
+    /// still verifying `blake3(written_bytes) == digest` on read-back.
+    pub(crate) fn publish_verified(
+        doc: &model::Document,
+        digest: [u8; 32],
+        controller: &Controller,
+        store: &RawStore,
+    ) -> io::Result<Self> {
+        let source = store.retain_verified(doc.raw.as_bytes(), digest)?;
+        Ok(Self::from_facts(
+            extract_slot_facts(doc),
+            controller.retain(Arc::new(source)),
+        ))
+    }
+
+    pub(crate) fn from_facts(facts: SlotFacts, member: Member) -> Self {
+        Self {
+            revision: facts.revision,
+            member,
+            link_roots: facts.link_roots,
+            lock_roots: facts.lock_roots,
+            aliases: facts.aliases,
+            link_bloom: facts.link_bloom,
+        }
+    }
+}
+
+/// Pure CPU descriptor facts extracted from a [`model::Document`] before
+/// dropping its parsed tree so controller registration can be batched.
+pub(crate) struct SlotFacts {
+    revision: NodeRev,
+    link_roots: Box<[addr::MountName]>,
+    lock_roots: Option<Box<[addr::MountName]>>,
+    aliases: Box<[String]>,
+    link_bloom: model::catalog::LinkBloom,
+}
+
+pub(crate) fn extract_slot_facts(doc: &model::Document) -> SlotFacts {
+    SlotFacts {
+        revision: doc.root.node_rev.clone(),
+        link_roots: model::catalog::link_roots(doc).into_iter().collect(),
+        lock_roots: view::walk::lock_fact(doc).map(|roots| roots.into_iter().collect()),
+        aliases: model::doc_aliases(doc).into(),
+        link_bloom: query::ambient_referrer_bloom(doc),
     }
 }
 
@@ -324,6 +373,9 @@ impl fs::SlotMap for Slots {
     fn indexed_aliases(slot: &Self::Slot) -> Vec<String> {
         slot.aliases.to_vec()
     }
+    fn indexed_aliases_slice(slot: &Self::Slot) -> Option<&[String]> {
+        Some(&slot.aliases)
+    }
     fn index(&self) -> io::Result<CorpusIndex> {
         Err(io::Error::other(
             "a residency generation carries its own name index; rebuilding one would load \
@@ -349,8 +401,8 @@ pub fn update(
     controller: &Controller,
     store: &RawStore,
 ) -> io::Result<fs::CorpusUpdate<Slots>> {
-    fs::update_corpus_with(root, prior, moves, fresh_root, |_, doc| {
-        Slot::publish(&doc, controller, store).map(Arc::new)
+    fs::update_corpus_with_parallel(root, prior, moves, fresh_root, |_, doc, digest| {
+        Slot::publish_verified(&doc, digest, controller, store).map(Arc::new)
     })
 }
 
