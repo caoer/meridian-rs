@@ -939,16 +939,26 @@ engine-side.
   and cross-thread `ObservationOrder`;
   commit skips any path concurrently overlaid by a write door (preserving the
   newer overlay and re-queuing the path for verification on the next pass, on
-  both `Pending::Paths` and `Rung::Rebaseline`); on `Pending::Paths`, whenever
-  any path is skipped into `requeue_dirty`, commit skips
-  `note_concurrent_prefix_window` and returns `Applied::Requeued`
-  (`collapses_doubt() == true`, restoring any drained unwatched looks) so no
-  caller (`currency_refresh`, `door_observation*`, `vouched_quiet*`,
-  `lock_current`, or quiesced `NonCollapsing` borrow) can vouch the stale
-  overlay root as current or admit a guarded write on a stale `if_root`,
-  retries on a concurrent floor sweep or membership change, and rolls any
-  uncommitted taken pending set back into the feed before releasing the apply
-  gate if a bounded commit lock expires.
+  both `Pending::Paths` and `Rung::Rebaseline`); on `Pending::Paths`, commit
+  also intersects `ConcurrentPaths` against `original_prefixes` so any newly
+  born leaf overlaid under a removed prefix is added to `requeue_dirty`, and
+  whenever `requeue_dirty` is non-empty it skips
+  `note_concurrent_prefix_window`, carries `original_prefixes` back as
+  `requeue_prefixes` (noting a `"requeue-removed-prefix"` loss whenever a floor
+  sweep is in flight so that sweep cannot commit a deleted unseen file as
+  `Trusted`), and returns `Applied::Requeued` (`collapses_doubt() == true`).
+  Inside `apply_paths_unlocked_inner`, a transient `Applied::Requeued` retries
+  the skipped `requeue_dirty` and `requeue_prefixes` under the same
+  `apply_gate` hold up to `MAX_UNLOCKED_APPLY_ATTEMPTS` (sparing a full-corpus
+  floor sweep on routine one-file overlap); only if retries exhaust does it
+  re-queue both `requeue_dirty` and `requeue_prefixes` into the feed, restore
+  any drained unwatched looks, and return `Applied::Requeued` so no caller
+  (`currency_refresh`, `door_observation*`, `vouched_quiet*`, `lock_current`,
+  or quiesced `NonCollapsing` borrow) can vouch the stale overlay root as
+  current or admit a guarded write on a stale `if_root`. Commit also retries on
+  a concurrent floor sweep or membership change, and rolls any uncommitted
+  taken pending set back into the feed before releasing the apply gate if a
+  bounded commit lock expires.
   On `Rung::Rebaseline`, `adopt_from_rebaseline` transfers the overlay journal
   and the shared `served_mirror` handle onto the replacement memo (immediately
   publishing the replacement's folded root so lock-free `mirrored_head` and

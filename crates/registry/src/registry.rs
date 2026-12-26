@@ -2207,6 +2207,42 @@ fn apply_rebaseline_unlocked_inner<'a>(
     Ok((memo, Some(outcome), cleanup))
 }
 
+/// Re-diff drained unwatched listings against the updated `memo` before
+/// retrying an unlocked paths apply. Returns `Err(Applied::Sweep(Overflow))`
+/// when merging discovered extras with `paths` + `prefixes` exceeds
+/// `feed::DIRTY_CAP`.
+fn merge_looked_for_retry(
+    feed: &feed::WorkspaceFeed,
+    memo: &mut fs::DomainCache,
+    looked: &mut feed::UnwatchedLooked,
+    mut paths: Vec<PathBuf>,
+    prefixes_len: usize,
+) -> Result<Vec<PathBuf>, feed::Applied> {
+    if looked.is_empty() {
+        return Ok(paths);
+    }
+    if memo.overlay_scope().is_err() {
+        if memo.sweep_in_flight() {
+            memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+        }
+        *looked = feed::UnwatchedLooked::default();
+        return Ok(paths);
+    }
+    let extra = feed.diff_looked_against_memo(memo, looked);
+    if !extra.is_empty() {
+        feed.bump_unwatched_epoch();
+        let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+        merged.extend(extra);
+        if merged.len().saturating_add(prefixes_len) > feed::DIRTY_CAP {
+            memo.feed_gen()
+                .note_loss(feed::RescanCause::Overflow.name());
+            return Err(feed::Applied::Sweep(feed::RescanCause::Overflow));
+        }
+        paths = merged.into_iter().collect();
+    }
+    Ok(paths)
+}
+
 #[allow(clippy::too_many_lines)]
 #[expect(
     clippy::too_many_arguments,
@@ -2231,6 +2267,7 @@ fn apply_paths_unlocked_inner<'a>(
     Option<feed::Applied>,
     feed::ApplyCleanup,
 )> {
+    let mut total_applied = 0u64;
     for attempt in 0..MAX_UNLOCKED_APPLY_ATTEMPTS {
         let mut rollback = PendingRollback {
             feed,
@@ -2255,6 +2292,9 @@ fn apply_paths_unlocked_inner<'a>(
                 ));
             }
             if skip_on_pending_loss && memo.pending_losses() > 0 {
+                if total_applied > 0 {
+                    feed.note_applied(total_applied);
+                }
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
             feed::prepare_paths_apply(&mut memo, cur_paths, cur_prefixes)
@@ -2278,53 +2318,99 @@ fn apply_paths_unlocked_inner<'a>(
         looked = std::mem::take(&mut rollback.looked);
         match feed::commit_paths_apply(&mut memo, out) {
             feed::CommitPathsOutcome::Done {
+                applied: feed::Applied::Requeued(n),
+                requeue_dirty,
+                requeue_prefixes,
+            } if attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS
+                && left().is_none_or(|rem| !rem.is_zero()) =>
+            {
+                total_applied = total_applied.saturating_add(n);
+                match merge_looked_for_retry(
+                    feed,
+                    &mut memo,
+                    &mut looked,
+                    requeue_dirty,
+                    requeue_prefixes.len(),
+                ) {
+                    Ok(paths) => {
+                        cur_paths = paths;
+                        cur_prefixes = requeue_prefixes;
+                        held_memo = Some(memo);
+                    }
+                    Err(outcome) => {
+                        if total_applied > 0 {
+                            feed.note_applied(total_applied);
+                        }
+                        record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+                        return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
+                    }
+                }
+            }
+            feed::CommitPathsOutcome::Done {
                 applied,
                 requeue_dirty,
+                requeue_prefixes,
             } => {
+                let applied = match applied {
+                    feed::Applied::Members(n) => {
+                        feed::Applied::Members(total_applied.saturating_add(n))
+                    }
+                    feed::Applied::Requeued(n) => {
+                        feed::Applied::Requeued(total_applied.saturating_add(n))
+                    }
+                    other => {
+                        if total_applied > 0 {
+                            feed.note_applied(total_applied);
+                        }
+                        other
+                    }
+                };
                 if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
                 } else if matches!(applied, feed::Applied::Requeued(_)) {
                     feed.restore_unwatched_looked(looked);
                 }
-                feed.requeue_dirty(requeue_dirty);
+                if !requeue_dirty.is_empty() || !requeue_prefixes.is_empty() {
+                    feed.requeue_pending(feed::Pending::Updates {
+                        paths: requeue_dirty,
+                        removed_prefixes: requeue_prefixes,
+                    });
+                }
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
                 return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
             }
             feed::CommitPathsOutcome::Retry {
-                mut paths,
+                paths,
                 kept_prefixes,
             } if attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS => {
-                if !looked.is_empty() {
-                    if memo.overlay_scope().is_err() {
-                        if memo.sweep_in_flight() {
-                            memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+                match merge_looked_for_retry(
+                    feed,
+                    &mut memo,
+                    &mut looked,
+                    paths,
+                    kept_prefixes.len(),
+                ) {
+                    Ok(paths) => {
+                        cur_paths = paths;
+                        cur_prefixes = kept_prefixes;
+                        held_memo = Some(memo);
+                    }
+                    Err(outcome) => {
+                        if total_applied > 0 {
+                            feed.note_applied(total_applied);
                         }
-                        looked = feed::UnwatchedLooked::default();
-                    } else {
-                        let extra = feed.diff_looked_against_memo(&mut memo, &looked);
-                        if !extra.is_empty() {
-                            feed.bump_unwatched_epoch();
-                            let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
-                            merged.extend(extra);
-                            if merged.len().saturating_add(kept_prefixes.len()) > feed::DIRTY_CAP {
-                                memo.feed_gen()
-                                    .note_loss(feed::RescanCause::Overflow.name());
-                                let outcome = feed::Applied::Sweep(feed::RescanCause::Overflow);
-                                record_apply_outcome(workspace, feed, &outcome, was_pending_all);
-                                return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
-                            }
-                            paths = merged.into_iter().collect();
-                        }
+                        record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+                        return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
                     }
                 }
-                cur_paths = paths;
-                cur_prefixes = kept_prefixes;
-                held_memo = Some(memo);
             }
             feed::CommitPathsOutcome::Retry {
                 paths,
                 kept_prefixes,
             } => {
+                if total_applied > 0 {
+                    feed.note_applied(total_applied);
+                }
                 feed.requeue_pending(feed::Pending::Updates {
                     paths,
                     removed_prefixes: kept_prefixes,
@@ -17714,15 +17800,21 @@ mod engine_tests {
         let b2_digest = model::leaf_digest(&b2_bytes);
         let b2_root = out.committed.expect("real splice").delta.root_after.0;
 
-        // Release Caller A: commit must detect x.md in recent_overlays_since,
-        // drop stale B1 rather than regressing B2, and refuse to vouch the
-        // partial/requeued pass as current (`!vouched_a`), falling through to
-        // observe B2 on disk.
+        // Release Caller A: attempt 0 detects x.md in recent_overlays_since and
+        // skips stale B1 rather than regressing B2; attempt 1 retries x.md
+        // under the same apply_gate hold, reads B2 on disk as an echo, and
+        // vouches B2 without triggering a full-corpus floor sweep.
+        let sweeps_before = cache.lock().unwrap().sweeps();
         let _ = release_tx.send(());
         let (after_a_root, vouched_a) = caller_a.join().unwrap().unwrap();
         assert!(
-            !vouched_a,
-            "requeueing skipped x.md must not vouch the pass as current"
+            vouched_a,
+            "transient 1-file overlay must retry inside apply_paths_unlocked_inner and vouch B2"
+        );
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            sweeps_before,
+            "transient 1-file overlay must not escalate to a full-corpus floor sweep"
         );
         assert_eq!(
             after_a_root.0, b2_root,
