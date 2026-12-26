@@ -4062,15 +4062,148 @@ impl Registry {
         }
     }
 
-    /// Take in registrations another daemon wrote to the state file since
-    /// this one loaded it: a successor does this when it takes over.
-    pub(crate) fn adopt_entries(&self, entries: Vec<WorkspaceEntry>) {
+    fn collect_resident_keys_outside(
+        &self,
+        is_kept: impl Fn(&PathBuf) -> bool,
+        out: &mut std::collections::HashSet<PathBuf>,
+    ) {
+        fn extend_outside<V>(
+            map: &HashMap<PathBuf, V>,
+            is_kept: &impl Fn(&PathBuf) -> bool,
+            out: &mut std::collections::HashSet<PathBuf>,
+        ) {
+            for key in map.keys() {
+                if !is_kept(key) {
+                    out.insert(key.clone());
+                }
+            }
+        }
+        extend_outside(
+            &self.engines.read().unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self.feeds.lock().unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .domain_caches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .served_mirrors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        #[cfg(unix)]
+        extend_outside(
+            &self
+                .memo_root_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self.modules.lock().unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .prewarm_signatures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+        extend_outside(
+            &self
+                .sql_stores
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &is_kept,
+            out,
+        );
+    }
+
+    /// Reconcile this successor's registration table with the outgoing daemon's
+    /// flushed state file at handover commit: prune workspaces unregistered
+    /// mid-handover (including workspaces warmed via `Offer::Warm` that never
+    /// entered `self.inner`, while preserving carried subscribed and
+    /// eviction-pinned rings), release their resident in-memory state, update
+    /// `last_use` and `registered_at` for surviving workspaces, and insert any
+    /// workspaces registered since this successor booted.
+    pub(crate) fn adopt_entries(
+        &self,
+        entries: Vec<WorkspaceEntry>,
+        protected_subscribed: &std::collections::HashSet<PathBuf>,
+    ) {
+        let incoming: HashMap<PathBuf, WorkspaceEntry> = entries
+            .into_iter()
+            .map(|entry| (entry.workspace.clone(), entry))
+            .collect();
+        let is_kept =
+            |key: &PathBuf| incoming.contains_key(key) || protected_subscribed.contains(key);
+        let mut candidate_removed: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
         {
             let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-            for entry in entries {
-                map.entry(entry.workspace.clone())
-                    .or_insert_with(|| Slot::new(entry));
+            map.retain(|key, _| {
+                if is_kept(key) {
+                    true
+                } else {
+                    candidate_removed.insert(key.clone());
+                    false
+                }
+            });
+            for (key, entry) in &incoming {
+                if let Some(slot) = map.get_mut(key) {
+                    slot.registered_at = entry.registered_at;
+                    slot.touch(entry.last_use);
+                } else {
+                    map.insert(key.clone(), Slot::new(entry.clone()));
+                }
             }
+        }
+        // Also prune workspaces warmed or primed during `Offer::Warm` /
+        // `refresh_subscribed_beside` that never entered `self.inner` and were
+        // unregistered before `Offer::Granted`.
+        self.collect_resident_keys_outside(is_kept, &mut candidate_removed);
+        let evicted = {
+            let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            let is_ring_protected =
+                |ring: &crate::ring::WorkspaceRing| ring.is_eviction_pinned() || ring.awaited();
+            for (key, ring) in rings.iter() {
+                if !is_kept(key) && !is_ring_protected(ring) {
+                    candidate_removed.insert(key.clone());
+                }
+            }
+            let removed: Vec<PathBuf> = candidate_removed
+                .into_iter()
+                .filter(|key| !rings.get(key).is_some_and(|ring| is_ring_protected(ring)))
+                .collect();
+            if removed.is_empty() {
+                None
+            } else {
+                for key in &removed {
+                    rings.remove(key);
+                }
+                let (feeds, caches) = self.end_resident(&removed, true);
+                Some((removed, feeds, caches))
+            }
+        };
+        if let Some((removed, feeds, caches)) = evicted {
+            self.evict_with_resident(&removed, feeds, caches, false);
         }
         self.persist();
     }
@@ -19324,6 +19457,215 @@ mod engine_tests {
         assert!(
             matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
             "cancel_post_warm must skip post-warm base_walk"
+        );
+    }
+
+    /// PR #693 R1/R2 (`adopt-entries P1`): `adopt_entries` must prune workspaces
+    /// unregistered mid-handover (dropping their resident in-memory state too),
+    /// update `last_use` / `registered_at` from the outgoing daemon's flushed
+    /// `state.json`, and insert newly registered workspaces.
+    #[test]
+    fn adopt_entries_prunes_unregistered_evicts_resident_and_updates_last_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_keep_dir = dir.path().join("ws-keep");
+        let ws_drop_dir = dir.path().join("ws-drop");
+        let ws_new_dir = dir.path().join("ws-new");
+        fs::create_dir_all(&ws_keep_dir).unwrap();
+        fs::create_dir_all(&ws_drop_dir).unwrap();
+        fs::create_dir_all(&ws_new_dir).unwrap();
+        fs::write(ws_keep_dir.join("a.md"), "# Keep\n").unwrap();
+        fs::write(ws_drop_dir.join("a.md"), "# Drop\n").unwrap();
+        fs::write(ws_new_dir.join("a.md"), "# New\n").unwrap();
+        let ws_keep = workspace::canonicalize(&ws_keep_dir).unwrap();
+        let ws_drop = workspace::canonicalize(&ws_drop_dir).unwrap();
+        let ws_new = workspace::canonicalize(&ws_new_dir).unwrap();
+
+        let state_path = dir.path().join("state.json");
+        let initial = vec![
+            WorkspaceEntry {
+                workspace: ws_keep.clone(),
+                registered_at: 100,
+                last_use: 100,
+            },
+            WorkspaceEntry {
+                workspace: ws_drop.clone(),
+                registered_at: 100,
+                last_use: 100,
+            },
+        ];
+        crate::state::StateStore::new(state_path.clone())
+            .save(&initial)
+            .unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(state_path.clone()),
+            dir.path().join("cache"),
+            initial,
+        );
+        reg.warm_or_build(&ws_keep).unwrap();
+        reg.warm_or_build(&ws_drop).unwrap();
+        assert!(reg.engines.read().unwrap().contains_key(&ws_drop));
+
+        let flushed = vec![
+            WorkspaceEntry {
+                workspace: ws_keep.clone(),
+                registered_at: 100,
+                last_use: 500,
+            },
+            WorkspaceEntry {
+                workspace: ws_new.clone(),
+                registered_at: 600,
+                last_use: 600,
+            },
+        ];
+        reg.adopt_entries(flushed, &std::collections::HashSet::new());
+
+        let entries = reg.entries();
+        assert!(
+            !entries.iter().any(|e| e.workspace == ws_drop),
+            "adopt_entries must prune workspaces unregistered mid-handover: {entries:?}"
+        );
+        assert!(
+            !reg.engines.read().unwrap().contains_key(&ws_drop),
+            "pruned workspace's resident engine must be released"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.workspace == ws_keep)
+                .unwrap()
+                .last_use,
+            500,
+            "adopt_entries must update last_use from flushed state.json"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.workspace == ws_new)
+                .unwrap()
+                .last_use,
+            600,
+            "adopt_entries must insert newly registered workspace"
+        );
+
+        let on_disk = crate::state::StateStore::new(state_path).load();
+        assert!(
+            !on_disk.iter().any(|e| e.workspace == ws_drop),
+            "persisted state.json must not resurrect unregistered workspace"
+        );
+        assert_eq!(
+            on_disk
+                .iter()
+                .find(|e| e.workspace == ws_keep)
+                .unwrap()
+                .last_use,
+            500,
+            "persisted state.json must carry updated last_use"
+        );
+        assert!(on_disk.iter().any(|e| e.workspace == ws_new));
+    }
+
+    /// PR #702 R1 P1 #1 & #2 + P2:
+    /// - A workspace warmed via `Offer::Warm` that never entered `self.inner`
+    ///   and is absent from flushed `state.json` must have its resident state
+    ///   (engine, ring, feed, memo, etc.) evicted by `adopt_entries`.
+    /// - A carried subscribed workspace (in `protected_subscribed`) or a ring
+    ///   already marked eviction-pinned (`mark_handover_pending`) must NOT be
+    ///   evicted even if omitted from `state.json`.
+    /// - `StateStore::try_load` returns `None` on `NotFound` so a missing state
+    ///   file never wipes warmed registrations.
+    #[test]
+    fn adopt_entries_evicts_warmed_unregistered_preserves_subscribed_and_try_load_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_warmed_only_dir = dir.path().join("ws-warmed-only");
+        let ws_subscribed_dir = dir.path().join("ws-subscribed");
+        let ws_pinned_dir = dir.path().join("ws-pinned");
+        for p in [&ws_warmed_only_dir, &ws_subscribed_dir, &ws_pinned_dir] {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("a.md"), "# Doc\n").unwrap();
+        }
+        let ws_warmed_only = workspace::canonicalize(&ws_warmed_only_dir).unwrap();
+        let ws_subscribed = workspace::canonicalize(&ws_subscribed_dir).unwrap();
+        let ws_pinned = workspace::canonicalize(&ws_pinned_dir).unwrap();
+
+        let missing_state = dir.path().join("missing-state.json");
+        assert!(
+            crate::state::StateStore::new(missing_state.clone())
+                .try_load()
+                .is_none(),
+            "StateStore::try_load must return None on NotFound"
+        );
+        assert!(
+            crate::state::StateStore::new(missing_state)
+                .load()
+                .is_empty(),
+            "StateStore::load still maps NotFound to empty Vec"
+        );
+
+        let state_path = dir.path().join("state.json");
+        let reg = Registry::new(
+            crate::state::StateStore::new(state_path),
+            dir.path().join("cache"),
+            Vec::new(),
+        );
+        // Simulate Offer::Warm priming: resident state exists, never entered `inner`.
+        reg.warm_or_build(&ws_warmed_only).unwrap();
+        let _ = reg.ring(&ws_warmed_only);
+        reg.warm_or_build(&ws_subscribed).unwrap();
+        let _ = reg.ring(&ws_subscribed);
+        reg.warm_or_build(&ws_pinned).unwrap();
+        let pinned_ring = reg.ring(&ws_pinned);
+        pinned_ring.pin_door();
+        pinned_ring.mark_handover_pending();
+
+        assert!(reg.engines.read().unwrap().contains_key(&ws_warmed_only));
+        assert!(reg.rings.lock().unwrap().contains_key(&ws_warmed_only));
+        assert!(
+            reg.domain_caches
+                .lock()
+                .unwrap()
+                .contains_key(&ws_warmed_only)
+        );
+
+        let mut protected = std::collections::HashSet::new();
+        protected.insert(ws_subscribed.clone());
+        reg.adopt_entries(Vec::new(), &protected);
+
+        assert!(
+            !reg.engines.read().unwrap().contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace engine must be evicted"
+        );
+        assert!(
+            !reg.rings.lock().unwrap().contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace ring must be evicted"
+        );
+        assert!(
+            !reg.domain_caches
+                .lock()
+                .unwrap()
+                .contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace memo must be evicted"
+        );
+        assert!(
+            !reg.feeds.lock().unwrap().contains_key(&ws_warmed_only),
+            "warmed-only unregistered workspace feed must be evicted"
+        );
+
+        assert!(
+            reg.rings.lock().unwrap().contains_key(&ws_subscribed),
+            "carried subscribed workspace ring must survive adopt_entries"
+        );
+        assert!(
+            reg.engines.read().unwrap().contains_key(&ws_subscribed),
+            "carried subscribed workspace engine must survive adopt_entries"
+        );
+        assert!(
+            reg.rings.lock().unwrap().contains_key(&ws_pinned),
+            "eviction-pinned ring must survive adopt_entries"
+        );
+        assert!(
+            reg.rings.lock().unwrap()[&ws_pinned].is_eviction_pinned(),
+            "eviction-pinned ring must keep its pin"
         );
     }
 }
