@@ -1098,12 +1098,12 @@ L is shared by every thread a statement runs on, so each cache also runs
 under a steady thread count T = min(P, max(1, ⌊L / M⌋)), where P is
 the process's available parallelism (`std::thread::available_parallelism`:
 its CPU affinity and cgroup quota, not the machine's core count) and
-M = max(64 MiB, 2 × next_pow2(max_body_rg_bytes)) accounts for both baseline
-per-thread working memory and `DuckDB` 2.0's ZSTD string row-group
-decompression buffer (a 2,048-row `hist.body_text` group allocates
-`next_pow2(rg_bytes)` per scanning thread, reaching 256–512 MiB on bloated
-caches with groups ≤ 32 MiB stay at
-64 MiB/thread); without an L, T is P. Each append commit (and fresh schema init,
+M = max(128 MiB, 2 × next_pow2(max_body_rg_bytes)) accounts for both baseline
+per-thread working memory (`SQL_THREAD_MEMORY = 128 MiB`) and `DuckDB` 2.0's
+ZSTD string row-group decompression buffer (a 2,048-row `hist.body_text` group
+allocates `next_pow2(rg_bytes)` per scanning thread, reaching 256–512 MiB on
+bloated caches, while clean caches with groups ≤ 64 MiB stay at
+128 MiB/thread); without an L, T is P. Each append commit (and fresh schema init,
 v17→v18 migration, and first checkpoint of an uncached v18 file) persists the
 running `(gen, max_rg_bytes, tail_rows, tail_rg_bytes)` geometry in the
 single-row `hist.body_text_rg` table inside the same transaction as `hist.pin`.
@@ -1134,7 +1134,8 @@ callers on the same workspace coalesce into one open and handover close treats
 an in-flight open as in-use. Because
 `DuckDB`'s `threads` bounds the worker pool while each concurrent executing
 statement also scans on its own client thread, a cache with a finite L and
-oversized row groups (M > 64 MiB) serializes statement execution to one
+oversized row groups (`max_body_rg_bytes > 32 MiB`, where
+`2 × next_pow2(max_body_rg_bytes) > 64 MiB`) serializes statement execution to one
 active read at a time (snapshots still pin under the store mutex, and queued
 reads honor retirement, `caller_left`, and swap/handover drain — waking
 immediately with `workspace_busy` during compaction swap or succession drain
@@ -1159,7 +1160,18 @@ root's task snapshot (a `record` join over 4.8 M `hist.frontmatter` rows)
 was refused at 24 threads under 256, 320 and 384 MiB alike, in every run,
 and at 8 threads under 256 MiB; at 64 MiB per thread (4 under 256 MiB, and,
 set by hand on the same 4 CPUs, 8 under 512 MiB and 16 under 1 GiB) it
-and a full `body` scan answered in every run, in 1.1 to 2.1 s.
+and a full `body` scan answered in every run, in 1.1 to 2.1 s. Under
+concurrent load on a 16 GiB desk (L = 512 MiB, `MALLOC_ARENA_MAX = 4`,
+2.83 M `hist.frontmatter` rows across 1,383 row groups), 8 threads
+(64 MiB/thread) exceeded the 4 glibc arenas and spilled under four
+concurrent queries (5.7–8.1 s wall), whereas 128 MiB/thread (T = 4 under
+512 MiB, T = 2 under 256 MiB, T = 8 under 1 GiB, T = 16 under 2 GiB)
+matched the 4 glibc arenas, cut 4-concurrent wall time to 2.1–4.4 s,
+trimmed contended 1,200-doc sync stretch from 1.41× to 1.37× (0.239 s to
+0.226 s median) and 4-/8-concurrent frontmatter self-anti-join bursts by
+15–19%, and cut daemon `VmHWM` from 861.3 to 647.8 MiB (-24.8%) and
+post-contended `VmRSS` from 419.2 to 205.7 MiB (-50.9%) without raising
+L or changing `ROW_GROUP_SIZE`.
 
 L is a steady limit, not a bound on what an append needs. The append that
 brings a cache to the generation a call answers from runs before the
