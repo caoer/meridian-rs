@@ -1177,6 +1177,7 @@ fn pr737_r1_p1_enter_unlisted_take_toctou_must_not_overflow_or_leak_synthetic_pa
 /// `DIRTY_CAP` and collapses `s.doubt = Some(Overflow)` on a non-collapsing mode.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn pr737_r1_p1_rollback_and_retry_must_not_requeue_synthetic_unwatched_paths() {
     let (_dir, root, registry) = setup();
     let ring = registry.ring(&root.0);
@@ -1248,14 +1249,14 @@ fn pr737_r1_p1_rollback_and_retry_must_not_requeue_synthetic_unwatched_paths() {
 
             // Hold `cache` past the 200 ms budget and fill `s.dirty` to
             // `DIRTY_CAP - 2` with live watcher events.
-            let _hold = cache.lock().unwrap();
+            let hold = cache.lock().unwrap();
             let live: Vec<PathBuf> = (0..(crate::feed::DIRTY_CAP - 2))
                 .map(|i| PathBuf::from(format!("live_{i:04}.md")))
                 .collect();
             feed.note_dirty(live.iter().map(PathBuf::as_path));
             let _ = release_tx.send(());
             thread::sleep(Duration::from_millis(260));
-            drop(_hold);
+            drop(hold);
             h.join().unwrap()
         })
         .expect_err("budget expiry while cache held must return WouldBlock");

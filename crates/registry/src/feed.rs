@@ -2337,7 +2337,7 @@ impl WorkspaceFeed {
     }
 
     /// Off inotify no directory is unwatched.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
     #[allow(clippy::unused_self)]
     pub(crate) fn enter_unlisted_bounded(
         &self,
@@ -2346,6 +2346,40 @@ impl WorkspaceFeed {
         _max_dirty: Option<usize>,
     ) -> std::io::Result<UnwatchedLooked> {
         Ok(UnwatchedLooked)
+    }
+
+    /// Off inotify no directory is unwatched.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn enter_unlisted_and_take_bounded(
+        &self,
+        _memo: &mut fs::DomainCache,
+        refuse_collapse: bool,
+        max_dirty: Option<usize>,
+    ) -> std::io::Result<(UnwatchedLooked, Pending, Vec<PathBuf>)> {
+        let pending = self.take();
+        let refused = match &pending {
+            Pending::All(_) if refuse_collapse => true,
+            Pending::Paths(p) if max_dirty.is_some_and(|cap| p.len() > cap) => true,
+            Pending::Updates {
+                paths,
+                removed_prefixes,
+            } if max_dirty.is_some_and(|cap| !removed_prefixes.is_empty() || paths.len() > cap) => {
+                true
+            }
+            _ => false,
+        };
+        if refused {
+            self.requeue_pending(pending);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "refusing unbounded/collapsing pending under bounded/quiesced apply",
+            ));
+        }
+        let watcher_paths = match &pending {
+            Pending::Paths(p) | Pending::Updates { paths: p, .. } => p.clone(),
+            Pending::Clean | Pending::All(_) => Vec::new(),
+        };
+        Ok((UnwatchedLooked, pending, watcher_paths))
     }
 
     /// Off inotify no directory is unwatched.
