@@ -2189,3 +2189,62 @@ fn r2_p1_ignored_shut_unwatched_dir_keeps_vouching_without_sweep() {
     drop(restore);
     b.server.shutdown();
 }
+
+/// PR #672 R3 P0 (`crates/registry/src/registry.rs:1621-1636`):
+/// `enter_unlisted(&mut memo)` MUST run before `feed.take()` so unwatched
+/// directory diffs are applied in `ApplyMode::NonCollapsing` as well as
+/// `Full`, while an already-queued collapsing `Pending::All` is refused
+/// before draining `unwatched.looked`.
+#[test]
+fn r3_p0_noncollapsing_applies_unwatched_edit_and_preserves_looked_on_doubt() {
+    let b = bench();
+    let ws_root = fs::WorkspaceRoot(b.ws.clone());
+    let ring = b.server.registry.ring(&b.ws);
+    ring.prime_beside(&ws_root, &b.server.registry).unwrap();
+
+    // Part 1: edit in unwatched dir `late/x.md`, populate `unwatched.looked`
+    // via a clean barrier, then call `existing_patched_cache_within`
+    // (`ApplyMode::NonCollapsing`): the memo root must advance to disk.
+    write(&b.ws, "late/x.md", "# T\n\nversion two\n");
+    let expected_v2 = fs::domain_snapshot(&ws_root).unwrap().1;
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    assert!(b.feed.has_unwatched_looked());
+    let cache = b
+        .server
+        .registry
+        .existing_patched_cache_within(&b.ws, &ring, Duration::from_secs(2))
+        .expect("NonCollapsing must apply non-collapsing unwatched diff");
+    let actual_v2 = cache.lock().unwrap().overlay_root().unwrap();
+    assert_eq!(
+        actual_v2, expected_v2,
+        "NonCollapsing must advance memo root to disk for unwatched-dir edit"
+    );
+
+    // Part 2: edit `late/x.md` again, populate `unwatched.looked`, then queue
+    // a collapsing `Pending::All` doubt: `NonCollapsing` must refuse
+    // `WouldBlock` WITHOUT draining `unwatched.looked`.
+    write(&b.ws, "late/x.md", "# T\n\nversion three\n");
+    assert_eq!(
+        b.feed
+            .cookie_barrier(&b.ws, crate::registry::DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    assert!(b.feed.has_unwatched_looked());
+    b.feed.rescan(crate::feed::RescanCause::Overflow);
+    let err = b
+        .server
+        .registry
+        .existing_patched_cache_within(&b.ws, &ring, Duration::from_secs(2))
+        .expect_err("NonCollapsing must refuse queued Pending::All");
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err:?}");
+    assert!(
+        b.feed.has_unwatched_looked(),
+        "NonCollapsing refusal on queued doubt must not drain unwatched.looked"
+    );
+
+    b.server.shutdown();
+}

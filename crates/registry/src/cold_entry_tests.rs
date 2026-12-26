@@ -1349,3 +1349,322 @@ fn cookie_barrier_on_deleted_workspace_does_not_resurrect_root() {
         "cookie_barrier must not resurrect a deleted workspace directory"
     );
 }
+
+/// Under `FeedSlot::Failed` (`guard_feed` is `None`), `DoorPlane` must still
+/// reject a replaced workspace root across `require_published_pair`,
+/// `follow_feed`, `chain_head`, `DoorFeed::lock`, and `refreshed` so stale
+/// `if_root` guards and old-root memo overlays cannot pass under write.lock.
+#[cfg(unix)]
+#[test]
+fn door_plane_failed_feed_rejects_replaced_root() {
+    use wire_serve::write::DoorFeed as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "dp-failed-root");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let _ = reg.domain_cache(&ws);
+    reg.fail_feed(&ws);
+    reg.reap(u64::MAX, 0);
+    let (ring, cache) = reg
+        .door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false)
+        .unwrap();
+    assert!(
+        matches!(
+            reg.feeds.lock().unwrap().get(&ws),
+            Some(FeedSlot::Failed(_))
+        ),
+        "precondition: workspace is under FeedSlot::Failed"
+    );
+
+    let old_id = feed::dir_identity(&ws).unwrap();
+    std::fs::rename(&ws, home.path().join("dp-failed-root-old")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
+    std::fs::write(ws.join("a.md"), "# A replaced\n").unwrap();
+
+    let plane = crate::ring::DoorPlane::published(&reg, &root, &ring, &cache);
+    assert_eq!(
+        plane.require_published_pair().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "require_published_pair must refuse replaced root under FeedSlot::Failed"
+    );
+    assert_eq!(
+        plane.follow_feed().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "follow_feed must refuse replaced root under FeedSlot::Failed"
+    );
+    assert_eq!(
+        plane.chain_head().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "chain_head must refuse replaced root under FeedSlot::Failed"
+    );
+    assert_eq!(
+        plane
+            .lock(&cache, DOOR_COOKIE_TIMEOUT)
+            .err()
+            .map(|e| e.kind()),
+        Some(io::ErrorKind::WouldBlock),
+        "DoorFeed::lock must refuse replaced root under FeedSlot::Failed"
+    );
+    assert_eq!(
+        plane.refreshed().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "refreshed must refuse replaced root under FeedSlot::Failed"
+    );
+}
+
+/// Under a live feed, an unguarded or file-guarded write never calls
+/// `follow_feed` so `guard_feed` stays `None`. `DoorPlane` must still reject a
+/// replaced workspace root across `require_published_pair`, `chain_head`, and
+/// `DoorFeed::lock`, and collapse the dead feed.
+#[cfg(unix)]
+#[test]
+fn door_plane_unguarded_live_feed_rejects_replaced_root() {
+    use wire_serve::write::DoorFeed as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "dp-live-unguarded");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let (ring, cache) = reg
+        .door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false)
+        .unwrap();
+    let feed = reg.live_feed(&ws).expect("live feed");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    feed.set_drop_root_self(true);
+
+    let old_id = feed::dir_identity(&ws).unwrap();
+    std::fs::rename(&ws, home.path().join("dp-live-unguarded-old")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
+    std::fs::write(ws.join("a.md"), "# A replaced\n").unwrap();
+
+    let plane = crate::ring::DoorPlane::published(&reg, &root, &ring, &cache);
+    assert_eq!(
+        plane.require_published_pair().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "require_published_pair must refuse replaced root even when guard_feed is None"
+    );
+    assert!(
+        feed.root_lost(),
+        "checking a replaced root under a live feed collapses the dead feed"
+    );
+    assert_eq!(
+        plane.chain_head().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "chain_head must refuse replaced root when guard_feed is None"
+    );
+    assert_eq!(
+        plane
+            .lock(&cache, DOOR_COOKIE_TIMEOUT)
+            .err()
+            .map(|e| e.kind()),
+        Some(io::ErrorKind::WouldBlock),
+        "DoorFeed::lock must refuse replaced root when guard_feed is None"
+    );
+}
+
+/// `RingSink::opening` (which never calls `follow_feed`) must reject a
+/// replaced workspace root under `.meridian/write.lock` BEFORE mutating the
+/// stale memo with `take_in_live`, and a subsequent `RingSink::prepare`
+/// outside the flock must retire the dead cache and bind a fresh pair on the
+/// new root.
+#[cfg(unix)]
+#[test]
+fn ring_sink_opening_rejects_replaced_root_without_mutating_memo() {
+    use run::executor::DeltaSink as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "sink-replaced");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sink = crate::delta_sink::RingSink::new(&reg, &ws);
+    sink.prepare(&root).unwrap();
+    let old_ring = reg.ring(&ws);
+    let old_cache = reg.published_memo(&ws).unwrap().0;
+    let old_root = old_cache.lock().unwrap().overlay_root().unwrap();
+    let feed = reg.live_feed(&ws).expect("live feed");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    feed.set_drop_root_self(true);
+
+    let old_id = feed::dir_identity(&ws).unwrap();
+    std::fs::rename(&ws, home.path().join("sink-replaced-old")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
+    std::fs::write(ws.join("a.md"), "# A replaced for ring sink\n").unwrap();
+
+    {
+        let _flock = fs::WriteLock::acquire(&root).unwrap();
+        let err = sink.opening(&root, &["a.md"]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::WouldBlock,
+            "RingSink::opening must refuse replaced root under write.lock"
+        );
+    }
+    assert!(
+        !old_ring.is_eviction_pinned(),
+        "RingSink::opening must release its DoorPin on replaced-root refusal"
+    );
+    assert_eq!(
+        old_cache.lock().unwrap().overlay_root().unwrap().0,
+        old_root.0,
+        "RingSink::opening must not mutate the old-root memo via take_in_live"
+    );
+
+    // Next prepare outside write.lock retires the dead pair and warms on the new root.
+    sink.prepare(&root).unwrap();
+    let new_cache = reg.published_memo(&ws).unwrap().0;
+    assert!(
+        !Arc::ptr_eq(&old_cache, &new_cache),
+        "prepare after root replacement must publish a fresh memo"
+    );
+    let disk = fs::domain_snapshot(&root).unwrap().1;
+    let opened = {
+        let _flock = fs::WriteLock::acquire(&root).unwrap();
+        sink.opening(&root, &["a.md"]).unwrap()
+    };
+    assert_eq!(opened.0, disk.0);
+}
+
+/// When the workspace root is replaced after `cookie_probe_outcome` sights its
+/// cookie (and `DELETE_SELF` is dropped / on macOS `FSEvents`),
+/// `door_observation_probe` must refuse to vouch after `apply_pending_and_lock`
+/// and return `VouchedProbe::Unproven`.
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+#[test]
+fn door_observation_probe_rejects_replaced_root_after_sighting() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "probe-replaced");
+    let _ = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    let (cache, feed) = reg.published_memo(&ws).unwrap();
+    let feed = feed.expect("live feed");
+    feed.set_drop_root_self(true);
+
+    // Queue a watched dirty edit so `apply_pending_and_lock` parks at
+    // `pause_in_feed_apply` AFTER `cookie_probe_outcome` returns `Seen`.
+    std::fs::write(ws.join("a.md"), "# A before replace\n").unwrap();
+    feed.note_dirty([Path::new("a.md")]);
+    let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+
+    let probe = std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let cache_ref = &cache;
+        let handle =
+            s.spawn(move || reg_ref.door_observation_probe(ws_ref, cache_ref, DOOR_COOKIE_TIMEOUT));
+        arrived
+            .recv_timeout(ANSWERS_WITHIN)
+            .expect("door_observation_probe parked in apply_pending_and_lock after cookie Seen");
+        let old_id = feed::dir_identity(&ws).unwrap();
+        std::fs::rename(&ws, home.path().join("probe-replaced-old")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
+        std::fs::write(ws.join("a.md"), "# A replaced after cookie\n").unwrap();
+        release.now();
+        handle.join().unwrap()
+    });
+
+    assert!(
+        matches!(probe, VouchedProbe::Unproven),
+        "door_observation_probe must not vouch after workspace root replacement (got {probe:?})"
+    );
+    assert!(
+        feed.root_lost(),
+        "post-apply detect_root_lost must collapse the dead feed"
+    );
+}
+
+/// Once a published memo is concurrently retired (`retire_lost_feed` or
+/// `retire_replaced_memo`), `DoorPlane` (`require_published_pair`,
+/// `follow_feed`, `chain_head`, `DoorFeed::lock`) must fail closed with
+/// `WouldBlock` rather than treating absence from `memo_root_ids` as an
+/// unchecked pass.
+#[cfg(unix)]
+#[test]
+fn retired_cache_fails_closed_in_door_plane_and_lock_current() {
+    use wire_serve::write::DoorFeed as _;
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "retired-fail-closed");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let (ring, cache) = reg
+        .door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false)
+        .unwrap();
+    let feed = reg.live_feed(&ws).expect("live feed");
+    reg.retire_lost_feed(&ws, &feed, &cache);
+
+    for plane in [
+        crate::ring::DoorPlane::published(&reg, &root, &ring, &cache),
+        crate::ring::DoorPlane::new(&reg, &root, &ring, &cache),
+    ] {
+        assert_eq!(
+            plane.require_published_pair().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "retired cache must fail closed in require_published_pair"
+        );
+        assert_eq!(
+            plane.follow_feed().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "retired cache must fail closed in follow_feed"
+        );
+        assert_eq!(
+            plane.chain_head().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "retired cache must fail closed in chain_head / lock_current"
+        );
+        assert_eq!(
+            plane
+                .lock(&cache, DOOR_COOKIE_TIMEOUT)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock),
+            "retired cache must fail closed in DoorFeed::lock"
+        );
+    }
+}
+
+/// If `memo_root_ids` records `None` (or disagrees with disk) while a live
+/// feed's own `root_id` still matches disk, `require_published_cache_root`
+/// must collapse the live feed unconditionally via `force_lose_root()` and
+/// `DoorPlane::require_published_pair` must release its door pin immediately
+/// so the next borrow retires and re-arms rather than wedging in `WouldBlock`.
+#[cfg(unix)]
+#[test]
+fn require_published_cache_root_collapses_live_feed_on_memo_root_id_none() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "memo-root-none");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let (ring, cache) = reg
+        .door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false)
+        .unwrap();
+    let feed = reg.live_feed(&ws).expect("live feed");
+    reg.memo_root_ids
+        .lock()
+        .unwrap()
+        .insert(ws.clone(), (Arc::clone(&cache), None));
+
+    let plane = crate::ring::DoorPlane::published(&reg, &root, &ring, &cache);
+    assert_eq!(
+        plane.require_published_pair().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock,
+        "missing memo_root_ids entry must refuse WouldBlock"
+    );
+    assert!(
+        !ring.is_eviction_pinned(),
+        "DoorPlane::require_published_pair must unpin immediately on refusal"
+    );
+    assert!(
+        feed.root_lost(),
+        "live feed must be collapsed so the next borrow retires and re-arms instead of wedging"
+    );
+
+    // Next borrow retires the collapsed feed and restores a healthy pair.
+    let (_ring2, cache2) = reg
+        .door_pair_within(&ws, Some(DOOR_COOKIE_TIMEOUT), false)
+        .unwrap();
+    assert!(
+        !Arc::ptr_eq(&cache, &cache2),
+        "retry after collapsed feed publishes a fresh memo"
+    );
+}
