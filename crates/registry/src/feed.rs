@@ -9054,4 +9054,180 @@ mod tests {
         feed.sync.root_lost.store(true, Ordering::Release);
         assert_eq!(feed.vouch_state(), VouchProbe::NeedsUnquiescedFloor);
     }
+
+    /// Round 11 Row 4 (S_start < A_start order, PR #705 R1): a floor sweep S
+    /// starts BEFORE off-lock `prepare_paths_apply` A; A reads `a.md = v2`
+    /// before S reads `a.md = v3` and `b.md = b2`; A commits `v2` into
+    /// `recent_overlays.paths`; S must NOT skip `a.md = v3` and commit a torn
+    /// `Trusted` `(v2, b2)` root.
+    #[test]
+    fn offlock_r11_row4_sweep_before_apply_does_not_commit_torn_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("a.md"), "# A v1\n").unwrap();
+        std::fs::write(dir.path().join("b.md"), "# B b1\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        cache.root(&root).unwrap();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+
+        // 1. Floor sweep S starts FIRST (S_start).
+        let sweep_prep = cache.prepare_root_sweep(&root, scope);
+
+        // 2. Disk moves a.md -> v2; off-lock feed apply A starts AFTER S_start
+        //    and reads a.md = v2 off-lock.
+        let v2_bytes = b"# A v2\n";
+        let v2_digest = model::leaf_digest(v2_bytes);
+        std::fs::write(dir.path().join("a.md"), v2_bytes).unwrap();
+        let apply_prep = prepare_paths_apply(&mut cache, vec![PathBuf::from("a.md")], Vec::new());
+        let apply_out = read_paths_off_lock(&root, apply_prep);
+
+        // 3. Disk advances to a.md = v3 and b.md = b2 BEFORE S walks disk.
+        let v3_bytes = b"# A v3\n";
+        let v3_digest = model::leaf_digest(v3_bytes);
+        let b2_bytes = b"# B b2\n";
+        let b2_digest = model::leaf_digest(b2_bytes);
+        std::fs::write(dir.path().join("a.md"), v3_bytes).unwrap();
+        std::fs::write(dir.path().join("b.md"), b2_bytes).unwrap();
+        let r_v3_b2 = fs::domain_snapshot(&root).unwrap().1;
+
+        // 4. S walks disk and reads a.md = v3, b.md = b2.
+        let sweep_out = sweep_prep.run(&root).unwrap();
+
+        // 5. A commits v2 first (next_sweep_start_seq did not move since A_start > S_start).
+        let apply_res = commit_paths_apply(&mut cache, apply_out);
+        assert!(
+            matches!(
+                apply_res,
+                CommitPathsOutcome::Done {
+                    applied: Applied::Members(1),
+                    ..
+                }
+            ),
+            "apply A committed v2 first"
+        );
+
+        // 6. S commits: must retry (or never commit torn Trusted (a=v2, b=b2)).
+        let (commit, _cleanup) = cache.try_commit_root_sweep_deferred(sweep_out).unwrap();
+        let a_fold = cache.fold_at(Path::new("a.md")).unwrap();
+        let b_fold = cache.fold_at(Path::new("b.md")).unwrap();
+        let currency = cache.guard_currency();
+        assert!(
+            matches!(commit, fs::SweepCommit::Retry),
+            "S_start < A_start with disagreeing feed absorb must return Retry (not torn Trusted); got commit={commit:?} a_is_v2={} b_is_b2={} currency={currency:?} r_v3_b2={}",
+            a_fold == fs::resident::ScopeFold::Value(v2_digest),
+            b_fold == fs::resident::ScopeFold::Value(b2_digest),
+            r_v3_b2.0
+        );
+
+        // Retry sweep converges cleanly to disk (v3, b2) as Trusted.
+        let retry_scope = fs::domain::Scope::load(&root).unwrap();
+        let retry_out = cache.prepare_root_sweep(&root, retry_scope).run(&root).unwrap();
+        let (retry_commit, _cleanup2) = cache.try_commit_root_sweep_deferred(retry_out).unwrap();
+        assert_eq!(retry_commit, fs::SweepCommit::Committed(r_v3_b2));
+        assert_eq!(
+            cache.fold_at(Path::new("a.md")),
+            Ok(fs::resident::ScopeFold::Value(v3_digest))
+        );
+        assert_eq!(
+            cache.fold_at(Path::new("b.md")),
+            Ok(fs::resident::ScopeFold::Value(b2_digest))
+        );
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+    }
+
+    /// PR #705 R1 P1 (2/3): when `config_check` is `Echo` and
+    /// `finish_unlocked_paths_apply` returns `Invalidated` (because a newer
+    /// floor sweep started off-lock), `verify_commit_config` must NOT call
+    /// `cache.note_concurrent_membership()` before `commit_paths_apply` returns
+    /// `Retry`, or it bumps `membership_seq` and bounces the in-flight sweep
+    /// into a Retry/MissedEvent loop.
+    #[test]
+    fn commit_paths_apply_invalidated_config_echo_does_not_bump_membership_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let config_rel = PathBuf::from(fs::domain::DOMAIN_CONFIG_PATH);
+        let config_abs = dir.path().join(&config_rel);
+        std::fs::create_dir_all(config_abs.parent().unwrap()).unwrap();
+        std::fs::write(&config_abs, "---\nignore:\n  - \"drafts/**\"\n---\n").unwrap();
+        std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        cache.root(&root).unwrap();
+
+        // Off-lock apply starts with meridian/domain.md in dirty paths (Echo).
+        let prep = prepare_paths_apply(&mut cache, vec![config_rel], Vec::new());
+        let out = read_paths_off_lock(&root, prep);
+
+        // A newer floor sweep starts while apply is off-lock.
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep_prep = cache.prepare_root_sweep(&root, scope);
+        let sweep_out = sweep_prep.run(&root).unwrap();
+        let (_, mseq_before, _) = cache.mutation_seqs();
+
+        // commit_paths_apply must return Retry WITHOUT bumping membership_seq.
+        let outcome = commit_paths_apply(&mut cache, out);
+        assert!(
+            matches!(outcome, CommitPathsOutcome::Retry { .. }),
+            "expected Retry when newer floor sweep started off-lock"
+        );
+        let (_, mseq_after, _) = cache.mutation_seqs();
+        assert_eq!(
+            mseq_after, mseq_before,
+            "Invalidated Echo retry must not bump membership_seq"
+        );
+
+        // The in-flight floor sweep must still commit cleanly (no Retry bounce).
+        let (sweep_commit, _cleanup) = cache.try_commit_root_sweep_deferred(sweep_out).unwrap();
+        assert!(
+            matches!(sweep_commit, fs::SweepCommit::Committed(_)),
+            "in-flight floor sweep must commit cleanly after Invalidated Echo retry"
+        );
+    }
+
+    /// PR #704 R1 P1 (1/3): when `commit_rebaseline` hits `ConcurrentPaths`
+    /// (preserving a possibly stale write-door overlay onto `fresh` for
+    /// re-verification), it must call `note_loss` so `guard_currency()` stays
+    /// `Untrusted` (forcing `lock_current` to refuse/reconcile) and clear
+    /// `served_mirror` (`None`) instead of publishing the unverified patched
+    /// root to fast-path named reads.
+    #[test]
+    fn commit_rebaseline_concurrent_paths_stays_untrusted_and_clears_served_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("a.md"), "# A v1\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let r1 = cache.root(&root).unwrap();
+        let mirror = cache.served_mirror();
+        assert_eq!(mirror.read().unwrap().clone(), Some(r1));
+
+        let prep = prepare_rebaseline(&mut cache);
+        // Disk moves to v2; off-lock fresh.root reads v2.
+        std::fs::write(dir.path().join("a.md"), "# A v2\n").unwrap();
+        let fresh = run_rebaseline_off_lock(&root, prep.feed_gen).unwrap();
+
+        // Delayed write-door overlay of older v1 lands on cache while off-lock.
+        let v1_digest = model::leaf_digest(b"# A stale overlay v1\n");
+        cache.overlay_leaf(Path::new("a.md"), v1_digest).unwrap();
+
+        let (applied, requeue_dirty, _cleanup) =
+            commit_rebaseline(&mut cache, prep.snap, fresh, RescanCause::InstanceChange);
+        assert_eq!(applied, Applied::Rebaselined(RescanCause::InstanceChange));
+        assert_eq!(requeue_dirty, vec![PathBuf::from("a.md")]);
+        assert!(
+            cache.pending_losses() > 0,
+            "commit_rebaseline with ConcurrentPaths must note_loss so pending_losses() > 0"
+        );
+        assert_eq!(
+            cache.guard_currency(),
+            fs::stable::GuardCurrency::Untrusted,
+            "commit_rebaseline with ConcurrentPaths must leave GuardCurrency::Untrusted"
+        );
+        assert_eq!(
+            mirror.read().unwrap().clone(),
+            None,
+            "commit_rebaseline with ConcurrentPaths must clear served_mirror instead of publishing unverified root"
+        );
+    }
 }
