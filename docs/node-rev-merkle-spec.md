@@ -636,14 +636,28 @@ engine-side.
   observation across `WorkspaceRing::settle`, `cycle_locked(Work::Tell)`,
   `prepare_unvouchable_unquiesced`, `cycle_inner`, and `sync_baseline_silent`
   (every quiet adoption arm verifies `state.watch.stands_at(&memo_root, &memo_scope)`
-  under that same `state` lock; `WorkspaceRing::settle` returns `Err(WouldBlock)`
-  if `state.watch.root().is_some()` and `state.root_id` cannot be adopted onto
-  `checked.root_id()`; `sync_baseline_silent` falls through to the slow path
-  when `!disk_matches_ring_root`; priming in `prime_beside` and
+  under that same `state` lock, including `WorkspaceRing::settle`'s `None` arm
+  when `baseline == None` races a prime or `root_id` differs;
+  `WorkspaceRing::settle` checks `root_id` adoption preconditions BEFORE
+  `take_scope` mutates `WatchState` or prunes debt in `ScopeOnly`, `settle_on`,
+  and `settle_on_moved`, returning `Err(WouldBlock)` if `state.watch.root().is_some()`
+  and `state.root_id` cannot be adopted onto `checked.root_id()`;
+  `sync_baseline_silent` falls through to the slow path when
+  `!disk_matches_ring_root`; priming in `prime_beside` and
   `cycle_locked(Work::Prime)` stamps `state.root_id` strictly from a
   `CheckedRoot` minted by `lock_published_memo`, never falling back to live-disk
-  `dir_identity`; `reconcile_seen` refuses unprimed or mismatched rings and
-  re-verifies `matches_checked` after its off-lock disk walk before publishing).
+  `dir_identity`; on a mover race or root swap in `cycle_locked(Work::Prime)`
+  where `wire_serve::watch::prime` leaves the watch unprimed, `cycle_locked`
+  drops `.meridian/write.lock` immediately and returns `Locked::PrimeRaced` or
+  `Locked::StalePair` so `cycle_unless` re-observes and re-captures
+  `PrimeSnapshot` off-lock (never walking the full corpus under
+  `.meridian/write.lock`, and treating a swap-gap `NotFound` as retryable
+  `WorkspaceBusy`); `reconcile_seen` refuses unprimed or mismatched rings and
+  re-verifies `matches_checked` after its off-lock mover disk walk before
+  publishing; handover `acquire_handover_write_lock` and `map_prep_obs_err`
+  map `NotFound` or an invalid published root to `WorkspaceBusy` after
+  retiring/collapsing any live feed so handover never commits unflushed across
+  a root swap gap).
   Steady-state `drain_inner` (`checked == None`) pins `snapshotted_root_id` /
   `behind_root_id` (`is_some()`) when reading a hole or `behind` and enforces
   BOTH `state.root_id == pinned` and live disk identity before `watch::fill`,

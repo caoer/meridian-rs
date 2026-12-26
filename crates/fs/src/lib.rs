@@ -7213,7 +7213,13 @@ impl WriteLock {
         let dir = root.0.join(".meridian");
         match fs::create_dir(&dir) {
             Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                match fs::symlink_metadata(&dir) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => return Err(err),
+                    Err(meta_err) => return Err(meta_err),
+                }
+            }
             Err(err) => return Err(err),
         }
         let file = fs::OpenOptions::new()
