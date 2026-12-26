@@ -1999,15 +1999,16 @@ fn apply_pending_and_lock_inner<'a>(
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
         }
-        // Refuse an already-queued collapsing event before `enter_unlisted` so
-        // `NonCollapsing` does not drain `unwatched.looked` on a fast refusal.
-        if refuse_collapse && let Some(cause) = feed.pending_doubt() {
+        // Refuse an already-queued collapsing or unbounded batch before
+        // `enter_unlisted` so `NonCollapsing`/`BoundedNonCollapsing` neither
+        // drains `unwatched.looked` nor lets `s.insert()` overflow and collapse
+        // `s.dirty` on a fast refusal.
+        if let Some(reason) =
+            feed.pending_bounded_refusal(MAX_VOUCH_DIRTY_PATHS, refuse_collapse, bounded)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!(
-                    "refusing collapsing feed event ({}) under quiesce",
-                    cause.name()
-                ),
+                format!("refusing {reason} under bounded/quiesced apply"),
             ));
         }
         // `enter_unlisted` diffs unwatched directories against `memo` and
@@ -2262,6 +2263,10 @@ fn apply_paths_unlocked_inner<'a>(
     feed::ApplyCleanup,
 )> {
     let skip_on_pending_loss = mode == ApplyMode::SkipOnPendingLoss;
+    let refuse_collapse = matches!(
+        mode,
+        ApplyMode::NonCollapsing | ApplyMode::BoundedNonCollapsing
+    );
     let bounded = mode == ApplyMode::BoundedNonCollapsing;
     for attempt in 0..MAX_UNLOCKED_APPLY_ATTEMPTS {
         let mut rollback = PendingRollback {
@@ -2339,6 +2344,17 @@ fn apply_paths_unlocked_inner<'a>(
                             let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
                             merged.extend(extra);
                             if merged.len().saturating_add(kept_prefixes.len()) > feed::DIRTY_CAP {
+                                if bounded || refuse_collapse {
+                                    feed.restore_unwatched_looked(looked);
+                                    feed.requeue_pending(feed::Pending::Updates {
+                                        paths: merged.into_iter().collect(),
+                                        removed_prefixes: kept_prefixes,
+                                    });
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::WouldBlock,
+                                        "refusing DIRTY_CAP overflow under bounded/quiesced apply",
+                                    ));
+                                }
                                 memo.feed_gen()
                                     .note_loss(feed::RescanCause::Overflow.name());
                                 let outcome = feed::Applied::Sweep(feed::RescanCause::Overflow);
@@ -2373,6 +2389,12 @@ fn apply_paths_unlocked_inner<'a>(
                     removed_prefixes: kept_prefixes,
                 });
                 feed.restore_unwatched_looked(looked);
+                if bounded || refuse_collapse {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "refusing apply retry exhaustion under bounded/quiesced apply",
+                    ));
+                }
                 memo.feed_gen()
                     .note_loss(feed::RescanCause::MissedEvent.name());
                 let outcome = feed::Applied::Sweep(feed::RescanCause::MissedEvent);
@@ -9349,11 +9371,13 @@ impl Registry {
     }
 
     /// Bounded, non-collapsing vouched probe for wide write guards under
-    /// `.meridian/write.lock` (PR #694 R1 P1/P2), sharing
+    /// `.meridian/write.lock` (PR #694 R1/R2), sharing
     /// [`ApplyMode::BoundedNonCollapsing`] with [`Self::door_observation_probe`]:
-    /// - Standing unvouchable states (no ordered live feed, `detect_root_lost`,
-    ///   or §6.7 cookie holdoff) return `Ok(VouchWide::NotApplicable)` so the
-    ///   door does not pay a redundant second full-corpus floor sweep.
+    /// - Standing unvouchable states (no ordered live feed, degraded feed such
+    ///   as unwatched directories, `detect_root_lost`, or §6.7 cookie holdoff)
+    ///   return `Ok(VouchWide::NotApplicable)` at entry so the door never runs
+    ///   `cookie_probe_outcome` / `look_at_unwatched` under `.meridian/write.lock`
+    ///   or pays a redundant second full-corpus floor sweep.
     /// - Caller disconnect (`fs::caller::check()` / `ConnectionAborted`)
     ///   propagates `Err` immediately so the door never drops the flock to
     ///   retry a dead caller.
@@ -9375,7 +9399,10 @@ impl Registry {
         let Some(feed) = self.feed_of(workspace, cache) else {
             return Ok(VouchWide::NotApplicable);
         };
-        if !self.stream_ordered(Some(&feed)) || feed.detect_root_lost() || feed.in_cookie_holdoff()
+        if !self.stream_ordered(Some(&feed))
+            || feed.degraded_cause().is_some()
+            || feed.detect_root_lost()
+            || feed.in_cookie_holdoff()
         {
             return Ok(VouchWide::NotApplicable);
         }

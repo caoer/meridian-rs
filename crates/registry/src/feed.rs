@@ -2569,12 +2569,40 @@ impl WorkspaceFeed {
     }
 
     /// The queued rescan cause without draining it, if the feed is in doubt.
+    #[cfg(test)]
     pub(crate) fn pending_doubt(&self) -> Option<RescanCause> {
         self.sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .doubt
+    }
+
+    /// Peek without draining whether queued state already exceeds a
+    /// `NonCollapsing` / `BoundedNonCollapsing` bound (checked BEFORE
+    /// `enter_unlisted` so unwatched-dir diffs cannot overflow or collapse
+    /// `s.dirty` on a fast refusal).
+    pub(crate) fn pending_bounded_refusal(
+        &self,
+        max_dirty: usize,
+        refuse_collapse: bool,
+        bounded: bool,
+    ) -> Option<&'static str> {
+        let s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if refuse_collapse && s.doubt.is_some() {
+            return Some("collapsing feed event");
+        }
+        if bounded && !s.removed_prefixes.is_empty() {
+            return Some("removed_prefixes");
+        }
+        if bounded && s.dirty.len() > max_dirty {
+            return Some("dirty batch over bound");
+        }
+        None
     }
 
     /// Whether the feed has an unabsorbed doubt collapse pending.

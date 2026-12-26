@@ -947,7 +947,11 @@ fn a_wide_guard_vouch_returns_not_applicable_when_feed_degraded_with_unwatched_d
     let late = root.0.join("late");
     std::fs::create_dir(&late).unwrap();
     for i in 0..500 {
-        std::fs::write(late.join(format!("f{i:03}.md")), format!("# F{i}\n\nbody\n")).unwrap();
+        std::fs::write(
+            late.join(format!("f{i:03}.md")),
+            format!("# F{i}\n\nbody\n"),
+        )
+        .unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     while feed.incomplete_watch_count() == 0 && Instant::now() < deadline {
