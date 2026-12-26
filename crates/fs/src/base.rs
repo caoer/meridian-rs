@@ -85,16 +85,19 @@ pub fn base_snapshot_from(
     kept: &Listings,
 ) -> io::Result<(BaseSnapshot, u64)> {
     let span = timing::op::phase("base.snapshot");
-    let found = crate::walk_extension(root, domain, "base", kept);
-    let mut members: Vec<BaseMember> = found
-        .rels
-        .iter()
-        .filter_map(|rel| {
-            let path = rel.to_str()?.to_owned();
-            let bytes = std::fs::read(root.0.join(rel)).map_err(|e| e.to_string());
-            Some(BaseMember { path, bytes })
-        })
-        .collect();
+    let found = crate::walk_extension(root, domain, "base", kept)?;
+    let mut members: Vec<BaseMember> = Vec::with_capacity(found.rels.len());
+    for rel in &found.rels {
+        crate::caller::check()?;
+        let Some(path) = rel.to_str() else {
+            continue;
+        };
+        let bytes = std::fs::read(root.0.join(rel)).map_err(|e| e.to_string());
+        members.push(BaseMember {
+            path: path.to_owned(),
+            bytes,
+        });
+    }
     // The walk sorts by path component; members are searched by string.
     members.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
@@ -327,3 +330,26 @@ fn probe_base_member(
 // Membership itself — the case-exact extension match and the two rules that
 // survive the swapped floor — is [`crate::walk_extension`], shared with the
 // `.canvas` carrier walk so one edit moves both.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_snapshot_from_aborts_on_caller_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        for i in 0..8 {
+            let sub = ws.join(format!("d{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("view.base"), "views: []\n").unwrap();
+        }
+        let root = WorkspaceRoot(ws);
+        let domain = Domain::load(&root).unwrap();
+
+        let _watch = crate::caller::watch(|| Some(crate::caller::Gone::Stopping));
+        let err = base_snapshot_from(&root, &domain, &Listings::none())
+            .expect_err("cancelled base_snapshot_from must abort instead of returning partial/ok");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+}

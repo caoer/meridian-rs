@@ -1663,10 +1663,14 @@ fn r2_p1_5a_staged_matches_memo_rejects_stale_step_after_debt_settles() {
         read(&world);
         let seen = memo_observation(&cache).unwrap();
         let step = world.ring.state().watch.step(&seen).unwrap();
+        let expected = world
+            .registry
+            .require_published_cache_root(&world.root.0, &cache)
+            .unwrap();
         assert!(
             world
                 .ring
-                .staged_matches_memo(&world.root, &world.registry, &cache, &step)
+                .staged_matches_memo(&world.root, &world.registry, &cache, &expected, &step)
                 .unwrap()
                 .is_some(),
             "step matches before debt settles"
@@ -1682,7 +1686,7 @@ fn r2_p1_5a_staged_matches_memo_rejects_stale_step_after_debt_settles() {
         assert!(
             world
                 .ring
-                .staged_matches_memo(&world.root, &world.registry, &cache, &step)
+                .staged_matches_memo(&world.root, &world.registry, &cache, &expected, &step)
                 .unwrap()
                 .is_none(),
             "staged_matches_memo must reject stale step after watch.debt/body_ver changed"
@@ -1753,14 +1757,32 @@ fn handover_replaced_root_r1_p1_1_refuses_before_draining_debt() {
             _ => unreachable!(),
         };
         assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{mode}: {err:?}");
+        let frames = world.ring.frames_after(seq_before);
         assert!(
-            world.ring.has_debt(),
-            "{mode}: must not drain/clear R1 hook debt using R2 disk bytes"
-        );
-        assert!(
-            world.ring.frames_after(seq_before).is_empty(),
+            frames.is_empty(),
             "{mode}: must not emit cross-root frames from R2 onto R1 ring"
         );
+        assert_eq!(
+            intents(&frames),
+            0,
+            "{mode}: must not fire R1 hooks off R2 disk bytes"
+        );
+        if mode == "prepare_unvouchable" {
+            assert!(
+                !world.ring.has_debt(),
+                "prepare_unvouchable must honestly abandon dead R1 debt without draining R2 so retries do not wedge"
+            );
+            let prep2 = world
+                .ring
+                .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                .expect("direct retry of prepare_unvouchable_unquiesced must recover onto R2");
+            assert_eq!(prep2, UnquiescedPrep::Prepared);
+        } else {
+            assert!(
+                world.ring.has_debt(),
+                "{mode}: must not drain/clear R1 hook debt using R2 disk bytes"
+            );
+        }
     }
 }
 
@@ -1940,7 +1962,7 @@ fn r2_p1_5b_settle_step_does_not_publish_stale_staged_frame_after_debt_settles()
         drainer.join().unwrap();
 
         s_resume.send(()).unwrap();
-        settler.join().unwrap();
+        let _ = settler.join().unwrap();
     });
 
     // Drain any reserved hole so all frames land.
@@ -2492,11 +2514,13 @@ fn pr692_r1_2b_pin_bytes_error_across_follow_blind_does_not_wedge_handover() {
     let mut pre_commit = BTreeMap::new();
     pre_commit.insert(THEIRS.to_owned(), v1_review.into_bytes());
     backing.fail_pin.store(true, Ordering::SeqCst);
+    let root_id = world.ring.test_root_id();
     world.ring.record(
         &world.root,
         Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
         Vec::new(),
         &pre_commit,
+        root_id,
         &mut frame,
     );
     assert!(
@@ -2755,6 +2779,629 @@ fn pr692_r1_flush_drain_only_refuses_busy_when_debt_remains_unsettled() {
     assert!(world.ring.has_debt(), "retryable debt preserved");
 }
 
+// ---------------------------------------------------------------------------
+// PR #696 R3 P1 #2 red-first gates (`prepare_unvouchable_unquiesced` retry
+// wedge + `CheckedRoot` bound to `WorkspaceRing` root identity)
+// ---------------------------------------------------------------------------
+
+/// Replace `world.root` (`R1 -> R2`) while placing armed hook files and
+/// returning `THEIRS` bytes on `R2` so any illicit cross-root drain off `R2`
+/// would match `R1`'s `behind`/`debt` and fire `task.review-notify`.
+#[cfg(unix)]
+fn replace_root_with_r2_returning_theirs(world: &World, suffix: &str, numbered: &str) {
+    if let Some(feed) = world.registry.live_feed(&world.root.0) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        feed.set_drop_root_self(true);
+    }
+    let armed_rules =
+        std::fs::read_to_string(world.root.0.join(policy::armed::ARMED_RULES_PATH)).unwrap();
+    let old_id = crate::feed::dir_identity(&world.root.0).unwrap();
+    let moved = world.root.0.with_file_name(format!("ws-r3-{suffix}-old"));
+    std::fs::rename(&world.root.0, &moved).unwrap();
+    std::fs::create_dir_all(&world.root.0).unwrap();
+    assert_ne!(crate::feed::dir_identity(&world.root.0).unwrap(), old_id);
+    for (rel, text) in [
+        ("review-notify.md", HOOK_PAGE),
+        (THEIRS, numbered),
+        (policy::armed::ARMED_RULES_PATH, armed_rules.as_str()),
+        (fs::domain::ATTESTED_MARKER_PATH, ""),
+    ] {
+        let path = world.root.0.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+/// R3 P1 #2a: after `prepare_unvouchable_unquiesced` refuses a replaced root
+/// with pending `R1` debt or open `R1` holes (retiring the stale memo), a
+/// direct handover retry MUST NOT wedge on `existing_domain_cache == None` and
+/// MUST NOT drain `R1`'s debt/holes off `R2`'s disk (zero `R1` hook intents).
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r3_p1_2a_direct_retry_after_retire_does_not_wedge_on_debt_or_holes() {
+    // Part 1: pending R1 hook debt.
+    let mut world = World::new(false);
+    let _ = numbered_review(&mut world);
+    let theirs = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&theirs).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "precondition: R1 debt pending");
+    let seq_before = world.ring.seq();
+
+    replace_root_with_r2_returning_theirs(&world, "retry-debt", &numbered);
+
+    let err1 = world
+        .ring
+        .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+        .expect_err("first prepare_unvouchable_unquiesced must refuse replaced root");
+    assert_eq!(err1.code, ErrorCode::WorkspaceBusy, "{err1:?}");
+    let frames_after_1 = world.ring.frames_after(seq_before);
+    assert!(
+        frames_after_1.is_empty(),
+        "first prep must emit zero cross-root frames (got {frames_after_1:?})"
+    );
+    assert_eq!(
+        intents(&frames_after_1),
+        0,
+        "first prep must fire zero hooks on R2 bytes"
+    );
+
+    // Direct handover retry (no external warm in between) must recover onto R2
+    // without wedging on `existing_domain_cache == None`.
+    let prep2 = world
+        .ring
+        .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+        .expect("direct retry of prepare_unvouchable_unquiesced must not wedge on R2");
+    assert_eq!(prep2, UnquiescedPrep::Prepared);
+    assert!(!world.ring.has_debt(), "dead R1 debt must be cleared");
+    assert!(!world.ring.has_untold(), "no open holes after R2 prep");
+    assert_eq!(
+        world.ring.watch_root(),
+        Some(disk(&world)),
+        "ring watch baseline must stand on R2 disk root after retry"
+    );
+    world
+        .ring
+        .flush_detect_prewalked(&world.root, &world.registry, Duration::from_secs(2))
+        .expect("quiesced flush_detect_prewalked must succeed after R2 prep");
+
+    // Part 2: open R1 hole (`state.holes` non-empty).
+    let mut world_h = World::new(false);
+    let _ = numbered_review(&mut world_h);
+    let theirs_h = world_h.root.0.join(THEIRS);
+    let numbered_h = std::fs::read_to_string(&theirs_h).unwrap();
+    assert!(world_h.ring.has_untold(), "precondition: R1 hole open");
+    let seq_h_before = world_h.ring.seq();
+
+    replace_root_with_r2_returning_theirs(&world_h, "retry-hole", &numbered_h);
+
+    let err_h1 = world_h
+        .ring
+        .prepare_unvouchable_unquiesced(&world_h.root, &world_h.registry)
+        .expect_err(
+            "first prepare_unvouchable_unquiesced must refuse replaced root with open hole",
+        );
+    assert_eq!(err_h1.code, ErrorCode::WorkspaceBusy, "{err_h1:?}");
+    assert!(
+        world_h.ring.frames_after(seq_h_before).is_empty(),
+        "first prep with open hole must emit zero cross-root frames"
+    );
+
+    let prep_h2 = world_h
+        .ring
+        .prepare_unvouchable_unquiesced(&world_h.root, &world_h.registry)
+        .expect("direct retry of prepare_unvouchable_unquiesced with open hole must not wedge");
+    assert_eq!(prep_h2, UnquiescedPrep::Prepared);
+    assert!(!world_h.ring.has_untold(), "dead R1 hole must be cleared");
+    assert!(!world_h.ring.has_debt(), "no R1 debt after R2 prep");
+    assert_eq!(
+        world_h.ring.watch_root(),
+        Some(disk(&world_h)),
+        "ring watch baseline must stand on R2 disk root after hole retry"
+    );
+}
+
+/// R3 P1 #2b: after `R1 -> R2` replacement and a concurrent `R2` warm (so
+/// `domain_caches` holds a valid `Cache(R2)` with `memo_root_ids == Some(I2)`),
+/// `CheckedRoot(R2)` must NEVER pair with the `R1` `WorkspaceRing` and drain
+/// `R1`'s hook debt off `R2`'s disk on any handover path.
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r3_p1_2b_concurrent_r2_warm_never_drains_r1_debt_off_r2_disk() {
+    for mode in [
+        "flush_detect",
+        "flush_detect_prewalked",
+        "flush_drain_only",
+        "prepare_unvouchable",
+    ] {
+        let mut world = World::new(false);
+        let _ = numbered_review(&mut world);
+        let theirs = world.root.0.join(THEIRS);
+        let numbered = std::fs::read_to_string(&theirs).unwrap();
+        std::fs::write(&theirs, "").unwrap();
+        for _ in 0..=LATE_WAITS {
+            world.ring.drain(&world.root, None, false);
+        }
+        assert!(
+            world.ring.has_debt(),
+            "{mode}: precondition R1 debt pending"
+        );
+        let seq_before = world.ring.seq();
+
+        replace_root_with_r2_returning_theirs(&world, &format!("warm-{mode}"), &numbered);
+
+        // Retire R1's stale memo, then simulate a concurrent reader warming R2
+        // so `domain_caches` now publishes a valid `Cache(R2)` matching disk.
+        assert!(
+            world
+                .registry
+                .retire_if_published_root_invalid(&world.root.0),
+            "{mode}: stale R1 memo must retire"
+        );
+        let cache_r2 = world.registry.domain_cache(&world.root.0);
+        let _ = observe(&world.registry, &world.root, &cache_r2);
+        assert!(
+            world
+                .registry
+                .require_published_cache_root(&world.root.0, &cache_r2)
+                .is_ok(),
+            "{mode}: precondition Cache(R2) is published and valid for R2"
+        );
+
+        let err = match mode {
+            "flush_detect" => world
+                .ring
+                .flush_detect(&world.root, &world.registry, Duration::from_secs(2))
+                .expect_err("flush_detect must refuse R1 ring paired with Cache(R2)"),
+            "flush_detect_prewalked" => world
+                .ring
+                .flush_detect_prewalked(&world.root, &world.registry, Duration::from_secs(2))
+                .expect_err("flush_detect_prewalked must refuse R1 ring paired with Cache(R2)"),
+            "flush_drain_only" => world
+                .ring
+                .flush_drain_only(&world.root, &world.registry, Duration::from_secs(2))
+                .expect_err("flush_drain_only must refuse R1 ring paired with Cache(R2)"),
+            "prepare_unvouchable" => world
+                .ring
+                .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                .expect_err("prepare_unvouchable must refuse draining R1 debt with Cache(R2)"),
+            _ => unreachable!(),
+        };
+        assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{mode}: {err:?}");
+        let frames = world.ring.frames_after(seq_before);
+        assert!(
+            frames.is_empty(),
+            "{mode}: must emit ZERO cross-root debt frames onto R1 ring (got {frames:?})"
+        );
+        assert_eq!(
+            intents(&frames),
+            0,
+            "{mode}: must fire ZERO R1 hook intents off R2 disk"
+        );
+        if mode == "prepare_unvouchable" {
+            assert!(
+                !world.ring.has_debt(),
+                "prepare_unvouchable must abandon dead R1 debt without draining R2"
+            );
+            let prep2 = world
+                .ring
+                .prepare_unvouchable_unquiesced(&world.root, &world.registry)
+                .expect("retry after abandoning R1 debt must succeed with existing Cache(R2)");
+            assert_eq!(prep2, UnquiescedPrep::Prepared);
+        } else {
+            assert!(
+                world.ring.has_debt(),
+                "{mode}: quiesced path must not clear R1 debt against Cache(R2)"
+            );
+        }
+    }
+}
+
+/// PR #713 R1 P0 #1a (data-integrity, adversarial): `abandon_replaced_root_pending`
+/// called from unquiesced `prepare_unvouchable_unquiesced` MUST NOT call
+/// `RootRing::skip_unread()` without holding `.meridian/write.lock`.
+#[cfg(unix)]
+#[test]
+fn pr713_r1_p0_abandon_without_write_lock_races_live_r2_door_allocate_advance() {
+    let mut world = World::new(false);
+    let _ = numbered_review(&mut world);
+    let theirs = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&theirs).unwrap();
+    assert!(world.ring.has_untold(), "precondition: R1 open hole exists");
+
+    replace_root_with_r2_returning_theirs(&world, "p0-flock-race", &numbered);
+    assert!(
+        world
+            .registry
+            .retire_if_published_root_invalid(&world.root.0),
+        "stale R1 memo retired"
+    );
+    let cache_r2 = world.registry.domain_cache(&world.root.0);
+    let root_r2 = observe(&world.registry, &world.root, &cache_r2);
+
+    // Hold `.meridian/write.lock` as a live R2 write door does across
+    // `allocate -> disk commit -> advance`.
+    let write_lock = fs::WriteLock::acquire(&world.root).expect("acquire R2 write.lock");
+    let root_after = Root(format!("{}-after", root_r2.0));
+    let door_seq = wire_serve::seq::SeqSink::allocate(&*world.ring, &root_r2, &root_after, &[]);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let ring_ref = &world.ring;
+        let reg_ref = &world.registry;
+        let root_ref = &world.root;
+        let prep_handle = s.spawn(move || {
+            let res = ring_ref.prepare_unvouchable_unquiesced(root_ref, reg_ref);
+            let _ = done_tx.send(());
+            res
+        });
+
+        let finished_under_lock = done_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+        let seq_before_commit = world.ring.seq();
+
+        let frame = wire_serve::write::assemble_delta(
+            door_seq,
+            root_r2.clone(),
+            root_after.clone(),
+            Some("door".to_owned()),
+            None,
+            Vec::new(),
+        );
+        wire_serve::seq::SeqSink::committed(&*world.ring, &frame);
+        let lost_after_door_prev = world.ring.state().ring.lost_after(door_seq - 1);
+        let lost_after_door = world.ring.state().ring.lost_after(door_seq);
+        let tip_after_commit = world.ring.seq();
+        let frames_visible = world.ring.frames_for(door_seq - 1);
+        drop(write_lock);
+
+        let _ = prep_handle.join().unwrap();
+
+        assert!(
+            !lost_after_door && !lost_after_door_prev,
+            "committed R2 door seq {door_seq} must not be behind evicted watermark \
+             (finished_under_lock={finished_under_lock}, seq_before_commit={seq_before_commit}, \
+              tip={tip_after_commit}, lost_after(N-1)={lost_after_door_prev}, \
+              lost_after(N)={lost_after_door}, frames_for={frames_visible:?})"
+        );
+        assert!(
+            !finished_under_lock && seq_before_commit < door_seq && tip_after_commit == door_seq,
+            "prepare_unvouchable_unquiesced must wait on .meridian/write.lock instead of calling \
+             skip_unread() off-lock (finished_under_lock={finished_under_lock}, \
+             door_seq={door_seq}, seq_before_commit={seq_before_commit}, tip={tip_after_commit})"
+        );
+        assert!(
+            frames_visible.is_some(),
+            "committed R2 door frame {door_seq} must not be evicted behind skip_unread watermark \
+             (frames_for={frames_visible:?}, tip={tip_after_commit})"
+        );
+    });
+}
+
+/// PR #713 R1 P0 #1b (cross-root L1 vs L2 late R1 door frame + `RootRing` monotonicity):
+/// An in-flight R1 door that captured `R1`'s root identity and allocated `seq_r1`
+/// before `R1 -> R2` replacement MUST NOT corrupt `RootRing` monotonicity or
+/// rewind `WatchState` back onto `R1` after `R2` has been adopted (even when `R2`
+/// settled identical content and did not advance `ring.seq` past `seq_r1`).
+#[cfg(unix)]
+#[test]
+fn pr713_r1_p0_cross_root_late_r1_door_cannot_corrupt_ring_or_rewind_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    ring.prime(&ws_root, &registry).unwrap();
+
+    // Start an R1 write door under R1's flock (L1): settle captures R1's root_id
+    // and allocates seq_r1 before R1 -> R2 replacement.
+    let cache_r1 = registry.domain_cache(&ws_root.0);
+    let _ = observe(&registry, &ws_root, &cache_r1);
+    let r1_lock = fs::WriteLock::acquire(&ws_root).unwrap();
+    let door_r1 = DoorPlane::published(&registry, &ws_root, &ring, &cache_r1);
+    let head_r1 = door_r1.chain_head().expect("R1 chain_head");
+    let r1_before = Root(head_r1.0.clone());
+    let r1_after = Root(format!("{}-r1-late", head_r1.0));
+    let seq_r1 = wire_serve::seq::SeqSink::allocate(&door_r1, &r1_before, &r1_after, &[]);
+
+    // Replace R1 -> R2 with IDENTICAL bytes so R2 settles unchanged content
+    // without advancing `ring.seq` past `seq_r1`. Keep `r1_lock` alive on R1.old (L1).
+    if let Some(feed) = registry.live_feed(&ws_root.0) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        feed.set_drop_root_self(true);
+    }
+    let moved = ws_root.0.with_file_name("ws-l1-old");
+    std::fs::rename(&ws_root.0, &moved).unwrap();
+    std::fs::create_dir_all(&ws_root.0).unwrap();
+    std::fs::write(ws_root.0.join("a.md"), body("a.md", 0)).unwrap();
+
+    assert!(registry.retire_if_published_root_invalid(&ws_root.0));
+    let prep = ring
+        .prepare_unvouchable_unquiesced(&ws_root, &registry)
+        .expect("R2 unquiesced prep adopts R2");
+    assert_eq!(prep, UnquiescedPrep::Prepared);
+    let r2_watch_root = ring.watch_root().unwrap();
+    assert_eq!(r2_watch_root, r1_before);
+
+    // Late R1 door finishes on R1.old and calls `committed` -> `WorkspaceRing::record`.
+    let late_frame = wire_serve::write::assemble_delta(
+        seq_r1,
+        r1_before.clone(),
+        r1_after.clone(),
+        Some("late-r1-door".to_owned()),
+        None,
+        Vec::new(),
+    );
+    wire_serve::seq::SeqSink::committed(&door_r1, &late_frame);
+    drop(r1_lock);
+
+    assert_eq!(
+        ring.watch_root(),
+        Some(r2_watch_root),
+        "late R1 door must NOT rewind WatchState back onto R1_after"
+    );
+    assert!(
+        !ring.frames_after(0).iter().any(|f| f.delta.seq == seq_r1),
+        "late R1 door frame seq {seq_r1} must be dropped after R2 adoption"
+    );
+
+    // Also verify `RootRing::advance` drops any frame behind `evicted` / `back.seq()`.
+    let skipped_seq = ring.state_to_push().ring.skip_unread();
+    assert!(skipped_seq > seq_r1);
+    wire_serve::seq::SeqSink::committed(&*ring, &late_frame);
+    assert_eq!(
+        ring.seq(),
+        skipped_seq,
+        "RootRing::advance must never rewind ring.seq behind evicted watermark"
+    );
+    assert!(
+        ring.frames_after(0).is_empty(),
+        "RootRing::advance must drop stale frame behind evicted watermark"
+    );
+}
+
+/// PR #713 R1 P1 #2 (adversarial, correctness, data-integrity, reliability):
+/// (A) After normal `R1 -> R2` recovery warms healthy `(Cache(R2), Feed(R2))`,
+/// `probe_subscribed_vouch` must NOT return `Vouched` while `ring.root_id` still
+/// holds `I1`, and steady-state `cycle_now` must update `ring.root_id` so handover
+/// (`prepare_subscribed_rings_unquiesced` -> `flush_detect`) never wedges permanently.
+/// (B) `sync_baseline_silent` advancing a primed ring onto `R2` must also update
+/// `ring.root_id` so subsequent `flush_detect` succeeds.
+#[cfg(unix)]
+#[test]
+fn pr713_r1_p1_2_normal_r2_recovery_and_sync_baseline_do_not_wedge_handover() {
+    // Part A1: healthy Cache(R2)+Feed(R2) warmed by ordinary reader (before cycle_now)
+    // -> probe_subscribed_vouch must route to NeedsUnquiescedFloor, and handover
+    // prepare + flush_detect must succeed instead of wedging on I2 != I1.
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    ring.prime(&ws_root, &registry).unwrap();
+
+    // Replace R1 -> R2 and let ordinary traffic warm healthy (Cache(R2), Feed(R2)).
+    let moved = ws_root.0.with_file_name("ws-p1-2a-old");
+    std::fs::rename(&ws_root.0, &moved).unwrap();
+    std::fs::create_dir_all(&ws_root.0).unwrap();
+    std::fs::write(ws_root.0.join("a.md"), body("a.md", 1)).unwrap();
+
+    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+    let cache_r2 = registry.domain_cache(&ws_root.0);
+    let _ = observe(&registry, &ws_root, &cache_r2);
+
+    let probe = registry.probe_subscribed_vouch(&ws_root.0, Duration::from_secs(2));
+    assert_ne!(
+        probe,
+        crate::feed::VouchProbe::Vouched,
+        "probe_subscribed_vouch must NOT answer Vouched while primed ring root_id is still I1"
+    );
+
+    let prepared = registry
+        .prepare_subscribed_rings_unquiesced()
+        .expect("prepare_subscribed_rings_unquiesced must reconcile I1 -> I2");
+    let flushed =
+        registry.flush_subscribed_rings(Instant::now() + Duration::from_secs(2), &prepared);
+    assert!(
+        flushed.is_ok(),
+        "quiesced flush_subscribed_rings must succeed after prepare (got {flushed:?})"
+    );
+
+    // Part A2: steady-state cycle_now after R1 -> R2 updates root_id so flush_detect succeeds.
+    let moved2 = ws_root.0.with_file_name("ws-p1-2a2-old");
+    std::fs::rename(&ws_root.0, &moved2).unwrap();
+    std::fs::create_dir_all(&ws_root.0).unwrap();
+    std::fs::write(ws_root.0.join("a.md"), body("a.md", 2)).unwrap();
+    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+    let _ = ring
+        .cycle_now(&ws_root, &registry)
+        .expect("steady-state cycle_now recovers onto R3");
+    ring.flush_detect(&ws_root, &registry, Duration::from_secs(2))
+        .expect("flush_detect must succeed after steady-state cycle_now updated root_id");
+
+    // Part B: sync_baseline_silent updates root_id when adopting replacement root.
+    let moved3 = ws_root.0.with_file_name("ws-p1-2b-old");
+    std::fs::rename(&ws_root.0, &moved3).unwrap();
+    std::fs::create_dir_all(&ws_root.0).unwrap();
+    std::fs::write(ws_root.0.join("a.md"), body("a.md", 3)).unwrap();
+    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+    let synced = ring
+        .sync_baseline_silent(&ws_root, &registry, None, Duration::from_secs(2))
+        .expect("sync_baseline_silent adopts replacement root");
+    assert!(matches!(synced, SyncOutcome::Matched(_)), "{synced:?}");
+    ring.flush_detect(&ws_root, &registry, Duration::from_secs(2))
+        .expect("flush_detect must succeed after sync_baseline_silent updated root_id");
+}
+
+/// PR #713 R1 P1 #3 (adversarial, correctness, data-integrity, reliability):
+/// `prime_beside` must NEVER fall back to live disk `dir_identity` when
+/// `domain_cache` retires and returns a detached `Cache(R1)`, which would stamp
+/// `state.root_id = Some(I2)` onto an `R1` watch baseline.
+#[cfg(unix)]
+#[test]
+fn pr713_r1_p1_3_prime_beside_never_stamps_r2_root_id_onto_r1_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+
+    // Warm Engine(R1) and published Cache(R1) on R1; leave ring UNPRIMED.
+    registry.warm_or_build(&ws_root.0).unwrap();
+    let cache_r1 = registry.domain_cache(&ws_root.0);
+    let root_r1 = observe(&registry, &ws_root, &cache_r1);
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    assert!(ring.watch_root().is_none(), "precondition: ring unprimed");
+
+    // Replace R1 -> R2 with DIFFERENT content while Engine(R1) + Cache(R1) are
+    // still in the registry maps (suppressing immediate root_lost drop).
+    if let Some(feed) = registry.live_feed(&ws_root.0) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        feed.set_drop_root_self(true);
+    }
+    let moved = ws_root.0.with_file_name("ws-p1-3-old");
+    std::fs::rename(&ws_root.0, &moved).unwrap();
+    std::fs::create_dir_all(&ws_root.0).unwrap();
+    std::fs::write(ws_root.0.join("a.md"), body("a.md", 99)).unwrap();
+    let root_r2 = Root(fs::domain_snapshot(&ws_root).unwrap().1.0);
+    assert_ne!(root_r2, root_r1);
+
+    let primed = ring
+        .prime_beside(&ws_root, &registry)
+        .expect("prime_beside must recover onto R2 rather than mislabeling R1 as I2");
+    assert_eq!(
+        primed, root_r2,
+        "prime_beside must prime onto R2's root, never R1's detached cache stamped with I2"
+    );
+    ring.flush_detect(&ws_root, &registry, Duration::from_secs(2))
+        .expect("flush_detect must succeed on R2 after prime_beside");
+}
+
+/// PR #713 R1 P1 #4 (adversarial, data-integrity):
+/// When a concurrent live `R2` write door settles onto `R2` and opens a live `R2`
+/// hole before `prepare_unvouchable_unquiesced` takes `.meridian/write.lock`,
+/// `settle` must atomically adopt `state.root_id = Some(I2)` so `prepare_unvouchable_unquiesced`
+/// drains the live `R2` hole honestly instead of failing `I2 != I1` and wiping it
+/// with `skip_unread()` on retry.
+#[cfg(unix)]
+#[test]
+fn pr713_r1_p1_4_concurrent_r2_door_hole_during_prep_is_drained_never_wiped() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    ring.prime(&ws_root, &registry).unwrap();
+    assert!(!ring.has_untold() && !ring.has_debt());
+
+    // Replace R1 -> R2 with BURST (> SETTLE_MAX_MOVERS) files so R2's write door
+    // settle reserves a live R2 hole in `state.holes`.
+    let moved = ws_root.0.with_file_name("ws-p1-4-old");
+    std::fs::rename(&ws_root.0, &moved).unwrap();
+    std::fs::create_dir_all(ws_root.0.join("burst")).unwrap();
+    std::fs::write(ws_root.0.join("a.md"), body("a.md", 1)).unwrap();
+    for i in 0..BURST {
+        let rel = format!("burst/n{i:02}.md");
+        std::fs::write(ws_root.0.join(&rel), body(&rel, 0)).unwrap();
+    }
+
+    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+    let cache_r2 = registry.domain_cache(&ws_root.0);
+    let _ = observe(&registry, &ws_root, &cache_r2);
+
+    // Live R2 write door runs `chain_head()` under R2's `.meridian/write.lock`,
+    // reserving a live R2 hole.
+    {
+        let _flock = fs::WriteLock::acquire(&ws_root).unwrap();
+        let door_r2 = DoorPlane::published(&registry, &ws_root, &ring, &cache_r2);
+        door_r2.chain_head().expect("R2 door settle succeeds");
+    }
+    assert!(ring.has_untold(), "precondition: live R2 hole reserved");
+    let hole_seq = ring.seq();
+
+    // Now `prepare_unvouchable_unquiesced` runs: it MUST drain the live R2 hole
+    // honestly rather than rejecting I2 != I1 or wiping it with `skip_unread()`.
+    let prep = ring
+        .prepare_unvouchable_unquiesced(&ws_root, &registry)
+        .expect("prepare_unvouchable_unquiesced must drain live R2 hole, never fail/wipe it");
+    assert_eq!(prep, UnquiescedPrep::Prepared);
+    assert!(!ring.has_untold(), "live R2 hole drained");
+    assert!(
+        !ring.state().ring.lost_after(hole_seq - 1),
+        "live R2 hole seq {hole_seq} must NOT be wiped behind evicted watermark"
+    );
+    let frames = ring.frames_for(hole_seq - 1);
+    assert!(
+        frames
+            .as_ref()
+            .is_some_and(|fs| fs.iter().any(|f| f.delta.seq == hole_seq)),
+        "live R2 hole seq {hole_seq} must be told as a frame (got {frames:?})"
+    );
+}
+
+/// PR #713 R1 older P1 (adversarial, correctness, data-integrity):
+/// Steady-state `cycle` / `drain_counted` (`drain_inner` with `checked = None`)
+/// MUST check `RingState::root_id` against live disk and refuse to drain `R1`
+/// holes or `R1` hook debt off `R2`'s disk.
+#[cfg(unix)]
+#[test]
+fn pr713_r1_older_p1_cycle_drain_counted_never_drains_r1_debt_off_r2() {
+    let mut world = World::new(false);
+    let _ = numbered_review(&mut world);
+    let theirs = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&theirs).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "precondition: R1 debt pending");
+    let seq_before = world.ring.seq();
+
+    replace_root_with_r2_returning_theirs(&world, "cycle-drain-r1", &numbered);
+
+    let told = world.ring.drain(&world.root, None, false);
+    assert!(!told, "steady-state drain must not emit cross-root frame");
+    let frames = world.ring.frames_after(seq_before);
+    assert!(
+        frames.is_empty(),
+        "steady-state drain must emit ZERO cross-root frames (got {frames:?})"
+    );
+    assert_eq!(
+        intents(&frames),
+        0,
+        "steady-state drain must fire ZERO R1 hook intents off R2 disk"
+    );
+    assert!(
+        world.ring.has_debt(),
+        "steady-state drain must leave dead R1 debt untouched (not settled off R2)"
+    );
+}
+
 /// PR #692 R2 P1 #1 (3/3): when a domain-config rescope commit collapses
 /// departing members into `frame.rescope` (not `frame.delta.files`) and falls
 /// back to `RecordMoves::Blind` / `follow_blind`, `record()` and `take_scope`
@@ -2817,11 +3464,13 @@ fn pr692_r2_1_blind_rescope_and_take_scope_prune_departing_debt_without_wedging_
         attested: 0,
     });
 
+    let root_id = world.ring.test_root_id();
     world.ring.record(
         &world.root,
         Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
         Vec::new(),
         &BTreeMap::new(),
+        root_id,
         &mut frame,
     );
 
@@ -2946,11 +3595,13 @@ fn pr716_r1_1_blind_rescope_evaluates_readable_departing_and_in_scope_debt_hooks
         attested: 0,
     });
 
+    let root_id = world.ring.test_root_id();
     world.ring.record(
         &world.root,
         Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
         Vec::new(),
         &BTreeMap::new(),
+        root_id,
         &mut frame,
     );
 
@@ -3011,4 +3662,585 @@ fn pr716_r1_2_flush_drain_only_refuses_busy_on_retention_retain_failure() {
         "flush_drain_only must return WorkspaceBusy (not IoError) on retention failure, got {err:?}"
     );
     assert!(world.ring.has_debt(), "debt preserved for retry");
+}
+
+// =========================================================================
+// PR #713 R2 RED tests (HEAD=d188a061556d18054e27479ed6ab4c7bb0f293ab)
+// =========================================================================
+
+/// PR #713 R2 P0 #1 (`delta_sink.rs:294`, `ring.rs:3634,3710`):
+/// (A) `RingSink::committed` must carry the `door_root_id` captured in
+/// `RingSink::opening` so after `R1 -> R2` retires `Cache(R1)` from
+/// `memo_root_ids`, a late `L1/R1` run commit cannot push an `R1` frame into
+/// `R2`'s `RootRing` or rewind `R2`'s `WatchState`.
+/// (B) `WorkspaceRing::record` must fail closed on Unix when `state.watch` is
+/// primed and `door_root_id` is `None`.
+#[cfg(unix)]
+#[test]
+fn pr713_r2_p0_1_ring_sink_committed_carries_root_id_and_record_fails_closed() {
+    use run::executor::{CommitFacts, DeltaSink as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    ring.prime(&ws_root, &registry).unwrap();
+
+    // Open a run-plane RingSink on R1 under R1's flock (L1).
+    let sink = crate::delta_sink::RingSink::new(&registry, &ws_root.0);
+    sink.prepare(&ws_root).expect("R1 sink prepare");
+    let r1_lock = fs::WriteLock::acquire(&ws_root).unwrap();
+    let head_r1 = sink.opening(&ws_root, &["a.md"]).expect("R1 sink opening");
+    let before_doc = fs::load(&ws_root, Path::new("a.md")).unwrap();
+
+    // Replace R1 -> R2 with IDENTICAL bytes so R2 settles unchanged content
+    // without advancing ring.seq; retire Cache(R1) from `memo_root_ids`.
+    if let Some(feed) = registry.live_feed(&ws_root.0) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        feed.set_drop_root_self(true);
+    }
+    let moved = ws_root.0.with_file_name("ws-r2-p0-1-old");
+    std::fs::rename(&ws_root.0, &moved).unwrap();
+    std::fs::create_dir_all(&ws_root.0).unwrap();
+    std::fs::write(ws_root.0.join("a.md"), body("a.md", 0)).unwrap();
+
+    assert!(registry.retire_if_published_root_invalid(&ws_root.0));
+    let prep = ring
+        .prepare_unvouchable_unquiesced(&ws_root, &registry)
+        .expect("R2 unquiesced prep adopts R2");
+    assert_eq!(prep, UnquiescedPrep::Prepared);
+    let r2_watch_root = ring.watch_root().unwrap();
+    let seq_before = ring.seq();
+
+    // Late R1 run commit finishes on R1.old and calls RingSink::committed.
+    std::fs::write(moved.join("a.md"), body("a.md", 9)).unwrap();
+    let after_doc = fs::load(&fs::WorkspaceRoot(moved.clone()), Path::new("a.md")).unwrap();
+    let fields = BTreeMap::new();
+    let facts = CommitFacts {
+        page: "a.md",
+        before: &before_doc,
+        after: &after_doc,
+        receipt_path: None,
+        receipt_before: None,
+        root_before: &head_r1,
+        actor: "late-r1-run",
+        now: None,
+        fields: &fields,
+    };
+    sink.committed(&ws_root, &facts);
+    drop(r1_lock);
+
+    assert_eq!(
+        ring.watch_root(),
+        Some(r2_watch_root.clone()),
+        "late R1 RingSink::committed must NOT rewind R2 WatchState"
+    );
+    assert!(
+        ring.frames_after(seq_before).is_empty(),
+        "late R1 RingSink::committed must NOT push an R1 frame into R2 RootRing (got {:?})",
+        ring.frames_after(seq_before)
+    );
+
+    // Part B: direct WorkspaceRing::record with door_root_id = None on a primed
+    // ring must fail closed on Unix.
+    let seq_none = wire_serve::seq::SeqSink::allocate(
+        &*ring,
+        &r2_watch_root,
+        &Root(format!("{}-none-door", r2_watch_root.0)),
+        &[],
+    );
+    let mut none_frame = wire_serve::write::assemble_delta(
+        seq_none,
+        r2_watch_root.clone(),
+        Root(format!("{}-none-door", r2_watch_root.0)),
+        Some("none-door".to_owned()),
+        None,
+        Vec::new(),
+    );
+    ring.record(
+        &ws_root,
+        Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
+        Vec::new(),
+        &BTreeMap::new(),
+        None,
+        &mut none_frame,
+    );
+    assert_eq!(
+        ring.watch_root(),
+        Some(r2_watch_root),
+        "record(door_root_id = None) on primed ring must fail closed (no watch rewind)"
+    );
+    assert!(
+        !ring
+            .frames_after(seq_before)
+            .iter()
+            .any(|f| f.delta.seq == seq_none),
+        "record(door_root_id = None) on primed ring must fail closed (no ring push)"
+    );
+}
+
+/// PR #713 R2 P0 #2 (`ring.rs:3630-3645, 4086-4170`):
+/// (A) `WorkspaceRing::record` must check live disk identity against
+/// `door_root_id`, rejecting a late `L1/R1` door as soon as live disk is `R2`
+/// even while Phase 1 keeps `state.root_id = Some(I1)`.
+/// (B) `WorkspaceRing::settle` (`None`/`ScopeOnly` arms) MUST return
+/// `Err(WouldBlock)` if `state.root_id` cannot be adopted to `checked.root_id()`
+/// instead of returning `Ok((head, checked))` with `state.root_id` stuck at
+/// `I1` (which causes `record()` to silently DROP `R2`'s committed frame!).
+#[cfg(unix)]
+#[test]
+fn pr713_r2_p0_2_record_live_disk_and_settle_refuses_unadopted_root_id() {
+    // Part A: late L1/R1 door commits while disk is already R2 and state.root_id is still I1.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        let ring = registry.ring(&ws_root.0);
+        let _sub = registry.subscribe(&ws_root.0);
+        ring.prime(&ws_root, &registry).unwrap();
+
+        let cache_r1 = registry.domain_cache(&ws_root.0);
+        let _ = observe(&registry, &ws_root, &cache_r1);
+        let r1_lock = fs::WriteLock::acquire(&ws_root).unwrap();
+        let door_r1 = DoorPlane::published(&registry, &ws_root, &ring, &cache_r1);
+        let head_r1 = door_r1.chain_head().expect("R1 chain_head");
+        let r1_before = Root(head_r1.0.clone());
+        let r1_after = Root(format!("{}-r1-phase1", head_r1.0));
+        let seq_r1 = wire_serve::seq::SeqSink::allocate(&door_r1, &r1_before, &r1_after, &[]);
+
+        // Replace R1 -> R2 on disk, leaving ring.state.root_id still at Some(I1) (Phase 1 window).
+        let moved = ws_root.0.with_file_name("ws-r2-p0-2a-old");
+        std::fs::rename(&ws_root.0, &moved).unwrap();
+        std::fs::create_dir_all(&ws_root.0).unwrap();
+        std::fs::write(ws_root.0.join("a.md"), body("a.md", 0)).unwrap();
+
+        let late_frame = wire_serve::write::assemble_delta(
+            seq_r1,
+            r1_before.clone(),
+            r1_after,
+            Some("late-r1-phase1".to_owned()),
+            None,
+            Vec::new(),
+        );
+        wire_serve::seq::SeqSink::committed(&door_r1, &late_frame);
+        drop(r1_lock);
+
+        assert_eq!(
+            ring.watch_root(),
+            Some(r1_before),
+            "late R1 door must be rejected by live-disk check in record() even while state.root_id == I1"
+        );
+        assert!(
+            !ring.frames_after(0).iter().any(|f| f.delta.seq == seq_r1),
+            "late R1 door frame seq {seq_r1} must be rejected by live-disk check in record()"
+        );
+    }
+}
+
+/// PR #713 R2 P0 #2b (`ring.rs:4086-4170`):
+/// `WorkspaceRing::settle` (`None`/`ScopeOnly` arms) MUST return
+/// `Err(WouldBlock)` if `state.root_id` cannot be adopted to `checked.root_id()`
+/// instead of returning `Ok((head, checked))` with `state.root_id` stuck at
+/// `I1`, which causes `WorkspaceRing::record` to SILENTLY DROP the new root
+/// `R2`'s committed frame!
+#[cfg(unix)]
+#[test]
+fn pr713_r2_p0_2b_settle_refuses_unadopted_root_id_prevents_dropped_r2_frame() {
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+        let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+        config.socket_path = dir.path().join("daemon.sock");
+        config.state_path = dir.path().join("state.json");
+        let registry = crate::in_process_registry(&config).unwrap();
+        let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+        let ring = registry.ring(&ws_root.0);
+        let _sub = registry.subscribe(&ws_root.0);
+        ring.prime(&ws_root, &registry).unwrap();
+        let r1_root = ring.watch_root().unwrap();
+        let i1 = ring.state().root_id;
+
+        // Replace R1 -> R2 with IDENTICAL content so settle_behind returns None.
+        let moved = ws_root.0.with_file_name("ws-r2-p0-2b-old");
+        std::fs::rename(&ws_root.0, &moved).unwrap();
+        std::fs::create_dir_all(&ws_root.0).unwrap();
+        std::fs::write(ws_root.0.join("a.md"), body("a.md", 0)).unwrap();
+        let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+        let cache_r2 = registry.domain_cache(&ws_root.0);
+        let _ = observe(&registry, &ws_root, &cache_r2);
+
+        // Hold Cache(R2)'s mutex so door_r2.chain_head() reads `baseline` at
+        // settle()'s entry, then blocks in `lock_current` while watch moves off
+        // `r1_root` (simulating a concurrent mutation before None-arm adoption).
+        let (announced, resume) = ring.pause_next_door_observation();
+        let (settle_res, r2_seq_dropped) = std::thread::scope(|scope| {
+            let reg_ref = &registry;
+            let ws_ref = &ws_root;
+            let ring_ref = &ring;
+            let cache_ref = &cache_r2;
+            let handle = scope.spawn(move || {
+                let _r2_lock = fs::WriteLock::acquire(ws_ref).unwrap();
+                let door_r2 = DoorPlane::published(reg_ref, ws_ref, ring_ref, cache_ref);
+                let head = door_r2.chain_head();
+                match head {
+                    Ok(h) => {
+                        let r2_before = Root(h.0.clone());
+                        let r2_after = Root(format!("{}-r2-committed", h.0));
+                        let seq_r2 = wire_serve::seq::SeqSink::allocate(
+                            &door_r2,
+                            &r2_before,
+                            &r2_after,
+                            &[],
+                        );
+                        let r2_frame = wire_serve::write::assemble_delta(
+                            seq_r2,
+                            r2_before,
+                            r2_after,
+                            Some("r2-door".to_owned()),
+                            None,
+                            Vec::new(),
+                        );
+                        wire_serve::seq::SeqSink::committed(&door_r2, &r2_frame);
+                        let present = ring_ref
+                            .frames_after(0)
+                            .iter()
+                            .any(|f| f.delta.seq == seq_r2);
+                        (Ok(h), Some((seq_r2, !present)))
+                    }
+                    Err(e) => (Err(e), None),
+                }
+            });
+            announced.recv_timeout(Duration::from_secs(10)).unwrap();
+            let cache_guard = cache_r2.lock().unwrap();
+            resume.send(()).unwrap();
+            // Let door_r2 read `baseline` in settle() and block on `cache_r2`.
+            std::thread::sleep(Duration::from_millis(80));
+            // Advance watch off `r1_root` while state.root_id remains I1.
+            let moved_root = Root(format!("{}-concurrent-l1", r1_root.0));
+            let seq_move = wire_serve::seq::SeqSink::allocate(&*ring, &r1_root, &moved_root, &[]);
+            ring.advance(wire_serve::write::assemble_delta(
+                seq_move,
+                r1_root.clone(),
+                moved_root,
+                Some("concurrent-l1".to_owned()),
+                None,
+                Vec::new(),
+            ));
+            assert_eq!(ring.state().root_id, i1);
+            drop(cache_guard);
+            handle.join().unwrap()
+        });
+
+        assert!(
+            settle_res.is_err(),
+            "settle() None arm MUST return Err(WouldBlock) when state.root_id cannot adopt I2; \
+             got Ok({settle_res:?}), state.root_id={:?}, r2_committed_frame_dropped={r2_seq_dropped:?}",
+            ring.state().root_id
+        );
+        assert_eq!(
+            settle_res.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+/// PR #713 R2 P1 #3 (`ring.rs:1535-1556, 1629-1653, 2624-2655`):
+/// `prepare_unvouchable_unquiesced` (unlocked and locked quiet arms) and
+/// `cycle_inner` must verify `state.watch.stands_at(&memo_root.0, &memo_scope)`
+/// under the SAME `self.state()` lock that stamps `state.root_id = checked.root_id()`.
+#[cfg(unix)]
+#[test]
+fn pr713_r2_p1_3_quiet_root_id_stamp_rechecks_stands_at_under_same_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    ring.prime(&ws_root, &registry).unwrap();
+    let orig_root = ring.watch_root().unwrap();
+    let i1 = ring.state().root_id;
+
+    // Replace R1 -> R2 with identical bytes so baseline_at_published_memo matches.
+    let moved = ws_root.0.with_file_name("ws-r2-p1-3-old");
+    std::fs::rename(&ws_root.0, &moved).unwrap();
+    std::fs::create_dir_all(&ws_root.0).unwrap();
+    std::fs::write(ws_root.0.join("a.md"), body("a.md", 0)).unwrap();
+    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+    let i2 = crate::feed::dir_identity(&ws_root.0).ok();
+    assert_ne!(i1, i2);
+
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *ring.pause_before_quiet_root_id_stamp.lock().unwrap() = Some((announce, resumed));
+
+    let foreign_root = Root(format!("{}-foreign-moved", orig_root.0));
+    let prep_res = std::thread::scope(|scope| {
+        let ring_ref = &ring;
+        let ws_ref = &ws_root;
+        let reg_ref = &registry;
+        let handle = scope.spawn(move || ring_ref.prepare_unvouchable_unquiesced(ws_ref, reg_ref));
+        announced.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Move watch off `orig_root` between memo read and `self.state()` stamp.
+        let seq = wire_serve::seq::SeqSink::allocate(&**ring_ref, &orig_root, &foreign_root, &[]);
+        ring_ref.advance(wire_serve::write::assemble_delta(
+            seq,
+            orig_root.clone(),
+            foreign_root.clone(),
+            Some("concurrent-move".to_owned()),
+            None,
+            Vec::new(),
+        ));
+        resume.send(()).unwrap();
+        handle.join().unwrap()
+    });
+
+    assert!(
+        !(prep_res.is_ok()
+            && ring.watch_root() == Some(foreign_root.clone())
+            && ring.state().root_id == i2),
+        "prepare_unvouchable_unquiesced MUST NOT stamp I2 onto a foreign moved baseline \
+         (prep_res={prep_res:?}, watch_root={:?}, root_id={:?}, i2={i2:?})",
+        ring.watch_root(),
+        ring.state().root_id
+    );
+}
+
+/// PR #713 R2 P1 #4 (`ring.rs:2868-3235`):
+/// `drain_inner(checked = None)` must pin `snapshotted_root_id` /
+/// `behind_root_id` when reading a hole or `behind` so that if `R1 -> R2`
+/// completes (`state.root_id = Some(I2)` == live disk `I2`) while an abandoned
+/// `R1` drain is paused off-lock, the abandoned `R1` drain returns
+/// `RootReplaced` and NEVER mutates `R2`'s `RootRing`, `WatchState`, or debt.
+#[cfg(unix)]
+#[test]
+fn pr713_r2_p1_4_drain_none_pins_snapshotted_root_id_across_r1_to_r2() {
+    let mut world = World::new(false);
+    let _ = numbered_review(&mut world);
+    let theirs = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&theirs).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "precondition: R1 debt pending");
+    // Restore R1 returning bytes so Behind::read matches and evaluates R1 hook effects.
+    std::fs::write(&theirs, &numbered).unwrap();
+
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *world.ring.pause_before_debt_absorb.lock().unwrap() = Some((announce, resumed));
+
+    let (outcome, r2_seq) = std::thread::scope(|scope| {
+        let ring_ref = &world.ring;
+        let ws_ref = &world.root;
+        let handle =
+            scope.spawn(move || ring_ref.drain_inner(ws_ref, None, false, None, None, None));
+        announced.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Replace R1 -> R2 and adopt R2 completely (`state.root_id = I2` == live disk `I2`).
+        let moved = ws_ref.0.with_file_name("ws-r2-p1-4-old");
+        std::fs::rename(&ws_ref.0, &moved).unwrap();
+        std::fs::create_dir_all(&ws_ref.0).unwrap();
+        std::fs::write(ws_ref.0.join("a.md"), body("a.md", 77)).unwrap();
+        let _ = world.registry.retire_if_published_root_invalid(&ws_ref.0);
+        // Abandon R1 debt under write.lock and adopt R2 via prepare_unvouchable_unquiesced.
+        let _ = ring_ref.prepare_unvouchable_unquiesced(ws_ref, &world.registry);
+        let prep = ring_ref
+            .prepare_unvouchable_unquiesced(ws_ref, &world.registry)
+            .expect("R2 adopted with state.root_id == I2");
+        assert_eq!(prep, UnquiescedPrep::Prepared);
+        assert_eq!(
+            ring_ref.state().root_id,
+            crate::feed::dir_identity(&ws_ref.0).ok()
+        );
+        let r2_seq = ring_ref.seq();
+
+        resume.send(()).unwrap();
+        (handle.join().unwrap(), r2_seq)
+    });
+
+    assert!(
+        matches!(outcome, DrainOutcome::RootReplaced),
+        "abandoned R1 drain_inner(None) must return DrainOutcome::RootReplaced after R1 -> R2 adoption"
+    );
+    let post_r2_frames = world.ring.frames_after(r2_seq);
+    assert!(
+        post_r2_frames.is_empty(),
+        "abandoned R1 drain_inner(None) must emit ZERO frames onto R2's RootRing (got {post_r2_frames:?})"
+    );
+}
+
+/// PR #713 R2 P2 #1 (`ring.rs:2059-2120`):
+/// `sync_baseline_silent` fast path (`expected == Some(exp)`) must NOT return
+/// `Ok(Matched)` with stale `state.root_id = Some(I1)` after an identical-content
+/// `R1 -> R2` replacement before `Cache(R2)` has been observed.
+#[cfg(unix)]
+#[test]
+fn pr713_r2_p2_1_sync_baseline_silent_fast_path_updates_root_id_on_unobserved_r2() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    let (root_0, _) = ring.prime(&ws_root, &registry).unwrap();
+    let i1 = ring.state().root_id;
+
+    // Replace R1 -> R2 with IDENTICAL content and retire Cache(R1) WITHOUT
+    // observing Cache(R2) yet (`checked_obs == None` on fast path).
+    let moved = ws_root.0.with_file_name("ws-r2-p2-1-old");
+    std::fs::rename(&ws_root.0, &moved).unwrap();
+    std::fs::create_dir_all(&ws_root.0).unwrap();
+    std::fs::write(ws_root.0.join("a.md"), body("a.md", 0)).unwrap();
+    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+    let i2 = crate::feed::dir_identity(&ws_root.0).ok();
+    assert_ne!(i1, i2);
+
+    let outcome = ring
+        .sync_baseline_silent(&ws_root, &registry, Some(&root_0), Duration::from_secs(2))
+        .expect("sync_baseline_silent(Some(&root_0)) succeeds on identical-content R2");
+    assert_eq!(outcome, SyncOutcome::Matched(root_0));
+    assert_eq!(
+        ring.state().root_id,
+        i2,
+        "sync_baseline_silent fast path must update state.root_id to I2 even when Cache(R2) was unobserved"
+    );
+    ring.flush_detect(&ws_root, &registry, Duration::from_secs(2))
+        .expect("flush_detect must succeed after sync_baseline_silent fast path");
+}
+
+/// PR #713 R2 P2 #2 (`ring.rs:3794`):
+/// `reconcile_seen` must refuse unprimed rings and mismatched `state.root_id`
+/// (never priming without `PrimeSnapshot` or reconciling `R2` onto an `I1`
+/// watch without abandoning `I1` state).
+#[cfg(unix)]
+#[test]
+fn pr713_r2_p2_2_reconcile_seen_rejects_unprimed_and_mismatched_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let ring = registry.ring(&ws_root.0);
+
+    // Part A: unprimed ring must NOT be primed via reconcile_seen.
+    let cache_r1 = registry.domain_cache(&ws_root.0);
+    let _ = observe(&registry, &ws_root, &cache_r1);
+    let (seen_r1, checked_r1) = {
+        let mut guard = registry
+            .lock_published_memo(&ws_root.0, &cache_r1, None)
+            .unwrap();
+        let root = guard.overlay_root().unwrap();
+        let raw = raw_observation_at(&guard, Root(root.0)).unwrap();
+        (into_observation(raw), guard.into_checked())
+    };
+    let _ = ring
+        .reconcile_seen(&ws_root, &seen_r1, &checked_r1)
+        .unwrap();
+    assert!(
+        ring.watch_root().is_none(),
+        "reconcile_seen must not prime an unprimed ring without PrimeSnapshot"
+    );
+
+    // Part B: primed on R1 (I1), then disk replaced to R2 (I2) with new content:
+    // reconcile_seen with CheckedRoot(I2) must NOT reconcile onto an I1 watch.
+    let _sub = registry.subscribe(&ws_root.0);
+    let (root_r1, _) = ring.prime(&ws_root, &registry).unwrap();
+    let moved = ws_root.0.with_file_name("ws-r2-p2-2-old");
+    std::fs::rename(&ws_root.0, &moved).unwrap();
+    std::fs::create_dir_all(&ws_root.0).unwrap();
+    std::fs::write(ws_root.0.join("a.md"), body("a.md", 5)).unwrap();
+    let _ = registry.retire_if_published_root_invalid(&ws_root.0);
+    let cache_r2 = registry.domain_cache(&ws_root.0);
+    let _ = observe(&registry, &ws_root, &cache_r2);
+    let (seen_r2, checked_r2) = {
+        let mut guard = registry
+            .lock_published_memo(&ws_root.0, &cache_r2, None)
+            .unwrap();
+        let root = guard.overlay_root().unwrap();
+        let raw = raw_observation_at(&guard, Root(root.0)).unwrap();
+        (into_observation(raw), guard.into_checked())
+    };
+    let told = ring
+        .reconcile_seen(&ws_root, &seen_r2, &checked_r2)
+        .unwrap();
+    assert!(
+        !told && ring.watch_root() == Some(root_r1),
+        "reconcile_seen must reject mismatched root_id (I1 != I2) without mutating watch"
+    );
+}
+
+/// PR #713 R2 P2 #3 (`ring.rs:2215`, `wire-serve/src/ring.rs:610`):
+/// `WorkspaceRing::advance` must check `state.ring.seq_at_or_above(frame.delta.seq)`
+/// BEFORE mutating `state.watch.follow_blind` so a stale/behind-evicted frame
+/// never rewinds `WatchState` when `RootRing::advance` drops it.
+#[test]
+fn pr713_r2_p2_3_workspace_ring_advance_does_not_follow_blind_on_stale_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let ring = registry.ring(&ws_root.0);
+    let _sub = registry.subscribe(&ws_root.0);
+    let (root_0, _) = ring.prime(&ws_root, &registry).unwrap();
+
+    let stale_after = Root(format!("{}-stale-advance", root_0.0));
+    let seq_1 = wire_serve::seq::SeqSink::allocate(&*ring, &root_0, &stale_after, &[]);
+    let evicted_seq = ring.state_to_push().ring.skip_unread();
+    assert!(evicted_seq >= seq_1);
+
+    let stale_frame = wire_serve::write::assemble_delta(
+        seq_1,
+        root_0.clone(),
+        stale_after,
+        Some("stale-advance".to_owned()),
+        None,
+        Vec::new(),
+    );
+    ring.advance(stale_frame);
+
+    assert_eq!(
+        ring.watch_root(),
+        Some(root_0),
+        "WorkspaceRing::advance must NOT mutate WatchState via follow_blind when seq_at_or_above drops the frame"
+    );
+    assert!(
+        ring.frames_after(0).is_empty(),
+        "stale frame must not enter RootRing"
+    );
 }
