@@ -1477,6 +1477,7 @@ fn pr743_r1_p1_1_bounded_take_must_be_atomic_without_requeue_gap() {
 /// `DIRTY_CAP`).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn pr743_r1_p1_2_applied_requeued_must_not_requeue_synthetic_unwatched_paths() {
     let (_dir, root, registry) = setup();
     let ring = registry.ring(&root.0);
