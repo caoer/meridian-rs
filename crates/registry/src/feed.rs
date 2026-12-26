@@ -4233,34 +4233,10 @@ pub(crate) fn commit_paths_apply(
         &mut applied,
         &mut requeue_dirty,
     );
-
-    // Intersect concurrent write-door overlays against `out.original_prefixes`:
-    // a newly born leaf overlaid under a removed prefix was not in
-    // `leaves_snapshot` at prepare time (so absent from `direct_removes` and
-    // `reads`); re-queueing it prevents this pass from vouching a ghost or
-    // noting the prefix window prematurely.
-    if let Some(skip_paths) = skip.as_ref()
-        && !out.original_prefixes.is_empty()
-    {
-        let already: BTreeSet<PathBuf> = requeue_dirty.iter().cloned().collect();
-        for p in skip_paths {
-            if !already.contains(p) && out.original_prefixes.iter().any(|pfx| p.starts_with(pfx)) {
-                requeue_dirty.push(p.clone());
-            }
-        }
-    }
+    collect_prefix_requeues(skip.as_ref(), &out.original_prefixes, &mut requeue_dirty);
 
     if !complete {
-        if !requeue_dirty.is_empty() && !out.original_prefixes.is_empty() && cache.sweep_in_flight()
-        {
-            cache.feed_gen().note_loss("requeue-removed-prefix");
-        }
-        let requeue_prefixes = if requeue_dirty.is_empty() {
-            Vec::new()
-        } else {
-            out.original_prefixes
-        };
-        return done_paths_outcome(applied, requeue_dirty, requeue_prefixes);
+        return done_paths_outcome(cache, applied, requeue_dirty, out.original_prefixes);
     }
 
     if out.unreadable_path.is_some() {
@@ -4286,14 +4262,7 @@ pub(crate) fn commit_paths_apply(
     // re-queued (never dropped), and when a floor sweep is in flight note a
     // loss so that sweep cannot commit deleted unseen files as `Trusted`.
     if !requeue_dirty.is_empty() {
-        if !out.original_prefixes.is_empty() && cache.sweep_in_flight() {
-            cache.feed_gen().note_loss("requeue-removed-prefix");
-        }
-        return CommitPathsOutcome::Done {
-            applied: Applied::Requeued(applied),
-            requeue_dirty,
-            requeue_prefixes: out.original_prefixes,
-        };
+        return done_paths_outcome(cache, applied, requeue_dirty, out.original_prefixes);
     }
 
     // Only a take applied whole speaks for a directory: on every return above,
@@ -4312,20 +4281,50 @@ pub(crate) fn commit_paths_apply(
     }
 }
 
+/// Intersect concurrent write-door overlays against `original_prefixes`: a
+/// newly born leaf overlaid under a removed prefix was absent from
+/// `leaves_snapshot` at prepare time (so absent from `direct_removes` and
+/// `reads`); re-queueing it prevents this pass from vouching a ghost or noting
+/// the prefix window prematurely.
+fn collect_prefix_requeues(
+    skip: Option<&BTreeSet<PathBuf>>,
+    original_prefixes: &[PathBuf],
+    requeue_dirty: &mut Vec<PathBuf>,
+) {
+    let Some(skip_paths) = skip else {
+        return;
+    };
+    if original_prefixes.is_empty() {
+        return;
+    }
+    let already: BTreeSet<PathBuf> = requeue_dirty.iter().cloned().collect();
+    for p in skip_paths {
+        if !already.contains(p) && original_prefixes.iter().any(|pfx| p.starts_with(pfx)) {
+            requeue_dirty.push(p.clone());
+        }
+    }
+}
+
 fn done_paths_outcome(
+    cache: &fs::DomainCache,
     applied: u64,
     requeue_dirty: Vec<PathBuf>,
-    requeue_prefixes: Vec<PathBuf>,
+    original_prefixes: Vec<PathBuf>,
 ) -> CommitPathsOutcome {
-    let outcome = if requeue_dirty.is_empty() {
-        Applied::Members(applied)
-    } else {
-        Applied::Requeued(applied)
-    };
+    if requeue_dirty.is_empty() {
+        return CommitPathsOutcome::Done {
+            applied: Applied::Members(applied),
+            requeue_dirty,
+            requeue_prefixes: Vec::new(),
+        };
+    }
+    if !original_prefixes.is_empty() && cache.sweep_in_flight() {
+        cache.feed_gen().note_loss("requeue-removed-prefix");
+    }
     CommitPathsOutcome::Done {
-        applied: outcome,
+        applied: Applied::Requeued(applied),
         requeue_dirty,
-        requeue_prefixes,
+        requeue_prefixes: original_prefixes,
     }
 }
 
