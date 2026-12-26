@@ -4437,18 +4437,29 @@ impl Registry {
         true
     }
 
+    fn try_lock_sql_store(
+        store: &Mutex<view::store::SqlStore>,
+    ) -> Option<(std::sync::MutexGuard<'_, view::store::SqlStore>, bool)> {
+        match store.try_lock() {
+            Ok(guard) => Some((guard, false)),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some((p.into_inner(), true)),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// Quiesced SQL close for succession (`docs/wire-contract.md` §A.3):
     /// close open sql caches ONLY when no open is in flight, no detached or
     /// off-lock closing handle is still live or mid-drop, and every open
-    /// cache is idle (`strong_count == 1`). Any cache that is dirty or marked
-    /// `checkpoint_failed` is prepared with `PRAGMA disable_checkpoint_on_shutdown`
-    /// before any store is dropped so closing under `quiesce` never triggers a
-    /// blocking `DuckDB` checkpoint and leaves the intact WAL on disk for the
-    /// successor to replay (the same rule [`Self::close_sql_stores_for_stop`]
-    /// uses). If `PRAGMA disable_checkpoint_on_shutdown` fails on any store
-    /// (for example after `SET lock_configuration=true`), closes NOTHING and
-    /// returns [`SqlCloseRefused::DisableCheckpointFailed`] so the handover
-    /// abandons `quiesce` immediately instead of running an unbounded implicit
+    /// cache is idle (`strong_count == 1`). Any cache that is dirty, marked
+    /// `checkpoint_failed`, or whose mutex was poisoned is prepared with
+    /// `PRAGMA disable_checkpoint_on_shutdown` before any store is dropped so
+    /// closing under `quiesce` never triggers a blocking `DuckDB` checkpoint
+    /// and leaves the intact WAL on disk for the successor to replay (the same
+    /// rule [`Self::close_sql_stores_for_stop`] uses). If
+    /// `PRAGMA disable_checkpoint_on_shutdown` fails on any store (for example
+    /// after `SET lock_configuration=true`), closes NOTHING and returns
+    /// [`SqlCloseRefused::DisableCheckpointFailed`] so the handover abandons
+    /// `quiesce` immediately instead of running an unbounded implicit
     /// checkpoint. Closes nothing on `Err`.
     pub(crate) fn close_clean_sql_stores(&self) -> Result<(), SqlCloseRefused> {
         let mut stores = self
@@ -4471,33 +4482,33 @@ impl Registry {
             if Arc::strong_count(&handle.store) > 1 {
                 return Err(SqlCloseRefused::InUse);
             }
-            if handle.store.try_lock().is_err() {
+            if Self::try_lock_sql_store(&handle.store).is_none() {
                 return Err(SqlCloseRefused::InUse);
             }
         }
-        let mut prepared_dirty: Vec<(PathBuf, u64)> = Vec::new();
+        let mut prepared_dirty: Vec<(PathBuf, u64, bool)> = Vec::new();
         for (ws, handle) in &*stores {
-            let Ok(mut guard) = handle.store.try_lock() else {
+            let Some((mut guard, poisoned)) = Self::try_lock_sql_store(&handle.store) else {
                 return Err(SqlCloseRefused::InUse);
             };
-            if !guard.is_clean_for_close() || guard.checkpoint_failed() {
+            if poisoned || !guard.is_clean_for_close() || guard.checkpoint_failed() {
                 let wal_bytes = guard.wal_bytes();
                 if let Err(err) = guard.prepare_close_without_checkpoint() {
                     guard.clear_checkpoint_failed();
                     timing::say!(
                         "registry: quiesced sql close refused — PRAGMA disable_checkpoint_on_shutdown \
-                         failed on {} (wal_bytes={wal_bytes}, retired={}): {err}",
+                         failed on {} (wal_bytes={wal_bytes}, poisoned={poisoned}, retired={}): {err}",
                         ws.display(),
                         guard.is_retired(),
                     );
                     return Err(SqlCloseRefused::DisableCheckpointFailed);
                 }
-                prepared_dirty.push((ws.clone(), wal_bytes));
+                prepared_dirty.push((ws.clone(), wal_bytes, poisoned));
             }
         }
-        for (ws, wal_bytes) in prepared_dirty {
+        for (ws, wal_bytes, poisoned) in prepared_dirty {
             timing::say!(
-                "registry: quiesced sql close skipped checkpoint on {} (wal_bytes={wal_bytes})",
+                "registry: quiesced sql close skipped checkpoint on {} (wal_bytes={wal_bytes}, poisoned={poisoned})",
                 ws.display()
             );
         }
@@ -4687,25 +4698,23 @@ impl Registry {
             .iter()
             .filter(|(_, handle)| {
                 Arc::strong_count(&handle.store) == 1
-                    && handle
-                        .store
-                        .try_lock()
-                        .is_ok_and(|guard| guard.is_clean_for_close() || guard.checkpoint_failed())
+                    && Self::try_lock_sql_store(&handle.store).is_some_and(|(guard, poisoned)| {
+                        poisoned || guard.is_clean_for_close() || guard.checkpoint_failed()
+                    })
             })
             .map(|(key, _)| key.clone())
             .collect();
         let mut closed = 0;
         for key in idle_closable {
             let can_close = stores.get(&key).is_some_and(|handle| {
-                handle.store.try_lock().is_ok_and(|mut guard| {
-                    if !guard.is_clean_for_close()
-                        && guard.checkpoint_failed()
+                Self::try_lock_sql_store(&handle.store).is_some_and(|(mut guard, poisoned)| {
+                    if (poisoned || (!guard.is_clean_for_close() && guard.checkpoint_failed()))
                         && let Err(err) = guard.prepare_close_without_checkpoint()
                     {
                         guard.clear_checkpoint_failed();
                         timing::say!(
                             "registry: pre-handover idle sql close skipped {} — \
-                             PRAGMA disable_checkpoint_on_shutdown failed (retired={}): {err}",
+                             PRAGMA disable_checkpoint_on_shutdown failed (poisoned={poisoned}, retired={}): {err}",
                             key.display(),
                             guard.is_retired(),
                         );
