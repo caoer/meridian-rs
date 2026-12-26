@@ -2405,8 +2405,11 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   each `push_loop` dedicated to draining `frames_for`, checking peer liveness
   and idle deadlines, and flushing frames to the socket so committed `put`
   deltas deliver without waiting for a `DETECT_FLOOR_CADENCE` backstop pass.
-  The detect worker installs `fs::caller::watch` against daemon shutdown and
-  handover quiesce (so unlocked `backstop_movers` walks abort promptly), exits
+  The detect worker installs a per-pass `fs::caller::watch` around each
+  `detect_unless` invocation against daemon shutdown, handover quiesce, and
+  `!has_subscribers()` (so an abandoned handover never latches `Gone::Stopping`
+  across `resume_all`, unlocked `backstop_movers` walks abort promptly, and an
+  unsubscribed worker exits without acquiring `.meridian/write.lock`), exits
   when `has_subscribers()` drops to zero, and is drained boundedly by daemon
   teardown. A flock still held at the budget
   refuses the `sub` `workspace_busy` and leaves the watch unprimed; the
