@@ -1721,6 +1721,20 @@ impl LeafDeltaPlan {
 #[derive(Debug, Default)]
 pub struct SweepCleanup {
     _old_dirs: Option<DirMemo>,
+    /// True iff `SweepCommit::Retry` came from `plan_sweep_skip` (concurrent
+    /// feed-absorb / overlay overlap), never from a sibling-sweep `observe_seq`,
+    /// `membership_seq`, `instance_id`, or `!scope_held` bounce.
+    retry_from_feed_overlap: bool,
+}
+
+impl SweepCleanup {
+    /// Whether this retry was caused by concurrent feed-absorb / overlay
+    /// overlap (`plan_sweep_skip == None`) rather than a sibling sweep or
+    /// scope/instance baseline bounce.
+    #[must_use]
+    pub const fn retry_from_feed_overlap(&self) -> bool {
+        self.retry_from_feed_overlap
+    }
 }
 
 /// One concurrent prefix check recorded on [`RecentOverlays`].
@@ -3102,6 +3116,7 @@ impl DomainCache {
         {
             let cleanup = SweepCleanup {
                 _old_dirs: Some(out.fresh_dirs),
+                retry_from_feed_overlap: false,
             };
             self.release_sweep_guard(out.guard);
             return self
@@ -3120,6 +3135,7 @@ impl DomainCache {
         {
             let cleanup = SweepCleanup {
                 _old_dirs: Some(out.fresh_dirs),
+                retry_from_feed_overlap: false,
             };
             self.release_sweep_guard(out.guard);
             return Ok((SweepCommit::Retry, cleanup));
@@ -3128,6 +3144,7 @@ impl DomainCache {
         let Some((skip, prefix_loss)) = self.plan_sweep_skip(&out) else {
             let cleanup = SweepCleanup {
                 _old_dirs: Some(out.fresh_dirs),
+                retry_from_feed_overlap: true,
             };
             self.release_sweep_guard(out.guard);
             return Ok((SweepCommit::Retry, cleanup));
@@ -3173,6 +3190,7 @@ impl DomainCache {
             SweepCommit::Committed(root),
             SweepCleanup {
                 _old_dirs: Some(old_dirs),
+                retry_from_feed_overlap: false,
             },
         ))
     }
@@ -17683,5 +17701,59 @@ mod stable_trust_tests {
         assert!(!rebuilt.floor_sweep_in_flight());
         assert!(!cache.sweep_in_flight());
         assert!(!cache.floor_sweep_in_flight());
+    }
+
+    /// PR #711 R7 P1: sibling-sweep `observe_seq` retry must NOT set
+    /// `retry_from_feed_overlap`, while a `plan_sweep_skip` feed-overlap retry
+    /// MUST set `retry_from_feed_overlap` so `DeferFeedAbsorbGuard` only arms
+    /// on genuine feed-overlap retries.
+    #[test]
+    fn r7_p1_retry_from_feed_overlap_distinguishes_sibling_sweep_from_feed_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "# A v1\n").unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        let mut cache = DomainCache::new();
+        cache.root(&root).unwrap();
+
+        // (1) Sibling sweep bounce: sweep1 (older) and sweep2 (newer) prepare on
+        // the same observe_seq; sweep1 commits first, so sweep2 retries on
+        // `self.observe_seq != out.observe_seq` with `retry_from_feed_overlap == false`.
+        let scope1 = crate::domain::Scope::load(&root).unwrap();
+        let prep1 = cache.prepare_root_sweep(&root, scope1);
+        let scope2 = crate::domain::Scope::load(&root).unwrap();
+        let prep2 = cache.prepare_root_sweep(&root, scope2);
+        let out1 = prep1.run(&root).unwrap();
+        let out2 = prep2.run(&root).unwrap();
+        let (c1, cl1) = cache.try_commit_root_sweep_deferred(out1).unwrap();
+        assert!(matches!(c1, crate::SweepCommit::Committed(_)));
+        assert!(!cl1.retry_from_feed_overlap());
+        let (c2, cl2) = cache.try_commit_root_sweep_deferred(out2).unwrap();
+        assert!(matches!(c2, crate::SweepCommit::Retry));
+        assert!(
+            !cl2.retry_from_feed_overlap(),
+            "sibling sweep observe_seq bounce must not set retry_from_feed_overlap"
+        );
+
+        // (2) Feed-overlap retry: sweep prepares, a feed absorb of a newer leaf
+        // lands while sweep runs on stale bytes -> plan_sweep_skip returns None
+        // -> Retry with `retry_from_feed_overlap == true`.
+        let scope3 = crate::domain::Scope::load(&root).unwrap();
+        let prep3 = cache.prepare_root_sweep(&root, scope3);
+        let out3 = prep3.run(&root).unwrap();
+        let v2 = b"# A v2\n";
+        std::fs::write(dir.path().join("a.md"), v2).unwrap();
+        cache
+            .absorb_leaf_at(
+                std::path::Path::new("a.md"),
+                model::leaf_digest(v2),
+                crate::ObservationOrder::now(),
+            )
+            .unwrap();
+        let (c3, cl3) = cache.try_commit_root_sweep_deferred(out3).unwrap();
+        assert!(matches!(c3, crate::SweepCommit::Retry));
+        assert!(
+            cl3.retry_from_feed_overlap(),
+            "plan_sweep_skip feed-overlap retry must set retry_from_feed_overlap"
+        );
     }
 }
