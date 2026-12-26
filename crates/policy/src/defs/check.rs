@@ -89,7 +89,7 @@ fn line_of(raw: &str, offset: usize) -> usize {
 }
 
 /// Go `Section.Title`: heading text with a trailing ` ^id` marker stripped.
-fn strip_title_marker(text: &str) -> String {
+pub(super) fn strip_title_marker(text: &str) -> String {
     let trimmed = text.trim_end_matches([' ', '\t']);
     if let Some(pos) = trimmed.rfind(" ^") {
         let id = &trimmed[pos + 2..];
@@ -384,9 +384,16 @@ fn score_declared(
         note: String::new(),
     };
 
+    // The heading's own `^id` lines are its address, not its content
+    // (wire-contract § A.3): a section holding only them is empty.
+    let (content, _) = model::heading_anchor::heading_anchor_run(
+        &doc.raw,
+        sec.content_span.start,
+        sec.content_span.end,
+    );
     if rule.required_before_terminal
         && terminal
-        && doc.raw[sec.content_span.clone()].trim().is_empty()
+        && doc.raw[content..sec.content_span.end].trim().is_empty()
     {
         rep.findings.push(finding_at(
             "def/required-before-terminal",

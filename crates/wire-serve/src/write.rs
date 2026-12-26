@@ -6830,10 +6830,7 @@ fn anchor_on_line(doc: &model::Document, line_start: usize) -> Option<String> {
         .iter()
         .position(|&b| b == b'\n')
         .map_or(bytes.len(), |p| line_start + p);
-    let line = doc.raw[line_start..end].trim();
-    let rest = line.strip_prefix('^')?;
-    (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-        .then(|| rest.to_string())
+    model::heading_anchor::own_line_anchor_id(&doc.raw[line_start..end]).map(str::to_string)
 }
 
 /// The id of an own-line anchor that blank lines separate from the heading above
