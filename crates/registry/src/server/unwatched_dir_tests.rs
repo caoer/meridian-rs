@@ -2277,13 +2277,13 @@ fn door_observation_probe_look_timed_out_refuses_pending_all_rebaseline_and_requ
         let ws_ref = &b.ws;
         let cache_ref = &cache;
         let handle = s.spawn(move || {
-            reg_ref.door_observation_probe(ws_ref, cache_ref, Duration::from_millis(80))
+            reg_ref.door_observation_probe(ws_ref, cache_ref, Duration::from_millis(500))
         });
         arrived_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("unwatched look must park after cookie sighting");
         b.feed.rescan(crate::feed::RescanCause::InstanceChange);
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(600));
         let _ = release_tx.send(());
         handle.join().unwrap()
     });

@@ -358,6 +358,7 @@ impl<'a> WriteCacheHandle<'a> {
             match feed.vouch_wide().map_err(|e| door_memo_refusal(&e))? {
                 VouchWide::Missed if attempt == 0 => {
                     drop(flock);
+                    fs::caller::check().map_err(|e| door_memo_refusal(&e))?;
                 }
                 VouchWide::Vouched | VouchWide::NotApplicable | VouchWide::Missed => {
                     return Ok(flock);

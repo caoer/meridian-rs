@@ -774,10 +774,11 @@ fn a_wide_guard_vouch_probe_measures_healthy_and_miss_overhead() {
     let mut healthy_us = Vec::new();
     for _ in 0..10 {
         let t0 = Instant::now();
-        assert!(
+        assert_eq!(
             registry
-                .door_observation_vouched(&root.0, &cache, budget)
-                .is_some(),
+                .door_observation_vouched_bounded(&root.0, &cache, budget)
+                .expect("healthy bounded probe"),
+            wire_serve::write::VouchWide::Vouched,
             "healthy ordered feed must vouch"
         );
         healthy_us.push(t0.elapsed().as_micros());
@@ -787,10 +788,11 @@ fn a_wide_guard_vouch_probe_measures_healthy_and_miss_overhead() {
     let feed = registry.live_feed(&root.0).expect("live feed");
     let pause = feed.pause_event_delivery();
     let t_stalled = Instant::now();
-    assert!(
+    assert_eq!(
         registry
-            .door_observation_vouched(&root.0, &cache, budget)
-            .is_none(),
+            .door_observation_vouched_bounded(&root.0, &cache, budget)
+            .expect("stalled bounded probe"),
+        wire_serve::write::VouchWide::Missed,
         "stalled feed must miss within budget"
     );
     let stalled_ms = t_stalled.elapsed().as_millis();
@@ -801,10 +803,11 @@ fn a_wide_guard_vouch_probe_measures_healthy_and_miss_overhead() {
     std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
     std::fs::write(&cookies, "block").unwrap();
     let t_blocked = Instant::now();
-    assert!(
+    assert_eq!(
         registry
-            .door_observation_vouched(&root.0, &cache, budget)
-            .is_none(),
+            .door_observation_vouched_bounded(&root.0, &cache, budget)
+            .expect("blocked bounded probe"),
+        wire_serve::write::VouchWide::Missed,
         "blocked cookies dir must miss immediately"
     );
     let blocked_us = t_blocked.elapsed().as_micros();
@@ -840,8 +843,8 @@ fn a_wide_guard_vouch_requeues_pending_all_without_rebaselining_under_flock() {
 
     // Queue `Pending::All(InstanceChange)` in the window AFTER `cookie_probe_outcome`
     // returns `Seen` and BEFORE `feed.take()` runs, by holding `feed.lock_apply`
-    // across the probe until the cookie file has been written and cleaned up.
-    let cookies_before = feed.cookie_written();
+    // across the probe until `cookie_seen()` advances.
+    let seen_before = feed.cookie_seen();
     let apply_guard = feed.lock_apply(None).expect("acquire apply_gate");
     let outcome = std::thread::scope(|s| {
         let reg_ref = &registry;
@@ -853,20 +856,13 @@ fn a_wide_guard_vouch_requeues_pending_all_without_rebaselining_under_flock() {
             plane.vouch_wide()
         });
         let deadline = Instant::now() + Duration::from_secs(2);
-        while feed.cookie_written() == cookies_before && Instant::now() < deadline {
+        while feed.cookie_seen() == seen_before && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            feed.cookie_written() > cookies_before,
-            "vouch_wide must run its cookie probe"
+            feed.cookie_seen() > seen_before,
+            "vouch_wide must observe ProbeOutcome::Seen"
         );
-        let cookies_dir = root.0.join(".meridian/cookies");
-        while std::fs::read_dir(&cookies_dir).is_ok_and(|mut d| d.next().is_some())
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        std::thread::sleep(Duration::from_millis(10));
         feed.rescan(crate::feed::RescanCause::InstanceChange);
         drop(apply_guard);
         handle

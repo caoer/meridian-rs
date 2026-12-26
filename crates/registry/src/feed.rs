@@ -324,6 +324,9 @@ pub(crate) struct WorkspaceFeed {
     /// Test seam: the serial of the last sentinel write that landed.
     #[cfg(test)]
     cookie_written: AtomicU64,
+    /// Test seam: count of `ProbeOutcome::Seen` returns from `cookie_probe_outcome`.
+    #[cfg(test)]
+    cookie_seen: AtomicU64,
 }
 
 /// Bookkeeping for [`COOKIE_DIR`]'s direct non-recursive watch on
@@ -1323,6 +1326,8 @@ impl WorkspaceFeed {
             apply_gate: Mutex::new(()),
             #[cfg(test)]
             cookie_written: AtomicU64::new(0),
+            #[cfg(test)]
+            cookie_seen: AtomicU64::new(0),
         };
         if let Some(socket) = helper_socket() {
             feed.link_helper(workspace, socket);
@@ -1676,8 +1681,19 @@ impl WorkspaceFeed {
         outcome
     }
 
+    /// Test seam: count of `ProbeOutcome::Seen` returns from
+    /// [`Self::cookie_probe_outcome`].
+    #[cfg(test)]
+    pub(crate) fn cookie_seen(&self) -> u64 {
+        self.cookie_seen.load(Ordering::Acquire)
+    }
+
     /// Count an unproven or timed-out probe answer ([`FeedStats::unproven`]).
     fn counted_probe(&self, outcome: ProbeOutcome) -> ProbeOutcome {
+        #[cfg(test)]
+        if outcome == ProbeOutcome::Seen {
+            self.cookie_seen.fetch_add(1, Ordering::Release);
+        }
         if matches!(outcome, ProbeOutcome::Unproven | ProbeOutcome::LookTimedOut) {
             self.unproven.fetch_add(1, Ordering::Relaxed);
         }
