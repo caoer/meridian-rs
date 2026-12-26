@@ -3282,6 +3282,11 @@ pub(crate) struct PreparedRings {
 pub(crate) enum SqlCloseRefused {
     /// At least one open cache is still held by an active query or compaction.
     InUse,
+    /// At least one dirty or checkpoint-failed cache refused
+    /// `PRAGMA disable_checkpoint_on_shutdown` (for example after a query ran
+    /// `SET lock_configuration=true`), so dropping it under `quiesce` would
+    /// trigger `DuckDB`'s unbounded implicit shutdown checkpoint.
+    DisableCheckpointFailed,
 }
 
 /// Lock `store` before `deadline`, polling with short sleeps so pre-handover
@@ -4169,8 +4174,14 @@ impl Registry {
             // disk for the next daemon to replay.
             for handle in &dropped {
                 let mut store = handle.store.lock().unwrap_or_else(PoisonError::into_inner);
-                if !store.is_clean_for_close() || store.checkpoint_failed() {
-                    store.prepare_close_without_checkpoint();
+                if (!store.is_clean_for_close() || store.checkpoint_failed())
+                    && let Err(err) = store.prepare_close_without_checkpoint()
+                {
+                    timing::say!(
+                        "registry: stop sql close could not disable shutdown checkpoint \
+                         (retired={}): {err}; drop will fall back to implicit checkpoint",
+                        store.is_retired()
+                    );
                 }
             }
             drop(dropped);
@@ -4210,10 +4221,15 @@ impl Registry {
     /// Quiesced SQL close for succession (`docs/wire-contract.md` §A.3):
     /// close open sql caches ONLY when no open is in flight and every open
     /// cache is idle (`strong_count == 1`). Any cache that is dirty or marked
-    /// `checkpoint_failed` is closed with `PRAGMA disable_checkpoint_on_shutdown`
-    /// so closing under `quiesce` never triggers a blocking `DuckDB` checkpoint
-    /// and leaves the intact WAL on disk for the successor to replay (the same
-    /// rule [`Self::close_sql_stores_for_stop`] uses). Closes nothing on `Err`.
+    /// `checkpoint_failed` is prepared with `PRAGMA disable_checkpoint_on_shutdown`
+    /// before any store is dropped so closing under `quiesce` never triggers a
+    /// blocking `DuckDB` checkpoint and leaves the intact WAL on disk for the
+    /// successor to replay (the same rule [`Self::close_sql_stores_for_stop`]
+    /// uses). If `PRAGMA disable_checkpoint_on_shutdown` fails on any store
+    /// (for example after `SET lock_configuration=true`), closes NOTHING and
+    /// returns [`SqlCloseRefused::DisableCheckpointFailed`] so the handover
+    /// abandons `quiesce` immediately instead of running an unbounded implicit
+    /// checkpoint. Closes nothing on `Err`.
     pub(crate) fn close_clean_sql_stores(&self) -> Result<(), SqlCloseRefused> {
         let mut stores = self
             .sql_stores
@@ -4234,17 +4250,31 @@ impl Registry {
                 return Err(SqlCloseRefused::InUse);
             }
         }
+        let mut prepared_dirty: Vec<(PathBuf, u64)> = Vec::new();
         for (ws, handle) in &*stores {
-            if let Ok(mut guard) = handle.store.try_lock()
-                && (!guard.is_clean_for_close() || guard.checkpoint_failed())
-            {
+            let Ok(mut guard) = handle.store.try_lock() else {
+                return Err(SqlCloseRefused::InUse);
+            };
+            if !guard.is_clean_for_close() || guard.checkpoint_failed() {
                 let wal_bytes = guard.wal_bytes();
-                guard.prepare_close_without_checkpoint();
-                timing::say!(
-                    "registry: quiesced sql close skipped checkpoint on {} (wal_bytes={wal_bytes})",
-                    ws.display()
-                );
+                if let Err(err) = guard.prepare_close_without_checkpoint() {
+                    guard.clear_checkpoint_failed();
+                    timing::say!(
+                        "registry: quiesced sql close refused — PRAGMA disable_checkpoint_on_shutdown \
+                         failed on {} (wal_bytes={wal_bytes}, retired={}): {err}",
+                        ws.display(),
+                        guard.is_retired(),
+                    );
+                    return Err(SqlCloseRefused::DisableCheckpointFailed);
+                }
+                prepared_dirty.push((ws.clone(), wal_bytes));
             }
+        }
+        for (ws, wal_bytes) in prepared_dirty {
+            timing::say!(
+                "registry: quiesced sql close skipped checkpoint on {} (wal_bytes={wal_bytes})",
+                ws.display()
+            );
         }
         stores.clear();
         Ok(())
@@ -4299,7 +4329,7 @@ impl Registry {
                 continue;
             };
             if (guard.is_clean_for_close() && !guard.needs_body_text_rg_persist())
-                || guard.checkpoint_failed()
+                || (!guard.is_retired() && guard.checkpoint_failed())
             {
                 continue;
             }
@@ -4324,7 +4354,7 @@ impl Registry {
                 }
             }
             if (guard.is_clean_for_close() && !guard.needs_body_text_rg_persist())
-                || guard.checkpoint_failed()
+                || (!guard.is_retired() && guard.checkpoint_failed())
             {
                 continue;
             }
@@ -4400,16 +4430,29 @@ impl Registry {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        let closed = idle_closable.len();
+        let mut closed = 0;
         for key in idle_closable {
-            if let Some(handle) = stores.remove(&key) {
-                if let Ok(mut guard) = handle.store.try_lock()
-                    && !guard.is_clean_for_close()
-                    && guard.checkpoint_failed()
-                {
-                    guard.prepare_close_without_checkpoint();
-                }
+            let can_close = stores.get(&key).is_some_and(|handle| {
+                handle.store.try_lock().is_ok_and(|mut guard| {
+                    if !guard.is_clean_for_close()
+                        && guard.checkpoint_failed()
+                        && let Err(err) = guard.prepare_close_without_checkpoint()
+                    {
+                        guard.clear_checkpoint_failed();
+                        timing::say!(
+                            "registry: pre-handover idle sql close skipped {} — \
+                             PRAGMA disable_checkpoint_on_shutdown failed (retired={}): {err}",
+                            key.display(),
+                            guard.is_retired(),
+                        );
+                        return false;
+                    }
+                    true
+                })
+            });
+            if can_close && let Some(handle) = stores.remove(&key) {
                 drop(handle);
+                closed += 1;
             }
         }
         closed
