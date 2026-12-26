@@ -968,7 +968,13 @@ engine-side.
   and cross-thread `ObservationOrder`;
   commit skips any path concurrently overlaid by a write door (preserving the
   newer overlay and re-queuing the path for verification on the next pass, on
-  both `Pending::Paths` and `Rung::Rebaseline`),
+  both `Pending::Paths` and `Rung::Rebaseline`); on `Pending::Paths`, whenever
+  any path is skipped into `requeue_dirty`, commit skips
+  `note_concurrent_prefix_window` and returns `Applied::Requeued`
+  (`collapses_doubt() == true`, restoring any drained unwatched looks) so no
+  caller (`currency_refresh`, `door_observation*`, `vouched_quiet*`,
+  `lock_current`, or quiesced `NonCollapsing` borrow) can vouch the stale
+  overlay root as current or admit a guarded write on a stale `if_root`,
   retries on a concurrent floor sweep or membership change, and rolls any
   uncommitted taken pending set back into the feed before releasing the apply
   gate if a bounded commit lock expires.
@@ -1311,7 +1317,21 @@ watch state's baseline map (`WatchState::heap_bytes`). The memo's stamp
 clock closure is its own allocation (the registry builds one per binding);
 what the closure captures is its owner's. Owners share `Arc` allocations
 across generations, so these censuses take one `residency::census::Seen` and
-count each shared allocation once. `Seen` keys an allocation by address and
+count each shared allocation once (or, for `GenerationMap` trees inside the
+host floor census, cache each immutable page's isolated subtree byte total on
+the page, tag each cold-built map with a lineage id inherited only on clone so
+disjoint cold rebuilds short-circuit directly to the cached isolated total in
+O(1), skip `prior` key lookups whenever a map's value sizer returns `0`, and
+diff same-lineage live generations of the same workspace against earlier ones
+by skipping shared `Arc` subtrees via `contains_page` and shared value `Arc`s
+at the same key up to a per-census detached-leaf budget before falling back
+only on additional detached leaves (never shared branch subtrees) to cached
+`subtree_bytes` as a conservative upper bound that never under-charges,
+producing the exact same total in O(1) when unchanged and O(|touched| log N)
+after an incremental publish while keeping cold rebuilds and bulk edits bounded;
+`Watcher` likewise maintains its baseline entries' byte sum incrementally across
+`replace` and `advance` so `Watcher::heap_bytes` is O(1)). `Seen` keys an
+allocation by address and
 holds a clone of every `Arc` it counts until the census ends, so a census
 that walks owners one at a time — upgrade, count, drop — cannot meet a freed
 allocation's address reused by a new one and skip it. std does not expose a

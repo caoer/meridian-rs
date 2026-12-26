@@ -3601,8 +3601,13 @@ fn lock_current<'c>(
         crate::registry::ApplyMode::SkipOnPendingLoss,
     );
     apply.stop();
-    let (memo, _applied, cleanup) = res?;
-    if feed.detect_root_lost() || memo.pending_losses() > 0 {
+    let (memo, applied, cleanup) = res?;
+    if feed.detect_root_lost()
+        || memo.pending_losses() > 0
+        || applied
+            .as_ref()
+            .is_some_and(crate::feed::Applied::collapses_doubt)
+    {
         drop(memo);
         drop(cleanup);
         return Err(std::io::ErrorKind::WouldBlock.into());

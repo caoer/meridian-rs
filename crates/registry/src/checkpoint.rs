@@ -292,6 +292,15 @@ fn adjudicate(
         // differ from the checkpoint's leaf: the rows are the old config's,
         // the scope is the new one's. They stay hypotheses, and the pre-serve
         // sweep brings both to the disk.
+        feed::Applied::Requeued(_) => Some(CheckpointReceipt {
+            leaves,
+            replayed: 0,
+            anchored: false,
+            warm_rebaseline: Some("requeued concurrent overlay".to_owned()),
+            stats_before_serve: 0,
+            reads_before_serve: 0,
+            watermark_rereads_before_serve: 0,
+        }),
         feed::Applied::Sweep(cause) | feed::Applied::Rebaselined(cause) => {
             timing::say!(
                 "checkpoint: warm re-baseline for {} — the rescan ladder ({}) ended the replay; \

@@ -2178,3 +2178,58 @@ fn concurrent_write_door_pair_coalesces_cookie_probes() {
         "6 concurrent write_door_pair callers must coalesce their 100 ms cookie probes into at most 2 waves, wrote {written} cookies"
     );
 }
+
+/// PR #714 R1 P1 #2 + main #5273 inode-reuse root cause:
+/// 1) `feed::dir_identity` must reject a regular file with `NotADirectory`
+///    (so ext4/tmpfs inode reuse after `rm -rf ws && touch ws` never matches
+///    the old directory's `(dev, ino)`).
+/// 2) Even if `start_cold_feed` returns `FeedSlot::Failed` while `ws` is
+///    replaced by a regular file mid-entry, `enter_cold_inner` must skip
+///    publishing sticky `FeedSlot::Failed` and `memo_root_ids`.
+#[cfg(unix)]
+#[test]
+fn dir_identity_and_enter_cold_reject_regular_file_even_under_feed_slot_failed() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "dir-id-regular-file");
+
+    let file = home.path().join("plain.txt");
+    std::fs::write(&file, b"plain").unwrap();
+    assert_eq!(
+        feed::dir_identity(&file)
+            .expect_err("dir_identity must reject a regular file")
+            .kind(),
+        io::ErrorKind::NotADirectory
+    );
+
+    reg.fail_feed_start
+        .lock()
+        .unwrap()
+        .insert(ws.clone(), "injected start failure".to_owned());
+    let (arrived, mut release) = arm(&reg.pause_in_feed_start, &ws);
+    let sub = reg.subscribe(&ws);
+    let outcome = std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let ring_ref = sub.ring();
+        let entry = s.spawn(move || reg_ref.domain_cache_for_ring(ws_ref, ring_ref));
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::write(&ws, b"replaced mid start_cold_feed").unwrap();
+        release.now();
+        entry.join().unwrap()
+    });
+
+    assert!(
+        matches!(outcome, RingMemo::IoError(ref e) if e.kind() == io::ErrorKind::NotADirectory),
+        "regular-file replacement mid start_cold_feed must return IoError(NotADirectory), got {outcome:?}"
+    );
+    assert!(
+        !reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "must not publish memo for regular-file workspace root"
+    );
+    assert!(
+        !reg.feeds.lock().unwrap().contains_key(&ws),
+        "must not persist sticky FeedSlot::Failed for regular-file workspace root"
+    );
+}
