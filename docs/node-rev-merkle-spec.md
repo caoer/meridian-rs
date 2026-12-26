@@ -926,15 +926,23 @@ engine-side.
   `verify_commit_config` on an invalidated echo attempt, which would bounce
   the in-flight sweep into a retry loop). For the opposite order
   (`S_start < A_start`, where a floor sweep started before a feed apply or
-  echo), `recent_overlays.paths` distinguishes governed write-door overlays
-  (`WriteDoor`, written under `.meridian/write.lock` before updating the memo)
-  from feed absorbs (`FeedAbsorb`) and feed echoes (`FeedEcho`):
-  `try_commit_root_sweep_deferred` keeps write-door overlays without retry,
-  returns `SweepCommit::Retry` whenever the sweep's moved or vanished entries
-  disagree with a concurrent `FeedAbsorb` or `FeedEcho` (preventing torn
-  `Trusted` commits and `D1 -> D2 -> D1` phantoms), and notes
-  `sweep-overlapped-feed-absorb` when a `FeedAbsorb` path was unchanged in the
-  sweep so an ABA round-trip cannot vouch `Trusted`.
+  echo), `recent_overlays.paths` records independent sequence stamps per kind
+  (`write_door_seq` for governed write-door overlays written under
+  `.meridian/write.lock`, `feed_absorb_seq` for feed absorbs, and
+  `feed_echo_seq` for same-digest feed echoes) so a pre-sweep `WriteDoor` or
+  `FeedAbsorb` retained across overlapping sweeps never bleeds onto a
+  post-sweep `FeedEcho`. `PrefixOverlay` records `at_mut_seq` when a whole
+  directory prefix is checked so member absorbs/echoes at or before a strictly
+  post-sweep suppressed prefix (§6.4 prefix-removal ladder) stay covered by
+  that prefix and commit `Trusted` without retry while later standalone absorbs
+  still retry. `try_commit_root_sweep_deferred` keeps post-sweep write-door
+  overlays without retry, returns `SweepCommit::Retry` whenever the sweep's
+  moved or vanished entries disagree with a concurrent standalone `FeedAbsorb`
+  or `FeedEcho` (preventing torn `Trusted` commits and `D1 -> D2 -> D1`
+  phantoms), notes `sweep-overlapped-feed-absorb` when a `FeedAbsorb` path was
+  unchanged in the sweep, and on any non-`None` `SweepPrefixLoss` clears
+  `served` and `served_mirror` and holds `committed_sweep_*` so neither
+  fast-path named reads nor sibling sweeps adopt an unverified commit.
 - **Rebaseline concurrent overlays.** When `commit_rebaseline` hits
   `ConcurrentPaths` and preserves a concurrent overlay onto `fresh` for
   re-queued verification, it notes `rebaseline-preserved-concurrent-overlay` so

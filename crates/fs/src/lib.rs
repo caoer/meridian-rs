@@ -1651,6 +1651,9 @@ struct PrefixOverlay {
     /// they keep their reads and mark `Untrusted` via an overlap loss. Sweeps
     /// prepared at or after `finished_at` ignore this entry.
     finished_at: ObservationOrder,
+    /// `DomainCache::mut_seq` when this prefix window was recorded (after all
+    /// member `absorb_leaf` / `absorb_remove` calls of that prefix apply).
+    at_mut_seq: u64,
 }
 
 /// Concurrent prefix notes relative to a sweep's `started_order`.
@@ -1658,6 +1661,8 @@ struct RecentPrefixes {
     /// Prefixes observed strictly after `sweep_started` (`sweep_started < started_at`):
     /// suppressed on commit.
     suppress: std::collections::BTreeSet<PathBuf>,
+    /// `at_mut_seq` recorded for each suppressed prefix in [`Self::suppress`].
+    suppress_mut_seq: std::collections::HashMap<PathBuf, u64>,
     /// Prefixes whose observation window overlapped `sweep_started`
     /// (`started_at <= sweep_started < finished_at`): sweep keeps its reads
     /// and notes `unwatched-look-overlapped-sweep` so guard currency stays
@@ -1688,10 +1693,25 @@ enum PathOverlayKind {
     FeedEcho,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RecentPathOverlay {
-    mut_seq: u64,
-    kind: PathOverlayKind,
+    write_door: u64,
+    feed_absorb: u64,
+    feed_echo: u64,
+}
+
+impl RecentPathOverlay {
+    fn max_seq(self) -> u64 {
+        self.write_door.max(self.feed_absorb).max(self.feed_echo)
+    }
+
+    fn set_kind(&mut self, kind: PathOverlayKind, seq: u64) {
+        match kind {
+            PathOverlayKind::WriteDoor => self.write_door = seq,
+            PathOverlayKind::FeedAbsorb => self.feed_absorb = seq,
+            PathOverlayKind::FeedEcho => self.feed_echo = seq,
+        }
+    }
 }
 
 /// What the memo took from the disk itself while sweeps ran, each with the
@@ -3004,19 +3024,49 @@ impl DomainCache {
             }
         }
         self.restored_unobserved = false;
-        self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(out.sweep_start_seq);
-        self.committed_sweep_order = self.committed_sweep_order.max(out.started_order);
-        self.observe_seq += 1;
-        self.observed_membership_seq = self.membership_seq;
-        self.mut_seq += 1;
-        self.release_sweep_guard(out.guard);
-        let root = self.served_fold(version);
+        let root = self.finalize_sweep_commit(
+            out.guard,
+            out.sweep_start_seq,
+            out.started_order,
+            prefix_loss,
+            version,
+        );
         Ok((
             SweepCommit::Committed(root),
             SweepCleanup {
                 _old_dirs: Some(old_dirs),
             },
         ))
+    }
+
+    fn finalize_sweep_commit(
+        &mut self,
+        guard: SweepGuard,
+        sweep_start_seq: u64,
+        started_order: ObservationOrder,
+        prefix_loss: SweepPrefixLoss,
+        version: u32,
+    ) -> model::MerkleRoot {
+        self.observe_seq += 1;
+        self.observed_membership_seq = self.membership_seq;
+        self.mut_seq += 1;
+        self.release_sweep_guard(guard);
+        if prefix_loss == SweepPrefixLoss::None {
+            self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(sweep_start_seq);
+            self.committed_sweep_order = self.committed_sweep_order.max(started_order);
+            self.served_fold(version)
+        } else {
+            // An unverified commit (scope-change concurrent prefix, overlapped
+            // look, or overlapped feed-absorb) must neither publish into
+            // `served`/`served_mirror` (fast-path named reads) nor advance
+            // `committed_sweep_*` so sibling sweeps cannot yield to it.
+            self.served = None;
+            *self
+                .served_mirror
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            model::RootVersion::law2(version).token(self.tree.fingerprint())
+        }
     }
 
     fn apply_sweep_leaves(
@@ -3184,6 +3234,7 @@ impl DomainCache {
             existing.prefix_seq = self.prefix_seq;
             existing.started_at = existing.started_at.max(started_at);
             existing.finished_at = existing.finished_at.max(finished_at);
+            existing.at_mut_seq = self.mut_seq;
             return;
         }
         if self.recent_overlays.prefixes.len() >= RECENT_OVERLAY_CAP {
@@ -3197,6 +3248,7 @@ impl DomainCache {
                 prefix_seq: self.prefix_seq,
                 started_at,
                 finished_at,
+                at_mut_seq: self.mut_seq,
             },
         );
     }
@@ -3266,12 +3318,7 @@ impl DomainCache {
         self.mut_seq += 1;
         if self.active_sweeps.load(Ordering::Acquire) > 0 {
             if let Some(entry) = self.recent_overlays.paths.get_mut(rel) {
-                entry.mut_seq = self.mut_seq;
-                // A same-digest feed echo must not downgrade an existing
-                // WriteDoor or FeedAbsorb entry for the same path.
-                if kind != PathOverlayKind::FeedEcho {
-                    entry.kind = kind;
-                }
+                entry.set_kind(kind, self.mut_seq);
             } else {
                 if self.recent_overlays.paths.len() >= RECENT_OVERLAY_CAP {
                     // Evict the oldest half by sequence number so freshly started
@@ -3281,22 +3328,18 @@ impl DomainCache {
                         .recent_overlays
                         .paths
                         .values()
-                        .map(|e| e.mut_seq)
+                        .map(|e| e.max_seq())
                         .collect();
                     let mid = seqs.len() / 2;
                     let (_, &mut cutoff, _) = seqs.select_nth_unstable(mid);
                     self.recent_overlays
                         .paths
-                        .retain(|_, entry| entry.mut_seq > cutoff);
+                        .retain(|_, entry| entry.max_seq() > cutoff);
                     self.evicted_mut_seq = self.evicted_mut_seq.max(cutoff);
                 }
-                self.recent_overlays.paths.insert(
-                    rel.to_path_buf(),
-                    RecentPathOverlay {
-                        mut_seq: self.mut_seq,
-                        kind,
-                    },
-                );
+                let mut entry = RecentPathOverlay::default();
+                entry.set_kind(kind, self.mut_seq);
+                self.recent_overlays.paths.insert(rel.to_path_buf(), entry);
             }
         } else {
             self.clear_idle_overlay_tracking();
@@ -3313,6 +3356,7 @@ impl DomainCache {
             return None;
         }
         let mut suppress = std::collections::BTreeSet::new();
+        let mut suppress_mut_seq = std::collections::HashMap::new();
         let mut overlapped = std::collections::BTreeSet::new();
         for (path, entry) in &self.recent_overlays.prefixes {
             if entry.prefix_seq <= since_prefix {
@@ -3320,12 +3364,14 @@ impl DomainCache {
             }
             if sweep_started < entry.started_at {
                 suppress.insert(path.clone());
+                suppress_mut_seq.insert(path.clone(), entry.at_mut_seq);
             } else if sweep_started < entry.finished_at {
                 overlapped.insert(path.clone());
             }
         }
         Some(RecentPrefixes {
             suppress,
+            suppress_mut_seq,
             overlapped,
         })
     }
@@ -3344,18 +3390,28 @@ impl DomainCache {
         let mut absorb_paths = std::collections::BTreeSet::new();
         let mut echo_paths = std::collections::BTreeSet::new();
         for (path, entry) in &self.recent_overlays.paths {
-            if entry.mut_seq <= since_mut {
+            if entry.max_seq() <= since_mut {
                 continue;
             }
             paths.insert(path.clone());
-            match entry.kind {
-                PathOverlayKind::WriteDoor => {}
-                PathOverlayKind::FeedAbsorb => {
+            let covered_at = |seq: u64| -> bool {
+                !recent.suppress_mut_seq.is_empty()
+                    && path.ancestors().any(|dir| {
+                        recent
+                            .suppress_mut_seq
+                            .get(dir)
+                            .is_some_and(|&at_seq| seq <= at_seq)
+                    })
+            };
+            if entry.feed_absorb > since_mut && entry.feed_absorb > entry.write_door {
+                if !covered_at(entry.feed_absorb) {
                     absorb_paths.insert(path.clone());
                 }
-                PathOverlayKind::FeedEcho => {
-                    echo_paths.insert(path.clone());
-                }
+            } else if entry.write_door > since_mut {
+                // Governed write-door overlay after sweep start wins (even if a
+                // same-digest feed echo of that write later landed).
+            } else if entry.feed_echo > since_mut && !covered_at(entry.feed_echo) {
+                echo_paths.insert(path.clone());
             }
         }
         let overlapped = !recent.overlapped.is_empty();
@@ -16434,5 +16490,144 @@ mod stable_trust_tests {
         assert!(within.is_some());
         assert_ne!(within.unwrap(), first);
         assert_eq!(cache.leaves_read(), reads_before + 5);
+    }
+
+    /// PR #711 R1 P0: a pre-`S2` `WriteDoor` overlay retained while an
+    /// overlapping sweep `S1` keeps `active_sweeps >= 1` must NOT bleed its
+    /// `WriteDoor` kind onto a post-`S2` `FeedEcho` (`note_concurrent_path`)
+    /// and cause `S2` to drop fresher disk bytes and commit a torn `Trusted`
+    /// root.
+    #[test]
+    fn pr711_r1_p0_pre_sweep_write_door_plus_post_sweep_feed_echo_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("a.md"), "# v1\n").unwrap();
+        std::fs::write(dir.path().join("b.md"), "# b1\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let mut cache = DomainCache::new();
+        cache.root(&root).unwrap();
+
+        // S1 keeps active_sweeps == 1 so RecentOverlays::paths is retained across S2's start.
+        let scope1 = crate::domain::Scope::load(&root).unwrap();
+        let _s1 = cache.prepare_root_sweep(&root, scope1);
+
+        // WriteDoor writes a.md = v2 BEFORE S2 starts.
+        let v2 = b"# v2\n";
+        let v2_digest = model::leaf_digest(v2);
+        std::fs::write(dir.path().join("a.md"), v2).unwrap();
+        cache.overlay_leaf(Path::new("a.md"), v2_digest).unwrap();
+
+        // S2 starts after the WriteDoor; disk advances to (a=v3, b=b2) and S2 reads both.
+        let scope2 = crate::domain::Scope::load(&root).unwrap();
+        let prep2 = cache.prepare_root_sweep(&root, scope2);
+        std::fs::write(dir.path().join("a.md"), b"# v3 newer\n").unwrap();
+        std::fs::write(dir.path().join("b.md"), b"# b2 newer\n").unwrap();
+        let out2 = prep2.run(&root).unwrap();
+
+        // FeedEcho of W's earlier v2 arrives DURING S2.
+        cache.note_concurrent_path(Path::new("a.md"));
+
+        // S2 must Retry rather than treating the post-S2 FeedEcho as a post-S2 WriteDoor
+        // and committing torn (a=v2, b=b2) as Trusted.
+        let commit = cache.try_commit_root_sweep(out2).unwrap();
+        assert!(
+            matches!(commit, crate::SweepCommit::Retry),
+            "post-S2 FeedEcho must not inherit pre-S2 WriteDoor kind and commit torn root: got {commit:?}"
+        );
+    }
+
+    /// PR #711 R1 P1: when `plan_sweep_skip` returns `OverlappedAbsorb`,
+    /// `try_commit_root_sweep_deferred` must clear `served` and `served_mirror`
+    /// and leave `committed_sweep_start_seq` / `committed_sweep_order` unchanged
+    /// so fast-path named reads and sibling sweeps never adopt the unverified commit.
+    #[test]
+    fn pr711_r1_p1_overlapped_absorb_clears_served_mirror_and_holds_committed_sweep_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("a.md"), "# v1\n").unwrap();
+        std::fs::write(dir.path().join("b.md"), "# b1\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let mut cache = DomainCache::new();
+        cache.root(&root).unwrap();
+        let mirror = cache.served_mirror();
+        assert!(
+            mirror.read().unwrap().is_some(),
+            "baseline root populates served_mirror"
+        );
+        let committed_seq_before = cache.committed_sweep_start_seq;
+        let committed_order_before = cache.committed_sweep_order;
+
+        // Sweep S runs while a.md is unchanged on disk (so a.md is in neither moved nor vanished),
+        // while a concurrent FeedAbsorb changes a.md in the memo (modeling ABA / unseen absorb).
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, scope);
+        let out = prep.run(&root).unwrap();
+        assert!(out.moved.is_empty() && out.vanished.is_empty());
+
+        let aba_digest = model::leaf_digest(b"# v2 aba\n");
+        cache.absorb_leaf(Path::new("a.md"), aba_digest).unwrap();
+
+        let commit = cache.try_commit_root_sweep(out).unwrap();
+        assert!(matches!(commit, crate::SweepCommit::Committed(_)));
+        assert!(
+            matches!(
+                cache.guard_currency(),
+                stable::GuardCurrency::Untrusted { .. }
+            ),
+            "OverlappedAbsorb must mark memo Untrusted"
+        );
+        assert!(
+            cache.served.is_none(),
+            "OverlappedAbsorb must clear cache.served"
+        );
+        assert!(
+            mirror.read().unwrap().is_none(),
+            "OverlappedAbsorb must clear served_mirror"
+        );
+        assert_eq!(
+            cache.committed_sweep_start_seq, committed_seq_before,
+            "OverlappedAbsorb must not advance committed_sweep_start_seq"
+        );
+        assert_eq!(
+            cache.committed_sweep_order, committed_order_before,
+            "OverlappedAbsorb must not advance committed_sweep_order"
+        );
+    }
+
+    /// Guard for the §6.4 suppressed-prefix carve-out: a standalone `FeedAbsorb`
+    /// landing AFTER `note_concurrent_prefix("d")` (`seq > prefix.at_mut_seq`)
+    /// is not covered by the earlier prefix check and must still force `Retry`
+    /// when an in-flight sweep reads fresher disk bytes.
+    #[test]
+    fn pr711_post_prefix_standalone_feed_absorb_still_retries_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::create_dir_all(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/a.md"), "# v1\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let mut cache = DomainCache::new();
+        cache.root(&root).unwrap();
+
+        let scope = crate::domain::Scope::load(&root).unwrap();
+        let prep = cache.prepare_root_sweep(&root, scope);
+
+        // Post-sweep prefix note on "d" records at_mut_seq before the later absorb.
+        cache.note_concurrent_prefix(Path::new("d"));
+
+        // Later standalone FeedAbsorb on d/a.md = v2 (seq > prefix.at_mut_seq),
+        // then disk advances to v3 before sweep reads d/a.md.
+        let v2_digest = model::leaf_digest(b"# v2\n");
+        cache.absorb_leaf(Path::new("d/a.md"), v2_digest).unwrap();
+        std::fs::write(dir.path().join("d/a.md"), b"# v3 fresher\n").unwrap();
+        let out = prep.run(&root).unwrap();
+
+        let commit = cache.try_commit_root_sweep(out).unwrap();
+        assert!(
+            matches!(commit, crate::SweepCommit::Retry),
+            "post-prefix standalone FeedAbsorb with seq > at_mut_seq must still Retry: got {commit:?}"
+        );
     }
 }
