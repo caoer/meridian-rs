@@ -932,17 +932,21 @@ engine-side.
   `feed_echo_seq` for same-digest feed echoes) so a pre-sweep `WriteDoor` or
   `FeedAbsorb` retained across overlapping sweeps never bleeds onto a
   post-sweep `FeedEcho`. `PrefixOverlay` records `at_mut_seq` when a whole
-  directory prefix is checked so member absorbs/echoes at or before a strictly
-  post-sweep suppressed prefix (§6.4 prefix-removal ladder) stay covered by
-  that prefix and commit `Trusted` without retry while later standalone absorbs
-  still retry. `try_commit_root_sweep_deferred` keeps post-sweep write-door
-  overlays without retry, returns `SweepCommit::Retry` whenever the sweep's
-  moved or vanished entries disagree with a concurrent standalone `FeedAbsorb`
-  or `FeedEcho` (preventing torn `Trusted` commits and `D1 -> D2 -> D1`
-  phantoms), notes `sweep-overlapped-feed-absorb` when a `FeedAbsorb` path was
-  unchanged in the sweep, and on any non-`None` `SweepPrefixLoss` clears
-  `served` and `served_mirror` and holds `committed_sweep_*` so neither
-  fast-path named reads nor sibling sweeps adopt an unverified commit.
+  directory prefix is checked (preserving the earliest `started_at` on window
+  merge) and `RootSweepOutput` stamps `finished_order` after all off-lock disk
+  reads complete: a prefix suppresses a sweep only when
+  `finished_order < started_at` (§6.4 prefix-removal ladder), while any sweep
+  whose read interval overlaps `[started_at, finished_at)` records
+  `OverlappedLook`. `try_commit_root_sweep_deferred` keeps post-sweep
+  `WriteDoor` overlays without retry, unconditionally checks every post-sweep
+  non-`WriteDoor` `FeedAbsorb` and `FeedEcho` (evaluated independently, never
+  exempted by prefix coverage) and returns `SweepCommit::Retry` on any digest
+  disagreement in `moved`/`vanished` or any uncovered unseen/ABA `FeedAbsorb`,
+  and on any non-`None` `SweepPrefixLoss` clears `served` and `served_mirror`
+  and holds `committed_sweep_*`. `DomainCache::served_fold` never populates
+  `served` or `served_mirror` while `guard_currency() != GuardCurrency::Trusted`,
+  so subsequent `overlay_root()` calls cannot republish an unverified root into
+  fast-path named reads until `Trusted` is restored.
 - **Rebaseline concurrent overlays.** When `commit_rebaseline` hits
   `ConcurrentPaths` and preserves a concurrent overlay onto `fresh` for
   re-queued verification, it notes `rebaseline-preserved-concurrent-overlay` so
