@@ -791,22 +791,23 @@ impl WorkspaceFeed {
                     ));
                 }
             }
-            std::mem::take(&mut s.unwatched.looked)
+            if !s.unwatched.looked.is_empty() && memo.overlay_scope().is_err() {
+                if refuse_collapse {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "refusing cold-memo unwatched enter under bounded/quiesced apply",
+                    ));
+                }
+                if memo.sweep_in_flight() {
+                    memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+                }
+                s.unwatched.looked.clear();
+                BTreeMap::new()
+            } else {
+                std::mem::take(&mut s.unwatched.looked)
+            }
         };
         let (looked, differ) = if looked.is_empty() {
-            (BTreeMap::new(), Vec::new())
-        } else if memo.overlay_scope().is_err() {
-            if refuse_collapse {
-                let mut s = self.lock_state();
-                Self::restore_looked_into(&mut s.unwatched, looked);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "refusing cold-memo unwatched enter under bounded/quiesced apply",
-                ));
-            }
-            if memo.sweep_in_flight() {
-                memo.feed_gen().note_loss("cold-sweep-unwatched-look");
-            }
             (BTreeMap::new(), Vec::new())
         } else {
             let differ = self.diff_looked_map(memo, &looked);
@@ -1053,11 +1054,6 @@ impl WorkspaceFeed {
     #[cfg(test)]
     pub(crate) fn unwatched_epoch_for_test(&self) -> u64 {
         self.lock_state().unwatched.epochs()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn dirty_contains_for_test(&self, rel: &Path) -> bool {
-        self.lock_state().dirty.contains(rel)
     }
 }
 

@@ -2608,6 +2608,17 @@ impl WorkspaceFeed {
         self.sync.answer_parked(&s);
     }
 
+    /// Test seam: whether `rel` is currently queued in `s.dirty`.
+    #[cfg(test)]
+    pub(crate) fn dirty_contains_for_test(&self, rel: &Path) -> bool {
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dirty
+            .contains(rel)
+    }
+
     /// Test seam: rewrite the §6.7 cookie holdoff width.
     #[cfg(test)]
     fn set_cookie_holdoff(&self, width: Duration) {
