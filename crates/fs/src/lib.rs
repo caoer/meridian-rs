@@ -9222,7 +9222,9 @@ impl StagedSet {
                 Ok(None) => {}
                 Err(e) => {
                     syncs.dirs.clear();
-                    on_event(SetCommitEvent::BeforeRollback);
+                    if i > 0 {
+                        on_event(SetCommitEvent::BeforeRollback);
+                    }
                     let restore = self.restore_renamed(i);
                     self.discard();
                     return Err(rollback_error(
@@ -9245,7 +9247,9 @@ impl StagedSet {
             }
             if let Err(e) = self.verify_receipt().and_then(|()| rename_only(staged)) {
                 syncs.dirs.clear();
-                on_event(SetCommitEvent::BeforeRollback);
+                if !self.contents.is_empty() {
+                    on_event(SetCommitEvent::BeforeRollback);
+                }
                 let restore = self.restore_renamed(self.contents.len());
                 self.discard();
                 return Err(rollback_error(&e, &staged.dst, "receipt rename", &restore));

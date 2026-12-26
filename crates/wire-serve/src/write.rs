@@ -390,22 +390,25 @@ impl WriteCacheHandle<'_> {
 ///   `feed.lock()` or checking deadline/stopping — once the first rename has
 ///   landed (`caller::landed`), an in-flight commit must finish rather than
 ///   aborting mid-sequence on graceful shutdown or deadline expiry.
-/// - On [`fs::SetCommitEvent::BeforeRollback`], drop `memo` so rollback
-///   `honest_sync` + `fsync_dir` never run under `Mutex<DomainCache>`.
+/// - On [`fs::SetCommitEvent::BeforeRollback`], mark `memo_dropped` and drop
+///   `memo` so rollback `honest_sync` + `fsync_dir` never run under
+///   `Mutex<DomainCache>` and the error path reconciles any observation that
+///   landed while `memo` was unlocked.
 fn handle_set_commit_event<'d>(
     memo: &mut Option<fs::MemoGuard<'d, fs::DomainCache>>,
     door: &'d WriteCacheHandle<'_>,
-    barrier_ran: &mut bool,
+    memo_dropped: &mut bool,
     event: fs::SetCommitEvent,
 ) {
     match event {
         fs::SetCommitEvent::Barrier(syncs) => {
-            *barrier_ran = true;
+            *memo_dropped = true;
             drop(memo.take());
             syncs.flush();
             *memo = Some(fs::lock_memo(&door.cache));
         }
         fs::SetCommitEvent::BeforeRollback => {
+            *memo_dropped = true;
             drop(memo.take());
         }
     }
@@ -413,14 +416,26 @@ fn handle_set_commit_event<'d>(
 
 /// Reconcile `DomainCache` after a post-rename commit rollback: a concurrent
 /// reader or feed may have observed already-renamed files while `memo` was
-/// dropped at a durability barrier, so note a loss and re-absorb the live
-/// restored bytes for every candidate path in this workspace (PR #686 R1 P1).
+/// dropped at a durability barrier or `BeforeRollback`, so note a loss, restore
+/// the live state (re-observing the workspace if a domain config file was
+/// among the rolled-back targets), and fold `overlay_root()` so `served_mirror`
+/// never retains a rolled-back phantom root (PR #686 R1/R2 P1).
 fn reconcile_memo_after_rollback(root: &fs::WorkspaceRoot, cache: &WriteCache, paths: &[&Path]) {
     let mut memo = fs::lock_memo(cache);
     memo.feed_gen().note_loss("write-door-commit-rollback");
+    if paths
+        .iter()
+        .any(|p| p.0 == fs::domain::DOMAIN_CONFIG_PATH || p.0 == fs::domain::CONFIG_FILE_NAME)
+    {
+        if memo.overlay_scope().is_ok() {
+            let _ = memo.root(root);
+        }
+        return;
+    }
     for path in paths {
         let _ = absorb_live_leaf(root, &mut memo, path);
     }
+    let _ = memo.overlay_root();
 }
 
 /// How a commit gets its hold: taken by the seam right before the renames,
@@ -2297,17 +2312,17 @@ fn splice_commit_only_lock(
             list
         });
         let mut memo = Some(memo);
-        let mut barrier_ran = false;
+        let mut memo_dropped = false;
         pending_syncs = match guard
             .take()
             .expect("staged commit present")
             .commit_with_defer_dir_sync_with_hook(staged_members, births, |event| {
-                handle_set_commit_event(&mut memo, door, &mut barrier_ran, event);
+                handle_set_commit_event(&mut memo, door, &mut memo_dropped, event);
             }) {
             Ok(syncs) => syncs,
             Err(e) => {
                 drop(memo);
-                if barrier_ran {
+                if memo_dropped {
                     reconcile_memo_after_rollback(root, &door.cache, &targets);
                 }
                 return Err(commit_io_to_wire_in_root(root, &e, &args.path));
@@ -4479,14 +4494,14 @@ fn commit_set<'s>(
         }
         list
     });
-    let mut barrier_ran = false;
+    let mut memo_dropped = false;
     pending_syncs = match staged.commit_defer_dir_sync_with_hook(|event| {
-        handle_set_commit_event(&mut memo, door, &mut barrier_ran, event);
+        handle_set_commit_event(&mut memo, door, &mut memo_dropped, event);
     }) {
         Ok(syncs) => syncs,
         Err(e) => {
             drop(memo);
-            if barrier_ran {
+            if memo_dropped {
                 reconcile_memo_after_rollback(root, &door.cache, &rollback_targets);
             }
             return Err(CommitSetError::Io(e));
@@ -11191,17 +11206,17 @@ fn commit_batch<'s>(
         }
         list
     });
-    let mut barrier_ran = false;
+    let mut memo_dropped = false;
     pending_syncs = match staged
         .take()
         .expect("staged commit present")
         .commit_with_leading_defer_dir_sync_with_hook(replaces, Vec::new(), Vec::new(), |event| {
-            handle_set_commit_event(&mut memo, door, &mut barrier_ran, event);
+            handle_set_commit_event(&mut memo, door, &mut memo_dropped, event);
         }) {
         Ok(syncs) => syncs,
         Err(e) => {
             drop(memo);
-            if barrier_ran {
+            if memo_dropped {
                 reconcile_memo_after_rollback(root, &door.cache, &rollback_targets);
             }
             return Err(CommitError::Io(e));

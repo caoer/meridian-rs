@@ -1402,7 +1402,7 @@ fn leading_promotion_barrier_finishes_when_feed_stops_and_deadline_expires() {
     };
     // Sleep past deadline during the G3 barrier fsync while the feed would
     // refuse a second `feed.lock()` (simulating graceful shutdown + deadline).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
     let synced = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let synced_h = Arc::clone(&synced);
     let slept = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1411,7 +1411,8 @@ fn leading_promotion_barrier_finishes_when_feed_stops_and_deadline_expires() {
         move |p| {
             synced_h.lock().unwrap().push(p.to_path_buf());
             if !slept_h.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(150));
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(remaining + std::time::Duration::from_millis(30));
             }
         },
         || {
@@ -2157,11 +2158,14 @@ fn non_barrier_rollback_reconciles_memo_and_mirror() {
         Some(model::leaf_digest(READ.as_bytes())),
         "non-barrier rollback must reconcile area/target.md in DomainCache"
     );
+    let expected_live = fs::DomainCache::default()
+        .root(&root)
+        .expect("fresh live root");
     let mirrored = memo.served_mirror().read().unwrap().clone();
     assert_eq!(
         mirrored,
-        Some(head),
-        "non-barrier rollback must refresh served_mirror to the restored root"
+        Some(expected_live),
+        "non-barrier rollback must refresh served_mirror to the live restored root"
     );
 }
 
@@ -2225,10 +2229,19 @@ fn cross_mount_receipt_rollback_refreshes_served_mirror() {
         )
     });
     assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
-    let mirrored = cache.lock().unwrap().served_mirror().read().unwrap().clone();
+    let expected_live = fs::DomainCache::default()
+        .root(&root)
+        .expect("fresh live root");
+    let mirrored = cache
+        .lock()
+        .unwrap()
+        .served_mirror()
+        .read()
+        .unwrap()
+        .clone();
     assert_eq!(
         mirrored,
-        Some(head),
+        Some(expected_live),
         "reconcile_memo_after_rollback must update served_mirror off the rolled-back phantom root"
     );
 }
@@ -2338,10 +2351,13 @@ fn domain_config_rollback_restores_scope_and_mirror() {
         Some(model::leaf_digest(READ.as_bytes())),
         "reconcile_memo_after_rollback must restore domain membership after domain config rollback"
     );
+    let expected_live = fs::DomainCache::default()
+        .root(&root)
+        .expect("fresh live root");
     let mirrored = memo.served_mirror().read().unwrap().clone();
     assert_eq!(
         mirrored,
-        Some(head),
+        Some(expected_live),
         "reconcile_memo_after_rollback must restore served_mirror after domain config rollback"
     );
 }
