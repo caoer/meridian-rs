@@ -6633,6 +6633,133 @@ mod tests {
             "parked reader must apply late dirty hint and restore outsider bytes from disk"
         );
     }
+
+    /// PR #728 R3 P1 #1 (`registry.rs:2405`) + `lock_current` `WorkspaceBusy` rate:
+    /// an ordinary watcher event arriving while `apply_paths_unlocked_inner` is
+    /// off-lock in `read_paths_off_lock` must NOT downgrade `Applied::Members(1)`
+    /// into `Applied::Requeued(1)` and cause `lock_current` to answer `WouldBlock`
+    /// (which the write door maps to `ErrorCode::WorkspaceBusy`).
+    #[test]
+    fn lock_current_does_not_refuse_workspace_busy_on_ordinary_watcher_event_during_apply() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(
+            tmp.path(),
+            &[
+                ("area/a.md", "# A\n\ninitial\n"),
+                ("area/b.md", "# B\n\ninitial\n"),
+            ],
+        );
+        let reg = Arc::new(registry_in(tmp.path()));
+        reg.register(&ws.0);
+        let (ring, cache) = reg
+            .door_pair_within(&ws.0, Some(crate::registry::DOOR_COOKIE_TIMEOUT), true)
+            .unwrap();
+        let _sub = ring.subscribe();
+        let _ = ring.prime(&ws, &reg).unwrap();
+        let feed = reg.live_feed(&ws.0).expect("live feed");
+        let _ = reg.domain_cache(&ws.0);
+
+        // Part 1 (deterministic parked): 20 runs where an ordinary watcher event
+        // on `area/b.md` arrives while `lock_current` is off-lock applying `area/a.md`.
+        const DET_RUNS: usize = 20;
+        let mut det_busy = 0usize;
+        let mut det_ok = 0usize;
+        for i in 0..DET_RUNS {
+            write(&ws.0, "area/a.md", &format!("# A\n\ndet-{i}\n"));
+            feed.note_dirty([Path::new("area/a.md")]);
+
+            let (arrived_tx, arrived_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *reg.pause_in_feed_apply.lock().unwrap() = Some((ws.0.clone(), arrived_tx, release_rx));
+
+            let reg_bg = Arc::clone(&reg);
+            let ws_bg = ws.clone();
+            let cache_bg = Arc::clone(&cache);
+            let feed_bg = Arc::clone(&feed);
+            let h = std::thread::spawn(move || {
+                lock_current(
+                    &reg_bg,
+                    &ws_bg,
+                    &cache_bg,
+                    &cache_bg,
+                    Some(&feed_bg),
+                    crate::registry::DOOR_COOKIE_TIMEOUT,
+                )
+                .map(|_| ())
+            });
+
+            arrived_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("lock_current must park in apply_paths_unlocked_inner");
+            // Ordinary watcher event on an unrelated member while off-lock.
+            write(&ws.0, "area/b.md", &format!("# B\n\ndet-bg-{i}\n"));
+            feed.note_dirty([Path::new("area/b.md")]);
+            let _ = release_tx.send(());
+
+            match h.join().unwrap() {
+                Ok(()) => det_ok += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => det_busy += 1,
+                Err(e) => panic!("unexpected lock_current error on det iter {i}: {e}"),
+            }
+            let _ = reg.domain_cache(&ws.0);
+        }
+
+        // Part 2 (unpaused live concurrent load): 200 `lock_current` calls while a
+        // background thread continuously writes `area/b.md` and feeds ordinary dirty events.
+        const LIVE_RUNS: usize = 200;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let ws_bg = ws.clone();
+        let feed_bg = Arc::clone(&feed);
+        let bg_writer = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                n += 1;
+                write(&ws_bg.0, "area/b.md", &format!("# B\n\nlive-bg-{n}\n"));
+                feed_bg.note_dirty([Path::new("area/b.md")]);
+            }
+        });
+
+        let mut live_busy = 0usize;
+        let mut live_ok = 0usize;
+        for i in 0..LIVE_RUNS {
+            write(&ws.0, "area/a.md", &format!("# A\n\nlive-{i}\n"));
+            feed.note_dirty([Path::new("area/a.md")]);
+            match lock_current(
+                &reg,
+                &ws,
+                &cache,
+                &cache,
+                Some(&feed),
+                crate::registry::DOOR_COOKIE_TIMEOUT,
+            ) {
+                Ok((memo, cleanup)) => {
+                    drop(memo);
+                    drop(cleanup);
+                    live_ok += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => live_busy += 1,
+                Err(e) => panic!("unexpected lock_current error on live iter {i}: {e}"),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        bg_writer.join().unwrap();
+
+        eprintln!(
+            "lock_current WorkspaceBusy rate: det={det_busy}/{DET_RUNS} (ok={det_ok}), live={live_busy}/{LIVE_RUNS} (ok={live_ok})"
+        );
+        assert_eq!(
+            det_busy, 0,
+            "ordinary watcher event during apply caused {det_busy}/{DET_RUNS} spurious WorkspaceBusy in lock_current"
+        );
+        assert_eq!(
+            live_busy, 0,
+            "concurrent ordinary watcher load caused {live_busy}/{LIVE_RUNS} spurious WorkspaceBusy in lock_current"
+        );
+    }
 }
 
 #[cfg(test)]

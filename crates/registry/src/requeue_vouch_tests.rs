@@ -796,3 +796,207 @@ fn barrier_note_dirty_under_memo_during_unrelated_paths_apply_must_not_vouch_sta
         );
     }
 }
+
+/// PR #728 R3 P1 #1 (`registry.rs:2405`): an ordinary watcher event /
+/// `feed.note_dirty` arriving while `apply_paths_unlocked_inner` is off-lock
+/// in `read_paths_off_lock` must NOT downgrade a clean `Applied::Members(n)`
+/// into `Applied::Requeued(n)` or make `door_observation_probe` return
+/// `VouchedProbe::Unproven`. Only `BarrierDirtyHint::note_dirty_under_memo`
+/// (`note_barrier_dirty`) may trigger that downgrade.
+#[test]
+fn ordinary_note_dirty_during_unrelated_paths_apply_must_not_downgrade_to_requeued() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = write_two_file_ws(
+        home.path(),
+        "ws-pr728-r3-p1-1",
+        &plan_page("August"),
+        "# Other\n\nv0\n",
+    );
+    let (_r0, cache, feed) = warm_and_vouch(&reg, &ws);
+
+    // Sub-case A: direct `apply_pending_and_lock_inner` must return
+    // `Applied::Members(1)`, NOT `Applied::Requeued(1)`, when an ordinary
+    // `feed.note_dirty` arrives during `read_paths_off_lock`.
+    {
+        std::fs::write(ws.join("notes/other.md"), "# Other\n\nv1\n").unwrap();
+        feed.note_dirty([Path::new("notes/other.md")]);
+
+        let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+        let r_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let cache_bg = Arc::clone(&cache);
+        let feed_bg = Arc::clone(&feed);
+        let caller = std::thread::spawn(move || {
+            let (_memo, applied, _cleanup) = apply_pending_and_lock_inner(
+                &ws_bg,
+                &cache_bg,
+                &feed_bg,
+                Some(WAIT),
+                ApplyMode::Full,
+                None,
+                Some(&r_bg.pause_in_feed_apply),
+            )
+            .expect("apply_pending_and_lock_inner");
+            applied
+        });
+
+        arrived
+            .recv_timeout(WAIT)
+            .expect("apply_pending_and_lock_inner must park in apply_paths_unlocked_inner");
+        // Ordinary OS watcher event / `note_dirty` on an unrelated path while off-lock.
+        std::fs::write(ws.join("notes/plan.md"), plan_page("September")).unwrap();
+        feed.note_dirty([Path::new("notes/plan.md")]);
+        release.now();
+
+        let applied = caller.join().unwrap();
+        assert_eq!(
+            applied,
+            Some(feed::Applied::Members(1)),
+            "ordinary note_dirty during read_paths_off_lock must NOT downgrade Applied::Members(1) to Requeued"
+        );
+        // Drain `notes/plan.md` before Sub-case B.
+        let _ = reg.domain_cache(&ws);
+    }
+
+    // Sub-case B: `door_observation_probe` must stay `Vouched`, NOT fall back
+    // to `Unproven` (whole-tree floor sweep) on an ordinary concurrent dirty event.
+    {
+        std::fs::write(ws.join("notes/other.md"), "# Other\n\nv2\n").unwrap();
+        feed.note_dirty([Path::new("notes/other.md")]);
+
+        let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
+        let r_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let cache_bg = Arc::clone(&cache);
+        let caller =
+            std::thread::spawn(move || r_bg.door_observation_probe(&ws_bg, &cache_bg, WAIT));
+
+        arrived
+            .recv_timeout(WAIT)
+            .expect("door_observation_probe must park in apply_paths_unlocked_inner");
+        std::fs::write(ws.join("notes/plan.md"), plan_page("October")).unwrap();
+        feed.note_dirty([Path::new("notes/plan.md")]);
+        release.now();
+
+        let probe = caller.join().unwrap();
+        assert!(
+            matches!(probe, VouchedProbe::Vouched(_)),
+            "ordinary note_dirty during read_paths_off_lock must NOT make door_observation_probe return Unproven, got {probe:?}"
+        );
+    }
+}
+
+/// PR #728 R3 P1 #3 (`registry.rs:8713-8782`, older `vouched-quiet-drops-locks P1`):
+/// `vouched_quiet_within` and `vouched_where` must evaluate `GuardCurrency::Trusted`
+/// and `stands(&memo)` under the SAME `MemoGuard` returned by
+/// `apply_pending_and_lock_inner`. Dropping `memo` and `apply_gate` before re-locking
+/// lets a concurrent `Barrier` -> `overlay_reserved` + `note_dirty_under_memo` slip
+/// into the gap and get vouched `true`.
+#[test]
+fn vouched_quiet_within_and_vouched_where_must_not_vouch_barrier_clobber_in_lock_gap() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let committed = plan_page("August");
+    let outsider = plan_page("September");
+    let other = "# Other\n\nv0\n";
+    let ws = write_two_file_ws(home.path(), "ws-pr728-r3-p1-3", &committed, other);
+    let (_r0, cache, feed) = warm_and_vouch(&reg, &ws);
+    let scope = fs::domain::Scope::load(&fs::WorkspaceRoot(ws.clone())).unwrap();
+    let clobbered_root = scratch_root(&committed, other);
+
+    // Outside edit absorbed so disk and memo hold `outsider` and `feed` is clean.
+    std::fs::write(ws.join("notes/plan.md"), &outsider).unwrap();
+    let _ = reg.currency_refresh(&ws, WAIT).unwrap();
+    assert_eq!(
+        cache
+            .lock()
+            .unwrap()
+            .leaf_digest(Path::new("notes/plan.md")),
+        Some(model::leaf_digest(outsider.as_bytes()))
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let false_within = Arc::new(AtomicUsize::new(0));
+    let false_where = Arc::new(AtomicUsize::new(0));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let reg_r = Arc::clone(&reg);
+        let ws_r = ws.clone();
+        let root_r = clobbered_root.clone();
+        let stop_r = Arc::clone(&stop);
+        let hits = Arc::clone(&false_within);
+        readers.push(std::thread::spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                if reg_r
+                    .vouched_quiet_within(&ws_r, &root_r, Some(WAIT))
+                    .unwrap_or(false)
+                {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    for _ in 0..2 {
+        let reg_r = Arc::clone(&reg);
+        let ws_r = ws.clone();
+        let root_r = clobbered_root.clone();
+        let scope_r = scope.clone();
+        let stop_r = Arc::clone(&stop);
+        let hits = Arc::clone(&false_where);
+        readers.push(std::thread::spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                if reg_r.vouched_quiet_under(&ws_r, &root_r, &scope_r) {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+
+    for _ in 0..120 {
+        // Restore clean outsider state so readers finish `apply_pending` with Clean.
+        {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_leaf(
+                Path::new("notes/plan.md"),
+                model::leaf_digest(outsider.as_bytes()),
+            )
+            .unwrap();
+            let _ = feed.take();
+        }
+        std::thread::sleep(Duration::from_micros(50));
+        // Exact mid-commit Barrier -> overlay_reserved + note_dirty_under_memo action.
+        {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_leaf(
+                Path::new("notes/plan.md"),
+                model::leaf_digest(committed.as_bytes()),
+            )
+            .unwrap();
+            assert_eq!(memo.overlay_root().unwrap(), clobbered_root);
+            assert_eq!(memo.served_cached(), Some(&clobbered_root));
+            feed.note_dirty([Path::new("notes/plan.md")]);
+            // Hold `cache` briefly so any reader in the drop/re-lock gap parks here.
+            std::thread::sleep(Duration::from_micros(400));
+        }
+        std::thread::sleep(Duration::from_micros(150));
+        if false_within.load(Ordering::Relaxed) > 0 && false_where.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+    let w_hits = false_within.load(Ordering::Relaxed);
+    let q_hits = false_where.load(Ordering::Relaxed);
+    eprintln!("vouched_quiet drop-relock gap false vouches: within={w_hits} under={q_hits}");
+    assert_eq!(
+        w_hits + q_hits,
+        0,
+        "vouched_quiet_within ({w_hits}) and vouched_quiet_under ({q_hits}) must NEVER vouch a Barrier-clobbered root across a lock-drop gap"
+    );
+}
