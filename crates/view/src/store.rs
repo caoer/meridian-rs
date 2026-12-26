@@ -4689,12 +4689,26 @@ impl SqlStore {
     }
 
     /// Disable `DuckDB`'s implicit shutdown checkpoint immediately before
-    /// dropping a store whose explicit pre-handover `CHECKPOINT` already
-    /// failed, leaving the intact WAL on disk for the next opener.
+    /// dropping a dirty or checkpoint-failed store, leaving the intact WAL on
+    /// disk for the next opener to replay.
     pub fn prepare_close_without_checkpoint(&mut self) {
-        let _ = self
+        if let Err(err) = self
             .conn
-            .execute_batch("PRAGMA disable_checkpoint_on_shutdown");
+            .execute_batch("PRAGMA disable_checkpoint_on_shutdown")
+            && !self.is_retired()
+        {
+            timing::say!(
+                "sql-cache: PRAGMA disable_checkpoint_on_shutdown failed on {} ({err}); \
+                 drop will fall back to implicit checkpoint",
+                self.file.display()
+            );
+        }
+    }
+
+    /// Current size in bytes of the companion `.wal` file on disk (0 if absent).
+    #[must_use]
+    pub fn wal_bytes(&self) -> u64 {
+        std::fs::metadata(wal_path(&self.file)).map_or(0, |m| m.len())
     }
 
     /// Whether this store is live and has neither uncheckpointed writes nor a
