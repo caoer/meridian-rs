@@ -1,7 +1,7 @@
-//! A cold build under the residency controller holds one member's bytes and
-//! tree at a time (merkle-spec §6.8), never the whole corpus. Measured with a
-//! counting allocator; this binary holds one test, so nothing else allocates
-//! while it measures.
+//! A cold build under the residency controller holds at most one member's bytes
+//! and tree per bounded worker (`2..=8` threads, merkle-spec §6.8), never the
+//! whole corpus. Measured with a counting allocator; this binary holds one
+//! test, so nothing else allocates while it measures.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
@@ -65,8 +65,8 @@ fn peak_of<T>(work: impl FnOnce() -> T) -> (T, usize) {
 }
 
 #[test]
-fn a_cold_build_holds_one_member_at_a_time() {
-    const MEMBERS: usize = 64;
+fn a_cold_build_holds_one_member_per_worker_at_a_time() {
+    const MEMBERS: usize = 256;
     let body = "a line with [[a link]] and **strong** text\n".repeat(256);
     let member = |n: usize| format!("# Member {n}\n\n{body}");
     let dir = tempfile::tempdir().unwrap();
@@ -109,14 +109,19 @@ fn a_cold_build_holds_one_member_at_a_time() {
 
     assert_eq!(built.parsed, MEMBERS);
     assert_eq!(built.root, fingerprint);
-    // One member's build, plus what a generation keeps per member (a slot
-    // and its index rows): far less than the members' own bytes. A build
-    // that kept each member's text or tree until the pass ended would add at
-    // least their sum.
+    // At most `workers` (`<= 8`) members' trees live simultaneously, plus per-
+    // worker 64 KiB raw-store scratch and what a generation keeps per member
+    // (a slot and its index rows): far below retaining all `MEMBERS` eager
+    // trees (`MEMBERS * single`).
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get().clamp(2, 8))
+        .min(MEMBERS);
     let raw: usize = (0..MEMBERS).map(|n| member(n).len()).sum();
+    let bound = workers * single + raw / 2;
     assert!(
-        peak < single + raw / 2,
-        "a cold build of {MEMBERS} members ({raw} bytes of text) peaked at {peak} bytes; one \
-         member's eager build costs {single}, so the build kept members it had finished"
+        peak < bound,
+        "a cold build of {MEMBERS} members ({raw} bytes of text, {workers} workers) peaked at \
+         {peak} bytes (bound {bound}); one member's eager build costs {single}, so the build kept \
+         members it had finished"
     );
 }

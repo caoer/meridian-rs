@@ -717,3 +717,123 @@ fn hosted_corpus_restore_measurement() {
         parse_cache::GENERATION
     );
 }
+
+#[test]
+fn parallel_adopt_matches_serial_on_duplicates_unserved_and_corrupt_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let cache_root = dir.path().join("cache");
+    disk::create_dir_all(&ws).unwrap();
+    disk::create_dir_all(&cache_root).unwrap();
+
+    // 40 distinct docs + 2 duplicate-content paths + 1 invalid UTF-8 file.
+    for i in 0..40 {
+        let p = ws.join(format!("notes/doc-{i:03}.md"));
+        disk::create_dir_all(p.parent().unwrap()).unwrap();
+        disk::write(
+            &p,
+            format!(
+                "---\naliases: [alias-{}, common]\n---\n# Doc {i}\nBody {i}\n",
+                i % 4
+            ),
+        )
+        .unwrap();
+    }
+    let dup = "---\naliases: [dup-a]\n---\n# Shared body\n";
+    disk::write(ws.join("notes/dup-1.md"), dup).unwrap();
+    disk::write(ws.join("notes/dup-2.md"), dup).unwrap();
+    disk::write(ws.join("notes/bad-utf8.md"), b"\xff\xfe\xfd").unwrap();
+
+    let ws = workspace::canonicalize(&ws).unwrap();
+
+    // Seed snapshot with a hosted registry.
+    let reg1 = hosted(dir.path(), "backing-1");
+    reg1.register(&ws);
+    let first = reg1.warm_or_build(&ws).unwrap();
+    assert_eq!(first, WarmOutcome::Built { docs: 42 });
+    reg1.save_checkpoints();
+    let expected_fp = reg1.engine_snapshot(&ws).unwrap().at_fingerprint.clone();
+    let expected_index = Arc::clone(&reg1.engine_snapshot(&ws).unwrap().index);
+    let snap_path = crate::parsed_cache::path(&reg1.cache_root, &ws);
+    drop(reg1);
+
+    // Clean restart under a fresh host adopts all 42 docs with 0 parses and identical index.
+    let reg2 = hosted(dir.path(), "backing-2");
+    reg2.register(&ws);
+    let second = reg2.warm_or_build(&ws).unwrap();
+    assert_eq!(second, WarmOutcome::Built { docs: 0 });
+    let eng2 = reg2.engine_snapshot(&ws).unwrap();
+    assert_eq!(eng2.at_fingerprint, expected_fp);
+    assert_eq!(eng2.index, expected_index);
+    assert!(eng2.unserved.contains_key("notes/bad-utf8.md"));
+    // PR #739 R1 P2: duplicate-content paths must each own a distinct Arc<Slot>
+    // so GenerationMap::heap_bytes_isolated never sees intra-map sharing.
+    let prior_slots = eng2.resident_prior().expect("hosted engine has slots").docs;
+    assert!(
+        !Arc::ptr_eq(
+            prior_slots.get("notes/dup-1.md").expect("dup-1 slot"),
+            prior_slots.get("notes/dup-2.md").expect("dup-2 slot"),
+        ),
+        "duplicate-content paths must hold distinct Arc<Slot> instances"
+    );
+    drop(reg2);
+
+    // Corrupt a byte inside the snapshot payload: parallel adopt marks incomplete
+    // and falls back to parsing only the damaged document(s), still producing
+    // the exact same fingerprint and index.
+    let mut bytes = disk::read(&snap_path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    disk::write(&snap_path, &bytes).unwrap();
+
+    let reg3 = hosted(dir.path(), "backing-3");
+    reg3.register(&ws);
+    let third = reg3.warm_or_build(&ws).unwrap();
+    let WarmOutcome::Built { docs } = third else {
+        panic!("expected Built after corrupt snapshot, got {third:?}");
+    };
+    assert!(
+        (1..42).contains(&docs),
+        "expected partial adopt + fallback parse, got docs={docs}"
+    );
+    let eng3 = reg3.engine_snapshot(&ws).unwrap();
+    assert_eq!(eng3.at_fingerprint, expected_fp);
+    assert_eq!(eng3.index, expected_index);
+}
+
+#[test]
+fn adopt_propagates_caller_cancellation_and_closed_store_without_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    disk::create_dir_all(&ws).unwrap();
+    for i in 0..8 {
+        disk::write(ws.join(format!("p{i}.md")), format!("# Page {i}\n")).unwrap();
+    }
+    let ws = workspace::canonicalize(&ws).unwrap();
+
+    let reg1 = hosted(dir.path(), "backing-cancel-1");
+    reg1.register(&ws);
+    assert_eq!(
+        reg1.warm_or_build(&ws).unwrap(),
+        WarmOutcome::Built { docs: 8 }
+    );
+    reg1.save_checkpoints();
+    let leaves = reg1.engine_snapshot(&ws).unwrap().leaves.clone();
+    let cache_root = reg1.cache_root.clone();
+    drop(reg1);
+
+    // Caller cancellation propagates as ConnectionAborted instead of Ok(None).
+    let reg2 = hosted(dir.path(), "backing-cancel-2");
+    let host2 = reg2.residency.as_ref().expect("hosted").clone();
+    let gone = fs::caller::watch(|| Some(fs::caller::Gone::Left));
+    let cancel_err = crate::parsed_cache::adopt(&cache_root, &ws, &leaves, &host2)
+        .expect_err("caller cancellation must propagate out of adopt");
+    assert_eq!(cancel_err.kind(), io::ErrorKind::ConnectionAborted);
+    drop(gone);
+
+    // Closed RawStore propagates as Interrupted instead of Ok(None).
+    host2.store.abort();
+    let closed_err = crate::parsed_cache::adopt(&cache_root, &ws, &leaves, &host2)
+        .expect_err("closed RawStore must propagate out of adopt");
+    assert_eq!(closed_err.kind(), io::ErrorKind::Interrupted);
+}

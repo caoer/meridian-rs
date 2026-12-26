@@ -238,12 +238,129 @@ pub(crate) enum NamedReadPins {
     CheckTargets,
 }
 
-/// One workspace's open SQL cache and the tick of its last use.
+/// One workspace's open SQL cache, its shared live file identity & fencer, its
+/// drop-completion tracker, and the tick of its last use.
 #[derive(Debug)]
 struct SqlHandle {
     snapshots: view::store::SnapshotReader,
     store: Arc<Mutex<view::store::SqlStore>>,
     used: u64,
+    file_id: view::store::SqlFileIdentity,
+    fencer: view::store::SqlFencer,
+    close_flight: Arc<SqlCloseFlight>,
+}
+
+/// Drop-completion barrier for a [`view::store::SqlStore`]: signaled ONLY by
+/// `SqlStore`'s final `on_closed` field after `DuckDB` finishes shutdown
+/// `CHECKPOINT`, database close, and OS file unlock.
+#[derive(Debug, Default)]
+struct SqlCloseState {
+    done: bool,
+    repromote_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct SqlCloseFlight {
+    state: Mutex<SqlCloseState>,
+    cv: Condvar,
+}
+
+impl SqlCloseFlight {
+    fn is_done(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .done
+    }
+
+    fn repromote_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .repromote_seq
+    }
+
+    fn mark_done(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.done = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.done {
+            state = self.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn note_repromoted(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.repromote_seq = state.repromote_seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn wait_until_closed_or_repromoted(&self, seen_seq: u64, deadline: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.done && state.repromote_seq == seen_seq {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, _) = self
+                .cv
+                .wait_timeout(state, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+        }
+        true
+    }
+
+    fn wait_for_caller(
+        &self,
+        caller_left: &(dyn Fn() -> bool + Sync),
+        deadline: Option<Instant>,
+    ) -> Result<(), SqlStoreError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.done {
+            if caller_left() || fs::caller::check().is_err() {
+                return Err(SqlStoreError::CallerLeft);
+            }
+            let step = match deadline {
+                Some(end) => {
+                    let Some(rem) = end.checked_duration_since(Instant::now()) else {
+                        return Err(SqlStoreError::TimedOut);
+                    };
+                    rem.min(Duration::from_millis(25))
+                }
+                None => Duration::from_millis(25),
+            };
+            let (guard, _) = self
+                .cv
+                .wait_timeout(state, step)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+        }
+        Ok(())
+    }
+}
+
+/// A [`SqlHandle`] removed from `sql_stores` whose `SqlStore::drop` has not
+/// yet returned: either an idle handle currently dropping off-lock (with
+/// `store: Weak::new()`) or an in-use handle detached by `unregister` (with a
+/// live `Weak` eligible for same-inode reuse and re-promotion).
+#[derive(Debug)]
+struct DetachedSqlHandle {
+    file_id: view::store::SqlFileIdentity,
+    fencer: view::store::SqlFencer,
+    store: Weak<Mutex<view::store::SqlStore>>,
+    snapshots: view::store::SnapshotReader,
+    flight: Arc<SqlCloseFlight>,
+}
+
+struct UnregisterSqlDetach {
+    handle: Option<SqlHandle>,
+    open_flight: Option<Arc<SqlOpenFlight>>,
+    detached_fencers: Vec<view::store::SqlFencer>,
+    closing_flights: Vec<Arc<SqlCloseFlight>>,
 }
 
 /// Published memo `Arc` paired with the workspace root's Unix `(dev, ino)`
@@ -498,9 +615,13 @@ pub struct Registry {
     /// [`crate::residency::SqlBudget`] closes the least recently used one.
     sql_stores: Mutex<HashMap<PathBuf, SqlHandle>>,
     /// Workspaces currently executing [`view::store::SqlStore::open_limited`]
-    /// outside `sql_stores`. Lock order: ALWAYS `sql_stores` before
-    /// `sql_opening`, and NEVER hold either across `open_limited` or `cv.wait`.
+    /// outside `sql_stores`. Lock order: ALWAYS `inner -> engines -> sql_stores`
+    /// `-> sql_opening -> sql_closing`, and NEVER hold any of these across
+    /// `SqlStore::drop`, `open_limited`, or `cv.wait`.
     sql_opening: Mutex<HashMap<PathBuf, Arc<SqlOpenFlight>>>,
+    /// Removed `SqlHandle`s whose `SqlStore::drop` has not yet returned (both
+    /// off-lock idle drops and in-use handles detached by `unregister`).
+    sql_closing: Mutex<HashMap<PathBuf, Vec<DetachedSqlHandle>>>,
     /// High-water `engine_seq` synced into each workspace's `SqlStore`,
     /// preserved across idle-close/LRU eviction and cleared only on
     /// `unregister`, so a reopened store cannot be rolled back by a late
@@ -1857,26 +1978,6 @@ pub(crate) enum ApplyMode {
     BoundedNonCollapsing,
 }
 
-fn bounded_refusal_reason(
-    pending: &feed::Pending,
-    refuse_collapse: bool,
-    bounded: bool,
-) -> Option<&'static str> {
-    match pending {
-        feed::Pending::All(_) if refuse_collapse => Some("collapsing feed event"),
-        feed::Pending::Paths(paths) if bounded && paths.len() > MAX_VOUCH_DIRTY_PATHS => {
-            Some("unbounded dirty paths")
-        }
-        feed::Pending::Updates {
-            paths,
-            removed_prefixes,
-        } if bounded && (!removed_prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS) => {
-            Some("unbounded dirty updates or removed prefixes")
-        }
-        _ => None,
-    }
-}
-
 /// Un-droppable, non-`Copy` proof that a published [`fs::DomainCache`] matched
 /// `workspace`'s recorded root identity at the borrow point, carrying the Unix
 /// `(dev, ino)` so every lock and commit point can re-verify
@@ -2026,7 +2127,9 @@ fn apply_pending_and_lock_inner<'a>(
     // commit so no concurrent voucher sees `Pending::Clean` and vouches an
     // older root before this apply commits.
     let _apply_guard = feed.lock_apply(left())?;
-    let (mut held_memo, looked, pending) = if feed.has_unwatched_looked() {
+    let (mut held_memo, looked, pending, watcher_paths, barrier_gen) = if feed
+        .has_unwatched_looked()
+    {
         let mut memo = fs::lock_within(cache, left())?;
         if !check_apply_root(workspace, expected_root) {
             drop(memo);
@@ -2047,25 +2150,18 @@ fn apply_pending_and_lock_inner<'a>(
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
         }
-        // `enter_unlisted_bounded` checks `s.doubt`, `s.removed_prefixes`,
-        // `MAX_VOUCH_DIRTY_PATHS`, and `DIRTY_CAP` atomically under
-        // `sync.state` before draining `unwatched.looked` or inserting diffs,
-        // restoring `looked` intact on refusal so bounded/non-collapsing modes
-        // never overflow `s.dirty` or lose `looked`.
-        let looked = feed.enter_unlisted_bounded(
-            &mut memo,
-            refuse_collapse,
-            bounded.then_some(MAX_VOUCH_DIRTY_PATHS),
-        )?;
-        let pending = feed.take();
-        if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
-            feed.restore_unwatched_looked(looked);
-            feed.requeue_pending(pending);
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("refusing {reason} under bounded/quiesced apply"),
-            ));
-        }
+        // `enter_unlisted_and_take_bounded_with_barrier_gen` checks `s.doubt`,
+        // `s.removed_prefixes`, `MAX_VOUCH_DIRTY_PATHS`, and `DIRTY_CAP` AND
+        // takes `pending` + `barrier_dirty_gen` atomically under ONE
+        // `sync.state` lock, keeping `watcher_paths` separate from synthetic
+        // unwatched diffs so refusals never overflow `s.dirty`, leak synthetic
+        // paths, or bump `unwatched.epoch`.
+        let (looked, pending, watcher_paths, barrier_gen) = feed
+            .enter_unlisted_and_take_bounded_with_barrier_gen(
+                &mut memo,
+                refuse_collapse,
+                bounded.then_some(MAX_VOUCH_DIRTY_PATHS),
+            )?;
         if pending == feed::Pending::Clean {
             if !check_apply_root(workspace, expected_root) {
                 feed.restore_unwatched_looked(looked);
@@ -2079,16 +2175,12 @@ fn apply_pending_and_lock_inner<'a>(
             looked.note_prefixes(&mut memo);
             return Ok((memo, None, feed::ApplyCleanup::default()));
         }
-        (Some(memo), looked, pending)
+        (Some(memo), looked, pending, watcher_paths, barrier_gen)
     } else {
-        let pending = feed.take();
-        if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
-            feed.requeue_pending(pending);
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("refusing {reason} under bounded/quiesced apply"),
-            ));
-        }
+        let (pending, barrier_gen) = feed.take_bounded_with_barrier_gen(
+            refuse_collapse,
+            bounded.then_some(MAX_VOUCH_DIRTY_PATHS),
+        )?;
         if pending == feed::Pending::Clean {
             let memo = fs::lock_within(cache, left())?;
             if !check_apply_root(workspace, expected_root) {
@@ -2099,15 +2191,63 @@ fn apply_pending_and_lock_inner<'a>(
                     "workspace root replaced before empty-pending apply return",
                 ));
             }
+            // Re-check `barrier_dirty_gen` UNDER `Mutex<DomainCache>` (zero
+            // disk I/O, zero mutation): a concurrent write door finishing a
+            // mid-commit durability barrier may have clobbered `memo` via
+            // `overlay_reserved` and queued `note_barrier_dirty` while we were
+            // parked on `cache` (strict lock order
+            // `apply_gate -> Mutex<DomainCache> -> sync.state`). Ordinary OS
+            // watcher events never bump `barrier_dirty_gen`, avoiding
+            // `s.helper` disk I/O and spurious re-takes on the fast clean path.
+            if feed.barrier_dirty_gen() == barrier_gen {
+                if refuse_pending_loss && memo.pending_losses() > 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "refusing quiesced apply on memo with pending losses",
+                    ));
+                }
+                return Ok((memo, None, feed::ApplyCleanup::default()));
+            }
             if refuse_pending_loss && memo.pending_losses() > 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "refusing quiesced apply on memo with pending losses",
                 ));
             }
-            return Ok((memo, None, feed::ApplyCleanup::default()));
+            if skip_on_pending_loss && memo.pending_losses() > 0 {
+                return Ok((memo, None, feed::ApplyCleanup::default()));
+            }
+            let (late, late_barrier_gen) = feed.take_bounded_with_barrier_gen(
+                refuse_collapse,
+                bounded.then_some(MAX_VOUCH_DIRTY_PATHS),
+            )?;
+            if late == feed::Pending::Clean {
+                return Ok((memo, None, feed::ApplyCleanup::default()));
+            }
+            let watcher_paths = match &late {
+                feed::Pending::Paths(paths) | feed::Pending::Updates { paths, .. } => paths.clone(),
+                feed::Pending::Clean | feed::Pending::All(_) => Vec::new(),
+            };
+            (
+                Some(memo),
+                feed::UnwatchedLooked::default(),
+                late,
+                watcher_paths,
+                late_barrier_gen,
+            )
+        } else {
+            let watcher_paths = match &pending {
+                feed::Pending::Paths(paths) | feed::Pending::Updates { paths, .. } => paths.clone(),
+                feed::Pending::Clean | feed::Pending::All(_) => Vec::new(),
+            };
+            (
+                None,
+                feed::UnwatchedLooked::default(),
+                pending,
+                watcher_paths,
+                barrier_gen,
+            )
         }
-        (None, feed::UnwatchedLooked::default(), pending)
     };
     let was_pending_all = matches!(pending, feed::Pending::All(_));
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
@@ -2164,8 +2304,10 @@ fn apply_pending_and_lock_inner<'a>(
             held_memo,
             feed,
             paths,
+            watcher_paths,
             Vec::new(),
             looked,
+            barrier_gen,
             was_pending_all,
             mode,
             expected_root,
@@ -2183,8 +2325,10 @@ fn apply_pending_and_lock_inner<'a>(
             held_memo,
             feed,
             paths,
+            watcher_paths,
             feed::dedup_sorted_prefixes(removed_prefixes),
             looked,
+            barrier_gen,
             was_pending_all,
             mode,
             expected_root,
@@ -2319,14 +2463,27 @@ enum RetryLookedOutcome {
     RefuseWouldBlock(&'static str),
 }
 
+fn filter_watcher_paths(paths: Vec<PathBuf>, watcher_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let watcher_set: BTreeSet<&Path> = watcher_paths.iter().map(PathBuf::as_path).collect();
+    paths
+        .into_iter()
+        .filter(|p| watcher_set.contains(p.as_path()))
+        .collect()
+}
+
 /// Re-diff drained unwatched listings against the updated `memo` and enforce
 /// `ApplyMode::BoundedNonCollapsing` / `ApplyMode::NonCollapsing` caps before
 /// retrying an unlocked paths apply.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal retry-merge helper sharing unlocked apply state"
+)]
 fn merge_looked_for_retry(
     feed: &feed::WorkspaceFeed,
     memo: &mut fs::DomainCache,
     looked: &mut feed::UnwatchedLooked,
     mut paths: Vec<PathBuf>,
+    watcher_paths: &[PathBuf],
     prefixes: Vec<PathBuf>,
     bounded: bool,
     refuse_collapse: bool,
@@ -2336,7 +2493,7 @@ fn merge_looked_for_retry(
             if bounded || refuse_collapse {
                 feed.restore_unwatched_looked(std::mem::take(looked));
                 feed.requeue_pending(feed::Pending::Updates {
-                    paths,
+                    paths: filter_watcher_paths(paths, watcher_paths),
                     removed_prefixes: prefixes,
                 });
                 return RetryLookedOutcome::RefuseWouldBlock(
@@ -2354,12 +2511,12 @@ fn merge_looked_for_retry(
                 merged.extend(extra);
                 if merged.len().saturating_add(prefixes.len()) > feed::DIRTY_CAP {
                     if bounded || refuse_collapse {
-                        // `restore_unwatched_looked` keeps `extra` derivable from
-                        // `looked`; requeuing only original `paths` + `prefixes`
-                        // avoids overflowing `DIRTY_CAP` inside `requeue_pending`.
+                        // `restore_unwatched_looked` keeps synthetic unwatched diffs
+                        // derivable from `looked`; requeuing only watcher-originated
+                        // paths + `prefixes` avoids overflowing `DIRTY_CAP`.
                         feed.restore_unwatched_looked(std::mem::take(looked));
                         feed.requeue_pending(feed::Pending::Updates {
-                            paths,
+                            paths: filter_watcher_paths(paths, watcher_paths),
                             removed_prefixes: prefixes,
                         });
                         return RetryLookedOutcome::RefuseWouldBlock(
@@ -2376,7 +2533,7 @@ fn merge_looked_for_retry(
                 if bounded && (!prefixes.is_empty() || merged.len() > MAX_VOUCH_DIRTY_PATHS) {
                     feed.restore_unwatched_looked(std::mem::take(looked));
                     feed.requeue_pending(feed::Pending::Updates {
-                        paths,
+                        paths: filter_watcher_paths(paths, watcher_paths),
                         removed_prefixes: prefixes,
                     });
                     return RetryLookedOutcome::RefuseWouldBlock(
@@ -2389,9 +2546,15 @@ fn merge_looked_for_retry(
         }
     }
     if bounded && (!prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS) {
+        let had_looked = !looked.is_empty();
         feed.restore_unwatched_looked(std::mem::take(looked));
+        let requeue_paths = if had_looked {
+            filter_watcher_paths(paths, watcher_paths)
+        } else {
+            paths
+        };
         feed.requeue_pending(feed::Pending::Updates {
-            paths,
+            paths: requeue_paths,
             removed_prefixes: prefixes,
         });
         return RetryLookedOutcome::RefuseWouldBlock(
@@ -2413,8 +2576,10 @@ fn apply_paths_unlocked_inner<'a>(
     mut held_memo: Option<fs::MemoGuard<'a, fs::DomainCache>>,
     feed: &feed::WorkspaceFeed,
     mut cur_paths: Vec<PathBuf>,
+    mut watcher_paths: Vec<PathBuf>,
     mut cur_prefixes: Vec<PathBuf>,
     mut looked: feed::UnwatchedLooked,
+    barrier_gen_at_take: u64,
     was_pending_all: bool,
     mode: ApplyMode,
     expected_root: Option<&CheckedRoot>,
@@ -2435,8 +2600,11 @@ fn apply_paths_unlocked_inner<'a>(
     for attempt in 0..MAX_UNLOCKED_APPLY_ATTEMPTS {
         let mut rollback = PendingRollback {
             feed,
+            // Requeue ONLY watcher-originated `watcher_paths` alongside
+            // `looked`: synthetic unwatched diffs remain re-derivable from
+            // `looked` and must not be injected into `s.dirty` on rollback.
             pending: Some(feed::Pending::Updates {
-                paths: cur_paths.clone(),
+                paths: watcher_paths.clone(),
                 removed_prefixes: cur_prefixes.clone(),
             }),
             looked: std::mem::take(&mut looked),
@@ -2487,11 +2655,17 @@ fn apply_paths_unlocked_inner<'a>(
                 requeue_prefixes,
             } if can_retry => {
                 applied_acc.add(n);
+                // Narrow `watcher_paths` to the watcher-originated paths still
+                // remaining in `requeue_dirty` so a later `PendingRollback` or
+                // terminal `CommitPathsOutcome::Retry` never re-queues already-
+                // applied paths into `s.dirty`.
+                watcher_paths = filter_watcher_paths(watcher_paths, &requeue_dirty);
                 match merge_looked_for_retry(
                     feed,
                     &mut memo,
                     &mut looked,
                     requeue_dirty,
+                    &watcher_paths,
                     requeue_prefixes,
                     bounded,
                     refuse_collapse,
@@ -2515,7 +2689,7 @@ fn apply_paths_unlocked_inner<'a>(
                 requeue_dirty,
                 requeue_prefixes,
             } => {
-                let applied = match applied {
+                let mut applied = match applied {
                     feed::Applied::Members(n) => {
                         feed::Applied::Members(applied_acc.take().saturating_add(n))
                     }
@@ -2524,11 +2698,38 @@ fn apply_paths_unlocked_inner<'a>(
                     }
                     other => other,
                 };
-                if matches!(applied, feed::Applied::Members(_)) {
-                    looked.note_prefixes(&mut memo);
-                } else if matches!(applied, feed::Applied::Requeued(_)) {
-                    feed.restore_unwatched_looked(looked);
+                // Re-check `barrier_dirty_gen` UNDER `Mutex<DomainCache>`: a
+                // concurrent write door finishing a mid-commit durability
+                // barrier may have clobbered `memo` via `overlay_reserved` and
+                // queued `note_barrier_dirty` while we were off-lock in
+                // `read_paths_off_lock` (across any retry attempt too;
+                // `barrier_gen_at_take` stays anchored to the original take).
+                // Ordinary OS watcher events never bump `barrier_dirty_gen`, so
+                // they never downgrade clean `Applied::Members(_)` to `Requeued(_)`.
+                if let feed::Applied::Members(n) = applied
+                    && feed.barrier_dirty_gen() != barrier_gen_at_take
+                {
+                    applied = feed::Applied::Requeued(n);
                 }
+                let requeue_dirty = if matches!(applied, feed::Applied::Members(_)) {
+                    looked.note_prefixes(&mut memo);
+                    requeue_dirty
+                } else if matches!(applied, feed::Applied::Requeued(_)) {
+                    let had_looked = !looked.is_empty();
+                    feed.restore_unwatched_looked(looked);
+                    if had_looked {
+                        // Synthetic unwatched diffs stay re-derivable from the
+                        // restored `looked`; requeue only watcher-originated
+                        // paths so `s.dirty` cannot overflow `DIRTY_CAP`.
+                        filter_watcher_paths(requeue_dirty, &watcher_paths)
+                    } else {
+                        requeue_dirty
+                    }
+                } else if !looked.is_empty() {
+                    filter_watcher_paths(requeue_dirty, &watcher_paths)
+                } else {
+                    requeue_dirty
+                };
                 if !requeue_dirty.is_empty() || !requeue_prefixes.is_empty() {
                     feed.requeue_pending(feed::Pending::Updates {
                         paths: requeue_dirty,
@@ -2547,6 +2748,7 @@ fn apply_paths_unlocked_inner<'a>(
                     &mut memo,
                     &mut looked,
                     paths,
+                    &watcher_paths,
                     kept_prefixes,
                     bounded,
                     refuse_collapse,
@@ -2566,15 +2768,15 @@ fn apply_paths_unlocked_inner<'a>(
                 }
             }
             feed::CommitPathsOutcome::Retry {
-                paths,
+                paths: _,
                 kept_prefixes,
             } if has_retry_attempt => {
                 if !kept_prefixes.is_empty() && memo.sweep_in_flight() {
                     memo.feed_gen().note_loss("requeue-removed-prefix");
                 }
-                if !paths.is_empty() || !kept_prefixes.is_empty() {
+                if !watcher_paths.is_empty() || !kept_prefixes.is_empty() {
                     feed.requeue_pending(feed::Pending::Updates {
-                        paths,
+                        paths: watcher_paths,
                         removed_prefixes: kept_prefixes,
                     });
                 }
@@ -2584,16 +2786,18 @@ fn apply_paths_unlocked_inner<'a>(
                 return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
             }
             feed::CommitPathsOutcome::Retry {
-                paths,
+                paths: _,
                 kept_prefixes,
             } => {
                 if !kept_prefixes.is_empty() && memo.sweep_in_flight() {
                     memo.feed_gen().note_loss("requeue-removed-prefix");
                 }
-                feed.requeue_pending(feed::Pending::Updates {
-                    paths,
-                    removed_prefixes: kept_prefixes,
-                });
+                if !watcher_paths.is_empty() || !kept_prefixes.is_empty() {
+                    feed.requeue_pending(feed::Pending::Updates {
+                        paths: watcher_paths,
+                        removed_prefixes: kept_prefixes,
+                    });
+                }
                 feed.restore_unwatched_looked(looked);
                 if bounded || refuse_collapse {
                     return Err(io::Error::new(
@@ -3268,6 +3472,11 @@ pub(crate) struct PreparedRings {
 pub(crate) enum SqlCloseRefused {
     /// At least one open cache is still held by an active query or compaction.
     InUse,
+    /// At least one dirty or checkpoint-failed cache refused
+    /// `PRAGMA disable_checkpoint_on_shutdown` (for example after a query ran
+    /// `SET lock_configuration=true`), so dropping it under `quiesce` would
+    /// trigger `DuckDB`'s unbounded implicit shutdown checkpoint.
+    DisableCheckpointFailed,
 }
 
 /// Lock `store` before `deadline`, polling with short sleeps so pre-handover
@@ -3353,6 +3562,7 @@ impl Registry {
             // each workspace's file.
             sql_stores: Mutex::new(HashMap::new()),
             sql_opening: Mutex::new(HashMap::new()),
+            sql_closing: Mutex::new(HashMap::new()),
             sql_synced_seqs: Mutex::new(HashMap::new()),
             sql_clock: AtomicU64::new(0),
             sql_compaction: crate::sql_compact::State::default(),
@@ -4101,17 +4311,37 @@ impl Registry {
     /// `store -> sql_stores` lock order, and holds no `Arc<Mutex<SqlStore>>`
     /// in the returned guards so [`Self::close_sql_stores`] still sees exact
     /// outstanding-handle counts.
+    /// Drains queued reads on every live SQL store (both `sql_stores` and
+    /// detached handles in `sql_closing`) through their lightweight
+    /// [`view::store::SqlFencer`] without cloning or upgrading
+    /// `Arc<Mutex<SqlStore>>` (so the quiesce/handover thread never becomes
+    /// the final `Arc` owner and never runs `SqlStore::drop` / shutdown
+    /// `CHECKPOINT`).
     pub(crate) fn begin_sql_read_drain(&self) -> Vec<view::store::ReadDrainGuard> {
-        let stores: Vec<Arc<Mutex<view::store::SqlStore>>> = self
-            .sql_stores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .map(|handle| Arc::clone(&handle.store))
-            .collect();
-        stores
+        let fencers: Vec<view::store::SqlFencer> = {
+            let stores = self
+                .sql_stores
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut closing = self
+                .sql_closing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Self::prune_sql_closing(&mut closing);
+            let mut out: Vec<view::store::SqlFencer> = stores
+                .values()
+                .map(|handle| handle.fencer.clone())
+                .collect();
+            for entries in closing.values() {
+                for entry in entries {
+                    out.push(entry.fencer.clone());
+                }
+            }
+            out
+        };
+        fencers
             .into_iter()
-            .filter_map(|store| store.try_lock().ok().map(|guard| guard.begin_read_drain()))
+            .filter_map(|fencer| fencer.begin_read_drain())
             .collect()
     }
 
@@ -4134,6 +4364,11 @@ impl Registry {
                     .sql_opening
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                let mut closing = self
+                    .sql_closing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                Self::prune_sql_closing(&mut closing);
                 for flight in opening.values() {
                     flight.cancelled.store(true, Ordering::Release);
                 }
@@ -4142,11 +4377,16 @@ impl Registry {
                     .filter(|(_, handle)| Arc::strong_count(&handle.store) == 1)
                     .map(|(key, _)| key.clone())
                     .collect();
+                let other_closing_empty = closing.is_empty();
                 let removed: Vec<SqlHandle> = idle_keys
                     .into_iter()
-                    .filter_map(|key| stores.remove(&key))
+                    .filter_map(|key| {
+                        let handle = stores.remove(&key)?;
+                        Self::push_closing_barrier(&mut closing, key, &handle);
+                        Some(handle)
+                    })
                     .collect();
-                let done = opening.is_empty() && stores.is_empty();
+                let done = opening.is_empty() && stores.is_empty() && other_closing_empty;
                 (done, removed)
             };
             // Skip DuckDB's unbounded implicit shutdown checkpoint on dirty or
@@ -4155,8 +4395,14 @@ impl Registry {
             // disk for the next daemon to replay.
             for handle in &dropped {
                 let mut store = handle.store.lock().unwrap_or_else(PoisonError::into_inner);
-                if !store.is_clean_for_close() || store.checkpoint_failed() {
-                    store.prepare_close_without_checkpoint();
+                if (!store.is_clean_for_close() || store.checkpoint_failed())
+                    && let Err(err) = store.prepare_close_without_checkpoint()
+                {
+                    timing::say!(
+                        "registry: stop sql close could not disable shutdown checkpoint \
+                         (retired={}): {err}; drop will fall back to implicit checkpoint",
+                        store.is_retired()
+                    );
                 }
             }
             drop(dropped);
@@ -4182,7 +4428,13 @@ impl Registry {
             .sql_opening
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut closing = self
+            .sql_closing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::prune_sql_closing(&mut closing);
         if !opening.is_empty()
+            || !closing.is_empty()
             || stores
                 .values()
                 .any(|handle| Arc::strong_count(&handle.store) > 1)
@@ -4193,13 +4445,6 @@ impl Registry {
         true
     }
 
-    /// Quiesced SQL close for succession (`docs/wire-contract.md` §A.3):
-    /// close open sql caches ONLY when no open is in flight and every open
-    /// cache is idle (`strong_count == 1`). Any cache that is dirty or marked
-    /// `checkpoint_failed` is closed with `PRAGMA disable_checkpoint_on_shutdown`
-    /// so closing under `quiesce` never triggers a blocking `DuckDB` checkpoint
-    /// and leaves the intact WAL on disk for the successor to replay (the same
-    /// rule [`Self::close_sql_stores_for_stop`] uses). Closes nothing on `Err`.
     fn try_lock_sql_store(
         store: &Mutex<view::store::SqlStore>,
     ) -> Option<(std::sync::MutexGuard<'_, view::store::SqlStore>, bool)> {
@@ -4210,6 +4455,20 @@ impl Registry {
         }
     }
 
+    /// Quiesced SQL close for succession (`docs/wire-contract.md` §A.3):
+    /// close open sql caches ONLY when no open is in flight, no detached or
+    /// off-lock closing handle is still live or mid-drop, and every open
+    /// cache is idle (`strong_count == 1`). Any cache that is dirty, marked
+    /// `checkpoint_failed`, or whose mutex was poisoned is prepared with
+    /// `PRAGMA disable_checkpoint_on_shutdown` before any store is dropped so
+    /// closing under `quiesce` never triggers a blocking `DuckDB` checkpoint
+    /// and leaves the intact WAL on disk for the successor to replay (the same
+    /// rule [`Self::close_sql_stores_for_stop`] uses). If
+    /// `PRAGMA disable_checkpoint_on_shutdown` fails on any store (for example
+    /// after `SET lock_configuration=true`), closes NOTHING and returns
+    /// [`SqlCloseRefused::DisableCheckpointFailed`] so the handover abandons
+    /// `quiesce` immediately instead of running an unbounded implicit
+    /// checkpoint. Closes nothing on `Err`.
     pub(crate) fn close_clean_sql_stores(&self) -> Result<(), SqlCloseRefused> {
         let mut stores = self
             .sql_stores
@@ -4219,7 +4478,12 @@ impl Registry {
             .sql_opening
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !opening.is_empty() {
+        let mut closing = self
+            .sql_closing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::prune_sql_closing(&mut closing);
+        if !opening.is_empty() || !closing.is_empty() {
             return Err(SqlCloseRefused::InUse);
         }
         for handle in stores.values() {
@@ -4230,17 +4494,31 @@ impl Registry {
                 return Err(SqlCloseRefused::InUse);
             }
         }
+        let mut prepared_dirty: Vec<(PathBuf, u64, bool)> = Vec::new();
         for (ws, handle) in &*stores {
-            if let Some((mut guard, poisoned)) = Self::try_lock_sql_store(&handle.store)
-                && (poisoned || !guard.is_clean_for_close() || guard.checkpoint_failed())
-            {
+            let Some((mut guard, poisoned)) = Self::try_lock_sql_store(&handle.store) else {
+                return Err(SqlCloseRefused::InUse);
+            };
+            if poisoned || !guard.is_clean_for_close() || guard.checkpoint_failed() {
                 let wal_bytes = guard.wal_bytes();
-                guard.prepare_close_without_checkpoint();
-                timing::say!(
-                    "registry: quiesced sql close skipped checkpoint on {} (wal_bytes={wal_bytes}, poisoned={poisoned})",
-                    ws.display()
-                );
+                if let Err(err) = guard.prepare_close_without_checkpoint() {
+                    guard.clear_checkpoint_failed();
+                    timing::say!(
+                        "registry: quiesced sql close refused — PRAGMA disable_checkpoint_on_shutdown \
+                         failed on {} (wal_bytes={wal_bytes}, poisoned={poisoned}, retired={}): {err}",
+                        ws.display(),
+                        guard.is_retired(),
+                    );
+                    return Err(SqlCloseRefused::DisableCheckpointFailed);
+                }
+                prepared_dirty.push((ws.clone(), wal_bytes, poisoned));
             }
+        }
+        for (ws, wal_bytes, poisoned) in prepared_dirty {
+            timing::say!(
+                "registry: quiesced sql close skipped checkpoint on {} (wal_bytes={wal_bytes}, poisoned={poisoned})",
+                ws.display()
+            );
         }
         stores.clear();
         Ok(())
@@ -4276,6 +4554,29 @@ impl Registry {
                 return false;
             }
         }
+        let closing_flights: Vec<(Arc<SqlCloseFlight>, u64)> = {
+            let mut closing = self
+                .sql_closing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Self::prune_sql_closing(&mut closing);
+            closing
+                .values()
+                .flat_map(|entries| {
+                    entries
+                        .iter()
+                        .map(|entry| (Arc::clone(&entry.flight), entry.flight.repromote_seq()))
+                })
+                .collect()
+        };
+        for (flight, seen_seq) in closing_flights {
+            if !flight.wait_until_closed_or_repromoted(seen_seq, overall_deadline) {
+                timing::say!(
+                    "registry: pre-handover sql checkpoint timed out waiting for detached/closing sql store"
+                );
+                return false;
+            }
+        }
         let open: Vec<(PathBuf, Arc<Mutex<view::store::SqlStore>>)> = self
             .sql_stores
             .lock()
@@ -4294,8 +4595,12 @@ impl Registry {
                 all_clean = false;
                 continue;
             };
+            if guard.fencer().is_fenced() || guard.fencer().is_detached() {
+                all_clean = false;
+                continue;
+            }
             if (guard.is_clean_for_close() && !guard.needs_body_text_rg_persist())
-                || guard.checkpoint_failed()
+                || (!guard.is_retired() && guard.checkpoint_failed())
             {
                 continue;
             }
@@ -4310,6 +4615,10 @@ impl Registry {
                     all_clean = false;
                     continue;
                 }
+                if guard.fencer().is_fenced() || guard.fencer().is_detached() {
+                    all_clean = false;
+                    continue;
+                }
                 if let Err(err) = guard.recover_retired() {
                     timing::say!(
                         "registry: pre-handover sql retired reopen failed on {}: {err}",
@@ -4320,7 +4629,7 @@ impl Registry {
                 }
             }
             if (guard.is_clean_for_close() && !guard.needs_body_text_rg_persist())
-                || guard.checkpoint_failed()
+                || (!guard.is_retired() && guard.checkpoint_failed())
             {
                 continue;
             }
@@ -4331,6 +4640,10 @@ impl Registry {
                     "registry: pre-handover sql checkpoint timed out draining reads on {}",
                     ws.display()
                 );
+                all_clean = false;
+                continue;
+            }
+            if guard.fencer().is_fenced() || guard.fencer().is_detached() {
                 all_clean = false;
                 continue;
             }
@@ -4349,6 +4662,10 @@ impl Registry {
                     }
                 }
                 Err(err) => {
+                    if guard.fencer().is_fenced() || guard.fencer().is_detached() {
+                        all_clean = false;
+                        continue;
+                    }
                     timing::say!(
                         "registry: pre-handover sql checkpoint failed on {}: {}; reopening cache \
                          and allowing handover close without checkpoint (WAL left for successor)",
@@ -4395,15 +4712,28 @@ impl Registry {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        let closed = idle_closable.len();
+        let mut closed = 0;
         for key in idle_closable {
-            if let Some(handle) = stores.remove(&key) {
-                if let Some((mut guard, poisoned)) = Self::try_lock_sql_store(&handle.store)
-                    && (poisoned || (!guard.is_clean_for_close() && guard.checkpoint_failed()))
-                {
-                    guard.prepare_close_without_checkpoint();
-                }
+            let can_close = stores.get(&key).is_some_and(|handle| {
+                Self::try_lock_sql_store(&handle.store).is_some_and(|(mut guard, poisoned)| {
+                    if (poisoned || (!guard.is_clean_for_close() && guard.checkpoint_failed()))
+                        && let Err(err) = guard.prepare_close_without_checkpoint()
+                    {
+                        guard.clear_checkpoint_failed();
+                        timing::say!(
+                            "registry: pre-handover idle sql close skipped {} — \
+                             PRAGMA disable_checkpoint_on_shutdown failed (poisoned={poisoned}, retired={}): {err}",
+                            key.display(),
+                            guard.is_retired(),
+                        );
+                        return false;
+                    }
+                    true
+                })
+            });
+            if can_close && let Some(handle) = stores.remove(&key) {
                 drop(handle);
+                closed += 1;
             }
         }
         closed
@@ -4500,9 +4830,138 @@ impl Registry {
         Ok(prepared)
     }
 
+    fn sql_file_identity(&self, workspace: &Path) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path = cache::drawer_dir(&self.cache_root, workspace)
+                .join(view::store::SQL_CACHE_FILENAME);
+            std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = workspace;
+            None
+        }
+    }
+
+    fn prune_sql_closing(closing: &mut HashMap<PathBuf, Vec<DetachedSqlHandle>>) {
+        closing.retain(|_, entries| {
+            entries.retain(|entry| !entry.flight.is_done());
+            !entries.is_empty()
+        });
+    }
+
+    fn prune_sql_closing_for(
+        closing: &mut HashMap<PathBuf, Vec<DetachedSqlHandle>>,
+        workspace: &Path,
+    ) {
+        if let Some(entries) = closing.get_mut(workspace) {
+            entries.retain(|entry| !entry.flight.is_done());
+            if entries.is_empty() {
+                closing.remove(workspace);
+            }
+        }
+    }
+
+    fn push_closing_barrier(
+        closing: &mut HashMap<PathBuf, Vec<DetachedSqlHandle>>,
+        workspace: PathBuf,
+        handle: &SqlHandle,
+    ) {
+        closing
+            .entry(workspace)
+            .or_default()
+            .push(DetachedSqlHandle {
+                file_id: handle.file_id.clone(),
+                fencer: handle.fencer.clone(),
+                store: Weak::new(),
+                snapshots: handle.snapshots.clone(),
+                flight: Arc::clone(&handle.close_flight),
+            });
+    }
+
+    fn push_detached_live(
+        closing: &mut HashMap<PathBuf, Vec<DetachedSqlHandle>>,
+        workspace: PathBuf,
+        handle: &SqlHandle,
+    ) {
+        handle.fencer.set_detached();
+        closing
+            .entry(workspace)
+            .or_default()
+            .push(DetachedSqlHandle {
+                file_id: handle.file_id.clone(),
+                fencer: handle.fencer.clone(),
+                store: Arc::downgrade(&handle.store),
+                snapshots: handle.snapshots.clone(),
+                flight: Arc::clone(&handle.close_flight),
+            });
+    }
+
+    fn detach_sql_handle_on_unregister(&self, key: &Path) -> UnregisterSqlDetach {
+        let mut stores = self
+            .sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let open_flight = {
+            let opening = self
+                .sql_opening
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            opening.get(key).map(|f| {
+                f.unregistered.store(true, Ordering::Release);
+                f.cancelled.store(true, Ordering::Release);
+                Arc::clone(f)
+            })
+        };
+        let handle = stores.remove(key);
+        self.snapshot_samples
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+        let mut closing = self
+            .sql_closing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::prune_sql_closing_for(&mut closing, key);
+        let mut detached_fencers = Vec::new();
+        let mut closing_flights = Vec::new();
+        if let Some(entries) = closing.get(key) {
+            for entry in entries {
+                entry.fencer.set_detached();
+                if entry.store.strong_count() > 0 {
+                    detached_fencers.push(entry.fencer.clone());
+                } else {
+                    closing_flights.push(Arc::clone(&entry.flight));
+                }
+            }
+        }
+        if let Some(handle) = &handle {
+            handle.fencer.set_detached();
+            if Arc::strong_count(&handle.store) > 1 {
+                Self::push_detached_live(&mut closing, key.to_path_buf(), handle);
+                detached_fencers.push(handle.fencer.clone());
+            } else {
+                Self::push_closing_barrier(&mut closing, key.to_path_buf(), handle);
+            }
+        }
+        UnregisterSqlDetach {
+            handle,
+            open_flight,
+            detached_fencers,
+            closing_flights,
+        }
+    }
+
     /// Close every open sql cache that no query or compaction currently holds,
     /// returning how many were closed. Active queries keep their handle; the
     /// next `sql` call reopens the cache file from disk.
+    ///
+    /// Registers a per-workspace [`SqlCloseFlight`] barrier in `sql_closing`
+    /// under lock, then drops the removed handles OFF-LOCK so `DuckDB`'s
+    /// shutdown `CHECKPOINT` never stalls unrelated workspaces while any
+    /// concurrent open on the same workspace waits for teardown to complete.
     #[must_use]
     pub fn close_idle_sql_stores(&self) -> usize {
         let dropped: Vec<SqlHandle> = {
@@ -4510,14 +4969,24 @@ impl Registry {
                 .sql_stores
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let mut closing = self
+                .sql_closing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Self::prune_sql_closing(&mut closing);
             let idle: Vec<PathBuf> = stores
                 .iter()
                 .filter(|(_, handle)| Arc::strong_count(&handle.store) == 1)
                 .map(|(key, _)| key.clone())
                 .collect();
-            idle.into_iter()
-                .filter_map(|key| stores.remove(&key))
-                .collect()
+            let mut removed = Vec::with_capacity(idle.len());
+            for key in idle {
+                if let Some(handle) = stores.remove(&key) {
+                    Self::push_closing_barrier(&mut closing, key, &handle);
+                    removed.push(handle);
+                }
+            }
+            removed
         };
         let count = dropped.len();
         drop(dropped);
@@ -4767,18 +5236,20 @@ impl Registry {
 
     /// [`Self::restore_parsed_prior`] under a residency host: the snapshot
     /// adopted into slots (merkle-spec §6.9, restore under a host).
+    /// Propagates caller cancellation and closed-store errors directly without
+    /// clearing `saved_parse` or falling back to a cold build.
     fn adopt_parsed_prior(
         &self,
         workspace: &Path,
         cache: &Mutex<fs::DomainCache>,
         host: &crate::residency::Host,
-    ) -> Option<crate::parsed_cache::Adopted> {
+    ) -> io::Result<Option<crate::parsed_cache::Adopted>> {
         let snap = cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .leaves_snapshot();
         let fresh = snap.leaf_digests();
-        let prior = crate::parsed_cache::adopt(&self.cache_root, workspace, &fresh, host);
+        let prior = crate::parsed_cache::adopt(&self.cache_root, workspace, &fresh, host)?;
         self.note_restored(
             workspace,
             prior
@@ -4786,7 +5257,7 @@ impl Registry {
                 .filter(|prior| prior.complete)
                 .map(|prior| prior.fingerprint.as_str()),
         );
-        prior
+        Ok(prior)
     }
 
     /// The next generation of `root` under `host` ([`resident_update`]): on a
@@ -4799,7 +5270,7 @@ impl Registry {
         cache: &Mutex<fs::DomainCache>,
     ) -> io::Result<fs::CorpusUpdate<crate::residency::catalog::Slots>> {
         let adopted = if prior.is_none() {
-            self.adopt_parsed_prior(&root.0, cache, host)
+            self.adopt_parsed_prior(&root.0, cache, host)?
         } else {
             None
         };
@@ -6229,11 +6700,13 @@ impl Registry {
 
     /// Evict least-recently-used idle open sql caches under `sql_stores` until
     /// `stores.len() + reserve <= budget.open_caches` or no idle handle remains.
-    fn evict_idle_sql_stores(
+    fn take_idle_sql_stores_over_budget(
         stores: &mut HashMap<PathBuf, SqlHandle>,
+        closing: &mut HashMap<PathBuf, Vec<DetachedSqlHandle>>,
         budget: crate::residency::SqlBudget,
         reserve: usize,
-    ) {
+    ) -> Vec<SqlHandle> {
+        let mut evicted = Vec::new();
         while stores.len() + reserve > budget.open_caches {
             let idle = stores
                 .iter()
@@ -6241,8 +6714,12 @@ impl Registry {
                 .min_by_key(|(_, handle)| handle.used)
                 .map(|(key, _)| key.clone());
             let Some(key) = idle else { break };
-            drop(stores.remove(&key));
+            if let Some(handle) = stores.remove(&key) {
+                Self::push_closing_barrier(closing, key, &handle);
+                evicted.push(handle);
+            }
         }
+        evicted
     }
 
     /// The workspace's resident sql cache handle (§ A.11), opened in its
@@ -6365,6 +6842,7 @@ impl Registry {
         require_registered_and_existing: bool,
     ) -> Result<Arc<Mutex<view::store::SqlStore>>, SqlStoreError> {
         let budget = self.sql_budget;
+        let mut need_reg_guard = false;
         loop {
             if require_registered_and_existing && !self.has_sql_cache_file(workspace) {
                 return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
@@ -6373,9 +6851,10 @@ impl Registry {
                 ))));
             }
             let tick = self.sql_clock.fetch_add(1, Ordering::Relaxed);
-            let flight = {
-                let reg_guard = require_registered_and_existing
+            let (flight, evicted_before_open) = {
+                let reg_guard = (require_registered_and_existing || need_reg_guard)
                     .then(|| self.inner.read().unwrap_or_else(PoisonError::into_inner));
+                need_reg_guard = false;
                 let eng_guard = require_registered_and_existing
                     .then(|| self.engines.read().unwrap_or_else(PoisonError::into_inner));
                 if let (Some(map), Some(engines)) = (&reg_guard, &eng_guard)
@@ -6415,16 +6894,33 @@ impl Registry {
                     .sql_opening
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                let mut closing = self
+                    .sql_closing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                Self::prune_sql_closing_for(&mut closing, workspace);
                 if let Some(store) = hit {
                     let opening_len = opening.len();
+                    let evicted = budget
+                        .map(|budget| {
+                            Self::take_idle_sql_stores_over_budget(
+                                &mut stores,
+                                &mut closing,
+                                budget,
+                                opening_len,
+                            )
+                        })
+                        .unwrap_or_default();
+                    drop(closing);
                     drop(opening);
+                    drop(stores);
                     drop(eng_guard);
                     drop(reg_guard);
-                    if let Some(budget) = budget {
-                        Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
-                    }
+                    drop(evicted);
                     return Ok(store);
                 }
+                // Check `sql_opening` BEFORE detached reuse/re-promotion so an
+                // in-flight open can never race and overwrite a re-promoted handle.
                 if let Some(existing) = opening.get(workspace) {
                     if require_registered_and_existing {
                         return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
@@ -6433,6 +6929,7 @@ impl Registry {
                         ))));
                     }
                     let wait_flight = Arc::clone(existing);
+                    drop(closing);
                     drop(opening);
                     drop(stores);
                     drop(eng_guard);
@@ -6467,6 +6964,172 @@ impl Registry {
                         FlightOutcome::Pending => unreachable!("wait_for_caller returned pending"),
                     }
                 }
+                // Inspect `sql_closing[workspace]` (every entry still has
+                // `!flight.is_done()`). Never open a fresh `SqlStore` at the
+                // same drawer path while ANY detached or closing handle still
+                // exists — even on a different/unlinked inode, because DuckDB
+                // accesses `.wal` and `recover_retired`/`recreate` by path.
+                if let Some(entries) = closing.get(workspace) {
+                    // 1. Closing-first: any handle already mid-Drop (`strong_count == 0`).
+                    //    Never call `Weak::upgrade()` here: dropping a temporary `Arc`
+                    //    if the last external caller releases concurrently would run
+                    //    `SqlStore::drop` (and shutdown `CHECKPOINT`) under these locks.
+                    if let Some(wait_close) = entries
+                        .iter()
+                        .find(|entry| entry.store.strong_count() == 0)
+                        .map(|entry| Arc::clone(&entry.flight))
+                    {
+                        if require_registered_and_existing {
+                            return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "sql preopen skipped: sql store closing in flight",
+                            ))));
+                        }
+                        drop(closing);
+                        drop(opening);
+                        drop(stores);
+                        drop(eng_guard);
+                        drop(reg_guard);
+                        wait_close.wait_for_caller(caller_left, deadline)?;
+                        continue;
+                    }
+                    // 2. Single live same-inode detached handle (Unix only, live
+                    //    `SqlStore::opened_file_id` matching disk): evaluate the
+                    //    full predicate BEFORE calling `Weak::upgrade()` so a
+                    //    rejected entry is never upgraded and dropped under lock.
+                    let current_file_id = self.sql_file_identity(workspace);
+                    let single_same_inode = if entries.len() == 1 {
+                        let entry = &entries[0];
+                        (!entry.fencer.is_fenced()
+                            && current_file_id.is_some()
+                            && entry.file_id.get() == current_file_id)
+                            .then(|| entry.store.upgrade())
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    if let Some(live) = single_same_inode {
+                        let is_registered = match &reg_guard {
+                            Some(map) => map.contains_key(workspace),
+                            None => match self.inner.try_read() {
+                                Ok(map) => map.contains_key(workspace),
+                                Err(std::sync::TryLockError::Poisoned(p)) => {
+                                    p.into_inner().contains_key(workspace)
+                                }
+                                Err(std::sync::TryLockError::WouldBlock) => {
+                                    drop(closing);
+                                    drop(opening);
+                                    drop(stores);
+                                    drop(eng_guard);
+                                    drop(reg_guard);
+                                    drop(live);
+                                    if caller_left() || fs::caller::check().is_err() {
+                                        return Err(SqlStoreError::CallerLeft);
+                                    }
+                                    if deadline.is_some_and(|end| Instant::now() >= end) {
+                                        return Err(SqlStoreError::TimedOut);
+                                    }
+                                    need_reg_guard = true;
+                                    continue;
+                                }
+                            },
+                        };
+                        if is_registered {
+                            if entries[0].fencer.try_clear_detached() {
+                                let entry = closing
+                                    .remove(workspace)
+                                    .expect("closing entry present")
+                                    .pop()
+                                    .expect("single entry present");
+                                entry.flight.note_repromoted();
+                                stores.insert(
+                                    workspace.to_path_buf(),
+                                    SqlHandle {
+                                        snapshots: entry.snapshots,
+                                        store: Arc::clone(&live),
+                                        used: tick,
+                                        file_id: entry.file_id,
+                                        fencer: entry.fencer,
+                                        close_flight: entry.flight,
+                                    },
+                                );
+                                let opening_len = opening.len();
+                                let evicted = budget
+                                    .map(|budget| {
+                                        Self::take_idle_sql_stores_over_budget(
+                                            &mut stores,
+                                            &mut closing,
+                                            budget,
+                                            opening_len,
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                drop(closing);
+                                drop(opening);
+                                drop(stores);
+                                drop(eng_guard);
+                                drop(reg_guard);
+                                drop(evicted);
+                                return Ok(live);
+                            }
+                            // Concurrent `fence()` raced in before `try_clear_detached`:
+                            // drop every registry lock BEFORE dropping `live` and
+                            // awaiting teardown off-lock (never drop `SqlStore` under lock
+                            // and never await `wait_close` while still holding `live`).
+                            let wait_entry = &entries[0];
+                            wait_entry.fencer.fence(
+                                "sql cache drawer replaced or unregistered; awaiting teardown",
+                            );
+                            let wait_close = Arc::clone(&wait_entry.flight);
+                            drop(closing);
+                            drop(opening);
+                            drop(stores);
+                            drop(eng_guard);
+                            drop(reg_guard);
+                            drop(live);
+                            if require_registered_and_existing {
+                                return Err(SqlStoreError::View(view::ViewError::Io(
+                                    io::Error::new(
+                                        io::ErrorKind::WouldBlock,
+                                        "sql preopen skipped: awaiting detached sql store teardown",
+                                    ),
+                                )));
+                            }
+                            wait_close.wait_for_caller(caller_left, deadline)?;
+                            continue;
+                        }
+                        drop(closing);
+                        drop(opening);
+                        drop(stores);
+                        drop(eng_guard);
+                        drop(reg_guard);
+                        return Ok(live);
+                    }
+                    // 3. Any live detached handle on a different/unlinked inode
+                    //    (or unknown/non-Unix identity, or multiple entries):
+                    //    fence every detached entry lock-free so active writers
+                    //    and reopens stop immediately, then wait off-lock for
+                    //    `SqlStore::drop` to return before opening a fresh store.
+                    for entry in entries {
+                        entry
+                            .fencer
+                            .fence("sql cache drawer replaced or unregistered; awaiting teardown");
+                    }
+                    let wait_close = Arc::clone(&entries[0].flight);
+                    if require_registered_and_existing {
+                        return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "sql preopen skipped: awaiting detached sql store teardown",
+                        ))));
+                    }
+                    drop(closing);
+                    drop(opening);
+                    drop(stores);
+                    drop(eng_guard);
+                    drop(reg_guard);
+                    wait_close.wait_for_caller(caller_left, deadline)?;
+                    continue;
+                }
                 if caller_left() || fs::caller::check().is_err() {
                     return Err(SqlStoreError::CallerLeft);
                 }
@@ -6484,19 +7147,27 @@ impl Registry {
                 let flight = Arc::new(SqlOpenFlight::default());
                 opening.insert(workspace.to_path_buf(), Arc::clone(&flight));
                 let opening_len = opening.len();
+                let evicted = budget
+                    .map(|budget| {
+                        Self::take_idle_sql_stores_over_budget(
+                            &mut stores,
+                            &mut closing,
+                            budget,
+                            opening_len,
+                        )
+                    })
+                    .unwrap_or_default();
+                drop(closing);
                 drop(opening);
+                drop(stores);
                 drop(eng_guard);
                 drop(reg_guard);
-                if let Some(budget) = budget {
-                    // Close LRU idle caches under `sql_stores` (with `sql_opening`
-                    // released so DuckDB teardown never blocks unrelated opens)
-                    // before spawning the open: the closed instance is gone before
-                    // anyone can reattach its file, so no file gets two instances.
-                    Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
-                }
-                flight
+                (flight, evicted)
             };
 
+            // Arm `FinishSqlOpen` BEFORE dropping `evicted_before_open` so even
+            // a panic during off-lock eviction removes `flight` from
+            // `sql_opening` and wakes all waiters.
             let mut finish_guard = FinishSqlOpen {
                 sql_opening: &self.sql_opening,
                 workspace: workspace.to_path_buf(),
@@ -6504,6 +7175,7 @@ impl Registry {
                 outcome: None,
                 finished: false,
             };
+            drop(evicted_before_open);
 
             #[cfg(test)]
             park_at(&self.pause_in_sql_open, workspace);
@@ -6531,7 +7203,21 @@ impl Registry {
                 }
             };
 
-            let mut pending = Some((snapshots, Arc::new(Mutex::new(store))));
+            let close_flight = Arc::new(SqlCloseFlight::default());
+            let close_signal = Arc::clone(&close_flight);
+            let mut store = store;
+            let file_id = store.file_identity();
+            let fencer = store.fencer();
+            store.set_on_closed(view::store::SqlCloseHook::new(move || {
+                close_signal.mark_done();
+            }));
+            let mut pending = Some((
+                snapshots,
+                Arc::new(Mutex::new(store)),
+                file_id,
+                fencer,
+                close_flight,
+            ));
             let published = {
                 let mut stores = self
                     .sql_stores
@@ -6542,19 +7228,24 @@ impl Registry {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if flight.cancelled.load(Ordering::Acquire)
+                    || stores.contains_key(workspace)
                     || (require_registered_and_existing
                         && (fs::caller::check().is_err()
                             || budget.is_some_and(|b| stores.len() >= b.open_caches)))
                 {
                     None
                 } else {
-                    let (snapshots, store) = pending.take().expect("pending handle present");
+                    let (snapshots, store, file_id, fencer, close_flight) =
+                        pending.take().expect("pending handle present");
                     stores.insert(
                         workspace.to_path_buf(),
                         SqlHandle {
                             snapshots,
                             store: Arc::clone(&store),
                             used: tick,
+                            file_id,
+                            fencer,
+                            close_flight,
                         },
                     );
                     if opening
@@ -8814,47 +9505,23 @@ impl Registry {
     /// `false` is not a fact about the corpus — it only means "do the real
     /// pass".
     pub(crate) fn vouched_quiet(&self, workspace: &Path, at: &model::MerkleRoot) -> bool {
-        self.vouched_where(workspace, |memo| memo.served_cached() == Some(at))
+        self.vouched_where_within(workspace, None, |memo| memo.served_cached() == Some(at))
+            .unwrap_or(false)
     }
 
     /// Bounded [`Self::vouched_quiet`] for middleware `ctx.sql` under a write
-    /// door's admission deadline: uses [`Self::patched_cache_within`] and
-    /// [`fs::lock_within`] so a held memo never parks the fast path past the
-    /// door's remaining budget.
+    /// door's admission deadline: evaluates `GuardCurrency::Trusted` and
+    /// `served_cached()` under the same `MemoGuard` returned by
+    /// `apply_pending_and_lock_inner` so a held memo never parks the fast path
+    /// past the door's remaining budget and no concurrent `Barrier` can slip
+    /// into a drop/re-lock gap.
     pub(crate) fn vouched_quiet_within(
         &self,
         workspace: &Path,
         at: &model::MerkleRoot,
         budget: Option<Duration>,
     ) -> io::Result<bool> {
-        let deadline = budget.map(|b| Instant::now() + b);
-        {
-            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
-            if !matches!(feeds.get(workspace), Some(FeedSlot::Live(_))) {
-                return Ok(false);
-            }
-        }
-        let (cache, applied) = self.patched_cache_within(workspace, budget)?;
-        if !matches!(applied, None | Some(feed::Applied::Members(0))) {
-            return Ok(false);
-        }
-        let rem = deadline.map(|end| end.saturating_duration_since(Instant::now()));
-        if rem.is_some_and(|d| d.is_zero()) {
-            return Err(deadline_would_block());
-        }
-        let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
-            return Ok(false);
-        };
-        let memo = fs::lock_within(&cache, rem)?;
-        if !checked.still_matches(workspace) {
-            drop(memo);
-            let _ = self.require_published_cache_root(workspace, &cache);
-            return Ok(false);
-        }
-        Ok(
-            matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
-                && memo.served_cached() == Some(at),
-        )
+        self.vouched_where_within(workspace, budget, |memo| memo.served_cached() == Some(at))
     }
 
     /// [`Self::vouched_quiet`] for the detect pre-check: a config can move
@@ -8877,32 +9544,95 @@ impl Registry {
         if feed.unwatched_probe_due() {
             return false;
         }
-        self.vouched_where(workspace, |memo| {
+        self.vouched_where_within(workspace, None, |memo| {
             memo.served_cached() == Some(at) && memo.overlay_scope().is_ok_and(|seen| seen == scope)
         })
+        .unwrap_or(false)
     }
 
-    fn vouched_where(
+    /// Single-lock implementation shared by `vouched_quiet`,
+    /// `vouched_quiet_within`, and `vouched_quiet_under`: evaluates
+    /// `GuardCurrency::Trusted && stands(&memo)` under the SAME `MemoGuard`
+    /// returned by `apply_pending_and_lock_inner` without releasing `memo` in
+    /// between, closing the drop/re-lock race with a concurrent mid-commit
+    /// `Barrier` -> `overlay_reserved` + `note_barrier_dirty`.
+    fn vouched_where_within(
         &self,
         workspace: &Path,
+        budget: Option<Duration>,
         stands: impl FnOnce(&fs::DomainCache) -> bool,
-    ) -> bool {
+    ) -> io::Result<bool> {
+        let started = Instant::now();
+        let left = || budget.map(|b| b.saturating_sub(started.elapsed()));
         {
             let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
             if !matches!(feeds.get(workspace), Some(FeedSlot::Live(_))) {
-                return false;
+                return Ok(false);
             }
         }
-        let Ok((cache, applied)) = self.patched_cache_within(workspace, None) else {
-            return false;
+        let ((cache, feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
+        #[cfg(test)]
+        park_at(&self.pause_after_resolve_memo, workspace);
+        let Some(feed) = feed else {
+            return Ok(false);
         };
-        if !matches!(applied, None | Some(feed::Applied::Members(0))) {
-            return false;
+        let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
+            let _ = self.retire_if_root_invalid(workspace, &cache, Some(&feed));
+            Self::mark_retired_cache_untrusted(&cache, &left)?;
+            return Ok(false);
+        };
+        let applying = timing::op::phase("memo.apply");
+        let apply_outcome = apply_pending_and_lock_inner(
+            workspace,
+            &cache,
+            &feed,
+            left(),
+            ApplyMode::Full,
+            Some(&checked),
+            #[cfg(test)]
+            Some(&self.pause_in_feed_apply),
+        );
+        let (quiet, cleanup) = match apply_outcome {
+            Ok((mut memo, applied, cleanup)) => {
+                applying.stop();
+                Self::bind_memo_stamps(&mut memo, ring);
+                let quiet = checked.still_matches(workspace)
+                    && matches!(applied, None | Some(feed::Applied::Members(0)))
+                    && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
+                    && stands(&memo);
+                drop(memo);
+                (quiet, cleanup)
+            }
+            Err(e) => {
+                drop(applying);
+                if e.kind() == io::ErrorKind::WouldBlock
+                    && (self.retire_if_root_invalid(workspace, &cache, Some(&feed))
+                        || !checked.still_matches(workspace)
+                        || budget.is_none()
+                        || self
+                            .published_memo(workspace)
+                            .is_none_or(|(p, _)| !Arc::ptr_eq(&p, &cache)))
+                {
+                    Self::mark_retired_cache_untrusted(&cache, &left)?;
+                    return Ok(false);
+                }
+                return Err(e);
+            }
+        };
+        drop(cleanup);
+        if self.retire_if_root_invalid(workspace, &cache, Some(&feed))
+            || !checked.still_matches(workspace)
+        {
+            Self::mark_retired_cache_untrusted(&cache, &left)?;
+            return Ok(false);
         }
-        let Ok(memo) = self.lock_published_memo(workspace, &cache, None) else {
-            return false;
-        };
-        matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) && stands(&memo)
+        if self
+            .require_published_cache_root(workspace, &cache)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        Ok(quiet)
     }
 
     /// The read plane's named-document check (merkle-spec §6.7): where the
@@ -9765,26 +10495,27 @@ impl Registry {
         if feed.has_unwatched_looked() {
             return false;
         }
-        let pending = feed.take();
+        let Ok((pending, barrier_gen)) =
+            feed.take_bounded_with_barrier_gen(true, Some(MAX_VOUCH_DIRTY_PATHS))
+        else {
+            return false;
+        };
         let (memo, applied, cleanup) = match pending {
             feed::Pending::Clean => {
                 let Ok(memo) = self.lock_published_memo(workspace, cache, Some(left())) else {
                     return false;
                 };
-                (memo.into_memo(), None, feed::ApplyCleanup::default())
-            }
-            feed::Pending::All(cause) => {
-                // Never run Rung::Rebaseline (whole-tree walk) or Sweep under
-                // `.meridian/write.lock`; requeue intact and fall back.
-                feed.requeue_pending(feed::Pending::All(cause));
-                return false;
-            }
-            feed::Pending::Paths(paths) => {
-                if paths.len() > MAX_VOUCH_DIRTY_PATHS {
-                    feed.requeue_pending(feed::Pending::Paths(paths));
+                if feed.barrier_dirty_gen() != barrier_gen {
                     return false;
                 }
+                (memo.into_memo(), None, feed::ApplyCleanup::default())
+            }
+            feed::Pending::All(_) => {
+                unreachable!("take_bounded(true, ..) refuses Pending::All")
+            }
+            feed::Pending::Paths(paths) => {
                 let root = fs::WorkspaceRoot(workspace.to_path_buf());
+                let watcher_paths = paths.clone();
                 let Ok(res) = apply_paths_unlocked_inner(
                     workspace,
                     &root,
@@ -9792,8 +10523,10 @@ impl Registry {
                     None,
                     &feed,
                     paths,
+                    watcher_paths,
                     Vec::new(),
                     feed::UnwatchedLooked::default(),
+                    barrier_gen,
                     false,
                     ApplyMode::SkipOnPendingLoss,
                     Some(&checked),
@@ -9809,16 +10542,8 @@ impl Registry {
                 paths,
                 removed_prefixes,
             } => {
-                // Never expand removed_prefixes (up to 4,096 reads / 32,768 dir
-                // entries x 4 retries) or >MAX_VOUCH_DIRTY_PATHS under write.lock.
-                if !removed_prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS {
-                    feed.requeue_pending(feed::Pending::Updates {
-                        paths,
-                        removed_prefixes,
-                    });
-                    return false;
-                }
                 let root = fs::WorkspaceRoot(workspace.to_path_buf());
+                let watcher_paths = paths.clone();
                 let Ok(res) = apply_paths_unlocked_inner(
                     workspace,
                     &root,
@@ -9826,8 +10551,10 @@ impl Registry {
                     None,
                     &feed,
                     paths,
+                    watcher_paths,
                     removed_prefixes,
                     feed::UnwatchedLooked::default(),
+                    barrier_gen,
                     false,
                     ApplyMode::SkipOnPendingLoss,
                     Some(&checked),
@@ -11038,29 +11765,12 @@ impl Registry {
         // `sql` call instead of the cold build the removal asked for. Cancel
         // any open in flight so it neither resurrects a handle nor races drawer
         // removal.
-        let (sql_store, sql_flight) = {
-            let mut stores = self
-                .sql_stores
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let flight = {
-                let opening = self
-                    .sql_opening
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                opening.get(&key).map(|f| {
-                    f.unregistered.store(true, Ordering::Release);
-                    f.cancelled.store(true, Ordering::Release);
-                    Arc::clone(f)
-                })
-            };
-            let removed = stores.remove(&key);
-            self.snapshot_samples
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&key);
-            (removed, flight)
-        };
+        let UnregisterSqlDetach {
+            handle: sql_store,
+            open_flight: sql_flight,
+            detached_fencers,
+            closing_flights,
+        } = self.detach_sql_handle_on_unregister(&key);
         if let Some(flight) = sql_flight {
             flight.wait();
         }
@@ -11102,9 +11812,17 @@ impl Registry {
         drop(engine);
         drop(ring);
         drop(modules);
-        drop(sql_store);
         // The census takes memo and ring locks: never under the saver's gate.
+        // Drop `sql_store` and await closing barriers / active file ops outside
+        // `persistence_gate` before returning to `mrd unregister` drawer removal.
         drop(save);
+        drop(sql_store);
+        for flight in closing_flights {
+            flight.wait();
+        }
+        for fencer in detached_fencers {
+            fencer.wait_file_ops();
+        }
         self.charge_floor();
         if removed {
             crate::trim_allocator_throttled();
@@ -11274,27 +11992,46 @@ impl Registry {
                 }
             }
             // The sql handle rides the same horizon; the FILE stays (its pin
-            // is content-derived, re-warm re-compares before serving).
-            let mut stores = self
-                .sql_stores
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            {
-                let opening = self
-                    .sql_opening
+            // is content-derived, re-warm re-compares before serving). Only
+            // idle handles (`strong_count == 1`) leave `sql_stores`, behind a
+            // closing barrier and dropped off-lock so active queries never
+            // race a duplicate ATTACH and unrelated workspaces are never stalled.
+            let removed_stores: Vec<SqlHandle> = {
+                let mut stores = self
+                    .sql_stores
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                for key in &candidates {
-                    if let Some(flight) = opening.get(key) {
-                        flight.cancelled.store(true, Ordering::Release);
+                {
+                    let opening = self
+                        .sql_opening
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for key in &candidates {
+                        if let Some(flight) = opening.get(key) {
+                            flight.cancelled.store(true, Ordering::Release);
+                        }
                     }
                 }
-            }
-            for key in &candidates {
-                if stores.remove(key).is_some() {
-                    demoted.insert(key.clone());
+                let mut closing = self
+                    .sql_closing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                Self::prune_sql_closing(&mut closing);
+                let mut removed = Vec::new();
+                for key in &candidates {
+                    if stores
+                        .get(key)
+                        .is_some_and(|handle| Arc::strong_count(&handle.store) == 1)
+                        && let Some(handle) = stores.remove(key)
+                    {
+                        Self::push_closing_barrier(&mut closing, key.clone(), &handle);
+                        demoted.insert(key.clone());
+                        removed.push(handle);
+                    }
                 }
-            }
+                removed
+            };
+            drop(removed_stores);
         }
         if !demoted.is_empty() {
             self.charge_floor();
@@ -11656,7 +12393,7 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner)
                 .unbind_stamps();
         }
-        {
+        let removed_stores: Vec<SqlHandle> = {
             let mut stores = self
                 .sql_stores
                 .lock()
@@ -11672,25 +12409,33 @@ impl Registry {
                     }
                 }
             }
-            let removed_stores: Vec<_> = {
-                let mut samples = self
-                    .snapshot_samples
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner);
-                victims
-                    .iter()
-                    .filter_map(|key| {
-                        samples.remove(key);
-                        stores.remove(key)
-                    })
-                    .collect()
-            };
-            // Release `sql_opening` and `snapshot_samples` before DuckDB
-            // shutdown, while keeping `self.sql_stores` held so no concurrent
-            // `sql_store()` can open a second in-process DuckDB instance
-            // against the same file mid-close.
-            drop(removed_stores);
-        }
+            let mut samples = self
+                .snapshot_samples
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut closing = self
+                .sql_closing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Self::prune_sql_closing(&mut closing);
+            let mut removed = Vec::new();
+            for key in victims {
+                samples.remove(key);
+                if stores
+                    .get(key)
+                    .is_some_and(|handle| Arc::strong_count(&handle.store) == 1)
+                    && let Some(handle) = stores.remove(key)
+                {
+                    Self::push_closing_barrier(&mut closing, key.clone(), &handle);
+                    removed.push(handle);
+                }
+            }
+            removed
+        };
+        // Drop evicted idle handles OFF-LOCK behind their `SqlCloseFlight`
+        // barriers so DuckDB shutdown checkpoints never stall unrelated
+        // workspaces while same-workspace opens serialize on `flight`.
+        drop(removed_stores);
         let removed_modules: Vec<_> = {
             let mut modules = self.modules.lock().unwrap_or_else(PoisonError::into_inner);
             victims
@@ -13642,20 +14387,27 @@ mod engine_tests {
         let canonical = workspace::canonicalize(&ws).unwrap();
         reg.register(&canonical);
         let before = reg.sql_store(&canonical).expect("the sql cache opens");
+        let before_weak = Arc::downgrade(&before);
 
         assert!(reg.unregister(&canonical));
         assert!(
             !reg.sql_stores.lock().unwrap().contains_key(&canonical),
             "the sql handle leaves with the registration"
         );
+        // Release the caller's handle (representing an active query finishing)
+        // before reopening a fresh file at the same drawer path: the registry
+        // refuses to open a second DuckDB instance on that path while the old
+        // unlinked handle is still live so its WAL/recreate cannot clobber the
+        // new file.
+        drop(before);
 
         let drawer = cache::drawer_dir(&reg.cache_root, &canonical);
         fs::remove_dir_all(&drawer).unwrap();
         reg.register(&canonical);
-        let after = reg.sql_store(&canonical).expect("a fresh sql cache opens");
+        let _after = reg.sql_store(&canonical).expect("a fresh sql cache opens");
         assert!(
-            !Arc::ptr_eq(&before, &after),
-            "re-registration opens a new handle, not the removed file's"
+            before_weak.upgrade().is_none(),
+            "re-registration opens a new handle after the old one dropped"
         );
         assert!(
             drawer.join(view::store::SQL_CACHE_FILENAME).exists(),
@@ -20294,6 +21046,259 @@ mod engine_tests {
         );
     }
 
+    /// PR #701 R2 (Row 1 + Older P1 #4): `evict` and `reap` must NEVER remove
+    /// an in-use `SqlHandle` (`Arc::strong_count > 1`) from `sql_stores`.
+    #[test]
+    fn evict_and_reap_preserve_in_use_sql_handle() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = write_ws(home.path(), &[("a.md", "# A\n")]);
+        let can = workspace::canonicalize(&ws).unwrap();
+        reg.register(&can);
+
+        let held = reg.sql_store(&can).expect("open sql store");
+        reg.evict(std::slice::from_ref(&can), false);
+        assert!(
+            reg.open_sql_store(&can)
+                .is_some_and(|s| Arc::ptr_eq(&s, &held)),
+            "evict must preserve in-use SqlHandle"
+        );
+        assert!(Arc::ptr_eq(&held, &reg.sql_store(&can).unwrap()));
+
+        let future = now_secs().saturating_add(10_000);
+        let _ = reg.reap(future, 1);
+        assert!(
+            reg.open_sql_store(&can)
+                .is_some_and(|s| Arc::ptr_eq(&s, &held)),
+            "reap must preserve in-use SqlHandle"
+        );
+        assert!(Arc::ptr_eq(&held, &reg.sql_store(&can).unwrap()));
+        drop(held);
+    }
+
+    /// PR #701 R2 (R1 P1 #1 + #3): a store counts as closed ONLY after
+    /// `SqlStore::drop` has returned (`on_closed` field after `self.conn`
+    /// drops), not when `Arc::strong_count` hits 0. While `ws_a` is paused
+    /// inside `SqlStore::drop`:
+    /// - `close_clean_sql_stores()` refuses with `InUse`,
+    /// - `sql_store_until(&ws_a, ...)` waits and times out instead of dual-ATTACHing,
+    /// - unrelated `sql_store(&ws_b)` completes immediately (off-lock drop!).
+    #[test]
+    fn closing_barrier_blocks_same_workspace_and_handover_without_stalling_unrelated() {
+        use std::sync::mpsc;
+
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let dir_a = home.path().join("a");
+        let dir_b = home.path().join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let ws_a = workspace::canonicalize(&write_ws(&dir_a, &[("a.md", "# A\n")])).unwrap();
+        let ws_b = workspace::canonicalize(&write_ws(&dir_b, &[("b.md", "# B\n")])).unwrap();
+        assert_ne!(ws_a, ws_b);
+        reg.register(&ws_a);
+        reg.register(&ws_b);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        {
+            let store_a = reg.sql_store(&ws_a).expect("open ws_a");
+            store_a
+                .lock()
+                .unwrap()
+                .set_before_close_hook(view::store::SqlCloseHook::new(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }));
+        }
+
+        let reg_close = Arc::clone(&reg);
+        let closer = std::thread::spawn(move || reg_close.close_idle_sql_stores());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("closer entered SqlStore::drop");
+
+        // Unrelated workspace opens immediately (global sql_stores lock is NOT held).
+        let _store_b = reg
+            .sql_store_until(
+                &ws_b,
+                &|| false,
+                Some(Instant::now() + Duration::from_secs(2)),
+            )
+            .expect("unrelated workspace must not stall on ws_a drop");
+
+        // Handover close refuses while ws_a is mid-drop.
+        assert_eq!(
+            reg.close_clean_sql_stores(),
+            Err(SqlCloseRefused::InUse),
+            "close_clean_sql_stores must refuse while SqlStore::drop is still running"
+        );
+
+        // Same-workspace open waits on SqlCloseFlight instead of dual-ATTACHing.
+        let timed_out = reg.sql_store_until(
+            &ws_a,
+            &|| false,
+            Some(Instant::now() + Duration::from_millis(80)),
+        );
+        assert!(
+            matches!(timed_out, Err(SqlStoreError::TimedOut)),
+            "same-workspace open must wait for SqlStore::drop completion, got {timed_out:?}"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(closer.join().unwrap(), 1);
+
+        // Once drop returned, ws_a reopens cleanly.
+        let reopened = reg.sql_store(&ws_a).expect("ws_a reopens after drop");
+        drop(reopened);
+    }
+
+    /// PR #701 R3 (P0 #1 + P1 #2/#5):
+    /// - Re-registering without deleting the drawer reuses and re-promotes a
+    ///   live same-inode detached handle into `sql_stores` (visible to
+    ///   `open_sql_store` and `sql_reader`).
+    /// - When the drawer is removed while a detached handle `s1` is still live,
+    ///   `sql_store_until` fences `s1` (`is_retired()` + `recover_retired()`
+    ///   refused) and waits for `s1`'s `SqlStore::drop` to return instead of
+    ///   opening a fresh `s2` over `s1`'s drawer path.
+    /// - `checkpoint_dirty_sql_stores_unquiesced` waits for (and times out on)
+    ///   live detached/closing handles so handover never raises `quiesce` early.
+    #[test]
+    fn detached_sql_handles_repromote_same_inode_and_fence_await_unlinked_before_reopen() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        // 1. Same-inode reuse + re-promotion into `sql_stores`.
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        assert!(reg.unregister(&ws));
+        assert!(reg.open_sql_store(&ws).is_none());
+        reg.register(&ws);
+        let s1_reused = reg.sql_store(&ws).expect("reuse s1");
+        assert!(Arc::ptr_eq(&s1, &s1_reused));
+        assert!(
+            reg.open_sql_store(&ws)
+                .is_some_and(|live| Arc::ptr_eq(&live, &s1)),
+            "reused same-inode detached handle must be re-promoted into sql_stores"
+        );
+        assert!(
+            reg.sql_reader(&ws).is_some(),
+            "re-promoted handle must be visible to sql_reader"
+        );
+        drop(s1_reused);
+
+        // 2. Unlinked drawer while s1 is still live: handover waits/refuses,
+        //    and sql_store_until fences s1 and waits for drop before opening s2.
+        assert!(reg.unregister(&ws));
+        let drawer = cache::drawer_dir(&reg.cache_root, &ws);
+        fs::remove_dir_all(&drawer).unwrap();
+        reg.register(&ws);
+
+        assert!(
+            !reg.checkpoint_dirty_sql_stores_unquiesced(Duration::from_millis(60)),
+            "pre-handover checkpoint must not report clean while detached s1 is still live"
+        );
+        assert_eq!(
+            reg.close_clean_sql_stores(),
+            Err(SqlCloseRefused::InUse),
+            "close_clean_sql_stores must refuse while detached s1 is still live"
+        );
+
+        let blocked = reg.sql_store_until(
+            &ws,
+            &|| false,
+            Some(Instant::now() + Duration::from_millis(80)),
+        );
+        assert!(
+            matches!(blocked, Err(SqlStoreError::TimedOut)),
+            "sql_store_until must NOT open a fresh store while unlinked s1 is still live, got {blocked:?}"
+        );
+        {
+            let mut guard = s1.lock().unwrap();
+            assert!(
+                guard.is_retired(),
+                "unlinked detached s1 must be fenced/retired when a fresh open awaits it"
+            );
+            assert!(
+                guard.recover_retired().is_err(),
+                "fenced detached s1 must refuse recover_retired so it never touches the drawer path"
+            );
+        }
+
+        // Once s1 drops, a fresh store opens cleanly at the drawer path.
+        drop(s1);
+        let s2 = reg.sql_store(&ws).expect("fresh s2 opens after s1 drops");
+        {
+            let mut guard = s2.lock().unwrap();
+            let one: i64 = guard
+                .connection()
+                .query_row("SELECT 1", [], |r| r.get(0))
+                .expect("s2 connection intact");
+            assert_eq!(one, 1);
+            guard.checkpoint().expect("s2 checkpoints cleanly");
+        }
+        drop(s2);
+        assert_eq!(reg.close_clean_sql_stores(), Ok(()));
+    }
+
+    /// PR #701 R2 (R1 P1 #1 on detached unregister handle): when an in-use
+    /// handle detached by `unregister` drops its last `Arc`, `Weak::upgrade()`
+    /// becomes `None` BEFORE `SqlStore::drop` finishes `DuckDB`'s shutdown
+    /// `CHECKPOINT` + file unlock. Both `close_clean_sql_stores()` and
+    /// `sql_store_until()` must block/refuse until `on_closed` signals
+    /// `SqlCloseFlight` after `self.conn` finishes dropping.
+    #[test]
+    fn detached_unregister_drop_race_blocks_dual_attach_and_handover_until_drop_returns() {
+        use std::sync::mpsc;
+
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let held = reg.sql_store(&ws).expect("open sql store");
+        held.lock()
+            .unwrap()
+            .set_before_close_hook(view::store::SqlCloseHook::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }));
+
+        assert!(reg.unregister(&ws));
+        reg.register(&ws);
+
+        let dropper = std::thread::spawn(move || drop(held));
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("detached handle entered SqlStore::drop");
+
+        assert_eq!(
+            reg.close_clean_sql_stores(),
+            Err(SqlCloseRefused::InUse),
+            "handover close must refuse while detached handle is mid-SqlStore::drop"
+        );
+        let timed_out = reg.sql_store_until(
+            &ws,
+            &|| false,
+            Some(Instant::now() + Duration::from_millis(80)),
+        );
+        assert!(
+            matches!(timed_out, Err(SqlStoreError::TimedOut)),
+            "sql_store_until must wait for detached SqlStore::drop completion, got {timed_out:?}"
+        );
+
+        release_tx.send(()).unwrap();
+        dropper.join().unwrap();
+
+        let reopened = reg.sql_store(&ws).expect("reopens cleanly after drop");
+        reopened.lock().unwrap().checkpoint().unwrap();
+        drop(reopened);
+        assert_eq!(reg.close_clean_sql_stores(), Ok(()));
+    }
+
     fn seed_sql_cached_tree(dir: &Path, name: &str) -> (PathBuf, PathBuf, ::fs::domain::Domain) {
         let ws = dir.join(name);
         let cache_dir = dir.join("cache");
@@ -20952,5 +21957,544 @@ mod engine_tests {
             reg.rings.lock().unwrap()[&ws_pinned].is_eviction_pinned(),
             "eviction-pinned ring must keep its pin"
         );
+    }
+
+    /// PR #701 R2 P0 regression: a detached live `SqlStore` (`s1`) on an
+    /// unlinked drawer must NEVER allow a fresh `SqlStore` (`s2`) to open at
+    /// the same path while `s1` is still live — otherwise `s1` writing and
+    /// checkpointing unlinks `s2`'s WAL by path and loses `s2`'s committed row.
+    #[test]
+    fn detached_unlinked_sql_store_must_not_corrupt_or_unlink_fresh_store() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let drawer = cache::drawer_dir(&reg.cache_root, &ws);
+        let db_file = drawer.join(view::store::SQL_CACHE_FILENAME);
+
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        s1.lock()
+            .unwrap()
+            .checkpoint()
+            .expect("initial checkpoint s1");
+
+        assert!(reg.unregister(&ws));
+        fs::remove_dir_all(&drawer).unwrap();
+        reg.register(&ws);
+
+        // Fresh s2 must NOT open while detached s1 is still live on the unlinked inode.
+        let blocked = reg.sql_store_until(
+            &ws,
+            &|| false,
+            Some(Instant::now() + Duration::from_millis(120)),
+        );
+        assert!(
+            matches!(blocked, Err(SqlStoreError::TimedOut)),
+            "fresh s2 must wait for detached s1 to drop instead of opening over it, got {blocked:?}"
+        );
+
+        drop(s1);
+        let s2 = reg.sql_store(&ws).expect("s2 opens after s1 drops");
+        {
+            let mut guard = s2.lock().unwrap();
+            guard
+                .connection()
+                .execute_batch(
+                    "CREATE TABLE s2_sentinel (v BIGINT); INSERT INTO s2_sentinel VALUES (42);",
+                )
+                .expect("write s2_sentinel");
+            guard
+                .prepare_close_without_checkpoint()
+                .expect("prepare_close_without_checkpoint");
+        }
+        drop(s2);
+        let _ = reg.unregister(&ws);
+
+        let reopened =
+            view::store::SqlStore::open_limited(&db_file, None).expect("reopen s2 db cleanly");
+        let val: i64 = reopened
+            .connection()
+            .query_row("SELECT v FROM s2_sentinel", [], |r| r.get(0))
+            .expect("s2_sentinel must survive WAL replay");
+        assert_eq!(val, 42);
+    }
+
+    /// PR #701 R3 P1 #1: once a detached handle in `sql_closing` is fenced,
+    /// Branch 2 (`single_same_inode`) must never re-promote it into
+    /// `sql_stores`, and `sync_catalog_at` must refuse domain recreate.
+    #[test]
+    fn fenced_detached_handle_never_repromotes_or_recreates() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        let docs_v1: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# A\n".to_owned(), syntax::parse("# A\n"))),
+        )]
+        .into_iter()
+        .collect();
+        s1.lock()
+            .unwrap()
+            .sync(
+                &docs_v1,
+                &model::RootedCorpus::ambient(&docs_v1),
+                None,
+                None,
+                "b3a:v1",
+                None,
+            )
+            .expect("seed b3a");
+        let fencer = s1.lock().unwrap().fencer();
+
+        assert!(reg.unregister(&ws));
+        reg.register(&ws);
+        fencer.fence("test fence before re-promote");
+        assert!(fencer.is_fenced());
+
+        // Domain-version recreate must refuse when fenced.
+        let recreate_err = s1.lock().unwrap().sync(
+            &docs_v1,
+            &model::RootedCorpus::ambient(&docs_v1),
+            None,
+            None,
+            "b3b:v2",
+            None,
+        );
+        assert!(
+            recreate_err.is_err(),
+            "fenced store must refuse domain-version recreate"
+        );
+
+        // Even though the file on disk has the same inode, Branch 2 must NOT
+        // re-promote a fenced handle into `sql_stores` — it waits for drop.
+        let blocked = reg.sql_store_until(
+            &ws,
+            &|| false,
+            Some(Instant::now() + Duration::from_millis(120)),
+        );
+        assert!(
+            matches!(blocked, Err(SqlStoreError::TimedOut)),
+            "fenced detached handle must wait for drop instead of re-promoting, got {blocked:?}"
+        );
+        assert!(
+            !reg.sql_stores.lock().unwrap().contains_key(&ws),
+            "fenced handle must never re-enter sql_stores"
+        );
+
+        drop(s1);
+        let s2 = reg
+            .sql_store(&ws)
+            .expect("fresh s2 opens after fenced s1 drops");
+        assert!(!s2.lock().unwrap().fencer().is_fenced());
+    }
+
+    /// PR #701 R3 P1 #2: domain-version recreate closes the old connection
+    /// before `Self::recreate` and detaches the displaced `SqlFileIdentity` so
+    /// the displaced `SqlStore::drop` never unlinks the new store's WAL.
+    #[test]
+    fn domain_version_recreate_closes_old_conn_and_preserves_new_wal() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let docs_v1: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# V1\n".to_owned(), syntax::parse("# V1\n"))),
+        )]
+        .into_iter()
+        .collect();
+        let docs_v2: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# V2\n".to_owned(), syntax::parse("# V2\n"))),
+        )]
+        .into_iter()
+        .collect();
+
+        let store = reg.sql_store(&ws).expect("open store");
+        let file_id_cell = store.lock().unwrap().file_identity();
+        store
+            .lock()
+            .unwrap()
+            .sync(
+                &docs_v1,
+                &model::RootedCorpus::ambient(&docs_v1),
+                None,
+                None,
+                "b3a:v1",
+                None,
+            )
+            .expect("sync v1");
+        store
+            .lock()
+            .unwrap()
+            .sync(
+                &docs_v2,
+                &model::RootedCorpus::ambient(&docs_v2),
+                None,
+                None,
+                "b3b:v2",
+                None,
+            )
+            .expect("domain recreate + sync v2");
+        let new_id = file_id_cell.get();
+        let disk_id = reg.sql_file_identity(&ws);
+        #[cfg(unix)]
+        assert_eq!(
+            new_id, disk_id,
+            "shared SqlFileIdentity must match recreated inode"
+        );
+        #[cfg(not(unix))]
+        let _ = (new_id, disk_id);
+
+        // Close without checkpoint so WAL replay proves new WAL survived old drop.
+        store
+            .lock()
+            .unwrap()
+            .prepare_close_without_checkpoint()
+            .expect("prepare_close_without_checkpoint");
+        drop(store);
+        let _ = reg.unregister(&ws);
+
+        let drawer = cache::drawer_dir(&reg.cache_root, &ws);
+        let reopened = view::store::SqlStore::open_limited(
+            &drawer.join(view::store::SQL_CACHE_FILENAME),
+            None,
+        )
+        .expect("reopen recreated store");
+        assert_eq!(
+            reopened.pin().unwrap().map(|p| p.fingerprint).as_deref(),
+            Some("b3b:v2")
+        );
+    }
+
+    /// PR #701 R3 P1 #3: `checkpoint_dirty_sql_stores_unquiesced` must wake
+    /// immediately when a detached same-inode handle in `sql_closing` is
+    /// re-promoted into `sql_stores` rather than stalling for `overall_deadline`.
+    #[test]
+    fn checkpoint_dirty_sql_stores_unquiesced_wakes_on_repromotion() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        let docs: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# A\n".to_owned(), syntax::parse("# A\n"))),
+        )]
+        .into_iter()
+        .collect();
+        s1.lock()
+            .unwrap()
+            .sync(
+                &docs,
+                &model::RootedCorpus::ambient(&docs),
+                None,
+                None,
+                "b3b:v1",
+                None,
+            )
+            .expect("seed dirty store");
+
+        // Detach live s1 into `sql_closing`, then re-register so Branch 2 can re-promote it.
+        assert!(reg.unregister(&ws));
+        reg.register(&ws);
+
+        let reg_bg = Arc::clone(&reg);
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || {
+            reg_bg.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(5))
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        let promoted = reg.sql_store(&ws).expect("re-promote s1 into sql_stores");
+        assert!(Arc::ptr_eq(&s1, &promoted));
+        drop(promoted);
+        drop(s1);
+
+        let ok = handle.join().expect("checkpoint thread joined");
+        let elapsed = start.elapsed();
+        assert!(ok, "checkpoint_dirty_sql_stores_unquiesced must succeed");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "must wake on re-promotion instead of stalling for 5s deadline (took {elapsed:?})"
+        );
+    }
+
+    /// PR #701 R3 P1 #4: `begin_sql_read_drain` must drain detached handles
+    /// through `SqlFencer` without upgrading `Weak<Mutex<SqlStore>>` on the
+    /// quiesce thread (never bumping `Arc::strong_count` or running
+    /// `SqlStore::drop` on the quiesce thread).
+    #[test]
+    fn begin_sql_read_drain_never_holds_strong_store_arc_on_detached_handle() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        assert!(reg.unregister(&ws));
+        assert_eq!(Arc::strong_count(&s1), 1);
+
+        let drop_thread = Arc::new(Mutex::new(None));
+        let drop_thread_hook = Arc::clone(&drop_thread);
+        s1.lock()
+            .unwrap()
+            .set_before_close_hook(view::store::SqlCloseHook::new(move || {
+                *drop_thread_hook.lock().unwrap() = Some(std::thread::current().id());
+            }));
+
+        let guards = reg.begin_sql_read_drain();
+        assert_eq!(
+            guards.len(),
+            1,
+            "detached handle must yield a ReadDrainGuard"
+        );
+        assert_eq!(
+            Arc::strong_count(&s1),
+            1,
+            "begin_sql_read_drain must not hold a strong Arc<Mutex<SqlStore>>"
+        );
+
+        let worker_tid = std::thread::spawn(move || {
+            let tid = std::thread::current().id();
+            drop(s1);
+            tid
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            *drop_thread.lock().unwrap(),
+            Some(worker_tid),
+            "SqlStore::drop must run on the owner thread, never on the quiesce thread"
+        );
+        drop(guards);
+    }
+
+    /// PR #701 R4 P2 #2 (`registry.rs:6506`): unrelated `self.inner.write()`
+    /// contention during Branch-2 same-inode reuse must NOT strand a registered
+    /// workspace's handle in `sql_closing`; retrying with `self.inner.read()`
+    /// in lock order re-promotes it into `sql_stores`.
+    #[test]
+    fn branch2_repromotion_retries_under_inner_write_contention() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        assert!(reg.unregister(&ws));
+        reg.register(&ws);
+
+        let write_guard = reg.inner.write().unwrap();
+        let reg_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let caller = std::thread::spawn(move || reg_bg.sql_store(&ws_bg).expect("reuse s1"));
+        std::thread::sleep(Duration::from_millis(60));
+        drop(write_guard);
+
+        let s1_reused = caller.join().expect("caller joined");
+        assert!(Arc::ptr_eq(&s1, &s1_reused));
+        assert!(
+            reg.open_sql_store(&ws)
+                .is_some_and(|live| Arc::ptr_eq(&live, &s1)),
+            "contended Branch 2 must still re-promote registered handle into sql_stores"
+        );
+        drop(s1_reused);
+        drop(s1);
+    }
+
+    /// PR #701 R4 P1 #2/#3 (`registry.rs` + `store.rs`): a live handle detached
+    /// by `unregister` (before any `fence()`) must refuse path-mutating ops
+    /// (`checkpoint`, domain-version `recreate`) while detached, and resume
+    /// them once Branch 2 re-promotes it into `sql_stores`.
+    #[test]
+    fn detached_handle_refuses_file_ops_until_repromoted() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = registry_in(home.path());
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let docs: model::Docs = [(
+            "a.md".to_owned(),
+            Arc::new(model::build("# A\n".to_owned(), syntax::parse("# A\n"))),
+        )]
+        .into_iter()
+        .collect();
+        let ambient = model::RootedCorpus::ambient(&docs);
+
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        s1.lock()
+            .unwrap()
+            .sync(&docs, &ambient, None, None, "b3a:v1", None)
+            .expect("seed b3a:v1");
+
+        // Detach into `sql_closing` via `unregister` (no `fence()` called yet).
+        assert!(reg.unregister(&ws));
+        assert!(
+            s1.lock().unwrap().checkpoint().is_err(),
+            "detached handle must refuse checkpoint"
+        );
+        assert!(
+            s1.lock()
+                .unwrap()
+                .sync(&docs, &ambient, None, None, "b3b:v2", None)
+                .is_err(),
+            "detached handle must refuse domain-version recreate"
+        );
+
+        // Re-register and re-promote via Branch 2 -> file ops succeed again.
+        reg.register(&ws);
+        let s1_repromoted = reg.sql_store(&ws).expect("re-promote s1");
+        assert!(Arc::ptr_eq(&s1, &s1_repromoted));
+        s1.lock()
+            .unwrap()
+            .checkpoint()
+            .expect("re-promoted handle must checkpoint cleanly");
+        drop(s1_repromoted);
+        drop(s1);
+    }
+
+    /// PR #701 R5 P1 #2 (`registry.rs:4651-4660`): when an idle handle has
+    /// already been moved behind a `closing_barrier` (`strong_count == 0`) in
+    /// `sql_closing` and is mid-`SqlStore::drop`, `unregister` must wait
+    /// off-lock for its `SqlCloseFlight` to finish before returning to drawer
+    /// removal.
+    #[test]
+    fn unregister_waits_for_closing_barrier_drop_before_returning() {
+        use std::sync::mpsc;
+
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let s1 = reg.sql_store(&ws).expect("open s1");
+        s1.lock()
+            .unwrap()
+            .set_before_close_hook(view::store::SqlCloseHook::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }));
+        drop(s1);
+
+        let reg_close = Arc::clone(&reg);
+        let closer = std::thread::spawn(move || reg_close.close_idle_sql_stores());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("idle store entered SqlStore::drop behind closing barrier");
+
+        let (unreg_done_tx, unreg_done_rx) = mpsc::channel();
+        let reg_unreg = Arc::clone(&reg);
+        let ws_unreg = ws.clone();
+        let unreg_thread = std::thread::spawn(move || {
+            let removed = reg_unreg.unregister(&ws_unreg);
+            let _ = unreg_done_tx.send(removed);
+        });
+
+        assert!(
+            matches!(
+                unreg_done_rx.recv_timeout(Duration::from_millis(120)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "unregister must wait for active closing-barrier SqlStore::drop before returning"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(closer.join().unwrap(), 1);
+        assert!(
+            unreg_done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("unregister must complete once closing-barrier drop finishes")
+        );
+        unreg_thread.join().unwrap();
+    }
+
+    /// PR #701 R6 P1 (`registry.rs:6839,6862`): `sql_store_inner` must NEVER
+    /// drop the last `Arc<Mutex<SqlStore>>` (even a temporary from
+    /// `Weak::upgrade()`) while holding `sql_stores`, `sql_opening`, or
+    /// `sql_closing`.
+    #[test]
+    fn sql_store_inner_never_drops_last_arc_under_registry_locks() {
+        use std::sync::atomic::AtomicBool;
+
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let dropped_under_lock = Arc::new(AtomicBool::new(false));
+        for _ in 0..4 {
+            let s1 = reg.sql_store(&ws).expect("open s1");
+            let reg_hook = Arc::clone(&reg);
+            let flag_hook = Arc::clone(&dropped_under_lock);
+            s1.lock()
+                .unwrap()
+                .set_before_close_hook(view::store::SqlCloseHook::new(move || {
+                    if reg_hook.sql_stores.try_lock().is_err()
+                        || reg_hook.sql_closing.try_lock().is_err()
+                    {
+                        flag_hook.store(true, Ordering::SeqCst);
+                    }
+                }));
+
+            assert!(reg.unregister(&ws));
+            reg.register(&ws);
+            s1.lock().unwrap().fencer().fence("test R6 P1");
+
+            // Duplicate the fenced DetachedSqlHandle in `sql_closing[ws]` so
+            // scanning `entries` via `Weak::upgrade()` bumps `strong_count`
+            // from 1 -> 2 repeatedly while holding `sql_stores`/`sql_closing`.
+            {
+                let mut closing = reg.sql_closing.lock().unwrap();
+                let entries = closing.get_mut(&ws).expect("detached entry present");
+                let sample = entries.pop().expect("entry");
+                for _ in 0..20_000 {
+                    entries.push(DetachedSqlHandle {
+                        file_id: sample.file_id.clone(),
+                        fencer: sample.fencer.clone(),
+                        store: sample.store.clone(),
+                        snapshots: sample.snapshots.clone(),
+                        flight: Arc::clone(&sample.flight),
+                    });
+                }
+            }
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let reg_bg = Arc::clone(&reg);
+            let ws_bg = ws.clone();
+            let b_bg = Arc::clone(&barrier);
+            let caller = std::thread::spawn(move || {
+                b_bg.wait();
+                let _ = reg_bg.sql_store_until(
+                    &ws_bg,
+                    &|| false,
+                    Some(Instant::now() + Duration::from_millis(200)),
+                );
+            });
+            barrier.wait();
+            // Wait until `sql_store_inner` temporarily upgrades `s1` under lock
+            // (strong_count 1 -> 2), then drop our reference so the temporary
+            // upgrade drops the last Arc synchronously while locks are held.
+            let spin_deadline = Instant::now() + Duration::from_millis(80);
+            while Arc::strong_count(&s1) == 1 && Instant::now() < spin_deadline {
+                std::hint::spin_loop();
+            }
+            drop(s1);
+            caller.join().unwrap();
+
+            assert!(
+                !dropped_under_lock.load(Ordering::SeqCst),
+                "sql_store_inner must NEVER drop the last Arc<Mutex<SqlStore>> while holding sql_stores/sql_closing"
+            );
+            let _ = reg.unregister(&ws);
+            reg.register(&ws);
+        }
     }
 }
