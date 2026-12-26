@@ -3918,14 +3918,7 @@ fn apply_member_paths(
             // §6.7: never pass `meridian/domain.md` into `absorb_leaf` or
             // `absorb_remove`. Any divergence, absence, or read error after
             // the echo check escalates to `DomainConfig` with a noted loss.
-            let still_echo = fs::read_member_nofollow(&root.0, &rel)
-                .ok()
-                .flatten()
-                .is_some_and(|bytes| {
-                    cache.fold_at(&rel)
-                        == Ok(fs::resident::ScopeFold::Value(model::leaf_digest(&bytes)))
-                });
-            if still_echo {
+            if is_sync_config_echo(root, cache, &rel) {
                 cache.note_concurrent_path_at(&rel, apply_started);
                 continue;
             }
@@ -3967,7 +3960,7 @@ fn apply_member_paths(
 
 fn is_sync_config_echo(
     root: &fs::WorkspaceRoot,
-    cache: &fs::DomainCache,
+    cache: &mut fs::DomainCache,
     config_rel: &Path,
 ) -> bool {
     fs::read_member_nofollow(&root.0, config_rel)
