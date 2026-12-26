@@ -606,11 +606,8 @@ fn settled_root<'p>(
     door: &WriteCacheHandle<'_>,
     targets: impl IntoIterator<Item = &'p Path>,
 ) -> Result<Root, Box<ErrorBody>> {
-    let live = targets
-        .into_iter()
-        .map(|path| Ok((path.0.clone(), read_live_bytes(root, path)?)))
-        .collect::<Result<BTreeMap<_, _>, Box<ErrorBody>>>()?;
-    {
+    let target_paths: Vec<&str> = targets.into_iter().map(|path| path.0.as_str()).collect();
+    let overwriting = {
         // Under the flock: bounded also for a door without a deadline.
         door.check_deadline()?;
         let left = door
@@ -620,17 +617,16 @@ fn settled_root<'p>(
         // Lock the memo directly here without draining the feed: `observed_root`
         // below owns feed draining and loss/unvouched handling (including
         // `remove_op`'s `DriftRetry` on `pending_losses() > 0`).
+        // Live bytes are read INSIDE the memo lock through
+        // `fs::read_member_nofollow` so a concurrent feed absorption cannot
+        // slip between read and absorb, and symlinks/pipes/dirs do not follow
+        // links or error ahead of guards.
         let mut memo =
             fs::lock_within(&door.cache, Some(bound)).map_err(|e| door_memo_refusal(&e))?;
-        take_in_live(root, &mut memo, &live).map_err(|e| io_to_wire(&e))?;
-    }
+        take_in_live(root, &mut memo, target_paths).map_err(|e| io_to_wire(&e))?
+    };
     if let Some(sink) = seq {
-        let there = live.into_iter();
-        sink.overwriting(
-            there
-                .filter_map(|(rel, bytes)| Some((rel, bytes?)))
-                .collect(),
-        );
+        sink.overwriting(overwriting);
     }
     observed_root(root, door)
 }
@@ -7999,92 +7995,67 @@ pub fn relative_respelling(root: &fs::WorkspaceRoot, path: &str) -> Option<Strin
     fs::workspace_relative(root, path)
 }
 
-/// Result of probing a workspace-relative path component-by-component without
-/// following symlinks, preserving the distinction between absent/non-domain
-/// entries and unreadable metadata errors (`EACCES`, `EIO`).
-enum LivePath {
-    /// Every ancestor is a real directory and the leaf is a regular file.
-    Regular,
-    /// Absent (`NotFound` / `NotADirectory`) or outside the hash domain
-    /// (symlink or non-regular file/ancestor).
-    AbsentOrExcluded,
-    /// Metadata probe failed with another I/O error (`EACCES`, `EIO`, ...):
-    /// state is unknown, so never emit a false removal.
-    Unprobed,
-}
-
-fn probe_live_path(canonical: &FsPath, rel: &FsPath) -> LivePath {
-    let mut cursor = canonical.to_path_buf();
-    let mut components = rel.components().peekable();
-    if components.peek().is_none() {
-        return LivePath::AbsentOrExcluded;
-    }
-    while let Some(comp) = components.next() {
-        let std::path::Component::Normal(seg) = comp else {
-            return LivePath::AbsentOrExcluded;
-        };
-        cursor.push(seg);
-        let meta = match std::fs::symlink_metadata(&cursor) {
-            Ok(meta) => meta,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                return LivePath::AbsentOrExcluded;
-            }
-            Err(_) => return LivePath::Unprobed,
-        };
-        let is_last = components.peek().is_none();
-        if is_last {
-            if !meta.file_type().is_file() {
-                return LivePath::AbsentOrExcluded;
-            }
-        } else if !meta.file_type().is_dir() {
-            return LivePath::AbsentOrExcluded;
-        }
-    }
-    LivePath::Regular
-}
-
-/// Compare the live bytes of files a door is about to write with their leaves in
-/// the memo, and take in an outside edit, birth or removal the memo lacks. The
-/// head read next then has it: its settle step tells it, and a world guard
-/// planned before it refuses. Without effect on a memo that holds no
-/// observation: seeding it reads the disk.
+/// Read the live bytes of files a door is about to write INSIDE the caller's
+/// memo lock via [`fs::read_member_nofollow`], compare them with their leaves
+/// in the memo, and take in an outside edit, birth or removal the memo lacks.
+/// Returns the live regular-file bytes by workspace-relative path for
+/// [`crate::seq::SeqSink::overwriting`].
 ///
-/// The domain config is left to the feed, which takes it in with the rules it
-/// states.
+/// Reading under the memo lock guarantees an outside edit already absorbed by
+/// the feed is never rewound to stale bytes, and `read_member_nofollow` avoids
+/// following symlinks or blocking on pipes, sockets, or devices. Symlinks,
+/// non-regular files, and directories are treated as absent from the hash
+/// domain (removing any stale memo leaf without failing before guards);
+/// unreadable files (`EACCES`, `EIO`) propagate their error without dropping
+/// the recorded leaf.
+///
+/// Without memo effect on a memo that holds no observation yet (seeding it
+/// reads the disk), while still returning live regular-file bytes for
+/// `overwriting`. The domain config is left to the feed, which takes it in
+/// with the rules it states.
 ///
 /// # Errors
-/// As [`fs::DomainCache::absorb_leaf`].
-pub fn take_in_live(
+/// Propagates non-absence/non-directory I/O errors from
+/// [`fs::read_member_nofollow`] or [`fs::DomainCache::absorb_leaf`]/`absorb_remove`.
+pub fn take_in_live<'a>(
     root: &fs::WorkspaceRoot,
     memo: &mut fs::DomainCache,
-    live: &BTreeMap<String, Option<Vec<u8>>>,
-) -> std::io::Result<()> {
-    if memo.overlay_scope().is_err() {
-        return Ok(());
-    }
-    for (path, bytes) in live {
-        let rel = FsPath::new(path);
-        if path == fs::domain::DOMAIN_CONFIG_PATH {
+    targets: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
+    let seeded = memo.overlay_scope().is_ok();
+    let mut overwriting = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for path in targets {
+        if !seen.insert(path) {
             continue;
         }
-        match (
-            probe_live_path(&root.0, rel),
-            bytes.as_deref(),
-            memo.leaf_digest(rel),
-        ) {
-            (LivePath::Regular, Some(bytes), known) => {
-                let digest = model::leaf_digest(bytes);
-                if known != Some(digest) {
-                    memo.absorb_leaf(rel, digest)?;
+        let rel = FsPath::new(path);
+        let live = match fs::read_member_nofollow(&root.0, rel) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::IsADirectory => None,
+            Err(e) => return Err(e),
+        };
+        if seeded && path != fs::domain::DOMAIN_CONFIG_PATH {
+            let known = memo.leaf_digest(rel);
+            match live.as_deref() {
+                Some(bytes) => {
+                    let digest = model::leaf_digest(bytes);
+                    if known != Some(digest) {
+                        memo.absorb_leaf(rel, digest)?;
+                    }
+                }
+                None => {
+                    if known.is_some() {
+                        memo.absorb_remove(rel)?;
+                    }
                 }
             }
-            (LivePath::AbsentOrExcluded, _, Some(_)) => {
-                memo.absorb_remove(rel)?;
-            }
-            (LivePath::Unprobed | LivePath::Regular | LivePath::AbsentOrExcluded, _, _) => {}
+        }
+        if let Some(bytes) = live {
+            overwriting.insert(path.to_owned(), bytes);
         }
     }
-    Ok(())
+    Ok(overwriting)
 }
 
 /// Compare a write's target on disk with the memo that is about to judge a

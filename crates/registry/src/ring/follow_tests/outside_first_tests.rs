@@ -869,13 +869,13 @@ fn take_in_live_does_not_remove_an_unreadable_path_on_eacces() {
     assert!(had_leaf.is_some());
 
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let live = BTreeMap::from([(CARD.to_owned(), None)]);
     let res = {
         let mut memo = cache.lock().unwrap();
-        wire_serve::write::take_in_live(&world.root, &mut memo, &live)
+        wire_serve::write::take_in_live(&world.root, &mut memo, [CARD])
     };
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    res.unwrap();
+    let err = res.expect_err("EACCES must propagate from take_in_live");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err:?}");
     assert_eq!(
         cache.lock().unwrap().leaf_digest(Path::new(CARD)),
         had_leaf,
@@ -1059,4 +1059,89 @@ fn stale_folder_guard_refuses_when_non_pin_mw_member_edited_outside() {
         })
         .unwrap_err();
     assert_eq!(err, ErrorCode::RootMismatch);
+}
+
+/// PR #643 Row 1: `RingSink::opening` runs under `.meridian/write.lock` and
+/// must never block on a FIFO at a target path.
+#[cfg(unix)]
+#[test]
+fn ring_sink_opening_does_not_hang_on_fifo_under_write_lock() {
+    use run::executor::DeltaSink as _;
+    let world = world();
+    let pipe = world.root.0.join("pipe.md");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _flock = fs::WriteLock::acquire(&world.root).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
+        let res = sink.opening(&world.root, &["pipe.md"]);
+        let _ = tx.send(res);
+    });
+    let outcome = rx.recv_timeout(Duration::from_secs(2));
+    if outcome.is_err() {
+        // Unblock the hung `std::fs::read` on the FIFO so the test exits cleanly.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe);
+        let _ = handle.join();
+    } else {
+        handle.join().unwrap();
+    }
+    let opened = outcome
+        .expect("RingSink::opening hung on FIFO under write.lock")
+        .expect("FIFO at target must be treated as non-member without hanging or failing");
+    let _ = opened;
+}
+
+/// PR #643 Row 3(a) (`RingSink::opening`): live bytes must be read INSIDE the
+/// memo lock, never before it; otherwise a concurrent v2 absorbed into the memo
+/// while `opening` waits on the lock is rewound back to stale v1.
+#[test]
+fn ring_sink_opening_does_not_rewind_memo_to_stale_v1() {
+    use run::executor::DeltaSink as _;
+    let world = world();
+    let cache = world.registry.write_door_cache(&world.root.0);
+    let blocker = world.root.0.join(crate::feed::COOKIE_DIR);
+    let _ = std::fs::remove_dir_all(&blocker);
+    std::fs::write(&blocker, "").unwrap();
+    let v2 = card("done-v2", "one");
+    let v2_digest = model::leaf_digest(v2.as_bytes());
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (start_tx, start_rx) = std::sync::mpsc::channel();
+    let holder = {
+        let cache = Arc::clone(&cache);
+        let root = world.root.clone();
+        let v2 = v2.clone();
+        std::thread::spawn(move || {
+            let mut memo = cache.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            start_rx.recv().unwrap();
+            // Give an unmended pre-lock `std::fs::read` time to capture v1 and park on `cache.lock()`.
+            std::thread::sleep(Duration::from_millis(80));
+            std::fs::write(root.0.join(CARD), &v2).unwrap();
+            memo.absorb_leaf(Path::new(CARD), v2_digest).unwrap();
+        })
+    };
+    locked_rx.recv().unwrap();
+
+    let _flock = fs::WriteLock::acquire(&world.root).unwrap();
+    let sink = crate::delta_sink::RingSink::new(&world.registry, &world.root.0);
+    start_tx.send(()).unwrap();
+    let _opened = sink.opening(&world.root, &[CARD]).unwrap();
+    holder.join().unwrap();
+
+    let memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(Path::new(CARD)),
+        Some(v2_digest),
+        "RingSink::opening must not rewind memo from v2 back to stale v1"
+    );
 }
