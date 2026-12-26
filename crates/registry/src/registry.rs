@@ -21073,16 +21073,19 @@ mod engine_tests {
         assert!(vouched, "unbounded refresh should vouch once guard drops");
         let door_root = door_handle.join().unwrap().unwrap();
         assert_eq!(door_root, expected_v2);
-        // R6 P1: timeout == Duration::ZERO must still execute attempt 0 when
-        // uncontended instead of returning a spurious deferral WouldBlock.
-        let zero_budget_root = reg
-            .door_observation_as(&canonical, &cache, Duration::ZERO, true)
-            .expect("zero-timeout door_observation must attempt once when uncontended");
-        assert_eq!(zero_budget_root, expected_v2);
         assert_eq!(
             cache.lock().unwrap().sweeps(),
             sweeps_before,
             "refresh and door_observation must not launch floor sweeps after DeferredForSweep"
         );
+
+        // R6 P1: timeout == Duration::ZERO must still execute attempt 0 when
+        // uncontended instead of returning a spurious deferral WouldBlock.
+        // (Zero timeout makes cookie_barrier return Unproven, so door_observation
+        // succeeds via door_floor_sweep rather than failing WouldBlock.)
+        let zero_budget_root = reg
+            .door_observation_as(&canonical, &cache, Duration::ZERO, true)
+            .expect("zero-timeout door_observation must attempt once when uncontended");
+        assert_eq!(zero_budget_root, expected_v2);
     }
 }
