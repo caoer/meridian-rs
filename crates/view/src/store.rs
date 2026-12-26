@@ -1678,6 +1678,16 @@ pub struct SqlStore {
     /// (in-process, preserved across reopens/swaps). Prevents a late caller
     /// carrying an older generation from reverting the shared store.
     synced_seq: u64,
+    /// Highest committed `hist.pin` generation (`0` on an empty cache),
+    /// populated at open/reopen and updated in memory immediately after
+    /// `COMMIT` succeeds in [`Self::append_batched`] so callers can check
+    /// committed state without executing a fallible `DuckDB` query.
+    committed_gen: i64,
+    /// Monotonic counter incremented immediately after `COMMIT` succeeds in
+    /// [`Self::append_batched`] and preserved across [`Self::replace_instance`],
+    /// so callers can detect that an append committed a new generation even if
+    /// a post-`COMMIT` step failed or a recreate reset `committed_gen`.
+    commit_epoch: u64,
     /// Whether an explicit pre-handover [`SqlStore::checkpoint`] failed on this
     /// store; when set, handover close disables `DuckDB`'s implicit shutdown
     /// checkpoint (`PRAGMA disable_checkpoint_on_shutdown`) and drops the handle
@@ -2789,6 +2799,7 @@ impl SqlStore {
     fn replace_instance(&mut self, mut next: Self) -> Result<(), ViewError> {
         next.snapshots = self.snapshots.clone();
         next.synced_seq = self.synced_seq;
+        next.commit_epoch = self.commit_epoch;
         *self = next;
         if Arc::strong_count(&self.snapshots.0) > 1 {
             self.snapshot_reader()?;
@@ -2864,7 +2875,7 @@ impl SqlStore {
             store.body_text_rg_state = BodyTextRgState::Persisted;
             schema_span.stop();
             let fin_span = timing::op::phase("sql.open.finalize");
-            let out = Self::finalize_open(store, BodyTextRg::default());
+            let out = Self::finalize_open(store, BodyTextRg::default(), 0);
             fin_span.stop();
             return out;
         }
@@ -2888,7 +2899,7 @@ impl SqlStore {
                             store.body_text_rg_state = BodyTextRgState::Persisted;
                         }
                         let fin_span = timing::op::phase("sql.open.finalize");
-                        let out = Self::finalize_open(store, body_text_rg);
+                        let out = Self::finalize_open(store, body_text_rg, pin.generation + 1);
                         fin_span.stop();
                         return out;
                     }
@@ -2903,8 +2914,13 @@ impl SqlStore {
                     Err(err) => return Err(err),
                 }
             } else {
+                let committed_gen = match &open_schema {
+                    OpenSchema::Current(pin) => pin.generation,
+                    OpenSchema::MigrateV17(pin) => pin.generation + 1,
+                    OpenSchema::Recreate => 0,
+                };
                 let fin_span = timing::op::phase("sql.open.finalize");
-                let out = Self::finalize_open(store, body_text_rg);
+                let out = Self::finalize_open(store, body_text_rg, committed_gen);
                 fin_span.stop();
                 return out;
             }
@@ -3044,7 +3060,7 @@ impl SqlStore {
         init_cache_schema(&conn)?;
         let mut store = Self::adopt_base(conn, file, memory_limit, max_threads, true)?;
         store.body_text_rg_state = BodyTextRgState::Persisted;
-        Self::finalize_open(store, BodyTextRg::default())
+        Self::finalize_open(store, BodyTextRg::default(), 0)
     }
 
     /// Apply pure instance-global settings on a freshly-opened connection,
@@ -3072,6 +3088,8 @@ impl SqlStore {
             manifest: None,
             uncheckpointed: dirty || wal_nonempty(file),
             synced_seq: 0,
+            committed_gen: 0,
+            commit_epoch: 0,
             checkpoint_failed: false,
         };
         apply_spill_containment(&store.conn, &store.spill_dir())?;
@@ -3106,7 +3124,11 @@ impl SqlStore {
     /// Set steady `threads` and `async_threads` from `body_text_rg`, configure
     /// the bloated-cache read gate, and capture the open-time GLOBAL restore
     /// baseline before publishing the store (see [`SqlStore::baseline`]).
-    fn finalize_open(mut store: SqlStore, body_text_rg: BodyTextRg) -> Result<SqlStore, ViewError> {
+    fn finalize_open(
+        mut store: SqlStore,
+        body_text_rg: BodyTextRg,
+        committed_gen: i64,
+    ) -> Result<SqlStore, ViewError> {
         let has_pin_meta: i64 = store.conn.query_row(
             "SELECT count(*) FROM information_schema.tables \
              WHERE table_catalog = ? AND table_schema = 'hist' AND table_name = 'pin_meta'",
@@ -3137,6 +3159,7 @@ impl SqlStore {
         store.baseline = baseline;
         store.threads = threads;
         store.body_text_rg = body_text_rg;
+        store.committed_gen = committed_gen;
         Ok(store)
     }
 
@@ -3691,10 +3714,25 @@ impl SqlStore {
         let final_rg = match appended {
             Ok(rg) => {
                 if let Err(err) = self.conn.execute_batch("COMMIT") {
+                    // A failed `COMMIT` (e.g. `DuckDB` autocheckpoint OOM after
+                    // writing the transaction durably to the WAL) can still
+                    // leave `plan.counts.generation` in the intact WAL that
+                    // `retire_invalidated` preserves for reopen. Advance
+                    // `committed_gen` and `commit_epoch` conservatively so
+                    // callers advance `synced_seq` even when recovery is
+                    // deferred (e.g. an active read holds `self.policy`),
+                    // preventing an older snapshot caller from rolling the
+                    // recovered WAL backward.
+                    if plan.counts.generation > 0 {
+                        self.committed_gen = self.committed_gen.max(plan.counts.generation);
+                        self.commit_epoch = self.commit_epoch.wrapping_add(1);
+                    }
                     self.rollback_or_retire("sql cache append commit rollback failed");
                     self.retire_invalidated("sql cache append commit failed");
                     return Err(err.into());
                 }
+                self.committed_gen = self.committed_gen.max(plan.counts.generation);
+                self.commit_epoch = self.commit_epoch.wrapping_add(1);
                 rg
             }
             Err(e) => {
@@ -4527,6 +4565,21 @@ impl SqlStore {
     /// Record that the store has been synced to at least generation sequence `seq`.
     pub fn record_synced_seq(&mut self, seq: u64) {
         self.synced_seq = self.synced_seq.max(seq);
+    }
+
+    /// Highest committed `hist.pin` generation known in memory (`0` on an empty
+    /// cache), updated atomically right after `COMMIT` without executing a
+    /// `DuckDB` query.
+    #[must_use]
+    pub fn committed_gen(&self) -> i64 {
+        self.committed_gen
+    }
+
+    /// Monotonic counter incremented on every committed append transaction in
+    /// this `SqlStore` (preserved across in-place reopens).
+    #[must_use]
+    pub fn commit_epoch(&self) -> u64 {
+        self.commit_epoch
     }
 
     /// Whether `hist.body_text_rg` has a measured value that has not yet been
@@ -9647,6 +9700,12 @@ mod column_miss_tests {
         assert!(wal_nonempty(&file), "seed must leave multi-MiB WAL on disk");
 
         let mut store = SqlStore::open_limited(&file, Some(16 << 20)).unwrap();
+        assert_eq!(
+            store.committed_gen(),
+            1,
+            "finalize_open must seed committed_gen from open schema pin"
+        );
+        let epoch_before = store.commit_epoch();
         store
             .conn
             .execute_batch("SET memory_limit = '4MiB'; PRAGMA checkpoint_threshold = '1KB';")
@@ -9668,11 +9727,24 @@ mod column_miss_tests {
             store.is_retired(),
             "failed append_batched COMMIT must retire the invalidated DuckDB attachment"
         );
+        assert!(
+            store.commit_epoch() > epoch_before,
+            "PR #719 R2 P1: COMMIT OOM must advance commit_epoch before returning Err"
+        );
+        assert_eq!(
+            store.committed_gen(),
+            2,
+            "PR #719 R2 P1: COMMIT OOM must advance committed_gen to plan generation"
+        );
 
         store
             .recover_retired()
             .expect("recover_retired must reopen cleanly after failed append_batched COMMIT");
         assert!(!store.is_retired());
+        assert!(
+            store.commit_epoch() > epoch_before,
+            "replace_instance must preserve commit_epoch across reopen"
+        );
         {
             let mut raised = store
                 .raise_memory_limit(64 << 20, None::<()>)

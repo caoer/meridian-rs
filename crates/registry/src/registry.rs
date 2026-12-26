@@ -40,6 +40,10 @@ mod cold_entry_tests;
 #[path = "replaced_root_handover_tests.rs"]
 mod replaced_root_handover_tests;
 
+#[cfg(test)]
+#[path = "requeue_vouch_tests.rs"]
+mod requeue_vouch_tests;
+
 /// The outcome of a [`Registry::register`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisterOutcome {
@@ -2279,6 +2283,8 @@ fn apply_paths_unlocked_inner<'a>(
             } => {
                 if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
+                } else if matches!(applied, feed::Applied::Requeued(_)) {
+                    feed.restore_unwatched_looked(looked);
                 }
                 feed.requeue_dirty(requeue_dirty);
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
@@ -2348,6 +2354,16 @@ fn record_apply_outcome(
             feed.note_applied(*n);
             timing::say!(
                 "feed: applied {n} dirty member(s) into the resident memo for {}",
+                workspace.display()
+            );
+        }
+        feed::Applied::Requeued(n) => {
+            if *n > 0 {
+                feed.note_applied(*n);
+            }
+            timing::say!(
+                "feed: applied {n} dirty member(s) and re-queued concurrently overlaid \
+                 path(s) for {} — root not vouched current",
                 workspace.display()
             );
         }
@@ -5361,8 +5377,11 @@ impl Registry {
         engine: &WorkspaceEngine,
         root_meta: &std::fs::Metadata,
     ) -> bool {
+        if !root_meta.is_dir() {
+            return false;
+        }
         #[cfg(unix)]
-        if !engine.root_id_matches(Some(feed::dir_identity_from_meta(root_meta))) {
+        if !engine.root_id_matches(feed::dir_identity_from_meta(root_meta)) {
             return false;
         }
         #[cfg(not(unix))]
@@ -5394,6 +5413,9 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         meta: &std::fs::Metadata,
     ) -> bool {
+        let Some(current) = feed::dir_identity_from_meta(meta) else {
+            return false;
+        };
         let root_ids = self
             .memo_root_ids
             .lock()
@@ -5401,8 +5423,7 @@ impl Registry {
         root_ids
             .get(workspace)
             .is_some_and(|(published, recorded)| {
-                Arc::ptr_eq(published, cache)
-                    && *recorded == Some(feed::dir_identity_from_meta(meta))
+                Arc::ptr_eq(published, cache) && *recorded == Some(current)
             })
     }
 
@@ -6213,7 +6234,7 @@ impl Registry {
                     budget.map(|budget| budget.cache_limit),
                 )?;
                 let high_water = self.sql_synced_seq(workspace);
-                if high_water > 0 && store.pin().ok().flatten().is_some() {
+                if high_water > 0 && store.committed_gen() > 0 {
                     store.record_synced_seq(high_water);
                 }
                 let snapshots = store.snapshot_reader()?;
@@ -7272,6 +7293,7 @@ impl Registry {
             if let Some(checked) = checked
                 && self.is_published_prime_pair(workspace, ring, &cache)
                 && checked.still_matches(workspace)
+                && feed.as_ref().is_none_or(|feed| !feed.detect_root_lost())
             {
                 return RingMemo::Live(cache);
             }
@@ -7769,11 +7791,7 @@ impl Registry {
         // EACCES, watch limit, injected failure) so residency surfaces the
         // cause; otherwise skip publish if the workspace vanished (`NotFound`)
         // or became a non-directory (`NotADirectory`) during restore.
-        let unusable_publish = if matches!(slot, Some(FeedSlot::Failed(_))) {
-            None
-        } else {
-            Self::cold_entry_unusable_root(workspace)
-        };
+        let unusable_publish = Self::cold_entry_unusable_root(workspace);
         let mut feed = None;
         let mut replaced = None;
         let outcome;
@@ -9363,7 +9381,7 @@ impl Registry {
                     Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
-                    None,
+                    Some(&self.pause_in_feed_apply),
                 ) else {
                     return false;
                 };
@@ -9397,7 +9415,7 @@ impl Registry {
                     Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
-                    None,
+                    Some(&self.pause_in_feed_apply),
                 ) else {
                     return false;
                 };
@@ -10328,11 +10346,16 @@ impl Registry {
             if !current || guard.is_retired() || guard.synced_seq() > engine.generation_seq() {
                 return Ok(None);
             }
+            let epoch_before = guard.commit_epoch();
             let res = crate::sql_op::append_escalating(self, &mut guard, append);
-            if res.is_ok() {
-                guard.record_synced_seq(engine.generation_seq());
-                self.record_sql_synced_seq(workspace, engine.generation_seq());
-            }
+            crate::sql_op::record_synced_seq_after_append(
+                self,
+                workspace,
+                &mut guard,
+                engine.generation_seq(),
+                epoch_before,
+                &res,
+            );
             res
         });
     }
@@ -17691,11 +17714,16 @@ mod engine_tests {
         let b2_digest = model::leaf_digest(&b2_bytes);
         let b2_root = out.committed.expect("real splice").delta.root_after.0;
 
-        // Release Caller A: commit must detect x.md in recent_overlays_since
-        // and drop stale B1 rather than regressing B2.
+        // Release Caller A: commit must detect x.md in recent_overlays_since,
+        // drop stale B1 rather than regressing B2, and refuse to vouch the
+        // partial/requeued pass as current (`!vouched_a`), falling through to
+        // observe B2 on disk.
         let _ = release_tx.send(());
         let (after_a_root, vouched_a) = caller_a.join().unwrap().unwrap();
-        assert!(vouched_a);
+        assert!(
+            !vouched_a,
+            "requeueing skipped x.md must not vouch the pass as current"
+        );
         assert_eq!(
             after_a_root.0, b2_root,
             "memo root must remain at splice B2 after stale off-lock apply resumes"

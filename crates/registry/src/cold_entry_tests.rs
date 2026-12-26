@@ -118,6 +118,82 @@ fn door<'scope, 'env>(
     door.recv_timeout(ANSWERS_WITHIN)
 }
 
+/// `cycle-lock-error-swallowed` P1 (`ring.rs:2832-2857`, prime path):
+/// `cycle_locked` must propagate non-`WouldBlock` `WriteLock::acquire_within`
+/// errors (e.g. `ENOTDIR` when `.meridian` is a regular file) as
+/// `ErrorCode::IoError` so `prime` surfaces `IoError` instead of
+/// misclassifying a lasting I/O failure as transient `WorkspaceBusy`.
+#[test]
+fn cycle_locked_prime_propagates_non_wouldblock_write_lock_error() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+
+    let ws = workspace(&reg, home.path(), "write-lock-enotdir-prime");
+    std::fs::write(ws.join(".meridian"), "not a directory\n").unwrap();
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    let err = sub
+        .ring()
+        .prime(&root, &reg)
+        .expect_err("prime must fail when .meridian/write.lock hits ENOTDIR");
+    assert_eq!(
+        err.code,
+        wire::ErrorCode::IoError,
+        "prime must surface IoError (not WorkspaceBusy) on non-WouldBlock WriteLock error: {err:?}"
+    );
+}
+
+/// `cycle-lock-error-swallowed` P1 (`ring.rs:2832-2857`, steady detect path):
+/// when `.meridian/write.lock` fails with a non-`WouldBlock` OS error (e.g.
+/// `EISDIR` when `write.lock` is a directory while `.meridian/cookies` stays
+/// intact), steady `!full` `detect` must propagate `ErrorCode::IoError` and
+/// stamp `last_detect` (throttling follow-up ticks to `DETECT_CADENCE`)
+/// instead of returning `Ok(false)` without stamping and hot-looping every
+/// 50 ms `PUSH_TICK`.
+#[test]
+fn cycle_locked_steady_detect_propagates_non_wouldblock_write_lock_error() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+
+    let ws = workspace(&reg, home.path(), "write-lock-eisdir-detect");
+    let root = fs::WorkspaceRoot(ws.clone());
+    let sub = reg.subscribe(&ws);
+    sub.ring().prime(&root, &reg).unwrap();
+
+    let lock_path = ws.join(".meridian/write.lock");
+    if lock_path.exists() {
+        std::fs::remove_file(&lock_path).unwrap();
+    }
+    std::fs::create_dir(&lock_path).unwrap();
+    std::fs::write(ws.join("a.md"), "# A changed\n").unwrap();
+    let (_, feed) = reg.published_memo(&ws).unwrap();
+    if let Some(feed) = feed {
+        feed.note_dirty([Path::new("a.md")]);
+    }
+    let _ = reg.domain_cache(&ws);
+    sub.ring().expire_detect_cadence_for_test();
+
+    let err = sub
+        .ring()
+        .detect(&root, &reg)
+        .expect_err("steady detect must fail with IoError when .meridian/write.lock hits EISDIR");
+    assert_eq!(
+        err.code,
+        wire::ErrorCode::IoError,
+        "steady detect must propagate IoError on non-WouldBlock WriteLock error: {err:?}"
+    );
+    assert!(
+        sub.ring().has_last_detect_for_test(),
+        "steady detect must stamp last_detect on propagated WriteLock IoError"
+    );
+    assert!(
+        !sub.ring()
+            .detect(&root, &reg)
+            .expect("throttled tick within DETECT_CADENCE must return Ok(false)"),
+        "throttled tick emits nothing"
+    );
+}
+
 /// The stall this reproduces: arming a cold root's recursive watch held the
 /// registry-wide feed map for minutes, and every root's borrow and currency
 /// pass waited behind it. With A's arm parked, B (warm) and C (cold) are
@@ -2179,78 +2255,57 @@ fn concurrent_write_door_pair_coalesces_cookie_probes() {
     );
 }
 
-/// `cycle-lock-error-swallowed` P1 (`ring.rs:2721-2730`, prime path):
-/// `cycle_locked` must propagate non-`WouldBlock` `WriteLock::acquire_within`
-/// errors (e.g. `ENOTDIR` when `.meridian` is a regular file) as
-/// `ErrorCode::IoError` so `prime` surfaces `IoError` instead of
-/// misclassifying a lasting I/O failure as transient `WorkspaceBusy`.
+/// PR #714 R1 P1 #2 + main #5273 inode-reuse root cause:
+/// 1) `feed::dir_identity` must reject a regular file with `NotADirectory`
+///    (so ext4/tmpfs inode reuse after `rm -rf ws && touch ws` never matches
+///    the old directory's `(dev, ino)`).
+/// 2) Even if `start_cold_feed` returns `FeedSlot::Failed` while `ws` is
+///    replaced by a regular file mid-entry, `enter_cold_inner` must skip
+///    publishing sticky `FeedSlot::Failed` and `memo_root_ids`.
+#[cfg(unix)]
 #[test]
-fn cycle_locked_prime_propagates_non_wouldblock_write_lock_error() {
+fn dir_identity_and_enter_cold_reject_regular_file_even_under_feed_slot_failed() {
     let home = tempfile::tempdir().unwrap();
     let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "dir-id-regular-file");
 
-    let ws = workspace(&reg, home.path(), "write-lock-enotdir-prime");
-    std::fs::write(ws.join(".meridian"), "not a directory\n").unwrap();
-    let root = fs::WorkspaceRoot(ws.clone());
-    let sub = reg.subscribe(&ws);
-    let err = sub
-        .ring()
-        .prime(&root, &reg)
-        .expect_err("prime must fail when .meridian/write.lock hits ENOTDIR");
+    let file = home.path().join("plain.txt");
+    std::fs::write(&file, b"plain").unwrap();
     assert_eq!(
-        err.code,
-        wire::ErrorCode::IoError,
-        "prime must surface IoError (not WorkspaceBusy) on non-WouldBlock WriteLock error: {err:?}"
+        feed::dir_identity(&file)
+            .expect_err("dir_identity must reject a regular file")
+            .kind(),
+        io::ErrorKind::NotADirectory
     );
-}
 
-/// `cycle-lock-error-swallowed` P1 (`ring.rs:2721-2730`, steady detect path):
-/// when `.meridian/write.lock` fails with a non-`WouldBlock` OS error (e.g.
-/// `EISDIR` when `write.lock` is a directory while `.meridian/cookies` stays
-/// intact), steady `!full` `detect` must propagate `ErrorCode::IoError` and
-/// stamp `last_detect` (throttling follow-up ticks to `DETECT_CADENCE`)
-/// instead of returning `Ok(false)` without stamping and hot-looping every
-/// 50 ms `PUSH_TICK`.
-#[test]
-fn cycle_locked_steady_detect_propagates_non_wouldblock_write_lock_error() {
-    let home = tempfile::tempdir().unwrap();
-    let reg = registry_in(home.path());
-
-    let ws = workspace(&reg, home.path(), "write-lock-eisdir-detect");
-    let root = fs::WorkspaceRoot(ws.clone());
+    reg.fail_feed_start
+        .lock()
+        .unwrap()
+        .insert(ws.clone(), "injected start failure".to_owned());
+    let (arrived, mut release) = arm(&reg.pause_in_feed_start, &ws);
     let sub = reg.subscribe(&ws);
-    sub.ring().prime(&root, &reg).unwrap();
+    let outcome = std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let ring_ref = sub.ring();
+        let entry = s.spawn(move || reg_ref.domain_cache_for_ring(ws_ref, ring_ref));
+        arrived.recv_timeout(ANSWERS_WITHIN).unwrap();
+        std::fs::remove_dir_all(&ws).unwrap();
+        std::fs::write(&ws, b"replaced mid start_cold_feed").unwrap();
+        release.now();
+        entry.join().unwrap()
+    });
 
-    let lock_path = ws.join(".meridian/write.lock");
-    if lock_path.exists() {
-        std::fs::remove_file(&lock_path).unwrap();
-    }
-    std::fs::create_dir(&lock_path).unwrap();
-    std::fs::write(ws.join("a.md"), "# A changed\n").unwrap();
-    let (_, feed) = reg.published_memo(&ws).unwrap();
-    if let Some(feed) = feed {
-        feed.note_dirty([Path::new("a.md")]);
-    }
-    let _ = reg.domain_cache(&ws);
-    sub.ring().expire_detect_cadence_for_test();
-
-    let err = sub
-        .ring()
-        .detect(&root, &reg)
-        .expect_err("steady detect must fail with IoError when .meridian/write.lock hits EISDIR");
-    assert_eq!(
-        err.code,
-        wire::ErrorCode::IoError,
-        "steady detect must propagate IoError on non-WouldBlock WriteLock error: {err:?}"
+    assert!(
+        matches!(outcome, RingMemo::IoError(ref e) if e.kind() == io::ErrorKind::NotADirectory),
+        "regular-file replacement mid start_cold_feed must return IoError(NotADirectory), got {outcome:?}"
     );
     assert!(
-        sub.ring().has_last_detect_for_test(),
-        "steady detect must stamp last_detect on propagated WriteLock IoError"
+        !reg.domain_caches.lock().unwrap().contains_key(&ws),
+        "must not publish memo for regular-file workspace root"
     );
     assert!(
-        !sub.ring()
-            .detect(&root, &reg)
-            .expect("throttled tick within DETECT_CADENCE must return Ok(false)"),
-        "throttled tick emits nothing"
+        !reg.feeds.lock().unwrap().contains_key(&ws),
+        "must not persist sticky FeedSlot::Failed for regular-file workspace root"
     );
 }

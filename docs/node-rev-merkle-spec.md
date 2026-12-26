@@ -939,7 +939,13 @@ engine-side.
   and cross-thread `ObservationOrder`;
   commit skips any path concurrently overlaid by a write door (preserving the
   newer overlay and re-queuing the path for verification on the next pass, on
-  both `Pending::Paths` and `Rung::Rebaseline`),
+  both `Pending::Paths` and `Rung::Rebaseline`); on `Pending::Paths`, whenever
+  any path is skipped into `requeue_dirty`, commit skips
+  `note_concurrent_prefix_window` and returns `Applied::Requeued`
+  (`collapses_doubt() == true`, restoring any drained unwatched looks) so no
+  caller (`currency_refresh`, `door_observation*`, `vouched_quiet*`,
+  `lock_current`, or quiesced `NonCollapsing` borrow) can vouch the stale
+  overlay root as current or admit a guarded write on a stale `if_root`,
   retries on a concurrent floor sweep or membership change, and rolls any
   uncommitted taken pending set back into the feed before releasing the apply
   gate if a bounded commit lock expires.
