@@ -708,13 +708,15 @@ impl SqlStore {
     ///
     /// Never calls `recover_retired()` in place: if any `CHECKPOINT`, `COMMIT`,
     /// `ROLLBACK`, or DDL failure can invalidate the `ATTACH`ed catalog, this
-    /// method calls `retire_invalidated` and returns so the caller observes a
-    /// retired store (`sync_catalog_at` returns `Err` instead of `Ok` on a
-    /// silently recreated empty cache).
-    pub(crate) fn try_cluster_frontmatter_best_effort(&mut self) {
+    /// method calls `retire_invalidated` and returns the underlying
+    /// `Err(ViewError::Duckdb(err))` so `sync_catalog_at` and
+    /// `SqlEscalation::run_capped` observe the real error (preserving
+    /// `is_memory_limit()` for escalation + recovery) instead of converting an
+    /// OOM retirement into non-escalatable `ViewError::Busy`.
+    pub(crate) fn try_cluster_frontmatter_best_effort(&mut self) -> Result<(), ViewError> {
         let _pause = self.pause_snapshot_reader();
         if Arc::strong_count(&self.policy) != 1 {
-            return;
+            return Ok(());
         }
         let multi_rg_sql = format!(
             "SELECT EXISTS(SELECT 1 FROM hist.frontmatter LIMIT 1 OFFSET {SQL_ROW_GROUP_SIZE})"
@@ -731,12 +733,13 @@ impl SqlStore {
                 );
                 if is_invalidated_error(&err) {
                     self.retire_invalidated("sql cache invalidated during frontmatter probe");
+                    return Err(ViewError::Duckdb(err));
                 }
-                return;
+                return Ok(());
             }
         };
         if !spans_multiple_rgs {
-            return;
+            return Ok(());
         }
         if let Err(err) = self.conn.execute_batch("CHECKPOINT") {
             timing::say!(
@@ -745,8 +748,9 @@ impl SqlStore {
             );
             if !is_active_txn_checkpoint_error(&err) {
                 self.retire_invalidated("sql cache frontmatter pre-sort checkpoint failed");
+                return Err(ViewError::Duckdb(err));
             }
-            return;
+            return Ok(());
         }
         self.uncheckpointed = wal_nonempty(&self.file);
         if let Err(err) = self.conn.execute_batch("BEGIN") {
@@ -756,8 +760,9 @@ impl SqlStore {
             );
             if is_invalidated_error(&err) {
                 self.retire_invalidated("sql cache invalidated during frontmatter begin");
+                return Err(ViewError::Duckdb(err));
             }
-            return;
+            return Ok(());
         }
         let res = self.conn.execute_batch(
             "CREATE TABLE hist._frontmatter_sorted AS \
@@ -775,7 +780,7 @@ impl SqlStore {
                         self.file.display(),
                     );
                     self.retire_invalidated("sql cache frontmatter cluster commit failed");
-                    return;
+                    return Err(ViewError::Duckdb(err));
                 }
                 if let Err(err) = self.conn.execute_batch("CHECKPOINT") {
                     timing::say!(
@@ -786,10 +791,12 @@ impl SqlStore {
                         self.retire_invalidated(
                             "sql cache frontmatter post-cluster checkpoint failed",
                         );
+                        return Err(ViewError::Duckdb(err));
                     }
-                    return;
+                    return Ok(());
                 }
                 self.uncheckpointed = wal_nonempty(&self.file);
+                Ok(())
             }
             Err(err) => {
                 self.rollback_or_retire("sql cache frontmatter cluster rollback failed");
@@ -797,9 +804,11 @@ impl SqlStore {
                     "sql-cache: {} frontmatter clustering skipped ({err}); keeping unclustered layout",
                     self.file.display(),
                 );
-                if is_invalidated_error(&err) {
+                if is_invalidated_error(&err) || self.is_retired() {
                     self.retire_invalidated("sql cache invalidated during frontmatter clustering");
+                    return Err(ViewError::Duckdb(err));
                 }
+                Ok(())
             }
         }
     }
@@ -3667,7 +3676,7 @@ impl SqlStore {
         self.manifest = Some(manifest);
         self.tighten_threads_if_needed(prev_max_rg_bytes)?;
         if counts.generation == 1 && self.policy.check().is_ok() {
-            self.try_cluster_frontmatter_best_effort();
+            self.try_cluster_frontmatter_best_effort()?;
             self.policy.check()?;
         }
         Ok(Some(counts))
@@ -9941,7 +9950,13 @@ mod column_miss_tests {
                 .conn
                 .execute_batch("SET memory_limit = '4MiB'")
                 .unwrap();
-            store.try_cluster_frontmatter_best_effort();
+            let err = store
+                .try_cluster_frontmatter_best_effort()
+                .expect_err("failed pre-sort CHECKPOINT must return underlying DuckDB error");
+            assert!(
+                err.is_memory_limit(),
+                "propagated error must preserve is_memory_limit for SqlEscalation::run_capped: {err}"
+            );
             assert!(
                 store.is_retired(),
                 "failed pre-sort CHECKPOINT must retire the invalidated attachment"
@@ -9969,7 +9984,9 @@ mod column_miss_tests {
                     .conn
                     .execute_batch("SET memory_limit = '4MiB'")
                     .unwrap();
-                guard.try_cluster_frontmatter_best_effort();
+                guard
+                    .try_cluster_frontmatter_best_effort()
+                    .expect("active read skips clustering without error");
                 assert!(
                     !guard.is_retired(),
                     "clustering must skip cleanly while an active read holds the store"
@@ -10040,7 +10057,7 @@ mod column_miss_tests {
         wal.push(".wal");
         std::fs::write(&wal, b"corrupt-torn-wal-payload").unwrap();
 
-        store.try_cluster_frontmatter_best_effort();
+        let _ = store.try_cluster_frontmatter_best_effort();
 
         // Either the store is retired (so callers get an error and rebuild on
         // the next sync), OR it still holds the committed 220 docs — NEVER an

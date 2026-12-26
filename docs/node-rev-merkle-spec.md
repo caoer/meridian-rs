@@ -599,7 +599,21 @@ engine-side.
   door pin on refusal; `RingSink::prepare_pair` falls through to a fresh pair
   outside the flock on the same condition); `WorkspaceRing::prime` checks the
   published pair under the flock so a subscribe overlapping an eviction never
-  primes from a dropped memo.
+  primes from a dropped memo. Every published-cache lock and apply goes through
+  one borrow-point rule (`CheckedRoot`, minted only by
+  `require_published_cache_root` — verifying published membership, live-feed
+  status, Unix `memo_root_ids`/`dir_identity`, and non-Unix directory presence,
+  collapsing any live feed via `force_lose_root` on mismatch): `lock_published_memo`,
+  `apply_pending_and_lock_checked` (checking `CheckedRoot::still_matches` under
+  `Mutex<DomainCache>` before every `enter_unlisted`, `Sweep`, `Rebaseline`,
+  `commit_paths_apply`, or empty-pending return so zero post-swap bytes ever
+  commit into an old-root cache), `published_pair_pinned`/`pin_published_pair`,
+  published floor-sweep commits (`door_floor_sweep` / `run_unlocked_floor_sweep_until`
+  distinguishing still-published replaced caches from evicted private handles),
+  and handover `drain_checked`/`publish_staged_checked`/`reconcile_seen_checked`
+  (checking `require_published_prime_root` before every drain including
+  `flush_drain_only` and verifying `CheckedRoot::still_matches` inside
+  `state_to_push` before mutating ring/watch).
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
@@ -652,10 +666,18 @@ engine-side.
   feed then collapses as a missed-event once, and every later barrier on it,
   a waiting one included, answers unproven at once and re-arms nothing. Every
   vouched observation (`door_observation_as`, `door_observation_probe` /
-  `door_observation_vouched`, and `door_observation_vouched_strict`) checks
-  `detect_root_lost()` after applying pending events and before vouching, so a
-  root replacement whose `DELETE_SELF` was dropped or that landed after a
-  cookie sighting never vouches the dead root. A
+  `door_observation_vouched`, `door_observation_vouched_strict`, and
+  `probe_subscribed_vouch`) enters through the same `CheckedRoot` borrow-point
+  rule (`apply_pending_and_lock_checked` / `lock_published_memo`, collapsing
+  any live feed via `force_lose_root` when `memo_root_ids` is missing or
+  disagrees with disk) and re-verifies `detect_root_lost()` and
+  `CheckedRoot::still_matches` under `Mutex<DomainCache>` before committing or
+  vouching, so a root replacement whose `DELETE_SELF` was dropped or that
+  landed after a cookie sighting never vouches or mutates the dead root;
+  `door_observation_as` skips `apply_pending_and_lock` when `require_published_cache_root`
+  already fails at entry and returns `WouldBlock` (or retires via
+  `retire_replaced_door_cache`) rather than sweeping an already-vouched
+  evicted cache or a dead published root. A
   cookie armed inside the replaced root would return through the stream and
   vouch a root whose member events nothing captures. The registry retires
   that feed at the next borrow, with the workspace's memo and checkpoint (the
@@ -893,6 +915,15 @@ engine-side.
   (`scope-change-sweep-concurrent-out-of-scope`) so one same-scope warm sweep
   absorbs newly admitted creates and removes before any caller vouches the
   tree as `Trusted`.
+- **Unlocked feed apply against a newer floor sweep.** `begin_unlocked_apply`
+  records the memo's `next_sweep_start_seq` before releasing
+  `Mutex<DomainCache>`. When `commit_paths_apply` finishes through
+  `finish_unlocked_paths_apply` and `self.next_sweep_start_seq` has advanced
+  (a newer unlocked floor sweep started after this apply's off-lock reads
+  opened), `finish_unlocked_paths_apply` returns `Invalidated` so the apply
+  retries its disk reads strictly after the newer sweep started instead of
+  stamping pre-sweep reads into `recent_overlays` and causing the newer sweep
+  to skip fresher disk bytes.
 - **Take-and-apply lock grain.** Taking the feed's pending set and committing
   its result into the resident memo stay atomic to every §6.7 voucher through
   a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding
@@ -904,12 +935,25 @@ engine-side.
   `fresh.root` rebuild; any write door that lands concurrently updates the
   memo without blocking on the apply gate. Before dropping `Mutex<DomainCache>`,
   prepare arms the memo's concurrent-overlay tracker (`active_sweeps` /
-  `recent_overlay_paths`) and records the memo's identity and sequence numbers;
+  `recent_overlay_paths`) and records the memo's identity, sequence numbers,
+  and cross-thread `ObservationOrder`;
   commit skips any path concurrently overlaid by a write door (preserving the
-  newer overlay and re-queuing the path for verification on the next pass),
+  newer overlay and re-queuing the path for verification on the next pass, on
+  both `Pending::Paths` and `Rung::Rebaseline`),
   retries on a concurrent floor sweep or membership change, and rolls any
   uncommitted taken pending set back into the feed before releasing the apply
   gate if a bounded commit lock expires.
+  On `Rung::Rebaseline`, `adopt_from_rebaseline` transfers the overlay journal
+  and the shared `served_mirror` handle onto the replacement memo (immediately
+  publishing the replacement's folded root so lock-free `mirrored_head` and
+  named-read fast paths stay current), and bounds `committed_sweep_order` by
+  the rebaseline's `ObservationOrder` (clearing it whenever concurrent
+  write-door overlays were preserved and re-queued). An unlocked floor sweep
+  committing across an `instance_id` change yields only when the replacement
+  memo's `committed_sweep_order` is strictly later than the sweep's
+  `started_order` and its `acked_losses >= out.losses_at_start`; otherwise the
+  sweep returns `Retry` so an older off-lock rebaseline can never discard a
+  newer floor sweep's reads or `losses_at_start`.
 - **Idle re-check — suspicious-only, no timer.** Re-checks run only on a named
   doubt — a cause in the ladder above, a failed spot check (vouch failure), a
   cookie timeout, an outside edit of the domain config (§6.7) — and may ride a guard-path touch. Zero background
