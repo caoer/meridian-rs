@@ -30,6 +30,7 @@ pub mod fingerprint;
 pub mod generation;
 pub mod gotext;
 pub mod heading_anchor;
+pub mod replace_section;
 pub use generation::GenerationMap;
 pub mod scalar;
 pub mod selector;
