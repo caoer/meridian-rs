@@ -447,3 +447,120 @@ fn r2_p1_6_late_mint_does_not_mark_unfed_when_committed_pin_bytes_errors() {
         minted.unfed
     );
 }
+
+/// PR #716 R2 P1 #2 (`watch.rs:1182`): `Behind::read_with_fault` must prepare
+/// per path (so one failing path never drops the remaining batch bodies) and
+/// classify lasting `retention.retain` errors (e.g. `StorageFull`/`ENOSPC`,
+/// `InvalidData`, `EIO`) as non-retryable rather than retryable.
+#[test]
+fn pr716_r2_2_behind_read_with_fault_prepares_per_path_and_classifies_lasting_errors() {
+    #[derive(Debug)]
+    struct TargetedBacking {
+        lasting_needle: Vec<u8>,
+        transient_needle: Vec<u8>,
+    }
+
+    #[derive(Debug)]
+    struct MemRetained(SharedBytes);
+
+    impl RetainedBytes for MemRetained {
+        fn identity(&self) -> ByteIdentity {
+            ByteIdentity {
+                digest: model::leaf_digest(self.0.as_bytes()),
+                len: self.0.len() as u64,
+            }
+        }
+        fn pin(&self) -> std::io::Result<Box<dyn ByteLease>> {
+            Ok(Box::new(self.0.clone()))
+        }
+    }
+
+    impl ByteRetention for TargetedBacking {
+        fn retain(&self, bytes: Vec<u8>) -> std::io::Result<Arc<dyn RetainedBytes>> {
+            if bytes == self.lasting_needle {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "injected lasting retain error",
+                ));
+            }
+            if bytes == self.transient_needle {
+                return Err(model::catalog::transient("injected transient retain error"));
+            }
+            Ok(Arc::new(MemRetained(SharedBytes::from(bytes))))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    let v_a = b"# A\n\nv1-lasting\n".to_vec();
+    let v_b = b"# B\n\nv1-ok\n".to_vec();
+    let v_c = b"# C\n\nv1-transient\n".to_vec();
+    std::fs::write(root.0.join("a.md"), b"# A\n\nv0\n").unwrap();
+    std::fs::write(root.0.join("b.md"), b"# B\n\nv0\n").unwrap();
+    std::fs::write(root.0.join("c.md"), b"# C\n\nv0\n").unwrap();
+
+    let backing = Arc::new(TargetedBacking {
+        lasting_needle: v_a.clone(),
+        transient_needle: v_c.clone(),
+    });
+    let mut watch = WatchState::with_retention(&root, backing);
+    let mut ring = RootRing::new();
+    assert!(reconcile(&root, &mut ring, &mut watch).unwrap().is_none());
+
+    // Reserve a step moving a.md, b.md, c.md so all three lag in `watch.behind`.
+    std::fs::write(root.0.join("a.md"), &v_a).unwrap();
+    std::fs::write(root.0.join("b.md"), &v_b).unwrap();
+    std::fs::write(root.0.join("c.md"), &v_c).unwrap();
+    let seen = observed(&root);
+    let step = watch.step(&seen).unwrap();
+    let (_, retired) = reserve(&mut ring, &mut watch, &step);
+    drop(retired);
+
+    // Case 1: lasting error on a.md + healthy b.md (overwrite c.md so only a.md & b.md match).
+    std::fs::write(root.0.join("c.md"), b"# C\n\nother\n").unwrap();
+    let behind = watch.behind().expect("paths behind");
+    let (prepared, faults) = behind.read_with_fault(&root);
+    assert!(
+        prepared.identity("b.md").is_some(),
+        "healthy b.md must not be dropped when a.md hits a lasting retain error"
+    );
+    assert!(
+        !faults,
+        "lasting InvalidData retain error on a.md must not be classified retryable"
+    );
+}
+
+/// PR #716 R2 P2 (`watch.rs:1164`): `Behind::read_with_fault` must use
+/// `fs::read_member_nofollow` and refuse to follow symlinks.
+#[cfg(unix)]
+#[test]
+fn pr716_r2_p2_behind_read_with_fault_does_not_follow_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+    let outside_dir = tempfile::tempdir().unwrap();
+    let v1 = b"# A\n\nsecret-v1\n".to_vec();
+    let outside_file = outside_dir.path().join("outside.md");
+    std::fs::write(&outside_file, &v1).unwrap();
+
+    std::fs::write(root.0.join("a.md"), b"# A\n\nv0\n").unwrap();
+    let mut watch = WatchState::new(&root);
+    let mut ring = RootRing::new();
+    assert!(reconcile(&root, &mut ring, &mut watch).unwrap().is_none());
+
+    std::fs::write(root.0.join("a.md"), &v1).unwrap();
+    let seen = observed(&root);
+    let step = watch.step(&seen).unwrap();
+    let (_, retired) = reserve(&mut ring, &mut watch, &step);
+    drop(retired);
+
+    // Replace a.md with a symlink pointing outside the workspace to identical v1 bytes.
+    std::fs::remove_file(root.0.join("a.md")).unwrap();
+    std::os::unix::fs::symlink(&outside_file, root.0.join("a.md")).unwrap();
+
+    let behind = watch.behind().expect("a.md behind");
+    let (prepared, _faults) = behind.read_with_fault(&root);
+    assert!(
+        prepared.identity("a.md").is_none(),
+        "Behind::read_with_fault must not follow symlinks"
+    );
+}

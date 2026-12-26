@@ -1958,6 +1958,8 @@ struct FailPinBacking {
     fail_pin: Arc<AtomicBool>,
     lasting_pin: Arc<AtomicBool>,
     fail_retain: Arc<AtomicBool>,
+    lasting_retain: Arc<AtomicBool>,
+    fail_retain_matching: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 #[derive(Debug)]
@@ -1993,8 +1995,25 @@ impl model::bytes::RetainedBytes for FailPinVersion {
 
 impl model::bytes::ByteRetention for FailPinBacking {
     fn retain(&self, bytes: Vec<u8>) -> std::io::Result<Arc<dyn model::bytes::RetainedBytes>> {
+        if self.lasting_retain.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected lasting ENOSPC retain error",
+            ));
+        }
         if self.fail_retain.load(Ordering::SeqCst) {
             return Err(model::catalog::transient("injected transient retain error"));
+        }
+        if self
+            .fail_retain_matching
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|needle| needle == bytes.as_slice())
+        {
+            return Err(model::catalog::transient(
+                "injected path-targeted transient retain error",
+            ));
         }
         Ok(Arc::new(FailPinVersion {
             raw: model::bytes::SharedBytes::from(bytes),
@@ -3011,4 +3030,458 @@ fn pr716_r1_2_flush_drain_only_refuses_busy_on_retention_retain_failure() {
         "flush_drain_only must return WorkspaceBusy (not IoError) on retention failure, got {err:?}"
     );
     assert!(world.ring.has_debt(), "debt preserved for retry");
+}
+
+/// PR #716 R2 P1 #1 (`ring.rs:4119-4120`): under `RecordMoves::Blind { rescoped: true }`,
+/// `evaluate_record_debt` fires `v0->v1` hooks for untouched still-in-scope debt paths and
+/// `apply_record_debt` clears the debt. If `v1` is not absorbed into `watch.watcher`, then:
+/// - a later ordinary outside edit `v1->v2` (still `status: review`) compares `v0->v2` and
+///   fires the `todo->review` hook a SECOND time (double-fire); and
+/// - a later ordinary outside revert `v1->v0` compares `v0->v0` and drops its hook.
+#[test]
+fn pr716_r2_1_blind_rescope_absorbs_settled_v1_no_double_fire_or_dropped_revert() {
+    // Sub-case A: v0 (todo) -> v1 (review) settled on blind rescope, then ordinary outside
+    // edit v1 -> v2 (still status: review, body line added) must NOT fire todo->review twice.
+    {
+        let mut world = World::new(false);
+        arm_hook(&world);
+        let departing_path = "tasks/x.md";
+        let staying_path = "tasks/y.md";
+        std::fs::write(world.root.0.join(departing_path), card("todo")).unwrap();
+        std::fs::write(world.root.0.join(staying_path), card("todo")).unwrap();
+        world.fresh_ring();
+        let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+
+        let review_body = card("review");
+        std::fs::write(world.root.0.join(departing_path), &review_body).unwrap();
+        std::fs::write(world.root.0.join(staying_path), &review_body).unwrap();
+        land_burst(&mut world);
+        world.put_at("notes/b.md", 0).unwrap();
+
+        std::fs::write(world.root.0.join(departing_path), "").unwrap();
+        std::fs::write(world.root.0.join(staying_path), "").unwrap();
+        for _ in 0..=LATE_WAITS {
+            world.ring.drain(&world.root, None, false);
+        }
+        assert!(world.ring.has_debt(), "both tasks in watch.debt");
+
+        // Restore v1 bytes and commit a blind rescope ignoring only tasks/x.md.
+        std::fs::write(world.root.0.join(departing_path), &review_body).unwrap();
+        std::fs::write(world.root.0.join(staying_path), &review_body).unwrap();
+        let before_root = world.ring.state().watch.root().unwrap().clone();
+        std::fs::create_dir_all(world.root.0.join("meridian")).unwrap();
+        std::fs::write(
+            world.root.0.join(fs::domain::DOMAIN_CONFIG_PATH),
+            "---\nignore:\n  - \"tasks/x.md\"\n---\n# Domain\n",
+        )
+        .unwrap();
+        let after_root = disk(&world);
+        let commit_seq =
+            wire_serve::seq::SeqSink::allocate(&*world.ring, &before_root, &after_root, &[]);
+        let mut frame = wire_serve::write::assemble_delta(
+            commit_seq,
+            before_root,
+            after_root,
+            Some(alice()),
+            None,
+            vec![wire::DeltaFile {
+                path: wire::Path(fs::domain::DOMAIN_CONFIG_PATH.to_owned()),
+                change: wire::FileChange::Created,
+                from_path: None,
+                file_rev_before: None,
+                file_rev_after: Some(wire::NodeRev(rev_on_disk(
+                    &world,
+                    fs::domain::DOMAIN_CONFIG_PATH,
+                ))),
+                nodes: Vec::new(),
+            }],
+        );
+        frame.rescope = Some(wire::Rescope {
+            cause: wire::Path(fs::domain::DOMAIN_CONFIG_PATH.to_owned()),
+            unattested: 1,
+            attested: 0,
+        });
+        world.ring.record(
+            &world.root,
+            Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
+            Vec::new(),
+            &BTreeMap::new(),
+            &mut frame,
+        );
+        assert!(!world.ring.has_debt(), "blind rescope clears evaluated debt");
+
+        // Ordinary outside edit v1 -> v2 on untouched staying_path (still status: review).
+        let review_v2 = format!("{review_body}\nextra body line\n");
+        std::fs::write(world.root.0.join(staying_path), &review_v2).unwrap();
+        read(&world);
+        world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+        let frames = receive(&world, "716-r2-1 double-fire check", &root, seq);
+        assert_eq!(
+            intents(&frames),
+            2,
+            "v1->v2 body-only edit on staying tasks/y.md must not fire todo->review a second time (expected 2 total: x.md once + y.md once)"
+        );
+    }
+}
+
+/// PR #716 R2 P1 #1b (`ring.rs:4119-4120`, revert-drop arm): under
+/// `RecordMoves::Blind { rescoped: true }`, after `v0 (todo) -> v1 (review)`
+/// settles for untouched staying `tasks/y.md`, a later ordinary outside revert
+/// `v1 (review) -> v0 (todo)` must fire the status-change hook (not compare
+/// stale `watch.watcher = v0` against `v0` and drop the hook).
+#[test]
+fn pr716_r2_1b_blind_rescope_absorbs_settled_v1_revert_does_not_drop_hook() {
+    {
+        const ANY_STATUS_HOOK: &str = r#"---
+tags: [type/rule, rules/hook]
+id: task.status-change
+kind: hook
+severity: info
+paths: ["tasks/*.md"]
+caps:  [proto.send]
+budget: { steps: 10000, mem: 4194304 }
+how:
+  route: { info: channel-review }
+---
+
+```starlark
+def on_change(event):
+    for delta in event.changes:
+        if delta.kind == "frontmatter" and delta.key == "status":
+            return intent(
+                action = "notify",
+                target = event.facts.fm.get("reviewer"),
+                severity = "info",
+                payload = "status changed to " + str(delta.new),
+                receipt = receipt_addr(event.file, event.fingerprint_after),
+            )
+```
+"#;
+        use policy::armed::{ArmRequest, ArmRoot, Mode};
+        use policy::{PageRef, RuleId, RuleIndex, ScopeLayer, page_rev};
+
+        let mut world = World::new(false);
+        let index = RuleIndex::discover([PageRef {
+            layer: ScopeLayer::Workspace,
+            page: "status-change.md",
+            bytes: ANY_STATUS_HOOK,
+        }]);
+        let artifact = policy::armed::arm(
+            &index,
+            &ArmRoot::parse(".").unwrap(),
+            [ArmRequest {
+                id: RuleId::parse("task.status-change").unwrap(),
+                mode: Mode::Armed,
+                attested_rev: page_rev(ANY_STATUS_HOOK),
+            }],
+            &BTreeMap::from([("status-change.md".to_owned(), ANY_STATUS_HOOK.to_owned())]),
+            policy::CheckLimits::default(),
+        )
+        .unwrap();
+        let departing_path = "tasks/x.md";
+        let staying_path = "tasks/y.md";
+        for (rel, text) in [
+            ("status-change.md", ANY_STATUS_HOOK),
+            (departing_path, &card("todo")),
+            (staying_path, &card("todo")),
+            (policy::armed::ARMED_RULES_PATH, &artifact.render()),
+            (fs::domain::ATTESTED_MARKER_PATH, ""),
+        ] {
+            let path = world.root.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        world.fresh_ring();
+        let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+
+        let review_body = card("review");
+        std::fs::write(world.root.0.join(departing_path), &review_body).unwrap();
+        std::fs::write(world.root.0.join(staying_path), &review_body).unwrap();
+        land_burst(&mut world);
+        world.put_at("notes/b.md", 0).unwrap();
+
+        std::fs::write(world.root.0.join(departing_path), "").unwrap();
+        std::fs::write(world.root.0.join(staying_path), "").unwrap();
+        for _ in 0..=LATE_WAITS {
+            world.ring.drain(&world.root, None, false);
+        }
+        assert!(world.ring.has_debt(), "both tasks in watch.debt");
+
+        std::fs::write(world.root.0.join(departing_path), &review_body).unwrap();
+        std::fs::write(world.root.0.join(staying_path), &review_body).unwrap();
+        let before_root = world.ring.state().watch.root().unwrap().clone();
+        std::fs::create_dir_all(world.root.0.join("meridian")).unwrap();
+        std::fs::write(
+            world.root.0.join(fs::domain::DOMAIN_CONFIG_PATH),
+            "---\nignore:\n  - \"tasks/x.md\"\n---\n# Domain\n",
+        )
+        .unwrap();
+        let after_root = disk(&world);
+        let commit_seq =
+            wire_serve::seq::SeqSink::allocate(&*world.ring, &before_root, &after_root, &[]);
+        let mut frame = wire_serve::write::assemble_delta(
+            commit_seq,
+            before_root,
+            after_root,
+            Some(alice()),
+            None,
+            vec![wire::DeltaFile {
+                path: wire::Path(fs::domain::DOMAIN_CONFIG_PATH.to_owned()),
+                change: wire::FileChange::Created,
+                from_path: None,
+                file_rev_before: None,
+                file_rev_after: Some(wire::NodeRev(rev_on_disk(
+                    &world,
+                    fs::domain::DOMAIN_CONFIG_PATH,
+                ))),
+                nodes: Vec::new(),
+            }],
+        );
+        frame.rescope = Some(wire::Rescope {
+            cause: wire::Path(fs::domain::DOMAIN_CONFIG_PATH.to_owned()),
+            unattested: 1,
+            attested: 0,
+        });
+        world.ring.record(
+            &world.root,
+            Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
+            Vec::new(),
+            &BTreeMap::new(),
+            &mut frame,
+        );
+        assert!(!world.ring.has_debt(), "blind rescope clears evaluated debt");
+
+        // Ordinary outside revert v1 (review) -> v0 (todo) on untouched staying_path.
+        std::fs::write(world.root.0.join(staying_path), card("todo")).unwrap();
+        read(&world);
+        world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+        let frames = receive(&world, "716-r2-1 revert-drop check", &root, seq);
+        assert_eq!(
+            intents(&frames),
+            3,
+            "v1->v0 revert on staying tasks/y.md must fire status-change hook (expected 3 total: x.md todo->review + y.md todo->review + y.md review->todo)"
+        );
+    }
+}
+
+/// PR #716 R2 P2 (`ring.rs:3120`): under non-rescoped `RecordMoves::Blind { rescoped: false }`,
+/// when a door edits a debt path from `v1` (`review`) to `v2` (`review` + body line) with
+/// `pre_commit[path] = v1`, `record()` fires `v0->v1` hooks and clears debt; it must also
+/// absorb `v1` into `watch.watcher` before `follow_blind` overwrites `watch.behind[path]`
+/// with `[0; 32]`, so the next cycle compares `v1->v2` instead of `v0->v2` (no double-fire).
+#[test]
+fn pr716_r2_p2_non_rescoped_blind_absorbs_settled_v1_no_double_fire() {
+    let mut world = World::new(false);
+    arm_hook(&world);
+    let target = "tasks/y.md";
+    std::fs::write(world.root.0.join(target), card("todo")).unwrap();
+    world.fresh_ring();
+    let (root, seq) = world.ring.prime(&world.root, &world.registry).unwrap();
+
+    let v1 = card("review");
+    std::fs::write(world.root.0.join(target), &v1).unwrap();
+    land_burst(&mut world);
+    world.put_at("notes/b.md", 0).unwrap();
+
+    std::fs::write(world.root.0.join(target), "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "tasks/y.md in watch.debt");
+
+    // Door commits v1 -> v2 (still status: review) via non-rescoped Blind fallback,
+    // handing pre_commit = v1.
+    let v2 = format!("{v1}\ndoor body line\n");
+    let before_root = world.ring.state().watch.root().unwrap().clone();
+    std::fs::write(world.root.0.join(target), &v2).unwrap();
+    let after_root = disk(&world);
+    let commit_seq =
+        wire_serve::seq::SeqSink::allocate(&*world.ring, &before_root, &after_root, &[]);
+    let mut frame = wire_serve::write::assemble_delta(
+        commit_seq,
+        before_root,
+        after_root,
+        Some(alice()),
+        None,
+        vec![wire::DeltaFile {
+            path: wire::Path(target.to_owned()),
+            change: wire::FileChange::Modified,
+            from_path: None,
+            file_rev_before: None,
+            file_rev_after: Some(wire::NodeRev(rev_on_disk(&world, target))),
+            nodes: Vec::new(),
+        }],
+    );
+    let pre_commit = BTreeMap::from([(target.to_owned(), v1.as_bytes().to_vec())]);
+    world.ring.record(
+        &world.root,
+        Follow::Whole(Err(Box::new(ErrorBody::new(ErrorCode::IoError)))),
+        Vec::new(),
+        &pre_commit,
+        &mut frame,
+    );
+    assert!(!world.ring.has_debt(), "non-rescoped blind clears debt");
+
+    // Subsequent outside body-only edit v2 -> v3 (still status: review):
+    // if watch.watcher stayed at v0 (todo), cycle_now compares v0->v3 and
+    // fires todo->review a second time.
+    let v3 = format!("{v1}\noutside body line\n");
+    std::fs::write(world.root.0.join(target), &v3).unwrap();
+    read(&world);
+    world.ring.cycle_now(&world.root, &world.registry).unwrap();
+
+    let frames = receive(&world, "716-r2-p2 non-rescoped blind", &root, seq);
+    assert_eq!(
+        intents(&frames),
+        1,
+        "non-rescoped blind follow must absorb v1 before follow_blind so next outside edit does not re-fire todo->review"
+    );
+}
+
+/// PR #716 R2 P1 #2 (`watch.rs:1182`): `flush_drain_only` must NOT return
+/// `WorkspaceBusy` (aborting daemon handover) when `Behind::read_with_fault`
+/// hits a LASTING `retention.retain` error (`StorageFull`/`ENOSPC`, `InvalidData`,
+/// `EIO`, `EACCES`, `EROFS`); it must classify lasting errors as non-retryable
+/// and return degraded `IoError`.
+#[test]
+fn pr716_r2_2_flush_drain_only_does_not_busy_wedge_on_lasting_retain_error() {
+    let mut world = World::new(false);
+    let backing = Arc::new(FailPinBacking::default());
+    let _ = world.sub.take();
+    world.ring = Arc::new(WorkspaceRing::with_retention(
+        &world.root,
+        backing.clone() as Arc<dyn model::bytes::ByteRetention>,
+    ));
+    world.sub = Some(world.ring.subscribe());
+    arm_hook(&world);
+    let _ = world.ring.prime(&world.root, &world.registry).unwrap();
+
+    let theirs = world.root.0.join(THEIRS);
+    std::fs::write(&theirs, card("review")).unwrap();
+    let numbered = std::fs::read_to_string(&theirs).unwrap();
+    land_burst(&mut world);
+    world.put_at("notes/b.md", 0).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "debt pending");
+
+    std::fs::write(&theirs, &numbered).unwrap();
+    read(&world);
+    backing.lasting_retain.store(true, Ordering::SeqCst);
+
+    let err = world
+        .ring
+        .flush_drain_only(&world.root, &world.registry, Duration::from_secs(10))
+        .expect_err("lasting retain error must report degraded IoError");
+    assert_eq!(
+        err.code,
+        ErrorCode::IoError,
+        "flush_drain_only must return IoError (not WorkspaceBusy) on lasting ENOSPC retain failure, got {err:?}"
+    );
+}
+
+/// PR #716 R2 P1 #3a (`ring.rs:1383-1384`): when a non-debt lagging path in
+/// `watch.behind` hits a transient retain fault while live debt settles and
+/// clears (`state.watch.has_debt() == false`), `flush_drain_only` must succeed
+/// (`Ok(_)`) instead of refusing `WorkspaceBusy`.
+#[test]
+fn pr716_r2_3a_flush_drain_only_ignores_non_debt_behind_fault_when_no_debt_remains() {
+    let mut world = World::new(false);
+    let backing = Arc::new(FailPinBacking::default());
+    let _ = world.sub.take();
+    world.ring = Arc::new(WorkspaceRing::with_retention(
+        &world.root,
+        backing.clone() as Arc<dyn model::bytes::ByteRetention>,
+    ));
+    world.sub = Some(world.ring.subscribe());
+    arm_hook(&world);
+    let _ = world.ring.prime(&world.root, &world.registry).unwrap();
+
+    // Move THEIRS (creates debt) AND create a brand-new file `notes/non-debt.md`
+    // (`before == None` -> lands in `watch.behind` ONLY, never in `watch.debt`).
+    let theirs = world.root.0.join(THEIRS);
+    let non_debt = world.root.0.join("notes/non-debt.md");
+    let non_debt_body = "# Non-Debt Lagging\n\nbody\n";
+    std::fs::write(&theirs, card("review")).unwrap();
+    let numbered = std::fs::read_to_string(&theirs).unwrap();
+    std::fs::write(&non_debt, non_debt_body).unwrap();
+    land_burst(&mut world);
+    world.put_at("notes/b.md", 0).unwrap();
+
+    // Overwrite both on disk and drain past LATE_WAITS:
+    // THEIRS -> watch.debt + watch.behind; notes/non-debt.md -> watch.behind ONLY.
+    std::fs::write(&theirs, "").unwrap();
+    std::fs::write(&non_debt, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "THEIRS in watch.debt");
+
+    // Restore both on disk, inject transient retain fault ONLY for non-debt body.
+    std::fs::write(&theirs, &numbered).unwrap();
+    std::fs::write(&non_debt, non_debt_body).unwrap();
+    read(&world);
+    *backing.fail_retain_matching.lock().unwrap() = Some(non_debt_body.as_bytes().to_vec());
+
+    let res = world
+        .ring
+        .flush_drain_only(&world.root, &world.registry, Duration::from_secs(10));
+    assert!(
+        res.is_ok(),
+        "flush_drain_only must succeed once live debt clears, even when a non-debt behind path hits a transient fault; got {res:?}"
+    );
+    assert!(!world.ring.has_debt(), "live debt cleared");
+}
+
+/// PR #716 R2 P1 #3b (`ring.rs:1383-1384`): when live debt is disk-moved /
+/// unreadable (`IoError`) and ONLY a separate non-debt `watch.behind` path hits
+/// a transient retain fault, `flush_drain_only` must return `IoError` (not
+/// `WorkspaceBusy`) because fault tracking is per-path and gated on live debt.
+#[test]
+fn pr716_r2_3b_flush_drain_only_returns_io_error_when_debt_unreadable_and_only_non_debt_faults() {
+    let mut world = World::new(false);
+    let backing = Arc::new(FailPinBacking::default());
+    let _ = world.sub.take();
+    world.ring = Arc::new(WorkspaceRing::with_retention(
+        &world.root,
+        backing.clone() as Arc<dyn model::bytes::ByteRetention>,
+    ));
+    world.sub = Some(world.ring.subscribe());
+    arm_hook(&world);
+    let _ = world.ring.prime(&world.root, &world.registry).unwrap();
+
+    let theirs = world.root.0.join(THEIRS);
+    let non_debt = world.root.0.join("notes/non-debt.md");
+    let non_debt_body = "# Non-Debt Lagging\n\nbody\n";
+    std::fs::write(&theirs, card("review")).unwrap();
+    std::fs::write(&non_debt, non_debt_body).unwrap();
+    land_burst(&mut world);
+    world.put_at("notes/b.md", 0).unwrap();
+
+    std::fs::write(&theirs, "").unwrap();
+    std::fs::write(&non_debt, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "THEIRS in watch.debt");
+
+    // Leave THEIRS disk-moved (`""`), restore ONLY non-debt path and inject
+    // transient retain fault on that non-debt path.
+    std::fs::write(&non_debt, non_debt_body).unwrap();
+    read(&world);
+    *backing.fail_retain_matching.lock().unwrap() = Some(non_debt_body.as_bytes().to_vec());
+
+    let err = world
+        .ring
+        .flush_drain_only(&world.root, &world.registry, Duration::from_secs(10))
+        .expect_err("unreadable debt must return degraded IoError");
+    assert_eq!(
+        err.code,
+        ErrorCode::IoError,
+        "flush_drain_only must return IoError (not WorkspaceBusy) when only a non-debt behind path faulted, got {err:?}"
+    );
 }
