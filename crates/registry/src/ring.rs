@@ -1982,18 +1982,33 @@ impl WorkspaceRing {
     /// hints what the stream lost, and the flock-held observation may floor,
     /// so neither a silent capture loss nor a feed that cannot vouch delays a
     /// frame past that cadence.
-    #[allow(clippy::too_many_lines)]
     fn cycle(
         &self,
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
         force_floor: bool,
     ) -> Result<bool, Box<ErrorBody>> {
-        let floor_started = Instant::now();
         let (was_unprimed, rescopes) = {
             let state = self.state();
             (state.watch.root().is_none(), state.watch.rescopes())
         };
+        let result = self.cycle_inner(ws_root, registry, force_floor, was_unprimed, rescopes);
+        if !was_unprimed && result.is_err() {
+            self.state().last_detect = Some(Instant::now());
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn cycle_inner(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        force_floor: bool,
+        was_unprimed: bool,
+        rescopes: u64,
+    ) -> Result<bool, Box<ErrorBody>> {
+        let floor_started = Instant::now();
         // First what the write doors numbered: it needs no observation.
         let mut waited = None;
         let mut told = !was_unprimed && self.drain_counted(ws_root, None, false, Some(&mut waited));
@@ -2213,7 +2228,10 @@ impl WorkspaceRing {
                 Locked::Raced(left) => {
                     told |= self.drain_counted(ws_root, Some(left), false, Some(&mut waited));
                 }
-                Locked::StalePair => return Ok(told),
+                Locked::StalePair => {
+                    self.state().last_detect = Some(Instant::now());
+                    return Ok(told);
+                }
             }
         }
         self.state().last_detect = Some(Instant::now());
