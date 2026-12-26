@@ -3929,15 +3929,46 @@ impl Registry {
         }
     }
 
-    /// Take in registrations another daemon wrote to the state file since
-    /// this one loaded it: a successor does this when it takes over.
+    /// Reconcile this successor's registration table with the outgoing daemon's
+    /// flushed state file at handover commit: prune workspaces unregistered
+    /// mid-handover (and release their resident in-memory state), update
+    /// `last_use` and `registered_at` for surviving workspaces, and insert any
+    /// workspaces registered since this successor booted.
     pub(crate) fn adopt_entries(&self, entries: Vec<WorkspaceEntry>) {
-        {
+        let incoming: HashMap<PathBuf, WorkspaceEntry> = entries
+            .into_iter()
+            .map(|entry| (entry.workspace.clone(), entry))
+            .collect();
+        let removed: Vec<PathBuf> = {
             let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-            for entry in entries {
-                map.entry(entry.workspace.clone())
-                    .or_insert_with(|| Slot::new(entry));
+            let mut removed = Vec::new();
+            map.retain(|key, _| {
+                if incoming.contains_key(key) {
+                    true
+                } else {
+                    removed.push(key.clone());
+                    false
+                }
+            });
+            for (key, entry) in incoming {
+                if let Some(slot) = map.get_mut(&key) {
+                    slot.registered_at = entry.registered_at;
+                    slot.touch(entry.last_use);
+                } else {
+                    map.insert(key, Slot::new(entry));
+                }
             }
+            removed
+        };
+        if !removed.is_empty() {
+            let (feeds, caches) = {
+                let mut rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                for key in &removed {
+                    rings.remove(key);
+                }
+                self.end_resident(&removed, true)
+            };
+            self.evict_with_resident(&removed, feeds, caches, false);
         }
         self.persist();
     }
@@ -18313,5 +18344,110 @@ mod engine_tests {
             matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
             "cancel_post_warm must skip post-warm base_walk"
         );
+    }
+
+    /// PR #693 R1/R2 (`adopt-entries P1`): `adopt_entries` must prune workspaces
+    /// unregistered mid-handover (dropping their resident in-memory state too),
+    /// update `last_use` / `registered_at` from the outgoing daemon's flushed
+    /// `state.json`, and insert newly registered workspaces.
+    #[test]
+    fn adopt_entries_prunes_unregistered_evicts_resident_and_updates_last_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_keep_dir = dir.path().join("ws-keep");
+        let ws_drop_dir = dir.path().join("ws-drop");
+        let ws_new_dir = dir.path().join("ws-new");
+        fs::create_dir_all(&ws_keep_dir).unwrap();
+        fs::create_dir_all(&ws_drop_dir).unwrap();
+        fs::create_dir_all(&ws_new_dir).unwrap();
+        fs::write(ws_keep_dir.join("a.md"), "# Keep\n").unwrap();
+        fs::write(ws_drop_dir.join("a.md"), "# Drop\n").unwrap();
+        fs::write(ws_new_dir.join("a.md"), "# New\n").unwrap();
+        let ws_keep = workspace::canonicalize(&ws_keep_dir).unwrap();
+        let ws_drop = workspace::canonicalize(&ws_drop_dir).unwrap();
+        let ws_new = workspace::canonicalize(&ws_new_dir).unwrap();
+
+        let state_path = dir.path().join("state.json");
+        let initial = vec![
+            WorkspaceEntry {
+                workspace: ws_keep.clone(),
+                registered_at: 100,
+                last_use: 100,
+            },
+            WorkspaceEntry {
+                workspace: ws_drop.clone(),
+                registered_at: 100,
+                last_use: 100,
+            },
+        ];
+        crate::state::StateStore::new(state_path.clone())
+            .save(&initial)
+            .unwrap();
+
+        let reg = Registry::new(
+            crate::state::StateStore::new(state_path.clone()),
+            dir.path().join("cache"),
+            initial,
+        );
+        reg.warm_or_build(&ws_keep).unwrap();
+        reg.warm_or_build(&ws_drop).unwrap();
+        assert!(reg.engines.read().unwrap().contains_key(&ws_drop));
+
+        let flushed = vec![
+            WorkspaceEntry {
+                workspace: ws_keep.clone(),
+                registered_at: 100,
+                last_use: 500,
+            },
+            WorkspaceEntry {
+                workspace: ws_new.clone(),
+                registered_at: 600,
+                last_use: 600,
+            },
+        ];
+        reg.adopt_entries(flushed);
+
+        let entries = reg.entries();
+        assert!(
+            !entries.iter().any(|e| e.workspace == ws_drop),
+            "adopt_entries must prune workspaces unregistered mid-handover: {entries:?}"
+        );
+        assert!(
+            !reg.engines.read().unwrap().contains_key(&ws_drop),
+            "pruned workspace's resident engine must be released"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.workspace == ws_keep)
+                .unwrap()
+                .last_use,
+            500,
+            "adopt_entries must update last_use from flushed state.json"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.workspace == ws_new)
+                .unwrap()
+                .last_use,
+            600,
+            "adopt_entries must insert newly registered workspace"
+        );
+
+        let on_disk = crate::state::StateStore::new(state_path).load();
+        assert!(
+            !on_disk.iter().any(|e| e.workspace == ws_drop),
+            "persisted state.json must not resurrect unregistered workspace"
+        );
+        assert_eq!(
+            on_disk
+                .iter()
+                .find(|e| e.workspace == ws_keep)
+                .unwrap()
+                .last_use,
+            500,
+            "persisted state.json must carry updated last_use"
+        );
+        assert!(on_disk.iter().any(|e| e.workspace == ws_new));
     }
 }

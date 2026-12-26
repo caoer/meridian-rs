@@ -1736,12 +1736,13 @@ impl RunningServer {
                     subscribed,
                 } => {
                     finish_adopted_rings(&registry, &subscribed, &targets.unprimable_subscribed);
-                    let entries = StateStore::new(config.state_path.clone())
-                        .load()
-                        .into_iter()
-                        .filter(|e| e.workspace.is_dir())
-                        .collect();
-                    registry.adopt_entries(entries);
+                    if let Some(entries) = StateStore::new(config.state_path.clone()).try_load() {
+                        let entries = entries
+                            .into_iter()
+                            .filter(|e| e.workspace.is_dir())
+                            .collect();
+                        registry.adopt_entries(entries);
+                    }
                     let preopen_sql = select_sql_preopen_targets(&registry, &warm, &subscribed);
                     timing::say!(
                         "registry: took over from the serving daemon ({} workspace(s) warm, {} connection(s) carried)",
@@ -2684,7 +2685,11 @@ fn select_sql_preopen_targets(
     let mut seen = std::collections::HashSet::new();
     let mut targets: Vec<PathBuf> = warm
         .iter()
-        .filter(|ws| seen.insert((*ws).clone()) && registry.has_sql_cache_file(ws))
+        .filter(|ws| {
+            last_use.contains_key(*ws)
+                && seen.insert((*ws).clone())
+                && registry.has_sql_cache_file(ws)
+        })
         .cloned()
         .collect();
     targets.sort_by(|a, b| {
