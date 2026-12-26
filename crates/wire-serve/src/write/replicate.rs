@@ -19,7 +19,7 @@ use wire::{
 
 use super::{
     Guards, ResidentDoor, absent_rev, acquire_write_lock, assemble_delta, cas_mismatch, close_hold,
-    commit_io_to_wire_in_root, door_cache, io_to_wire, machinery_contained, observed_root,
+    commit_io_to_wire_in_root, door_cache, io_to_wire, machinery_contained,
     occupant_rev, overlay_reserved, path_confined, read_live_bytes, settled_root,
 };
 use crate::{bad_request, load_doc};
@@ -195,7 +195,7 @@ pub fn replicate(
         no_symlink_in_path(root, &args.path)?;
         refuse_armed_page(root, &args.path)?;
         still_at_premise(root, &args.path, doc)?;
-        let standing = observed_root(root, &door)?;
+        let standing = settled_root(root, seq, &door, [&args.path])?;
         return Ok(ReplicateOutcome {
             file_rev_before: args.if_file_rev.clone(),
             file_rev_after,
@@ -361,7 +361,7 @@ pub fn replicate_batch(
         }
         refuse_armed_pages(root, &path_refs)?;
         verify_batch_premises_under_lock(root, &prepared)?;
-        let standing = observed_root(root, &door)?;
+        let standing = settled_root(root, seq, &door, path_refs.iter().copied())?;
         let files = prepared
             .iter()
             .map(|m| ReplicatedFile {
@@ -1488,5 +1488,110 @@ mod tests {
         assert_eq!(race_refused.code, ErrorCode::BadPath);
         assert_eq!(race_refused.path, Some(Path("race_escape/pwn2.md".into())));
         assert!(!outside.path().join("pwn2.md").exists());
+    }
+
+    /// PR #643 Row 6: the no-op branches of `replicate` and `replicate_batch`
+    /// must settle live target bytes into the memo so an outside edit that
+    /// already brought disk to the replicated bytes is absorbed and reflected
+    /// in the returned `root_before`/`root_after`.
+    #[test]
+    fn noop_replicate_and_batch_settle_outside_edits_in_memo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(root.0.join("a.md"), HERE).expect("seed a.md");
+        std::fs::write(root.0.join("b.md"), HERE).expect("seed b.md");
+
+        let cache = std::sync::Arc::new(std::sync::Mutex::new(fs::DomainCache::new()));
+        let root_here = {
+            let mut memo = cache.lock().unwrap();
+            memo.root(&root).expect("seed memo")
+        };
+
+        // Outside edit advances `a.md` to `PEER`; feed is silent (memo still has `HERE`).
+        std::fs::write(root.0.join("a.md"), PEER).expect("outside edit a.md");
+        let expected_after_a = fs::DomainCache::new().root(&root).expect("live root a");
+        assert_ne!(root_here, expected_after_a);
+
+        let observe = || {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_root()
+        };
+        let req = ReplicateArgs {
+            path: Path("a.md".into()),
+            body: PEER.to_owned(),
+            rev: rev(PEER),
+            if_file_rev: Some(rev(PEER)),
+            if_absent: false,
+            actor: None,
+            now: None,
+        };
+        let out = replicate(
+            &root,
+            None,
+            &req,
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+            None,
+        )
+        .expect("no-op replicate succeeds");
+        assert!(out.committed.is_none());
+        assert_eq!(
+            out.root_after.0, expected_after_a.0,
+            "no-op replicate must return settled root after absorbing outside edit"
+        );
+        assert_eq!(
+            cache.lock().unwrap().leaf_digest(FsPath::new("a.md")),
+            Some(model::leaf_digest(PEER.as_bytes()))
+        );
+
+        // Now outside-edit `b.md` to `PEER` and exercise `replicate_batch` no-op branch.
+        std::fs::write(root.0.join("b.md"), PEER).expect("outside edit b.md");
+        let expected_after_b = fs::DomainCache::new().root(&root).expect("live root b");
+        let batch_req = ReplicateBatchArgs {
+            files: vec![
+                ReplicateFileArgs {
+                    path: Path("a.md".into()),
+                    body: PEER.to_owned(),
+                    rev: rev(PEER),
+                    if_file_rev: Some(rev(PEER)),
+                    if_absent: false,
+                },
+                ReplicateFileArgs {
+                    path: Path("b.md".into()),
+                    body: PEER.to_owned(),
+                    rev: rev(PEER),
+                    if_file_rev: Some(rev(PEER)),
+                    if_absent: false,
+                },
+            ],
+            actor: None,
+            now: None,
+        };
+        let batch_out = replicate_batch(
+            &root,
+            None,
+            &batch_req,
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+            None,
+        )
+        .expect("no-op replicate_batch succeeds");
+        assert!(batch_out.committed.is_none());
+        assert_eq!(
+            batch_out.root_after.0, expected_after_b.0,
+            "no-op replicate_batch must return settled root after absorbing outside edit"
+        );
+        assert_eq!(
+            cache.lock().unwrap().leaf_digest(FsPath::new("b.md")),
+            Some(model::leaf_digest(PEER.as_bytes()))
+        );
     }
 }

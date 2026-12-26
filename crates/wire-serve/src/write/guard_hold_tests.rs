@@ -2531,3 +2531,282 @@ fn settled_root_does_not_follow_symlinks_or_error_on_pipe_before_guards() {
         "symlink to outside regular file",
     );
 }
+
+/// PR #643 Row 4 residual: when `meridian/domain.md` ignore rules change
+/// outside ahead of the watcher, `absorb_live_leaf` / `take_in_live` must
+/// re-observe under the live domain rules rather than folding the config leaf
+/// under stale membership (which ignores `meridian/domain.md` when the old
+/// scope excluded `meridian/**`, and retains newly-ignored members under
+/// folder premises).
+#[test]
+fn absorb_live_leaf_reobserves_when_domain_md_ignore_rules_change_outside() {
+    // Case A: old domain.md ignored `meridian/**` (so domain.md wasn't in memo.leaves);
+    // outside edit drops `ignore` and edits body; `if_root` splice_set must refuse RootMismatch.
+    {
+        let (_dir, root, cache) = ws();
+        let cfg_rel = fs::domain::DOMAIN_CONFIG_PATH;
+        let cfg_abs = root.0.join(cfg_rel);
+        std::fs::create_dir_all(cfg_abs.parent().unwrap()).unwrap();
+        let old_cfg = "---\nignore:\n  - \"meridian/**\"\n---\n\n# Domain\n\nold body.\n";
+        let new_cfg = "---\nignore: []\n---\n\n# Domain\n\noutside edit.\n";
+        std::fs::write(&cfg_abs, old_cfg).unwrap();
+        let head0 = {
+            let mut memo = cache.lock().unwrap();
+            memo.root(&root).expect("seed old domain");
+            memo.overlay_root().expect("head0")
+        };
+
+        // Outside edit removes the ignore rule ahead of the watcher.
+        std::fs::write(&cfg_abs, new_cfg).unwrap();
+
+        let observe = || {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_root()
+        };
+        let set_args = SpliceSetArgs {
+            id: None,
+            origin: Origin::Wire,
+            files: vec![
+                SpliceFile {
+                    path: Path(cfg_rel.into()),
+                    edits: vec![Edit {
+                        target: SecRef::Hpath {
+                            hpath: vec![HpathSeg {
+                                h: "Domain".into(),
+                                n: None,
+                            }],
+                        },
+                        edit: EditShape::Put {
+                            at: PutAt::Content,
+                            text: "\noverwritten.\n".into(),
+                        },
+                        if_node_rev: None,
+                    }],
+                    plan_edits: Vec::new(),
+                },
+                SpliceFile {
+                    path: Path("area/target.md".into()),
+                    edits: edits(),
+                    plan_edits: Vec::new(),
+                },
+            ],
+            actor: Some("agent:test".into()),
+            now: None,
+            receipt: None,
+            if_root: Some(Root(head0.0.clone())),
+            premises: Vec::new(),
+            dry: false,
+            force: true,
+        };
+        let err = splice_set_with_cache(
+            &root,
+            None,
+            &set_args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("outside ignore-rule change on domain.md must refuse stale if_root");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(&cfg_abs).unwrap(),
+            new_cfg,
+            "outside edit on domain.md must not be overwritten"
+        );
+    }
+
+    // Case B: old domain.md ignored nothing; outside edit adds `ignore: ["area/**"]`;
+    // a folder premise on `area` must refuse because `area/**` left the domain.
+    {
+        let (_dir, root, cache) = ws();
+        let cfg_rel = fs::domain::DOMAIN_CONFIG_PATH;
+        let cfg_abs = root.0.join(cfg_rel);
+        std::fs::create_dir_all(cfg_abs.parent().unwrap()).unwrap();
+        let old_cfg = "---\nignore: []\n---\n\n# Domain\n\nold body.\n";
+        let new_cfg = "---\nignore:\n  - \"area/**\"\n---\n\n# Domain\n\nnarrowed.\n";
+        std::fs::write(&cfg_abs, old_cfg).unwrap();
+        let area_premise = {
+            let mut memo = cache.lock().unwrap();
+            memo.root(&root).expect("seed old domain");
+            let scope = PathBuf::from("area");
+            let fs::ScopeToken::Token(tok) = memo.scope_token(&scope).expect("area token") else {
+                panic!("area must have files");
+            };
+            Premise {
+                scope: Some(scope),
+                value: PremiseValue::Token(tok.0),
+            }
+        };
+
+        std::fs::write(&cfg_abs, new_cfg).unwrap();
+
+        let observe = || {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_root()
+        };
+        let set_args = SpliceSetArgs {
+            id: None,
+            origin: Origin::Wire,
+            files: vec![
+                SpliceFile {
+                    path: Path(cfg_rel.into()),
+                    edits: vec![Edit {
+                        target: SecRef::Hpath {
+                            hpath: vec![HpathSeg {
+                                h: "Domain".into(),
+                                n: None,
+                            }],
+                        },
+                        edit: EditShape::Put {
+                            at: PutAt::Content,
+                            text: "\noverwritten.\n".into(),
+                        },
+                        if_node_rev: None,
+                    }],
+                    plan_edits: Vec::new(),
+                },
+                SpliceFile {
+                    path: Path("area/target.md".into()),
+                    edits: edits(),
+                    plan_edits: Vec::new(),
+                },
+            ],
+            actor: Some("agent:test".into()),
+            now: None,
+            receipt: None,
+            if_root: None,
+            premises: vec![area_premise],
+            dry: false,
+            force: true,
+        };
+        let err = splice_set_with_cache(
+            &root,
+            None,
+            &set_args,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("narrowing domain.md outside must invalidate area folder premise");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+    }
+}
+
+/// PR #643 Row 7: `check_guards_precedence` must absorb the door's targets
+/// before judging `if_root` / `premises` so a stale world or folder guard
+/// beats a narrower pre-lock fault (`NoMatch`, `CasMismatch`) even when the
+/// feed has not yet delivered the target's outside edit.
+#[test]
+fn check_guards_precedence_absorbs_targets_so_stale_guard_beats_prelock_fault() {
+    // 1. `splice` with stale `if_root` -> RootMismatch must beat NoMatch.
+    {
+        let (_dir, root, cache) = ws();
+        let head0 = cache.lock().unwrap().overlay_root().expect("head0");
+        std::fs::write(
+            root.0.join("area/target.md"),
+            "# Renamed\n\nchanged outside.\n",
+        )
+        .unwrap();
+        let observe = || cache.lock().unwrap().overlay_root();
+        let mut sp = args(Premise {
+            scope: None,
+            value: PremiseValue::Absent,
+        });
+        sp.premises.clear();
+        sp.if_root = Some(Root(head0.0.clone()));
+        sp.force = true;
+        let err = splice(
+            &root,
+            None,
+            &sp,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("stale if_root must beat pre-lock NoMatch");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+    }
+
+    // 2. `splice` with stale folder premise -> RootMismatch must beat NoMatch.
+    {
+        let (_dir, root, cache) = ws();
+        let area_premise = guard(&cache, true);
+        std::fs::write(
+            root.0.join("area/target.md"),
+            "# Renamed\n\nchanged outside.\n",
+        )
+        .unwrap();
+        let observe = || cache.lock().unwrap().overlay_root();
+        let mut sp = args(area_premise);
+        sp.if_root = None;
+        sp.force = true;
+        let err = splice(
+            &root,
+            None,
+            &sp,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("stale folder premise must beat pre-lock NoMatch");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+    }
+
+    // 3. `lock_write` with stale `if_root` -> RootMismatch must beat CasMismatch.
+    {
+        let (_dir, root, cache) = ws();
+        let head0 = cache.lock().unwrap().overlay_root().expect("head0");
+        let old_file_rev = wire::NodeRev(
+            fs::load(&root, std::path::Path::new("area/target.md"))
+                .unwrap()
+                .root
+                .node_rev
+                .0,
+        );
+        std::fs::write(
+            root.0.join("area/target.md"),
+            "# Renamed\n\nchanged outside.\n",
+        )
+        .unwrap();
+        let observe = || cache.lock().unwrap().overlay_root();
+        let lw = LockWriteArgs {
+            id: None,
+            path: Path("area/target.md".into()),
+            if_file_rev: old_file_rev,
+            lock: lock::Lock::new(),
+            if_root: Some(Root(head0.0.clone())),
+            actor: Some("agent:test".into()),
+            now: None,
+            dry: false,
+        };
+        let err = lock_write_with_cache(
+            &root,
+            None,
+            &lw,
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err("stale if_root must beat pre-lock CasMismatch");
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+    }
+}

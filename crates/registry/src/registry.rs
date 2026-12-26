@@ -569,6 +569,11 @@ pub struct Registry {
     /// sweep without sharing [`Self::floor_flights`] with linearizable
     /// read-plane `currency_floor_pass` sweeps.
     cold_fill_flights: WaveFlights<CacheKey, model::MerkleRoot>,
+    /// Wave singleflight for the pre-flock write-door cookie probe
+    /// (`door_observation_vouched_coalesced`) so concurrent writers on the
+    /// same workspace coalesce their 100 ms probe instead of writing N
+    /// uncoalesced cookie sentinels.
+    door_probe_flights: WaveFlights<CacheKey, bool>,
     /// Strictly-linearizable wave singleflight for `.base` walks when the
     /// cookie barrier is unproven or absent.
     base_unproven_flights: WaveFlights<fs::domain::Domain, Arc<fs::base::BaseSnapshot>>,
@@ -2810,6 +2815,7 @@ impl Registry {
             snapshot_samples: RwLock::new(HashMap::new()),
             floor_flights: WaveFlights::default(),
             cold_fill_flights: WaveFlights::default(),
+            door_probe_flights: WaveFlights::default(),
             base_unproven_flights: WaveFlights::default(),
             exclusion_unproven_flights: WaveFlights::default(),
             // Dead on the in-process lane; `new_shared` (the daemon) binds it.
@@ -3807,6 +3813,7 @@ impl Registry {
         }
         self.floor_flights.clear_completed();
         self.cold_fill_flights.clear_completed();
+        self.door_probe_flights.clear_completed();
         self.base_unproven_flights.clear_completed();
         self.exclusion_unproven_flights.clear_completed();
         self.charge_floor();
@@ -6158,6 +6165,7 @@ impl Registry {
         }
         self.floor_flights.remove(workspace);
         self.cold_fill_flights.remove(workspace);
+        self.door_probe_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
         self.snapshot_samples
@@ -6252,6 +6260,7 @@ impl Registry {
         }
         self.floor_flights.remove(workspace);
         self.cold_fill_flights.remove(workspace);
+        self.door_probe_flights.remove(workspace);
         self.base_unproven_flights.remove(workspace);
         self.exclusion_unproven_flights.remove(workspace);
     }
@@ -8085,6 +8094,43 @@ impl Registry {
         }
     }
 
+    /// Coalesced pre-flock write-door cookie probe (PR #643 Row 8): routes
+    /// concurrent `write_door_pair`/`write_door_memo` callers on the same
+    /// workspace through [`Self::door_probe_flights`] within `budget` so a
+    /// burst of writers shares at most two probe waves instead of writing N
+    /// uncoalesced cookie sentinels.
+    pub(crate) fn door_observation_vouched_coalesced(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Duration,
+    ) -> bool {
+        let key = CacheKey::of(cache);
+        let deadline = Instant::now() + budget;
+        match self.door_probe_flights.enter_or_wait_within(
+            workspace,
+            key,
+            "door.probe.wait",
+            Some(deadline),
+        ) {
+            WaveEntry::Lead(guard) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let vouched = self
+                    .door_observation_vouched(workspace, cache, left)
+                    .is_some();
+                guard.finish(vouched);
+                vouched
+            }
+            WaveEntry::Adopted(vouched) => vouched,
+            WaveEntry::RunDirect => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                self.door_observation_vouched(workspace, cache, left)
+                    .is_some()
+            }
+            WaveEntry::Gone(_) => false,
+        }
+    }
+
     /// Like [`Self::door_observation_vouched`], distinguishing a sighted
     /// cookie whose unwatched-directory look hit `budget` from an unproven
     /// stream. When only the look timed out, pending watched-directory events
@@ -9525,6 +9571,7 @@ impl Registry {
             .remove(&key);
         self.floor_flights.remove(&key);
         self.cold_fill_flights.remove(&key);
+        self.door_probe_flights.remove(&key);
         self.base_unproven_flights.remove(&key);
         self.exclusion_unproven_flights.remove(&key);
         // Kernel-stream release (the feed's Drop) and corpus drops run outside
@@ -10143,6 +10190,7 @@ impl Registry {
         for key in victims {
             self.floor_flights.remove(key);
             self.cold_fill_flights.remove(key);
+            self.door_probe_flights.remove(key);
             self.base_unproven_flights.remove(key);
             self.exclusion_unproven_flights.remove(key);
         }
