@@ -3224,6 +3224,34 @@ impl Registry {
     }
 
     /// One census: the ticket it took and what it measured ([`Self::floor_census`]).
+    fn sum_live_generations(
+        engines: &[(PathBuf, Arc<WorkspaceEngine>)],
+        held: &[(PathBuf, Arc<WorkspaceEngine>)],
+        tracking: usize,
+    ) -> usize {
+        use model::allocation::arc_bytes;
+        let mut seen_ptrs: std::collections::HashSet<*const WorkspaceEngine> =
+            std::collections::HashSet::with_capacity(engines.len().saturating_add(held.len()));
+        let mut by_workspace: HashMap<&Path, Vec<&WorkspaceEngine>> = HashMap::new();
+        for (workspace, generation) in engines.iter().chain(held.iter()) {
+            if seen_ptrs.insert(Arc::as_ptr(generation)) {
+                by_workspace
+                    .entry(workspace.as_path())
+                    .or_default()
+                    .push(generation.as_ref());
+            }
+        }
+        let mut bytes = tracking;
+        for group in by_workspace.values() {
+            for (i, generation) in group.iter().enumerate() {
+                bytes = bytes
+                    .saturating_add(arc_bytes::<WorkspaceEngine>())
+                    .saturating_add(generation.heap_bytes_delta(&group[..i]));
+            }
+        }
+        bytes
+    }
+
     /// The generations are held under the host's generation-phase gate,
     /// shared, or exclusively when `alone` (the budget sweep's census: no
     /// other census holds a generation while it measures); the ticket is
@@ -3238,22 +3266,14 @@ impl Registry {
             let _alone = alone.then(|| host.census_alone());
             let ticket = host.ticket();
             let (held, tracking) = host.live_generations();
-            let engines: Vec<Arc<WorkspaceEngine>> = self
+            let engines: Vec<(PathBuf, Arc<WorkspaceEngine>)> = self
                 .engines
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .values()
-                .cloned()
+                .iter()
+                .map(|(workspace, engine)| (workspace.clone(), Arc::clone(engine)))
                 .collect();
-            let mut seen = crate::residency::census::Seen::default();
-            let mut bytes = tracking;
-            for generation in engines.iter().chain(&held) {
-                if seen.first(generation) {
-                    bytes = bytes
-                        .saturating_add(arc_bytes::<WorkspaceEngine>())
-                        .saturating_add(generation.heap_bytes(&mut seen));
-                }
-            }
+            let bytes = Self::sum_live_generations(&engines, &held, tracking);
             // Test-only: park here, the generations still held, when the
             // gate is armed (see the field docs).
             #[cfg(test)]
@@ -3805,6 +3825,61 @@ impl Registry {
             .into_iter()
             .filter_map(|store| store.try_lock().ok().map(|guard| guard.begin_read_drain()))
             .collect()
+    }
+
+    /// Bounded non-handover shutdown close of every open SQL cache before the
+    /// daemon releases its singleton flock (`stop-releases-singleton-first`).
+    ///
+    /// Cancels any in-flight opens, closes idle handles as they drain, and
+    /// returns `true` only once no open is in flight and every `SqlStore`
+    /// handle has been dropped (releasing every `DuckDB` OS file lock). Returns
+    /// `false` if any open or in-use handle remains past `deadline`, signaling
+    /// the caller to keep the singleton held until process exit.
+    pub(crate) fn close_sql_stores_for_stop(&self, deadline: Instant) -> bool {
+        loop {
+            let (done, dropped) = {
+                let mut stores = self
+                    .sql_stores
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let opening = self
+                    .sql_opening
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for flight in opening.values() {
+                    flight.cancelled.store(true, Ordering::Release);
+                }
+                let idle_keys: Vec<PathBuf> = stores
+                    .iter()
+                    .filter(|(_, handle)| Arc::strong_count(&handle.store) == 1)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                let removed: Vec<SqlHandle> = idle_keys
+                    .into_iter()
+                    .filter_map(|key| stores.remove(&key))
+                    .collect();
+                let done = opening.is_empty() && stores.is_empty();
+                (done, removed)
+            };
+            // Skip DuckDB's unbounded implicit shutdown checkpoint on dirty or
+            // checkpoint-failed stores while the socket is unlinked and the
+            // singleton flock is still held; the committed WAL stays intact on
+            // disk for the next daemon to replay.
+            for handle in &dropped {
+                let mut store = handle.store.lock().unwrap_or_else(PoisonError::into_inner);
+                if !store.is_clean_for_close() || store.checkpoint_failed() {
+                    store.prepare_close_without_checkpoint();
+                }
+            }
+            drop(dropped);
+            if done {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Close every open sql cache, so another process can open the files.
@@ -4865,7 +4940,7 @@ impl Registry {
                     if let Some(host) = &self.residency {
                         // The host floor reaches this generation for as long
                         // as anything holds it (merkle-spec §6.4).
-                        host.published(&engine);
+                        host.published(canonical.clone(), &engine);
                         self.charge_floor();
                     }
                     releasing.stop();
