@@ -107,7 +107,8 @@ pub fn parse(input: &str) -> Vec<DialectNode> {
     for (ev, range) in Parser::new_ext(input, parser_options()).into_offset_iter() {
         match ev {
             Event::Start(Tag::MetadataBlock(_)) => {
-                if range.start != 0 || !input.starts_with("---\n") {
+                if range.start != 0 || !(input.starts_with("---\n") || input.starts_with("---\r\n"))
+                {
                     continue;
                 }
                 fm_mask.push(range.clone());
@@ -1560,5 +1561,18 @@ mod fp_tests {
         };
         assert_eq!(block.as_deref(), Some("leaders-guideline"));
         assert!(is_block_id("leaders-guideline"), "and it is a legal id");
+    }
+
+    #[test]
+    fn parse_recognizes_crlf_frontmatter() {
+        let src = "---\r\nversion: 2\r\nsecondary:\r\n  - \"past/\"\r\n---\r\n# Domain\r\n";
+        let nodes = parse(src);
+        let fm = nodes.iter().find_map(|n| match &n.kind {
+            DialectKind::Frontmatter { keys } => Some((keys, &n.span)),
+            _ => None,
+        });
+        let (keys, span) = fm.expect("CRLF frontmatter must be parsed");
+        assert_eq!(keys, &["version", "secondary"]);
+        assert!(src[span.clone()].contains("past/"));
     }
 }

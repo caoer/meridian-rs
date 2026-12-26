@@ -5507,6 +5507,9 @@ fn resolve_cold(
             docs.insert(rel_str, Arc::new(doc));
         }
     }
+    if let Ok(domain) = fs::domain::Domain::load(&root) {
+        index.set_secondary_prefixes(domain.secondary_prefixes());
+    }
     wire_serve::read::resolve(&index, &docs, from, link, want_content)
 }
 

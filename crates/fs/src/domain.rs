@@ -1122,16 +1122,15 @@ fn frontmatter(md: &str) -> Option<&str> {
     let rest = md
         .strip_prefix("---\n")
         .or_else(|| md.strip_prefix("---\r\n"))?;
-    let end = rest
-        .lines()
-        .scan(0usize, |offset, line| {
-            let start = *offset;
-            *offset += line.len() + 1;
-            Some((start, line))
-        })
-        .find(|(_, line)| line.trim_end() == "---")
-        .map(|(start, _)| start)?;
-    Some(&rest[..end])
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        if content.trim_end() == "---" {
+            return Some(&rest[..offset]);
+        }
+        offset += line.len();
+    }
+    None
 }
 
 /// Is `rel` the attested armed-rules artifact ([`ARMED_RULES_PATH`])? Matches on
@@ -1950,5 +1949,14 @@ mod tests {
         let index = build_fallback_index(&root, &domain);
         assert!(index.complete());
         assert_eq!(index.paths.len(), 8);
+    }
+
+    #[test]
+    fn domain_from_markdown_handles_crlf_and_multibyte_utf8_without_truncation_or_panic() {
+        let crlf_md = "---\r\nversion: 2\r\nignore:\r\n  - \"scratch/**\"\r\n# 中文注释测试边界\r\nsecondary:\r\n  - \"agents-past/\"\r\n---\r\n# Domain\r\n";
+        let domain = Domain::from_markdown(crlf_md);
+        assert_eq!(domain.version(), 2);
+        assert_eq!(domain.secondary_prefixes(), &["agents-past/"]);
+        assert!(!domain.contains(Path::new("scratch/a.md")));
     }
 }

@@ -1422,7 +1422,7 @@ fn assess_scoped(
     crate::voice_excluded_note(&declined_holders);
     crate::voice_unserved(&unserved);
 
-    let mut mounted_docs: BTreeMap<addr::MountName, model::Docs> = BTreeMap::new();
+    let mut mounted_docs: BTreeMap<addr::MountName, (model::Docs, Vec<String>)> = BTreeMap::new();
     let mut mounted_stores: BTreeMap<addr::MountName, PathBuf> = BTreeMap::new();
     for (name, targets) in &mounted_targets {
         let mount_root = &bound_roots[name];
@@ -1430,15 +1430,16 @@ fn assess_scoped(
         let mut mount_unserved = BTreeMap::new();
         // What this lane cannot read of a mounted root is the whole check's to
         // report, as a pin it cannot see.
-        let docs = match mounted_target_docs(name, mount_root, targets, &mut mount_unserved) {
-            Ok(docs) => docs,
+        let docs_and_sec = match mounted_target_docs(name, mount_root, targets, &mut mount_unserved)
+        {
+            Ok(docs_and_sec) => docs_and_sec,
             Err(reason) => {
                 scoped_phase.stop();
                 return Ok(ScopedOutcome::Fallback(reason));
             }
         };
         crate::voice_unserved(&mount_unserved);
-        mounted_docs.insert(name.clone(), docs);
+        mounted_docs.insert(name.clone(), docs_and_sec);
     }
 
     let rows_for = |docs: &model::Docs,
@@ -1448,8 +1449,8 @@ fn assess_scoped(
         let mut corpus = model::RootedCorpus::ambient(docs)
             .with_hash_domain(domain)
             .with_ambient_disk(disk);
-        for (name, mdocs) in &mounted_docs {
-            corpus = corpus.with_root(name.clone(), mdocs);
+        for (name, (mdocs, secondary)) in &mounted_docs {
+            corpus = corpus.with_root_secondary(name.clone(), mdocs, secondary);
         }
         let colouring = timing::phase("check.pins");
         let colors = view::walk::lock_pin_colors_for_holders(
@@ -1535,7 +1536,7 @@ fn mounted_target_docs(
     root: &Path,
     targets: &BTreeSet<String>,
     unserved: &mut BTreeMap<String, String>,
-) -> Result<model::Docs, String> {
+) -> Result<(model::Docs, Vec<String>), String> {
     let root = fs::WorkspaceRoot(root.to_path_buf());
     let Ok(domain) = fs::domain::Domain::load(&root) else {
         return Err(format!("cannot read domain for mounted root `{name}`"));
@@ -1556,7 +1557,7 @@ fn mounted_target_docs(
                 .map_err(|reason| format!("{label} {reason}"))?;
         load_targets(&root, &domain, &label, &candidates, &mut docs, unserved).map_err(in_root)?;
     }
-    Ok(docs)
+    Ok((docs, domain.secondary_prefixes().to_vec()))
 }
 
 /// Most pages one unresolved spelling may name before the bounded lane gives way.
@@ -2287,7 +2288,10 @@ fn resolved_staged_targets(
     holders: &[String],
 ) -> BTreeSet<String> {
     let corpus = model::RootedCorpus::ambient(staged_docs).with_hash_domain(domain);
-    let index = view::read_face::corpus_index(staged_docs);
+    let mut index = view::read_face::corpus_index(staged_docs);
+    if !staged_docs.contains_key(model::DOMAIN_CONFIG_PATH) {
+        index.set_secondary_prefixes(domain.secondary_prefixes());
+    }
     let mut targets = BTreeSet::new();
     for holder in holders {
         let Some(doc) = staged_docs
