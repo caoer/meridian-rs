@@ -1480,7 +1480,9 @@ fn v17_migration_corrupt_schema_falls_back_to_recreate_and_cluster_failure_rolls
             .connection()
             .execute_batch("CREATE TABLE hist._frontmatter_sorted (x INT);")
             .expect("blocker table");
-        store.try_cluster_frontmatter_best_effort();
+        store
+            .try_cluster_frontmatter_best_effort()
+            .expect("non-invalidating blocker table rolls back without retiring");
         let fm_rows: i64 = store
             .connection()
             .query_row("SELECT count(*) FROM main.frontmatter", [], |r| r.get(0))
