@@ -1921,7 +1921,7 @@ impl WorkspaceRing {
         if pause() {
             return Ok(false);
         }
-        self.cycle(ws_root, registry, floor_due, &pause)
+        self.cycle_unless(ws_root, registry, floor_due, &pause)
     }
 
     /// Establish baseline and return the settled `(root, tip seq)` — at
@@ -1963,7 +1963,7 @@ impl WorkspaceRing {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let was_unprimed = self.state().watch.root().is_none();
-        self.cycle(ws_root, registry, false, &|| false)?;
+        self.cycle(ws_root, registry, false)?;
         let state = self.state();
         // No root: the priming cycle lost the flock for the whole budget, so
         // no baseline exists, and none is invented.
@@ -2006,6 +2006,15 @@ impl WorkspaceRing {
     /// so neither a silent capture loss nor a feed that cannot vouch delays a
     /// frame past that cadence.
     fn cycle(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        force_floor: bool,
+    ) -> Result<bool, Box<ErrorBody>> {
+        self.cycle_unless(ws_root, registry, force_floor, &|| false)
+    }
+
+    fn cycle_unless(
         &self,
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
@@ -2278,10 +2287,16 @@ impl WorkspaceRing {
             )? {
                 Locked::Done { told: now, left } => {
                     told |= now;
+                    if pause() {
+                        return Ok(told);
+                    }
                     told |= self.drain_counted(ws_root, left, false, Some(&mut waited));
                     return Ok(told);
                 }
                 Locked::Raced(left) => {
+                    if pause() {
+                        return Ok(told);
+                    }
                     told |= self.drain_counted(ws_root, Some(left), false, Some(&mut waited));
                 }
                 Locked::StalePair => {
