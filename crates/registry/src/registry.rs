@@ -597,6 +597,11 @@ pub struct Registry {
     /// detached write door that enters `DoorPlane::observe` after this flag
     /// flips refuses with `WouldBlock` (`workspace_busy`) before touching disk.
     stopping: AtomicBool,
+    /// Set by `RunningServer::stop_serving` before `drain_cold_builds`: cancels
+    /// optional post-warm SQL plane pre-warming on detached `drawer-rebuild`
+    /// threads via `fs::caller::watch` so shutdown never stalls or touches disk
+    /// after releasing the singleton lock.
+    post_warm_cancel: AtomicBool,
     cache_root: PathBuf,
     /// The residency host every engine generation of this registry is built
     /// through (merkle-spec §6.8); `None` builds generations that own their
@@ -772,12 +777,18 @@ fn remaining_budget(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
 }
 
 /// §3.2 cold-read state: which workspaces have a background drawer rebuild
-/// running, and the cause of the last rebuild that failed.
+/// running, how many post-warm background steps (SQL secondary-plane pre-warms)
+/// are still running, and the cause of the last rebuild that failed.
 #[derive(Debug, Default)]
 struct ColdBuilds {
     /// Workspaces with a background rebuild in flight — the single-flight
     /// key: however many callers ask, one rebuild runs per workspace.
     in_flight: BTreeSet<PathBuf>,
+    /// Background `drawer-rebuild` threads currently running post-publish
+    /// secondary-plane pre-warm (`prewarm_sql_planes`). Not consulted by
+    /// `cold_gate` (so reads and `sub` unblock immediately when the drawer
+    /// publishes), but waited on by `drain_cold_builds` and `cold_builds_idle`.
+    post_warm: usize,
     /// The last background rebuild failure per workspace. Served (and
     /// cleared) by the next cold read as `io_error{cause}` — warming never
     /// masks a broken corpus; the read after that kicks a fresh rebuild.
@@ -2741,6 +2752,30 @@ fn lock_sql_store_until(
     }
 }
 
+/// Outcome of [`Registry::domain_cache_for_ring`]: distinguishes a live
+/// published memo from an unregistered/replaced ring, repeated root
+/// replacement across both retry attempts, and a missing or non-directory
+/// workspace root.
+#[derive(Debug)]
+pub(crate) enum RingMemo {
+    Live(Arc<Mutex<fs::DomainCache>>),
+    RingReplaced,
+    RootReplacedBusy,
+    IoError(io::Error),
+}
+
+enum RingResident {
+    Live(Resident),
+    RingReplaced,
+    NotFound,
+}
+
+enum ColdPublish {
+    Published,
+    NotFound,
+    Skipped,
+}
+
 impl Registry {
     /// Build a registry seeded with `entries` (loaded from the state file),
     /// persisting to `state` and writing drawer sentinels under `cache_root`.
@@ -2818,6 +2853,7 @@ impl Registry {
             persist_gate: Mutex::new(()),
             retired: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            post_warm_cancel: AtomicBool::new(false),
             cache_root,
             residency: None,
             floor_over: AtomicBool::new(false),
@@ -3266,47 +3302,7 @@ impl Registry {
         let key = canonical.clone();
         let spawned = std::thread::Builder::new()
             .name("drawer-rebuild".into())
-            .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    registry.warm_or_build(&canonical)
-                }));
-                {
-                    let mut builds = registry
-                        .cold_builds
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    builds.in_flight.remove(&canonical);
-                    match &outcome {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => {
-                            builds.failed.insert(canonical.clone(), e.to_string());
-                        }
-                        // A panicking rebuild must not wedge the workspace
-                        // in a warming state no thread will ever end.
-                        Err(_) => {
-                            builds.failed.insert(
-                                canonical.clone(),
-                                "the background drawer rebuild panicked".to_owned(),
-                            );
-                        }
-                    }
-                }
-                registry.cold_builds_done.notify_all();
-                match outcome {
-                    Ok(Ok(outcome)) => timing::say!(
-                        "registry: drawer warm for {} ({outcome:?})",
-                        canonical.display()
-                    ),
-                    Ok(Err(e)) => timing::say!(
-                        "registry: background drawer rebuild failed for {} ({e})",
-                        canonical.display()
-                    ),
-                    Err(_) => timing::say!(
-                        "registry: background drawer rebuild panicked for {}",
-                        canonical.display()
-                    ),
-                }
-            });
+            .spawn(move || registry.run_cold_drawer_rebuild(&canonical));
         if spawned.is_err() {
             // Could not spawn the builder: clear the flag and serve inline
             // rather than wedging every read in a warming state no thread
@@ -3335,6 +3331,97 @@ impl Registry {
             return Ok(ColdGate::Failed(cause));
         }
         Ok(ColdGate::Serve)
+    }
+
+    fn run_cold_drawer_rebuild(self: &Arc<Self>, canonical: &Path) {
+        struct PostWarmGuard {
+            registry: Arc<Registry>,
+        }
+        impl Drop for PostWarmGuard {
+            fn drop(&mut self) {
+                let mut builds = self
+                    .registry
+                    .cold_builds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                builds.post_warm = builds.post_warm.saturating_sub(1);
+                drop(builds);
+                self.registry.cold_builds_done.notify_all();
+            }
+        }
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.warm_or_build(canonical)
+        }));
+        let mut post_warm_guard = None;
+        {
+            let mut builds = self
+                .cold_builds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            builds.in_flight.remove(canonical);
+            match &outcome {
+                Ok(Ok(_)) => {
+                    if !self.should_cancel_post_warm() {
+                        builds.post_warm += 1;
+                        post_warm_guard = Some(PostWarmGuard {
+                            registry: Arc::clone(self),
+                        });
+                    }
+                }
+                Ok(Err(e)) => {
+                    builds.failed.insert(canonical.to_path_buf(), e.to_string());
+                }
+                // A panicking rebuild must not wedge the workspace
+                // in a warming state no thread will ever end.
+                Err(_) => {
+                    builds.failed.insert(
+                        canonical.to_path_buf(),
+                        "the background drawer rebuild panicked".to_owned(),
+                    );
+                }
+            }
+        }
+        self.cold_builds_done.notify_all();
+        match outcome {
+            Ok(Ok(outcome)) => {
+                timing::say!(
+                    "registry: drawer warm for {} ({outcome:?})",
+                    canonical.display()
+                );
+                if post_warm_guard.is_some() {
+                    // Pre-warm `.base` and out-of-domain exclusion planes after
+                    // unblocking reads/`sub`, so the first cold-boot `sql` avoids
+                    // full-tree walks inline. No-op when `sql.duckdb` is absent;
+                    // cancelled promptly via `fs::caller::watch` on shutdown/retire.
+                    let reg_watch = Arc::clone(self);
+                    let _watch = fs::caller::watch(move || {
+                        reg_watch
+                            .should_cancel_post_warm()
+                            .then_some(fs::caller::Gone::Stopping)
+                    });
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.prewarm_sql_planes(canonical);
+                    }))
+                    .is_err()
+                    {
+                        timing::say!(
+                            "registry: post-warm sql plane pre-warm panicked for {}",
+                            canonical.display()
+                        );
+                    }
+                }
+            }
+            Ok(Err(e)) => timing::say!(
+                "registry: background drawer rebuild failed for {} ({e})",
+                canonical.display()
+            ),
+            Err(_) => timing::say!(
+                "registry: background drawer rebuild panicked for {}",
+                canonical.display()
+            ),
+        }
+        drop(post_warm_guard);
     }
 
     /// Watch priming's candidates (merkle-spec §6.7): the resident
@@ -3401,6 +3488,10 @@ impl Registry {
     }
 
     /// Is no background drawer rebuild or batch refresh in flight?
+    ///
+    /// Optional post-warm SQL plane pre-warming (`builds.post_warm`) is
+    /// deliberately excluded so succession handover is never starved by a
+    /// secondary-plane walk after the workspace drawer itself is already warm.
     pub(crate) fn cold_builds_idle(&self) -> bool {
         let cold_idle = self
             .cold_builds
@@ -3414,6 +3505,26 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty();
         cold_idle && batch_idle
+    }
+
+    /// Whether `workspace` already holds a primed watch ring (read without
+    /// creating a ring or taking a subscriber claim).
+    pub(crate) fn has_primed_ring(&self, workspace: &Path) -> bool {
+        let ring = {
+            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+            rings.get(workspace).cloned()
+        };
+        ring.is_some_and(|ring| ring.watch_root().is_some())
+    }
+
+    /// Cancel optional post-warm SQL plane pre-warming on detached
+    /// `drawer-rebuild` threads before `drain_cold_builds` runs on shutdown.
+    pub(crate) fn cancel_post_warm(&self) {
+        self.post_warm_cancel.store(true, Ordering::Release);
+    }
+
+    fn should_cancel_post_warm(&self) -> bool {
+        self.post_warm_cancel.load(Ordering::Acquire) || self.retired() || self.is_stopping()
     }
 
     /// Begin a drain scope on every currently open sql cache's bloated-cache
@@ -3848,7 +3959,9 @@ impl Registry {
                 .unwrap_or_else(PoisonError::into_inner);
             let (_builds, timed) = self
                 .cold_builds_done
-                .wait_timeout_while(builds, timeout, |builds| !builds.in_flight.is_empty())
+                .wait_timeout_while(builds, timeout, |builds| {
+                    !builds.in_flight.is_empty() || builds.post_warm != 0
+                })
                 .unwrap_or_else(PoisonError::into_inner);
             timed.timed_out()
         };
@@ -5226,22 +5339,111 @@ impl Registry {
             })
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Maximum open `DuckDB` SQL caches admitted by the configured SQL budget.
+    pub(crate) fn sql_budget_max_open(&self) -> Option<usize> {
+        self.sql_budget.map(|budget| budget.open_caches)
+    }
+
+    /// Whether `workspace`'s drawer already has an on-disk `sql.duckdb` file.
+    pub(crate) fn has_sql_cache_file(&self, workspace: &Path) -> bool {
+        cache::drawer_dir(&self.cache_root, workspace)
+            .join(view::store::SQL_CACHE_FILENAME)
+            .is_file()
+    }
+
+    /// Cancel every in-flight [`SqlOpenFlight`] (used during daemon stop so a
+    /// late `sql_preopen` open drops its `DuckDB` handles immediately without
+    /// publishing into `sql_stores`).
+    pub(crate) fn cancel_in_flight_sql_opens(&self) {
+        let _stores = self
+            .sql_stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let opening = self
+            .sql_opening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for flight in opening.values() {
+            flight.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    /// Best-effort post-takeover pre-open of an already-existing `sql.duckdb`
+    /// cache for a registered, warm workspace (`tasks/first-sql-after-takeover-slow`).
+    ///
+    /// Checks `has_sql_cache_file` before taking locks, then linearizes
+    /// registration and residency with `unregister` and `evict_with_resident`
+    /// under `inner.read() -> engines.read() -> sql_stores.try_lock() ->
+    /// sql_opening.lock()` (skipping on `sql_stores` contention so global
+    /// `RwLock`s are never pinned behind a synchronous `DuckDB` close or
+    /// checkpoint), skips when another open is already in flight or the SQL
+    /// open-cache budget is full, and re-checks budget + caller status at
+    /// publish time.
+    pub(crate) fn preopen_sql_store_if_existing(&self, workspace: &Path) -> bool {
+        if fs::caller::check().is_err() {
+            return false;
+        }
+        self.sql_store_inner(workspace, &|| false, None, true)
+            .is_ok()
+    }
+
     pub(crate) fn sql_store_until(
         &self,
         workspace: &Path,
         caller_left: &(dyn Fn() -> bool + Sync),
         deadline: Option<Instant>,
     ) -> Result<Arc<Mutex<view::store::SqlStore>>, SqlStoreError> {
+        self.sql_store_inner(workspace, caller_left, deadline, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sql_store_inner(
+        &self,
+        workspace: &Path,
+        caller_left: &(dyn Fn() -> bool + Sync),
+        deadline: Option<Instant>,
+        require_registered_and_existing: bool,
+    ) -> Result<Arc<Mutex<view::store::SqlStore>>, SqlStoreError> {
         let budget = self.sql_budget;
         loop {
+            if require_registered_and_existing && !self.has_sql_cache_file(workspace) {
+                return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "sql preopen skipped: sql.duckdb absent",
+                ))));
+            }
             let tick = self.sql_clock.fetch_add(1, Ordering::Relaxed);
             let flight = {
+                let reg_guard = require_registered_and_existing
+                    .then(|| self.inner.read().unwrap_or_else(PoisonError::into_inner));
+                let eng_guard = require_registered_and_existing
+                    .then(|| self.engines.read().unwrap_or_else(PoisonError::into_inner));
+                if let (Some(map), Some(engines)) = (&reg_guard, &eng_guard)
+                    && (!map.contains_key(workspace) || !engines.contains_key(workspace))
+                {
+                    return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "sql preopen skipped: workspace unregistered or cold",
+                    ))));
+                }
                 let map_lock_span = timing::op::phase("sql.store.map_lock");
-                let mut stores = self
-                    .sql_stores
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut stores = if require_registered_and_existing {
+                    match self.sql_stores.try_lock() {
+                        Ok(guard) => guard,
+                        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            map_lock_span.stop();
+                            return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "sql preopen skipped: sql_stores busy",
+                            ))));
+                        }
+                    }
+                } else {
+                    self.sql_stores
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                };
                 map_lock_span.stop();
                 // A hit's handle is taken first: its count is then above one,
                 // so the close below passes over it.
@@ -5256,15 +5458,25 @@ impl Registry {
                 if let Some(store) = hit {
                     let opening_len = opening.len();
                     drop(opening);
+                    drop(eng_guard);
+                    drop(reg_guard);
                     if let Some(budget) = budget {
                         Self::evict_idle_sql_stores(&mut stores, budget, opening_len);
                     }
                     return Ok(store);
                 }
                 if let Some(existing) = opening.get(workspace) {
+                    if require_registered_and_existing {
+                        return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "sql preopen skipped: open already in flight",
+                        ))));
+                    }
                     let wait_flight = Arc::clone(existing);
                     drop(opening);
                     drop(stores);
+                    drop(eng_guard);
+                    drop(reg_guard);
                     let wait_span = timing::op::phase("sql.store.open_wait");
                     let wait_outcome = wait_flight.wait_for_caller(caller_left, deadline)?;
                     wait_span.stop();
@@ -5301,10 +5513,21 @@ impl Registry {
                 if deadline.is_some_and(|end| Instant::now() >= end) {
                     return Err(SqlStoreError::TimedOut);
                 }
+                if require_registered_and_existing
+                    && let Some(budget) = budget
+                    && stores.len() + opening.len() >= budget.open_caches
+                {
+                    return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "sql preopen skipped: sql cache open budget full",
+                    ))));
+                }
                 let flight = Arc::new(SqlOpenFlight::default());
                 opening.insert(workspace.to_path_buf(), Arc::clone(&flight));
                 let opening_len = opening.len();
                 drop(opening);
+                drop(eng_guard);
+                drop(reg_guard);
                 if let Some(budget) = budget {
                     // Close LRU idle caches under `sql_stores` (with `sql_opening`
                     // released so DuckDB teardown never blocks unrelated opens)
@@ -5359,7 +5582,11 @@ impl Registry {
                     .sql_opening
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if flight.cancelled.load(Ordering::Acquire) {
+                if flight.cancelled.load(Ordering::Acquire)
+                    || (require_registered_and_existing
+                        && (fs::caller::check().is_err()
+                            || budget.is_some_and(|b| stores.len() >= b.open_caches)))
+                {
                     None
                 } else {
                     let (snapshots, store) = pending.take().expect("pending handle present");
@@ -5413,6 +5640,12 @@ impl Registry {
                     "sql store open cancelled: workspace unregistered",
                 ))));
             }
+            if require_registered_and_existing {
+                return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "sql preopen cancelled by eviction or reap",
+                ))));
+            }
             if caller_left() || fs::caller::check().is_err() {
                 return Err(SqlStoreError::CallerLeft);
             }
@@ -5442,7 +5675,8 @@ impl Registry {
 
     /// The workspaces with an open sql cache: what a history compaction looks
     /// over ([`crate::sql_compact`]).
-    pub(crate) fn open_sql_workspaces(&self) -> Vec<PathBuf> {
+    #[must_use]
+    pub fn open_sql_workspaces(&self) -> Vec<PathBuf> {
         self.sql_stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6269,75 +6503,145 @@ impl Registry {
         }
     }
 
+    fn retire_if_root_replaced(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        feed: Option<&Arc<feed::WorkspaceFeed>>,
+    ) -> bool {
+        if let Some(feed) = feed {
+            let root_lost = feed.detect_root_lost();
+            let id_mismatch = !root_lost && self.published_memo_root_replaced(workspace, cache);
+            if root_lost || id_mismatch {
+                #[cfg(unix)]
+                if id_mismatch {
+                    feed.force_lose_root();
+                }
+                self.retire_lost_feed(workspace, feed, cache);
+                return true;
+            }
+            false
+        } else if self.published_memo_root_replaced(workspace, cache) {
+            self.retire_replaced_memo(workspace, cache);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retired_root_outcome(workspace: &Path, attempt: usize) -> Option<RingMemo> {
+        match std::fs::metadata(workspace) {
+            Ok(meta) if meta.is_dir() => {
+                if attempt == 0 {
+                    None
+                } else {
+                    Some(RingMemo::RootReplacedBusy)
+                }
+            }
+            Ok(_) => Some(RingMemo::IoError(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("workspace root {} is not a directory", workspace.display()),
+            ))),
+            Err(e) => Some(RingMemo::IoError(e)),
+        }
+    }
+
     /// Borrow or cold-enter `workspace`'s resident memo only while `ring`
     /// remains the workspace's live ring in `self.rings` (or is a standalone
     /// unregistered unit-test ring). Atomically checks ring liveness under
     /// `rings` → `cold_entries` before starting a cold entry and again before
     /// publishing into `feeds`/`domain_caches` so `Registry::unregister`
     /// racing `WorkspaceRing::prime` or `detect` never leaks a watcher or memo.
+    ///
+    /// Mirrors [`Self::cache_within`]'s two-attempt retire-and-retry loop when
+    /// the workspace root is replaced on disk (both under a live feed and
+    /// under `FeedSlot::Failed`), and distinguishes a missing or non-directory
+    /// workspace root (`RingMemo::IoError`) from an unregistered/replaced ring
+    /// (`RingMemo::RingReplaced`).
     pub(crate) fn domain_cache_for_ring(
         &self,
         workspace: &Path,
         ring: &crate::ring::WorkspaceRing,
-    ) -> Option<Arc<Mutex<fs::DomainCache>>> {
+    ) -> RingMemo {
         let _finish = fs::caller::hold();
-        let (cache, feed) = self.resident_memo_for_ring(workspace, ring)?;
-        let live_ring = {
-            let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
-            if !Self::ring_matches_prime(&rings, workspace, ring) {
-                return None;
+        for attempt in 0..2 {
+            let (cache, feed) = match self.resident_memo_for_ring(workspace, ring) {
+                RingResident::Live(resident) => resident,
+                RingResident::RingReplaced => return RingMemo::RingReplaced,
+                RingResident::NotFound => {
+                    return RingMemo::IoError(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("workspace root {} not found", workspace.display()),
+                    ));
+                }
+            };
+            if self.retire_if_root_replaced(workspace, &cache, feed.as_ref()) {
+                if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
+                    return outcome;
+                }
+                continue;
             }
-            rings.get(workspace).cloned()
-        };
-        let cleanup = if let Some(feed) = &feed {
-            let applying = timing::op::phase("memo.apply");
-            let (mut memo, _, cleanup) = self
-                .apply_pending_and_lock(workspace, &cache, feed, None)
-                .unwrap_or_else(|e| {
-                    unreachable!("an unbounded memo acquisition cannot expire: {e}")
-                });
-            applying.stop();
-            Self::bind_memo_stamps(&mut memo, live_ring);
-            drop(memo);
-            cleanup
-        } else {
-            let mut memo = fs::lock_memo(&cache);
-            Self::bind_memo_stamps(&mut memo, live_ring);
-            feed::ApplyCleanup::default()
-        };
-        drop(cleanup);
-        if let Some(feed) = feed.filter(|feed| feed.detect_root_lost()) {
-            self.retire_lost_feed(workspace, &feed, &cache);
+            let live_ring = {
+                let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                if !Self::ring_matches_prime(&rings, workspace, ring) {
+                    return RingMemo::RingReplaced;
+                }
+                rings.get(workspace).cloned()
+            };
+            let cleanup = if let Some(feed) = &feed {
+                let applying = timing::op::phase("memo.apply");
+                let (mut memo, _, cleanup) = self
+                    .apply_pending_and_lock(workspace, &cache, feed, None)
+                    .unwrap_or_else(|e| {
+                        unreachable!("an unbounded memo acquisition cannot expire: {e}")
+                    });
+                applying.stop();
+                Self::bind_memo_stamps(&mut memo, live_ring);
+                drop(memo);
+                cleanup
+            } else {
+                let mut memo = fs::lock_memo(&cache);
+                Self::bind_memo_stamps(&mut memo, live_ring);
+                feed::ApplyCleanup::default()
+            };
+            drop(cleanup);
+            if self.retire_if_root_replaced(workspace, &cache, feed.as_ref()) {
+                if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
+                    return outcome;
+                }
+                continue;
+            }
+            return RingMemo::Live(cache);
         }
-        Some(cache)
+        unreachable!("loop returns on attempt 1")
     }
 
     fn resident_memo_for_ring(
         &self,
         workspace: &Path,
         ring: &crate::ring::WorkspaceRing,
-    ) -> Option<Resident> {
+    ) -> RingResident {
         loop {
             {
                 let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
                 if !Self::ring_matches_prime(&rings, workspace, ring) {
-                    return None;
+                    return RingResident::RingReplaced;
                 }
                 if let Some(published) = self.published_memo(workspace) {
-                    return Some(published);
+                    return RingResident::Live(published);
                 }
             }
             let running = {
                 let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
                 if !Self::ring_matches_prime(&rings, workspace, ring) {
-                    return None;
+                    return RingResident::RingReplaced;
                 }
                 let mut entries = self
                     .cold_entries
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(published) = self.published_memo(workspace) {
-                    return Some(published);
+                    return RingResident::Live(published);
                 }
                 if let Some(entry) = entries.get(workspace) {
                     Arc::clone(entry)
@@ -6346,7 +6650,7 @@ impl Registry {
                     entries.insert(workspace.to_path_buf(), Arc::clone(&entry));
                     drop(entries);
                     drop(rings);
-                    let (resident, published) = self.enter_cold_inner(
+                    let (resident, outcome) = self.enter_cold_inner(
                         Leading {
                             registry: self,
                             workspace,
@@ -6354,11 +6658,15 @@ impl Registry {
                         },
                         Some(ring),
                     );
-                    return published.then_some(resident);
+                    return match outcome {
+                        ColdPublish::Published => RingResident::Live(resident),
+                        ColdPublish::NotFound => RingResident::NotFound,
+                        ColdPublish::Skipped => RingResident::RingReplaced,
+                    };
                 }
             };
             if running.wait(None).is_err() || running.unregistered() {
-                return None;
+                return RingResident::RingReplaced;
             }
         }
     }
@@ -6694,15 +7002,29 @@ impl Registry {
         self.enter_cold_inner(leading, None).0
     }
 
+    fn enter_cold_not_found(
+        leading: Leading<'_>,
+        cell: fs::stable::FeedGen,
+    ) -> (Resident, ColdPublish) {
+        let outcome = if leading.entry.unregistered() {
+            ColdPublish::Skipped
+        } else {
+            ColdPublish::NotFound
+        };
+        let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
+        drop(leading);
+        ((cache, None), outcome)
+    }
+
     /// [`Self::enter_cold`], publishing only while `ring_gate` (when given)
     /// is still the workspace's prime ring under `rings` → `cold_entries`.
-    /// The `bool` is whether this entry published its memo: `false` on a
-    /// cancelled entry, a stale ring, or a workspace found `NotFound`.
+    /// Returns whether this entry published its memo, found the workspace
+    /// absent (`NotFound`), or was skipped (cancelled or stale ring).
     fn enter_cold_inner(
         &self,
         leading: Leading<'_>,
         ring_gate: Option<&crate::ring::WorkspaceRing>,
-    ) -> (Resident, bool) {
+    ) -> (Resident, ColdPublish) {
         let workspace = leading.workspace;
         let cell = fs::stable::FeedGen::default();
         // Pre-check before `FeedSlot::start`: if the workspace directory is
@@ -6712,18 +7034,12 @@ impl Registry {
         // proceed to `FeedSlot::start` so sticky `FeedSlot::Failed` surfaces
         // on the residency door.
         if Self::path_not_found(workspace) {
-            let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
-            drop(leading);
-            return ((cache, None), false);
+            return Self::enter_cold_not_found(leading, cell);
         }
         let mut slot = match self.start_cold_feed(workspace, &cell) {
             ColdFeedStart::Slot(slot) => Some(slot),
             ColdFeedStart::AlreadyFailed => None,
-            ColdFeedStart::NotFound => {
-                let cache = Arc::new(Mutex::new(fs::DomainCache::with_feed(cell)));
-                drop(leading);
-                return ((cache, None), false);
-            }
+            ColdFeedStart::NotFound => return Self::enter_cold_not_found(leading, cell),
         };
         // A restore that discards, or finds no file, yields the empty memo
         // the cold path always started from.
@@ -6748,7 +7064,7 @@ impl Registry {
             !matches!(slot, Some(FeedSlot::Failed(_))) && Self::path_not_found(workspace);
         let mut feed = None;
         let mut replaced = None;
-        let mut published = false;
+        let outcome;
         {
             let rings =
                 ring_gate.map(|_| self.rings.lock().unwrap_or_else(PoisonError::into_inner));
@@ -6787,7 +7103,7 @@ impl Registry {
                 root_ids.insert(workspace.to_path_buf(), (Arc::clone(&cache), root_id));
                 #[cfg(unix)]
                 drop(root_ids);
-                published = true;
+                outcome = ColdPublish::Published;
                 drop(mirrors);
                 drop(caches);
                 drop(feeds);
@@ -6797,6 +7113,12 @@ impl Registry {
                         .unwrap_or_else(PoisonError::into_inner)
                         .insert(workspace.to_path_buf(), receipt);
                 }
+            } else if !ring_ok || leading.entry.unregistered() {
+                outcome = ColdPublish::Skipped;
+            } else if skip_publish_missing {
+                outcome = ColdPublish::NotFound;
+            } else {
+                outcome = ColdPublish::Skipped;
             }
             drop(entries);
             drop(rings);
@@ -6807,7 +7129,7 @@ impl Registry {
         drop(slot);
         drop(replaced);
         drop(leading);
-        ((cache, feed), published)
+        ((cache, feed), outcome)
     }
 
     /// The workspace's current root at the cheapest lawful grain (merged
@@ -17640,6 +17962,118 @@ mod engine_tests {
         );
     }
 
+    #[test]
+    fn preopen_sql_store_skips_cold_workspace_and_respects_open_cache_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_a = dir.path().join("ws-a");
+        let ws_b = dir.path().join("ws-b");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws_a.join("a.md"), "# A\n").unwrap();
+        fs::write(ws_b.join("b.md"), "# B\n").unwrap();
+        let canon_a = workspace::canonicalize(&ws_a).unwrap();
+        let canon_b = workspace::canonicalize(&ws_b).unwrap();
+
+        // Seed on-disk sql.duckdb for both workspaces and close them.
+        {
+            let seed = Registry::new(
+                crate::state::StateStore::new(dir.path().join("seed-state.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            seed.register(&canon_a);
+            seed.register(&canon_b);
+            let _ = seed.sql_store(&canon_a).unwrap();
+            let _ = seed.sql_store(&canon_b).unwrap();
+            assert!(seed.close_sql_stores());
+        }
+
+        let mut reg = Registry::new(
+            crate::state::StateStore::new(dir.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        );
+        reg.sql_budget = Some(crate::residency::SqlBudget {
+            open_caches: 1,
+            cache_limit: 64 << 20,
+            append_cap: 128 << 20,
+        });
+        reg.register(&canon_a);
+        reg.register(&canon_b);
+
+        // 1. Registered + on-disk sql.duckdb, but cold (not in `engines`) -> skip.
+        assert!(
+            !reg.preopen_sql_store_if_existing(&canon_a),
+            "preopen must skip workspaces not resident in self.engines"
+        );
+        assert_eq!(reg.open_sql_workspaces(), Vec::<PathBuf>::new());
+
+        // 2. Warm both workspaces, open A, then preopen B with budget=1 -> skip
+        //    without evicting A.
+        reg.warm_or_build(&canon_a).unwrap();
+        reg.warm_or_build(&canon_b).unwrap();
+        assert!(
+            reg.preopen_sql_store_if_existing(&canon_a),
+            "warm registered workspace under budget must preopen"
+        );
+        assert!(
+            !reg.preopen_sql_store_if_existing(&canon_b),
+            "preopen must not evict an open cache or overshoot open_caches budget"
+        );
+        assert_eq!(reg.open_sql_workspaces(), vec![canon_a]);
+    }
+
+    #[test]
+    fn cancel_in_flight_sql_opens_prevents_preopen_from_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canon = workspace::canonicalize(&ws).unwrap();
+
+        {
+            let seed = Registry::new(
+                crate::state::StateStore::new(dir.path().join("seed-state.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            seed.register(&canon);
+            let _ = seed.sql_store(&canon).unwrap();
+            assert!(seed.close_sql_stores());
+        }
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(dir.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        ));
+        reg.register(&canon);
+        reg.warm_or_build(&canon).unwrap();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_sql_open.lock().unwrap() = Some((canon.clone(), arrived_tx, release_rx));
+
+        let reg_bg = Arc::clone(&reg);
+        let canon_bg = canon.clone();
+        let handle = std::thread::spawn(move || reg_bg.preopen_sql_store_if_existing(&canon_bg));
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("preopen parked in sql_store_inner");
+
+        reg.cancel_in_flight_sql_opens();
+        release_tx.send(()).unwrap();
+        assert!(
+            !handle.join().unwrap(),
+            "cancelled in-flight preopen must return false without publishing"
+        );
+        assert_eq!(reg.open_sql_workspaces(), Vec::<PathBuf>::new());
+    }
+
     /// `prewarm_sql_planes` skips workspaces without an on-disk `sql.duckdb`,
     /// and when `sql.duckdb` exists populates both feed-maintained secondary
     /// planes (`.base` snapshot and out-of-domain link fallback index) so the
@@ -17717,6 +18151,167 @@ mod engine_tests {
         assert!(
             reg2.open_sql_workspaces().is_empty(),
             "prewarm_sql_planes must never open DuckDB before handover"
+        );
+    }
+
+    /// Cold-boot `cold_gate` background `drawer-rebuild` pre-warms `base_walk`
+    /// and `exclusion_index` after publishing the engine when an on-disk
+    /// `sql.duckdb` already exists, and skips them when none exists.
+    #[test]
+    fn cold_gate_drawer_rebuild_prewarms_sql_planes_when_sql_cache_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_with_sql = dir.path().join("ws_with_sql");
+        let ws_no_sql = dir.path().join("ws_no_sql");
+        let cache_dir = dir.path().join("cache");
+        for ws in [&ws_with_sql, &ws_no_sql] {
+            fs::create_dir_all(ws).unwrap();
+            fs::write(ws.join("a.md"), "# A\n").unwrap();
+            fs::write(
+                ws.join("notes.base"),
+                "views:\n  - type: table\n    name: all\n",
+            )
+            .unwrap();
+            fs::write(ws.join("extra.txt"), "non-markdown\n").unwrap();
+        }
+        fs::create_dir_all(&cache_dir).unwrap();
+        let can_sql = workspace::canonicalize(&ws_with_sql).unwrap();
+        let can_no_sql = workspace::canonicalize(&ws_no_sql).unwrap();
+        let dom_sql = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can_sql.clone())).unwrap();
+        let dom_no_sql =
+            ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can_no_sql.clone())).unwrap();
+
+        // Seed on-disk `sql.duckdb` for `ws_with_sql` only, then shut down prior registry.
+        {
+            let prior = Registry::new(
+                crate::state::StateStore::new(dir.path().join("state1.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            prior.register(&can_sql);
+            prior.warm_or_build(&can_sql).unwrap();
+            let _ = prior.sql_store(&can_sql).unwrap();
+            assert!(prior.close_sql_stores());
+        }
+
+        // Fresh cold-boot registry with `myself` wired (background `drawer-rebuild`).
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can_sql);
+        cold.register(&can_no_sql);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for ws in [&can_sql, &can_no_sql] {
+            while cold.cold_gate(ws).unwrap() != ColdGate::Serve {
+                assert!(Instant::now() < deadline, "cold_gate never served");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(
+            cold.cold_builds_idle(),
+            "cold_builds_idle must not block on optional post_warm once in_flight is empty"
+        );
+        assert!(
+            cold.drain_cold_builds(Duration::from_secs(10)),
+            "post-warm sql planes must finish inside drain_cold_builds"
+        );
+
+        let feed_sql = cold
+            .live_feed(&can_sql)
+            .expect("live feed after cold_gate rebuild");
+        assert!(
+            matches!(
+                feed_sql.plan_base_walk(&dom_sql),
+                feed::PlanePlan::Reuse { .. }
+            ),
+            "cold_gate drawer-rebuild must pre-warm base_walk when sql.duckdb exists"
+        );
+        assert!(
+            matches!(
+                feed_sql.plan_exclusion_index(&dom_sql),
+                feed::PlanePlan::Reuse { .. }
+            ),
+            "cold_gate drawer-rebuild must pre-warm exclusion_index when sql.duckdb exists"
+        );
+        assert!(
+            cold.open_sql_workspaces().is_empty(),
+            "drawer-rebuild post-warm must not open DuckDB"
+        );
+
+        let feed_no_sql = cold
+            .live_feed(&can_no_sql)
+            .expect("live feed for workspace without sql.duckdb");
+        assert!(
+            matches!(
+                feed_no_sql.plan_base_walk(&dom_no_sql),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cold_gate drawer-rebuild must skip base_walk when sql.duckdb is absent"
+        );
+        assert!(
+            matches!(
+                feed_no_sql.plan_exclusion_index(&dom_no_sql),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cold_gate drawer-rebuild must skip exclusion_index when sql.duckdb is absent"
+        );
+    }
+
+    /// Once `cancel_post_warm` is set (daemon shutdown), a cold `drawer-rebuild`
+    /// skips optional post-warm SQL plane walks promptly.
+    #[test]
+    fn cold_gate_cancel_post_warm_skips_sql_plane_prewarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws_cancelled");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            ws.join("notes.base"),
+            "views:\n  - type: table\n    name: all\n",
+        )
+        .unwrap();
+        let can = workspace::canonicalize(&ws).unwrap();
+        let dom = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can.clone())).unwrap();
+        {
+            let prior = Registry::new(
+                crate::state::StateStore::new(dir.path().join("state1.json")),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            prior.register(&can);
+            prior.warm_or_build(&can).unwrap();
+            let _ = prior.sql_store(&can).unwrap();
+            assert!(prior.close_sql_stores());
+        }
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+        cold.cancel_post_warm();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(
+                Instant::now() < deadline,
+                "cancelled cold_gate never served"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cold.drain_cold_builds(Duration::from_secs(10)));
+        let feed = cold
+            .live_feed(&can)
+            .expect("live feed after cancelled post-warm");
+        assert!(
+            matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
+            "cancel_post_warm must skip post-warm base_walk"
         );
     }
 }

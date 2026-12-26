@@ -99,6 +99,10 @@ pub struct WatchState {
     /// Paths whose numbered outside change was told without reaching the armed
     /// hooks (R1 rows 1 & 2): each holds the oldest unfed `before` body until
     /// settled by the next step, commit, or lagging read of that path.
+    ///
+    /// Invariant (PR #692 R1): an entry lives in `debt` only while `behind`
+    /// stands at that outside change's leaf; `move_onto` infallibly clears any
+    /// entry whose path leaves `behind` or moves to a different leaf.
     debt: BTreeMap<String, fs::PreparedBaseline>,
     /// Monotonic counter bumped on every mutation to `debt` so off-lock staged
     /// steps detect debt settlement/insertion even when `root` is unchanged.
@@ -163,6 +167,11 @@ impl Step {
     #[must_use]
     pub fn moves_path(&self, path: &str) -> bool {
         self.moved.contains_key(path)
+    }
+
+    /// Every path moved by this step.
+    pub fn moved_paths(&self) -> impl Iterator<Item = &str> {
+        self.moved.keys().map(String::as_str)
     }
 
     /// Of `bytes`, those of files this step ended at.
@@ -579,6 +588,10 @@ impl WatchState {
 
     /// Stand on `root` under `scope`: the leaf set at the watch root with
     /// `moved` replaced. Every member it names lags until [`Self::absorb`].
+    ///
+    /// Invariant (PR #692 R1): any `debt` entry whose path is removed from
+    /// `behind` or overwritten with a different leaf is infallibly cleared and
+    /// returned in `Retired` so no debt can ever outlive its `behind` leaf.
     fn move_onto(
         &mut self,
         moved: BTreeMap<String, Option<[u8; 32]>>,
@@ -586,22 +599,34 @@ impl WatchState {
         root: &Root,
     ) -> Retired {
         let mut removed = Vec::new();
+        let mut debt_retired = Vec::new();
         for (path, leaf) in moved {
             if let Some(leaf) = leaf {
-                self.behind.insert(path, leaf);
+                let changed = self.behind.get(&path) != Some(&leaf);
+                self.behind.insert(path.clone(), leaf);
+                if changed && let Some(body) = self.debt.remove(&path) {
+                    debt_retired.push(body);
+                }
             } else {
                 self.behind.remove(&path);
+                if let Some(body) = self.debt.remove(&path) {
+                    debt_retired.push(body);
+                }
                 let ver = self.bump_ver();
                 self.body_ver.insert(path.clone(), ver);
                 removed.push(path);
             }
+        }
+        if !debt_retired.is_empty() {
+            self.debt_epoch = self.debt_epoch.wrapping_add(1);
         }
         let retired = self
             .watcher
             .advance(fs::PreparedBaseline::default(), &removed);
         self.root = Some(root.clone());
         self.take_scope(scope);
-        Retired(vec![retired])
+        debt_retired.push(retired);
+        Retired(debt_retired)
     }
 
     /// Take the bodies that are the lagging members' at the watch root,
@@ -651,6 +676,23 @@ impl WatchState {
     #[must_use]
     pub fn has_debt(&self) -> bool {
         !self.debt.is_empty()
+    }
+
+    /// Does `path` currently carry hook debt?
+    #[must_use]
+    pub fn has_live_debt(&self, path: &str) -> bool {
+        self.debt.contains_key(path)
+    }
+
+    /// Iterate all paths currently carrying hook debt.
+    pub fn live_debt_paths(&self) -> impl Iterator<Item = &str> {
+        self.debt.keys().map(String::as_str)
+    }
+
+    /// The lagging leaf digest at `watch.root` for `path`, if `path` is behind.
+    #[must_use]
+    pub fn behind_leaf(&self, path: &str) -> Option<[u8; 32]> {
+        self.behind.get(path).copied()
     }
 
     /// Clone retained unfed `before` handles for any debt paths named in `paths`.
@@ -1069,6 +1111,12 @@ impl Minted {
     #[must_use]
     pub fn unfed(&self) -> &BTreeSet<String> {
         &self.unfed
+    }
+
+    /// Already-verified `after` bodies prepared for this minted frame.
+    #[must_use]
+    pub fn after_baseline(&self) -> &fs::PreparedBaseline {
+        &self.after
     }
 }
 

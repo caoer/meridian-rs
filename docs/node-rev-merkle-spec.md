@@ -2210,6 +2210,16 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   the taking still holds the older body and compares with that; any path told
   without reaching a hook keeps its oldest unfed `before` body as hook debt on
   `WatchState`, settled at the next step, commit, or lagging read of that path.
+  A debt entry lives only while `behind` stands at the unfed outside change's
+  leaf: when a committing door moves, removes, rescopes out, or blindly follows
+  that path, `record` settles it against `pre_commit` (or a non-blocking
+  `O_NOFOLLOW` verified read via `fs::read_member_nofollow` for departing
+  rescoped members, under both `Follow::Journal` and `Follow::Whole`) or drops
+  and logs it honestly in one place (`WatchState::move_onto` enforces this
+  infallibly under the state lock) rather than stranding debt or firing on the
+  door's own edit. While a path still stands in `behind`, `drain` preserves debt
+  on retryable `pin_bytes` refusals (`model::catalog::is_transient` or transient
+  I/O) and clears it on lasting backing faults so handover flushes never wedge.
   So while a place is open no lagging body is read ahead, and once one is told,
   the later steps and the watch that lagged on its old body lag on its new one.
   A file off the disk that nobody told a change of, one saved in place, keeps
@@ -2295,11 +2305,16 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   brought current by the incremental pass a read makes (§6.8), before the
   flock. Disk reads under the flock are then the movers alone — the members
   whose leaf moved past the generation since that pass, and the members
-  the generation serves no document for (§3 degradation). The byte snapshot
-  below is the source when no generation is resident (priming neither
-  builds a cold drawer nor waits for its build, which reads the corpus
-  too), when that pass fails, or when the generation's bodies are not the
-  watcher's provider's.
+  the generation serves no document for (§3 degradation). At the daemon wire
+  door (`Op::Sub`), an unprimed subscribe enters the §3.2 cold gate first:
+  while no generation is resident, one background drawer rebuild warms from
+  the §6.5 checkpoint and §6.9 parsed snapshot while `sub` refuses retryable
+  `corpus_warming` instead of piling up on the cycle gate or running a
+  concurrent full-corpus disk snapshot alongside the drawer rebuild; once
+  the drawer lands, `sub` primes from its resident generation. The byte
+  snapshot below remains the fallback for direct in-process `WorkspaceRing::prime`
+  callers with no resident generation, when that pass fails, or when the
+  generation's bodies are not the watcher's provider's.
   The byte snapshot is one streamed, budgeted read of the hash domain.
   Under a host retention provider the snapshot reads, digests and retains one
   member at a time and releases its bytes before reading the next, so it never

@@ -1548,6 +1548,13 @@ pub struct RunningServer {
     accept: Option<JoinHandle<()>>,
     reaper: Option<JoinHandle<()>>,
     prewarm: Option<JoinHandle<()>>,
+    sql_preopen: Option<SqlPreopenTask>,
+    /// True when `stop_serving` timed out waiting for `sql_preopen` during a
+    /// non-handover stop: `stop()` keeps the singleton flock held and
+    /// `stop_process()` exits via `_exit(0)` so the kernel closes the flock
+    /// and any detached `DuckDB` file handles atomically without running C++
+    /// atexit destructors under the live `DuckDB` thread.
+    sql_preopen_detached: bool,
     saver: Option<JoinHandle<()>>,
     registry: Arc<Registry>,
     socket_path: PathBuf,
@@ -1606,7 +1613,14 @@ impl RunningServer {
         // from a crashed predecessor — remove it before binding.
         let _ = std::fs::remove_file(&config.socket_path);
         let listener = UnixListener::bind(&config.socket_path)?;
-        Self::serve(config, registry, listener, singleton, Vec::new())
+        Self::serve(
+            config,
+            registry,
+            listener,
+            singleton,
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
     /// Start a daemon that replaces the one serving `config`'s cache root
@@ -1637,6 +1651,7 @@ impl RunningServer {
     ///
     /// As [`RunningServer::succeed`], plus [`io::ErrorKind::Interrupted`] when
     /// `stop` is raised before the handover commits.
+    #[allow(clippy::too_many_lines)]
     pub fn succeed_until(config: Config, stop: &AtomicBool) -> io::Result<Self> {
         if stop.load(Ordering::SeqCst) {
             return Err(succession_interrupted());
@@ -1727,13 +1742,20 @@ impl RunningServer {
                         .filter(|e| e.workspace.is_dir())
                         .collect();
                     registry.adopt_entries(entries);
+                    let preopen_sql = select_sql_preopen_targets(&registry, &warm, &subscribed);
                     timing::say!(
                         "registry: took over from the serving daemon ({} workspace(s) warm, {} connection(s) carried)",
                         warm.len(),
                         conns.len()
                     );
-                    let server =
-                        Self::serve(config, Arc::clone(&registry), listener, singleton, conns)?;
+                    let server = Self::serve(
+                        config,
+                        Arc::clone(&registry),
+                        listener,
+                        singleton,
+                        conns,
+                        preopen_sql,
+                    )?;
                     abort_store.disarm();
                     return Ok(server);
                 }
@@ -1810,6 +1832,7 @@ impl RunningServer {
         listener: UnixListener,
         singleton: DrawerLock,
         carried: Vec<Parked>,
+        preopen_sql: Vec<PathBuf>,
     ) -> io::Result<Self> {
         let dir = config.registry_dir().to_path_buf();
         listener.set_nonblocking(true)?;
@@ -1858,6 +1881,18 @@ impl RunningServer {
             build_sha: config.build_sha.clone().map(Arc::from),
             succession: succession.clone(),
         });
+        // Start post-takeover SQL cache pre-open right after the outgoing
+        // daemon closed its DuckDB handles (`Offer::Granted`) and before
+        // resuming carried connections so any early `sql` call coalesces onto
+        // the in-flight open while `read`/`put` experience zero extra silence.
+        let sql_preopen = (!preopen_sql.is_empty()).then(|| {
+            spawn_sql_preopen(
+                registry.clone(),
+                shutdown.clone(),
+                succession.clone(),
+                preopen_sql,
+            )
+        });
         // Connections a predecessor passed resume before the first accept:
         // their callers have waited longest.
         for parked in carried {
@@ -1892,6 +1927,8 @@ impl RunningServer {
             accept: Some(accept),
             reaper: Some(reaper),
             prewarm: Some(prewarm),
+            sql_preopen,
+            sql_preopen_detached: false,
             saver: Some(saver),
             registry,
             socket_path: config.socket_path,
@@ -1969,7 +2006,7 @@ impl RunningServer {
         // is settled after the stop.
         self.stop();
         before_exit();
-        if !self.handed_over() {
+        if !self.handed_over() && !self.sql_preopen_detached {
             return;
         }
         self.registry.abort_residency_store();
@@ -1994,7 +2031,9 @@ impl RunningServer {
         self.succession.close_listener();
         self.shutdown.store(true, Ordering::SeqCst);
         self.stop_serving();
-        self.succession.release_singleton();
+        if !self.sql_preopen_detached {
+            self.succession.release_singleton();
+        }
     }
 
     /// Wait for in-flight commits across all served workspaces BEFORE removing
@@ -2100,11 +2139,22 @@ impl RunningServer {
         if let Some(handle) = self.prewarm.take() {
             let _ = handle.join();
         }
+        if let Some(task) = self.sql_preopen.take() {
+            self.registry.cancel_in_flight_sql_opens();
+            if !task.join_bounded(self.drain_cold_builds) {
+                self.sql_preopen_detached = true;
+                timing::say!("registry: shutdown while sql pre-open is still in flight");
+            }
+        }
         if let Some(handle) = self.saver.take() {
             let _ = handle.join();
         }
         // Drawer-rebuild threads are fire-and-forget (`cold_gate` spawns them
         // and never joins). They hold `Arc<Registry>` and the workspace path.
+        // Cancel any optional post-warm SQL plane walks first so they exit
+        // promptly via `fs::caller::check()` instead of stalling shutdown or
+        // touching disk after the singleton lock releases.
+        self.registry.cancel_post_warm();
         // Drain them before the caller drops a TempDir out from under the
         // builder — the class-2 flake (pipelines 1098/1101). Empty in_flight
         // returns immediately; a still-parked builder times out at
@@ -2614,6 +2664,128 @@ fn spawn_reaper(
             }
         }
     })
+}
+
+/// Order warmed workspaces that already have an on-disk `sql.duckdb` cache for
+/// post-takeover pre-open: subscribed workspaces first, then most recently
+/// used, capped to the configured SQL cache open budget.
+fn select_sql_preopen_targets(
+    registry: &Registry,
+    warm: &[PathBuf],
+    subscribed: &[SubscribedState],
+) -> Vec<PathBuf> {
+    let sub_set: std::collections::HashSet<&Path> =
+        subscribed.iter().map(|s| s.workspace.as_path()).collect();
+    let last_use: HashMap<PathBuf, u64> = registry
+        .entries()
+        .into_iter()
+        .map(|entry| (entry.workspace, entry.last_use))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut targets: Vec<PathBuf> = warm
+        .iter()
+        .filter(|ws| seen.insert((*ws).clone()) && registry.has_sql_cache_file(ws))
+        .cloned()
+        .collect();
+    targets.sort_by(|a, b| {
+        let a_sub = sub_set.contains(a.as_path());
+        let b_sub = sub_set.contains(b.as_path());
+        b_sub.cmp(&a_sub).then_with(|| {
+            let a_used = last_use.get(a).copied().unwrap_or(0);
+            let b_used = last_use.get(b).copied().unwrap_or(0);
+            b_used.cmp(&a_used).then_with(|| a.cmp(b))
+        })
+    });
+    if let Some(max_open) = registry.sql_budget_max_open() {
+        targets.truncate(max_open);
+    }
+    targets
+}
+
+/// Bounded-join handle for the post-takeover SQL pre-open thread so graceful
+/// shutdown (`SIGTERM`) cannot hang indefinitely behind a slow WAL replay while
+/// test fixtures (`drain_cold_builds = 30s`) still wait for clean completion.
+#[derive(Debug)]
+struct SqlPreopenTask {
+    handle: JoinHandle<()>,
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl SqlPreopenTask {
+    fn join_bounded(self, budget: Duration) -> bool {
+        let (lock, cv) = &*self.done;
+        let mut finished = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = Instant::now() + budget;
+        while !*finished {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, _) = cv
+                .wait_timeout(finished, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            finished = guard;
+        }
+        drop(finished);
+        let _ = self.handle.join();
+        true
+    }
+}
+
+/// Post-takeover background pre-open of existing `sql.duckdb` caches
+/// (`tasks/first-sql-after-takeover-slow`): runs after `Offer::Granted` once
+/// the outgoing daemon has released every `DuckDB` handle, gated on
+/// `succession.background_pass()` per workspace so a subsequent handover never
+/// races `close_clean_sql_stores`.
+///
+/// Strictly pre-opens existing handles without running inline `prewarm_sql`
+/// projections, so schema bumps or stale caches never block foreground `sql`,
+/// handover drain, `unregister`, or `SIGTERM` behind an uninterruptible rebuild.
+fn spawn_sql_preopen(
+    registry: Arc<Registry>,
+    shutdown: Arc<AtomicBool>,
+    succession: Arc<Succession>,
+    targets: Vec<PathBuf>,
+) -> SqlPreopenTask {
+    struct SignalDone(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for SignalDone {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut finished = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *finished = true;
+            cv.notify_all();
+        }
+    }
+
+    let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let signal = Arc::clone(&done);
+    let handle = thread::spawn(move || {
+        let _done = SignalDone(signal);
+        let stopping = Arc::clone(&shutdown);
+        let _watch = fs::caller::watch(move || {
+            stopping
+                .load(Ordering::SeqCst)
+                .then_some(fs::caller::Gone::Stopping)
+        });
+        for ws in targets {
+            let _pass = loop {
+                if shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(pass) = succession.background_pass() {
+                    break pass;
+                }
+                thread::sleep(PREWARM_TICK);
+            };
+            let span = timing::op::phase("warm.sql_preopen");
+            let _ = registry.preopen_sql_store_if_existing(&ws);
+            span.stop();
+        }
+    });
+    SqlPreopenTask { handle, done }
 }
 
 /// Pre-warm thread (P2): every `interval`, sweep warm workspaces so file
@@ -4229,6 +4401,47 @@ fn dispatch_read(
                     return Err(Box::new(e));
                 }
             };
+            let check_anchor = |ring: &crate::ring::WorkspaceRing| -> Result<(), Box<ErrorBody>> {
+                if let Some(cursor) = &cursor {
+                    // Instance before sequence (B-01): the two refusals are
+                    // distinct facts, and a dead instance never consults seq.
+                    match ring.can_anchor(cursor) {
+                        wire_serve::ring::Anchor::Anchored => {}
+                        wire_serve::ring::Anchor::DeadInstance => {
+                            let mut e = ErrorBody::new(ErrorCode::RootUnknown);
+                            e.message = Some(wire::sub_dead_instance_teaching(
+                                &cursor.tree_instance,
+                                &ring.instance(),
+                            ));
+                            return Err(Box::new(e));
+                        }
+                        wire_serve::ring::Anchor::OutsideHistory => {
+                            let mut e = ErrorBody::new(ErrorCode::RootUnknown);
+                            e.message = Some(
+                                "from_seq outside this tree instance's retained history — re-subscribe without a cursor (`sub`) and re-read what you hold"
+                                    .into(),
+                            );
+                            return Err(Box::new(e));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            // Evaluate cursor anchor before the §3.2 cold gate and before
+            // taking any subscriber claim so dead-instance cursors refuse
+            // immediately without waiting on or stamping ring state.
+            if cursor.is_some() {
+                check_anchor(&registry.ring(ws))?;
+            }
+            // On an unprimed cold workspace, enter the §3.2 cold gate BEFORE
+            // taking `SubGuard` (`registry.subscribe(ws)`): while the drawer
+            // warms, refused `corpus_warming` callers never advertise
+            // `needs_handover()` on an unprimed ring or stamp
+            // `last_unsubscribed` (60 s frame retention) on drop, and never
+            // block on `cycle_gate` or run a duplicate full-corpus snapshot.
+            if !registry.has_primed_ring(ws) {
+                cold_gate_wire(registry, ws)?;
+            }
             // The claim is taken HERE, at fetch, under the rings map lock
             // (`Registry::subscribe`) — linearized against the reaper's
             // decide-and-remove, so from this line the workspace is
@@ -4241,29 +4454,7 @@ fn dispatch_read(
             // `sub` drops the guard on return — the transient claim releases.
             let guard = registry.subscribe(ws);
             let ring = Arc::clone(guard.ring());
-            if let Some(cursor) = &cursor {
-                // Instance before sequence (B-01): the two refusals are
-                // distinct facts, and a dead instance never consults seq.
-                match ring.can_anchor(cursor) {
-                    wire_serve::ring::Anchor::Anchored => {}
-                    wire_serve::ring::Anchor::DeadInstance => {
-                        let mut e = ErrorBody::new(ErrorCode::RootUnknown);
-                        e.message = Some(wire::sub_dead_instance_teaching(
-                            &cursor.tree_instance,
-                            &ring.instance(),
-                        ));
-                        return Err(Box::new(e));
-                    }
-                    wire_serve::ring::Anchor::OutsideHistory => {
-                        let mut e = ErrorBody::new(ErrorCode::RootUnknown);
-                        e.message = Some(
-                            "from_seq outside this tree instance's retained history — re-subscribe without a cursor (`sub`) and re-read what you hold"
-                                .into(),
-                        );
-                        return Err(Box::new(e));
-                    }
-                }
-            }
+            check_anchor(&ring)?;
             // Prime before ack: first reconcile adopts baseline silently;
             // ack-then-prime would swallow interim edits. The (root, seq)
             // pair is one instant's — a live sub anchors at exactly the tip
@@ -5808,6 +5999,123 @@ mod hello_config_grade_tests {
             "the injected delay must outlive the kicker wait, else this is not the flake"
         );
         assert_eq!(toc["ok"], json!(true), "retry lands after release: {toc}");
+        server.shutdown();
+    }
+
+    /// Cold `sub` enters the §3.2 cold gate: while the workspace has no
+    /// resident drawer, `sub` kicks one background rebuild and refuses
+    /// retryable `corpus_warming` (dropping its transient subscriber claim
+    /// and leaving the connection as a request channel) instead of blocking
+    /// `cycle_gate` and taking a duplicate full-corpus disk snapshot.
+    /// Non-kicking `sub` calls refuse `corpus_warming` immediately, a
+    /// dead-instance cursor still refuses `root_unknown` before the gate, and
+    /// once the drawer lands `sub` succeeds and primes from the resident
+    /// generation (`prime.drawer`, no `snapshot`).
+    #[test]
+    fn cold_sub_refuses_corpus_warming_then_primes_from_drawer() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+
+        let (arrived_tx, arrived_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *server.registry().pause_before_insert.lock().unwrap() = Some((arrived_tx, release_rx));
+
+        let mut a = Conn::open(server.socket_path());
+        a.set_read_timeout(Duration::from_secs(10));
+        assert_eq!(a.hello(&ws)["ok"], json!(true));
+        let cold = a.call(&json!({"op": "sub"}));
+        assert_eq!(
+            cold["ok"],
+            json!(false),
+            "cold unprimed sub must refuse instead of blocking on a disk snapshot: {cold}"
+        );
+        assert_eq!(
+            cold["error"]["code"],
+            json!("corpus_warming"),
+            "cold unprimed sub must answer corpus_warming: {cold}"
+        );
+        assert_eq!(
+            cold["error"]["recovery"],
+            json!("retry"),
+            "corpus_warming must carry retry recovery: {cold}"
+        );
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cold sub must kick the background drawer rebuild");
+        assert!(
+            !server.registry().has_subscribers(),
+            "a refused cold sub must not leave a subscriber claim"
+        );
+        assert!(
+            !server.registry().ring(&canonical).needs_handover(),
+            "a refused cold sub must not advertise needs_handover or stamp last_unsubscribed"
+        );
+        assert!(
+            !server.registry().ring(&canonical).awaited(),
+            "a refused cold sub must not arm 60s last_unsubscribed frame retention"
+        );
+
+        // Non-kicking concurrent sub refuses immediately without blocking on cycle_gate.
+        let mut b = Conn::open(server.socket_path());
+        b.set_read_timeout(Duration::from_secs(10));
+        assert_eq!(b.hello(&ws)["ok"], json!(true));
+        let started = Instant::now();
+        let second = b.call(&json!({"op": "sub"}));
+        assert_eq!(
+            second["error"]["code"],
+            json!("corpus_warming"),
+            "concurrent cold sub must refuse corpus_warming: {second}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "non-kicking cold sub must refuse in milliseconds, took {:?}",
+            started.elapsed()
+        );
+
+        // Dead-instance cursor still refuses fingerprint_unknown (v3 spelling
+        // of root_unknown) before the cold gate.
+        let dead = b.call(&json!({
+            "op": "sub",
+            "tree_instance": "dead.0.0",
+            "from_seq": 0,
+        }));
+        assert_eq!(
+            dead["error"]["code"],
+            json!("fingerprint_unknown"),
+            "dead-instance cursor must still refuse fingerprint_unknown before cold_gate: {dead}"
+        );
+
+        // Release the parked drawer rebuild and verify retry on the SAME connection
+        // succeeds and primes from the warm drawer (`prime.drawer`, no `snapshot`).
+        release_tx.send(()).expect("release parked drawer rebuild");
+        assert!(
+            server.registry().drain_cold_builds(Duration::from_secs(10)),
+            "drawer rebuild must finish after release"
+        );
+        let ledger = timing::op::begin();
+        let ring = server.registry().ring(&canonical);
+        let (primed_root, primed_seq) = ring
+            .prime(&fs::WorkspaceRoot(canonical.clone()), server.registry())
+            .expect("prime after drawer warm");
+        let phases = ledger.render();
+        assert!(
+            phases.contains("prime.drawer=") && !phases.contains("snapshot"),
+            "priming after cold_gate must reuse the warm drawer, not snapshot disk: [{phases}]"
+        );
+
+        let ack = a.call(&json!({"op": "sub"}));
+        assert_eq!(
+            ack["ok"],
+            json!(true),
+            "retried sub on the same connection must succeed once warm: {ack}"
+        );
+        assert_eq!(ack["body"]["fingerprint"], json!(primed_root.0));
+        assert_eq!(ack["body"]["seq"], json!(primed_seq));
+        assert!(ack["body"]["tree_instance"].as_str().is_some());
         server.shutdown();
     }
 

@@ -1090,7 +1090,14 @@ fn unprimable_subscribed_workspace_does_not_block_succession() {
     let ok_inst = ack_ok["body"]["tree_instance"].as_str().unwrap().to_owned();
     let ok_start_fp = ack_ok["body"]["fingerprint"].as_str().unwrap().to_owned();
 
-    // Subscribe ws_bad WITHOUT warming it so only `prime_beside` touches it.
+    // Prime ws_bad's ring in-process WITHOUT warming its drawer so `sub` skips
+    // the §3.2 cold gate (ring already primed) and only `prime_beside` touches
+    // ws_bad during succession.
+    let can_bad = fs::canonicalize(&ws_bad).unwrap();
+    old.registry()
+        .ring(&can_bad)
+        .prime(&::fs::WorkspaceRoot(can_bad.clone()), old.registry())
+        .unwrap();
     let mut sub_bad = Conn::open(&socket);
     assert_eq!(sub_bad.hello(&ws_bad), "old");
     let ack_bad = sub_bad.sub();
@@ -1450,4 +1457,63 @@ fn successor_retries_when_stopping_resident_still_holds_singleton() {
     assert_eq!(c.hello(&ws), "succ");
     drop(c);
     server.shutdown();
+}
+
+/// `tasks/first-sql-after-takeover-slow` (mend item 2): once `Offer::Granted`
+/// commits and the outgoing daemon has closed its `DuckDB` handles, the
+/// successor must automatically pre-open existing `sql.duckdb` caches without
+/// waiting for the first post-takeover `sql` call, while never creating a
+/// `sql.duckdb` for a warmed workspace that has never used `sql`.
+#[test]
+fn successor_preopens_existing_sql_store_after_takeover_and_skips_workspaces_without_sql() {
+    let tmp = TempDir::new().unwrap();
+    let ws_sql_dir = tmp.path().join("ws-sql");
+    let ws_no_sql_dir = tmp.path().join("ws-no-sql");
+    fs::create_dir_all(&ws_sql_dir).unwrap();
+    fs::create_dir_all(&ws_no_sql_dir).unwrap();
+    fs::write(ws_sql_dir.join("a.md"), "# A\n\nhello\n").unwrap();
+    fs::write(ws_no_sql_dir.join("a.md"), "# A\n\nno sql\n").unwrap();
+    let ws_sql = fs::canonicalize(&ws_sql_dir).unwrap();
+    let ws_no_sql = fs::canonicalize(&ws_no_sql_dir).unwrap();
+
+    let old = RunningServer::start(test_config(&tmp, "old")).unwrap();
+    let socket = old.socket_path().to_path_buf();
+
+    // Warm both workspaces on `old`, but only run `sql` on `ws_sql`.
+    let mut c1 = Conn::open(&socket);
+    assert_eq!(c1.hello(&ws_sql), "old");
+    c1.toc_until_warm();
+    let sql_old = c1.call(&json!({"op": "sql", "query": "SELECT count(*) FROM record"}));
+    assert_eq!(sql_old["ok"], json!(true), "{sql_old}");
+
+    let mut c2 = Conn::open(&socket);
+    assert_eq!(c2.hello(&ws_no_sql), "old");
+    c2.toc_until_warm();
+
+    let new = RunningServer::succeed(test_config(&tmp, "new")).unwrap();
+    assert!(old.handed_over(), "the old daemon handed over");
+
+    // Without sending any `sql` call to `new`, `ws_sql` must open automatically.
+    wait_for("successor pre-opened ws_sql sql.duckdb", || {
+        new.registry().open_sql_workspaces().contains(&ws_sql)
+    });
+    assert!(
+        !new.registry().open_sql_workspaces().contains(&ws_no_sql),
+        "successor must not open sql.duckdb for a workspace that never used sql"
+    );
+    let no_sql_drawer = cache::drawer_dir(&tmp.path().join("cache"), &ws_no_sql)
+        .join(view::store::SQL_CACHE_FILENAME);
+    assert!(
+        !no_sql_drawer.exists(),
+        "successor must not create sql.duckdb on disk for ws_no_sql"
+    );
+
+    // First `sql` call on `new` succeeds on the pre-opened store.
+    let sql_new = c1.call(&json!({"op": "sql", "query": "SELECT count(*) FROM record"}));
+    assert_eq!(sql_new["ok"], json!(true), "{sql_new}");
+
+    drop(c1);
+    drop(c2);
+    old.shutdown();
+    new.shutdown();
 }
