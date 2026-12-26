@@ -994,12 +994,13 @@ engine-side.
   in-domain listing as `Trusted`). When every directory in `shut` is pruned by
   the active domain scope, no loss is noted and the prefix window is recorded
   normally so custom-ignored unreadable directories never defeat O(1) vouching.
-  Against an in-flight unlocked sweep prepared at
-  `S.started_order`: `S < L.started_at` suppresses the prefix so the older
-  sweep cannot resurrect deleted files or revert edits; `S >= L.finished_at`
-  ignores the prefix so the newer sweep keeps every fresher read as `Trusted`;
-  and an overlapping window `L.started_at <= S < L.finished_at` keeps the
-  sweep's reads while noting `unwatched-look-overlapped-sweep` so guard
+  Against an in-flight unlocked sweep spanning read interval
+  `[S.started_order, S.finished_order]`: `S.finished_order < L.started_at`
+  suppresses the prefix so the older sweep cannot resurrect deleted files or
+  revert edits; `S.started_order >= L.finished_at` ignores the prefix so the
+  newer sweep keeps every fresher read as `Trusted`; and an overlapping window
+  (`S.started_order < L.finished_at && S.finished_order >= L.started_at`) keeps
+  the sweep's reads while noting `unwatched-look-overlapped-sweep` so guard
   currency stays `Untrusted`. Prefix notes track their own sequence separate
   from path overlays (recording `evicted_prefix_seq` before incrementing
   `prefix_seq` for the newly inserted entry on cap eviction), so a
@@ -1022,15 +1023,60 @@ engine-side.
   (`scope-change-sweep-concurrent-out-of-scope`) so one same-scope warm sweep
   absorbs newly admitted creates and removes before any caller vouches the
   tree as `Trusted`.
-- **Unlocked feed apply against a newer floor sweep.** `begin_unlocked_apply`
+- **Unlocked feed apply against a floor sweep.** `begin_unlocked_apply`
   records the memo's `next_sweep_start_seq` before releasing
   `Mutex<DomainCache>`. When `commit_paths_apply` finishes through
   `finish_unlocked_paths_apply` and `self.next_sweep_start_seq` has advanced
   (a newer unlocked floor sweep started after this apply's off-lock reads
-  opened), `finish_unlocked_paths_apply` returns `Invalidated` so the apply
-  retries its disk reads strictly after the newer sweep started instead of
-  stamping pre-sweep reads into `recent_overlays` and causing the newer sweep
-  to skip fresher disk bytes.
+  opened, `A_start < S_start`), `finish_unlocked_paths_apply` returns
+  `Invalidated` so the apply retries its disk reads strictly after the newer
+  sweep started (without calling `note_concurrent_membership()` in
+  `verify_commit_config` on an invalidated echo attempt, which would bounce
+  the in-flight sweep into a retry loop). For the opposite order
+  (`S_start < A_start`, where a floor sweep started before a feed apply or
+  echo), `recent_overlays.paths` records independent sequence stamps per kind
+  (`write_door_seq` for governed write-door overlays written under
+  `.meridian/write.lock`, `feed_absorb_seq` for feed absorbs, and
+  `feed_echo_seq` for same-digest feed echoes, together with pre-read
+  `ObservationOrder` stamps on `FeedAbsorb` and `FeedEcho`) so a pre-sweep
+  `WriteDoor` or `FeedAbsorb` retained across overlapping sweeps never bleeds
+  onto a post-sweep `FeedEcho`. `RecentOverlays::prefixes` stores each
+  `PrefixOverlay` window independently per prefix (never convex-hull merged
+  across disjoint observations, capped across all windows at
+  `RECENT_OVERLAY_CAP`), recording `(start_mut_seq, at_mut_seq]` for the
+  mutations performed by that prefix apply (or an empty span `(m, m]` for
+  mutation-free prefix observations so no earlier standalone absorb is
+  retroactively covered), and `RootSweepOutput` stamps `finished_order` after
+  all off-lock disk reads complete: a prefix suppresses a sweep if any relevant
+  window has `finished_order < started_at` (§6.4 prefix-removal ladder), while
+  any relevant window overlapping `[started_order, finished_order]` records
+  `OverlappedLook` without demoting a strictly post-sweep suppression.
+  `try_commit_root_sweep_deferred` keeps post-sweep `WriteDoor` overlays and
+  strictly post-sweep (`finished_order < started_at`) `FeedAbsorb`/`FeedEcho`
+  overlays without retry, checks every overlapped non-`WriteDoor` `FeedAbsorb`
+  and `FeedEcho` not produced within a strictly post-sweep suppressed prefix's
+  `(start_mut_seq, at_mut_seq]` span (evaluated independently) and returns
+  `SweepCommit::Retry` on any digest disagreement in `moved`/`vanished` or any
+  uncovered unseen/ABA `FeedAbsorb`, and on any non-`None` `SweepPrefixLoss`
+  clears `served` and `served_mirror` and holds `committed_sweep_*`. To bound
+  retries under steady external writes without blocking `Mutex<DomainCache>`,
+  arriving floor waiters skip `ApplyMode::Full` while a sweep is in flight and
+  vouch cannot succeed, and retrying unlocked sweeps (`attempt >= 1`, in both
+  `run_unlocked_floor_sweep_until` and `door_floor_sweep`) hold a
+  `DeferFeedAbsorbGuard` that defers concurrent unlocked `FeedAbsorb` commits
+  (leaving their paths, prefixes, and unwatched looks queued in the feed) so
+  convergence is bounded to at most two sweeps. `DomainCache::served_fold`
+  never populates `served` or `served_mirror` while the memo lacks a verified
+  loss-free observation (`scope_seen.is_none() || restored_unobserved ||
+  pending_losses() > 0`), so subsequent `overlay_root()` calls cannot republish
+  an unverified root into fast-path named reads until a clean observation
+  restores it.
+- **Rebaseline concurrent overlays.** When `commit_rebaseline` hits
+  `ConcurrentPaths` and preserves a concurrent overlay onto `fresh` for
+  re-queued verification, it notes `rebaseline-preserved-concurrent-overlay` so
+  `GuardCurrency` stays `Untrusted` until reconciled, and
+  `adopt_from_rebaseline` clears `served` and `served_mirror` (`None`) instead
+  of publishing the unverified patched root.
 - **Take-and-apply lock grain.** Taking the feed's pending set and committing
   its result into the resident memo stay atomic to every §6.7 voucher through
   a per-feed apply gate (`WorkspaceFeed::apply_gate`), never by holding

@@ -1192,6 +1192,11 @@ pub(crate) enum Applied {
     /// skipped for a concurrent write-door overlay and re-queued into the feed;
     /// this apply did not bring the root current.
     Requeued(u64),
+    /// A retrying unlocked floor sweep (`attempt >= 1`) is in flight and
+    /// deferring concurrent `FeedAbsorb` commits; all pending paths, prefixes,
+    /// and unwatched looks remain queued in the feed and the caller does not
+    /// vouch this pass.
+    DeferredForSweep,
     /// Rescan, sweep rung: the memo is kept; the next observation is the
     /// full stat sweep and absorbs the noted loss.
     Sweep(RescanCause),
@@ -1206,7 +1211,9 @@ impl Applied {
     pub(crate) fn collapses_doubt(&self) -> bool {
         match self {
             Self::Members(_) => false,
-            Self::Requeued(_) | Self::Sweep(_) | Self::Rebaselined(_) => true,
+            Self::Requeued(_) | Self::DeferredForSweep | Self::Sweep(_) | Self::Rebaselined(_) => {
+                true
+            }
         }
     }
 }
@@ -3826,28 +3833,7 @@ pub(crate) fn apply(
                 cache.feed_gen().note_loss(cause.name());
                 return Applied::Sweep(cause);
             }
-            Rung::Rebaseline => {
-                // The fresh memo adopts the SAME generation cell, so the
-                // fence and the loss ledger survive the swap.
-                let mut fresh = fs::DomainCache::with_feed(cache.feed_gen());
-                return match fresh.root(root) {
-                    Ok(_) => {
-                        let started = fresh.committed_sweep_order();
-                        fresh.adopt_from_rebaseline(cache, started, false);
-                        *cache = fresh;
-                        Applied::Rebaselined(cause)
-                    }
-                    Err(e) => {
-                        cache.feed_gen().note_loss(cause.name());
-                        timing::say!(
-                            "feed: re-baseline for {} failed ({e}) — old memo kept, guard \
-                             currency stays untrusted until a full observation lands",
-                            root.0.display()
-                        );
-                        Applied::Sweep(cause)
-                    }
-                };
-            }
+            Rung::Rebaseline => return apply_rebaseline_sync(root, cache, cause),
         },
         Pending::Paths(paths) => (paths, Vec::new()),
         Pending::Updates {
@@ -3900,8 +3886,17 @@ pub(crate) fn apply(
         }
         return Applied::Members(0);
     }
+    let apply_started = fs::ObservationOrder::now();
+    let mut_seq_before = cache.mutation_seqs().2;
     let mut applied = 0u64;
-    let paths = match apply_removed_prefixes(root, cache, paths, &kept_prefixes, &mut applied) {
+    let paths = match apply_removed_prefixes(
+        root,
+        cache,
+        paths,
+        &kept_prefixes,
+        apply_started,
+        &mut applied,
+    ) {
         Ok(paths) => paths,
         Err(early) => return early,
     };
@@ -3910,17 +3905,17 @@ pub(crate) fn apply(
             Ok(Some(bytes)) => {
                 let digest = model::leaf_digest(&bytes);
                 if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
-                    cache.note_concurrent_path(&rel);
+                    cache.note_concurrent_path_at(&rel, apply_started);
                     continue; // unchanged — the engine's own write echoing back
                 }
-                match cache.absorb_leaf(&rel, digest) {
+                match cache.absorb_leaf_at(&rel, digest, apply_started) {
                     Ok(_) => applied += 1,
                     // No baseline: the memo is cold and the first observation
                     // reads everything — the rest of the take is moot.
                     Err(_) => return Applied::Members(applied),
                 }
             }
-            Ok(None) => match cache.absorb_remove(&rel) {
+            Ok(None) => match cache.absorb_remove_at(&rel, apply_started) {
                 Ok(_) => applied += 1,
                 Err(_) => return Applied::Members(applied),
             },
@@ -3938,10 +3933,50 @@ pub(crate) fn apply(
     }
     // Only a take applied whole speaks for a directory: on every return above,
     // a sweep that runs now keeps what it read there.
-    for prefix in &kept_prefixes {
-        cache.note_concurrent_prefix(prefix);
-    }
+    note_applied_prefixes(cache, &kept_prefixes, apply_started, mut_seq_before);
     Applied::Members(applied)
+}
+
+fn apply_rebaseline_sync(
+    root: &fs::WorkspaceRoot,
+    cache: &mut fs::DomainCache,
+    cause: RescanCause,
+) -> Applied {
+    // The fresh memo adopts the SAME generation cell, so the fence and the
+    // loss ledger survive the swap.
+    let mut fresh = fs::DomainCache::with_feed(cache.feed_gen());
+    match fresh.root(root) {
+        Ok(_) => {
+            let started = fresh.committed_sweep_order();
+            fresh.adopt_from_rebaseline(cache, started, false);
+            *cache = fresh;
+            Applied::Rebaselined(cause)
+        }
+        Err(e) => {
+            cache.feed_gen().note_loss(cause.name());
+            timing::say!(
+                "feed: re-baseline for {} failed ({e}) — old memo kept, guard \
+                 currency stays untrusted until a full observation lands",
+                root.0.display()
+            );
+            Applied::Sweep(cause)
+        }
+    }
+}
+
+fn note_applied_prefixes(
+    cache: &mut fs::DomainCache,
+    prefixes: &[PathBuf],
+    started_at: fs::ObservationOrder,
+    mut_seq_before: u64,
+) {
+    if prefixes.is_empty() {
+        return;
+    }
+    let finished_at = fs::ObservationOrder::now();
+    for prefix in prefixes {
+        cache.note_concurrent_prefix_window_since(prefix, started_at, finished_at, mut_seq_before);
+    }
 }
 
 /// Heavy objects superseded during an unlocked `feed::apply` commit (e.g. a
@@ -4023,7 +4058,13 @@ pub(crate) fn commit_rebaseline(
             );
         }
     }
-    fresh.adopt_from_rebaseline(cache, snap_order, !requeue_dirty.is_empty());
+    let preserved_concurrent = !requeue_dirty.is_empty();
+    if preserved_concurrent {
+        fresh
+            .feed_gen()
+            .note_loss("rebaseline-preserved-concurrent-overlay");
+    }
+    fresh.adopt_from_rebaseline(cache, snap_order, preserved_concurrent);
     let old = std::mem::replace(cache, fresh);
     (
         Applied::Rebaselined(cause),
@@ -4350,6 +4391,12 @@ pub(crate) enum CommitPathsOutcome {
     },
 }
 
+/// Release an unlocked paths-apply snapshot without mutating `cache` when the
+/// apply is deferred for a retrying floor sweep.
+pub(crate) fn abort_paths_apply(cache: &mut fs::DomainCache, out: OffLockPathsResult) {
+    let _ = cache.finish_unlocked_paths_apply(out.snap);
+}
+
 /// Commit off-lock read results under `Mutex<DomainCache>` (zero disk I/O).
 pub(crate) fn commit_paths_apply(
     cache: &mut fs::DomainCache,
@@ -4374,18 +4421,10 @@ pub(crate) fn commit_paths_apply(
         fs::UnlockedApplyDiff::Clean => None,
         fs::UnlockedApplyDiff::ConcurrentPaths(paths) => Some(paths),
         fs::UnlockedApplyDiff::Invalidated { .. } => {
-            return CommitPathsOutcome::Retry {
-                paths: out.original_paths,
-                kept_prefixes: out.original_prefixes,
-            };
+            return retry_paths_outcome(out.original_paths, out.original_prefixes);
         }
     };
 
-    // Cold memo (no observation baseline yet): mirror `apply()` (PR #607) so
-    // member overlays cannot land, and if an unlocked first sweep is in flight
-    // we note a fresh event loss instead of bumping `membership_seq` — the
-    // first sweep still commits and warms the memo while staying `Untrusted`
-    // for one warm follow-up sweep.
     if cache.overlay_scope().is_err() {
         if cache.sweep_in_flight()
             && (!out.original_paths.is_empty() || !out.original_prefixes.is_empty())
@@ -4408,31 +4447,16 @@ pub(crate) fn commit_paths_apply(
         };
     }
 
-    // A floor sweep started after prepare while a surviving removed prefix was
-    // present; retry so the off-lock phase enumerates every file in that dir.
-    if !out.enumerated_surviving && cache.sweep_in_flight() {
-        return CommitPathsOutcome::Retry {
-            paths: out.original_paths,
-            kept_prefixes: out.original_prefixes,
-        };
-    }
-
-    // `read_paths_off_lock` breaks at the first unreadable path, leaving
-    // trailing `expanded_paths` unread. If a concurrent write door overlaid
-    // that unreadable path (`skip` contains it), retry the whole batch before
-    // mutating the memo or noting `original_prefixes` so no trailing dirty
-    // path is silently dropped.
-    if out
-        .unreadable_path
-        .as_ref()
-        .is_some_and(|p| skip.as_ref().is_some_and(|s| s.contains(p)))
+    if (!out.enumerated_surviving && cache.sweep_in_flight())
+        || out
+            .unreadable_path
+            .as_ref()
+            .is_some_and(|p| skip.as_ref().is_some_and(|s| s.contains(p)))
     {
-        return CommitPathsOutcome::Retry {
-            paths: out.original_paths,
-            kept_prefixes: out.original_prefixes,
-        };
+        return retry_paths_outcome(out.original_paths, out.original_prefixes);
     }
 
+    let mut_seq_before = cache.mutation_seqs().2;
     let mut applied = 0u64;
     let mut requeue_dirty = Vec::new();
     let complete = apply_commit_entries(
@@ -4440,6 +4464,7 @@ pub(crate) fn commit_paths_apply(
         out.direct_removes,
         out.reads,
         skip.as_ref(),
+        snap_order,
         &mut applied,
         &mut requeue_dirty,
     );
@@ -4476,14 +4501,15 @@ pub(crate) fn commit_paths_apply(
 
     // Only a take applied whole speaks for a directory: on every return above,
     // a sweep that runs now keeps what it read there.
-    if !out.original_prefixes.is_empty() {
-        let finished_at = fs::ObservationOrder::now();
-        for prefix in &out.original_prefixes {
-            cache.note_concurrent_prefix_window(prefix, snap_order, finished_at);
-        }
-    }
-
+    note_applied_prefixes(cache, &out.original_prefixes, snap_order, mut_seq_before);
     done_paths_outcome(cache, applied, requeue_dirty, Vec::new())
+}
+
+fn retry_paths_outcome(paths: Vec<PathBuf>, kept_prefixes: Vec<PathBuf>) -> CommitPathsOutcome {
+    CommitPathsOutcome::Retry {
+        paths,
+        kept_prefixes,
+    }
 }
 
 /// Intersect concurrent write-door overlays against `original_prefixes`: a
@@ -4540,6 +4566,7 @@ fn apply_commit_entries(
     direct_removes: Vec<PathBuf>,
     reads: Vec<(PathBuf, OffLockMemberRead)>,
     skip: Option<&BTreeSet<PathBuf>>,
+    started_at: fs::ObservationOrder,
     applied: &mut u64,
     requeue_dirty: &mut Vec<PathBuf>,
 ) -> bool {
@@ -4549,7 +4576,7 @@ fn apply_commit_entries(
             requeue_dirty.push(rel);
             continue;
         }
-        if cache.absorb_remove(&rel).is_err() {
+        if cache.absorb_remove_at(&rel, started_at).is_err() {
             return false;
         }
         *applied += 1;
@@ -4570,16 +4597,16 @@ fn apply_commit_entries(
             OffLockMemberRead::Echo(_) if fast_echo_skip => {}
             OffLockMemberRead::Echo(digest) | OffLockMemberRead::Present(digest) => {
                 if cache.fold_at(&rel) == Ok(fs::resident::ScopeFold::Value(digest)) {
-                    cache.note_concurrent_path(&rel);
+                    cache.note_concurrent_path_at(&rel, started_at);
                     continue;
                 }
-                if cache.absorb_leaf(&rel, digest).is_err() {
+                if cache.absorb_leaf_at(&rel, digest, started_at).is_err() {
                     return false;
                 }
                 *applied += 1;
             }
             OffLockMemberRead::Absent => {
-                if cache.absorb_remove(&rel).is_err() {
+                if cache.absorb_remove_at(&rel, started_at).is_err() {
                     return false;
                 }
                 *applied += 1;
@@ -4622,7 +4649,9 @@ fn verify_commit_config(
                     requeue_prefixes: Vec::new(),
                 });
             }
-            cache.note_concurrent_membership();
+            if !matches!(diff, fs::UnlockedApplyDiff::Invalidated { .. }) {
+                cache.note_concurrent_membership();
+            }
             None
         }
         OffLockConfigCheck::Mismatch => {
@@ -4753,6 +4782,7 @@ fn apply_removed_prefixes(
     cache: &mut fs::DomainCache,
     paths: Vec<PathBuf>,
     kept_prefixes: &[PathBuf],
+    started_at: fs::ObservationOrder,
     applied: &mut u64,
 ) -> Result<Vec<PathBuf>, Applied> {
     if kept_prefixes.is_empty() {
@@ -4805,7 +4835,7 @@ fn apply_removed_prefixes(
         }
     }
     for rel in direct_removes {
-        match cache.absorb_remove(&rel) {
+        match cache.absorb_remove_at(&rel, started_at) {
             Ok(_) => *applied += 1,
             Err(_) => return Err(Applied::Members(*applied)),
         }
@@ -9599,6 +9629,190 @@ mod tests {
         }
         feed.sync.root_lost.store(true, Ordering::Release);
         assert_eq!(feed.vouch_state(), VouchProbe::NeedsUnquiescedFloor);
+    }
+
+    /// Round 11 Row 4 (`S_start` < `A_start` order, PR #705 R1): a floor sweep S
+    /// starts BEFORE off-lock `prepare_paths_apply` A; A reads `a.md = v2`
+    /// before S reads `a.md = v3` and `b.md = b2`; A commits `v2` into
+    /// `recent_overlays.paths`; S must NOT skip `a.md = v3` and commit a torn
+    /// `Trusted` `(v2, b2)` root.
+    #[test]
+    fn offlock_r11_row4_sweep_before_apply_does_not_commit_torn_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("a.md"), "# A v1\n").unwrap();
+        std::fs::write(dir.path().join("b.md"), "# B b1\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        cache.root(&root).unwrap();
+        let scope = fs::domain::Scope::load(&root).unwrap();
+
+        // 1. Floor sweep S starts FIRST (S_start).
+        let sweep_prep = cache.prepare_root_sweep(&root, scope);
+
+        // 2. Disk moves a.md -> v2; off-lock feed apply A starts AFTER S_start
+        //    and reads a.md = v2 off-lock.
+        let v2_bytes = b"# A v2\n";
+        let v2_digest = model::leaf_digest(v2_bytes);
+        std::fs::write(dir.path().join("a.md"), v2_bytes).unwrap();
+        let apply_prep = prepare_paths_apply(&mut cache, vec![PathBuf::from("a.md")], Vec::new());
+        let apply_out = read_paths_off_lock(&root, apply_prep);
+
+        // 3. Disk advances to a.md = v3 and b.md = b2 BEFORE S walks disk.
+        let v3_bytes = b"# A v3\n";
+        let v3_digest = model::leaf_digest(v3_bytes);
+        let b2_bytes = b"# B b2\n";
+        let b2_digest = model::leaf_digest(b2_bytes);
+        std::fs::write(dir.path().join("a.md"), v3_bytes).unwrap();
+        std::fs::write(dir.path().join("b.md"), b2_bytes).unwrap();
+        let r_v3_b2 = fs::domain_snapshot(&root).unwrap().1;
+
+        // 4. S walks disk and reads a.md = v3, b.md = b2.
+        let sweep_out = sweep_prep.run(&root).unwrap();
+
+        // 5. A commits v2 first (next_sweep_start_seq did not move since A_start > S_start).
+        let apply_res = commit_paths_apply(&mut cache, apply_out);
+        assert!(
+            matches!(
+                apply_res,
+                CommitPathsOutcome::Done {
+                    applied: Applied::Members(1),
+                    ..
+                }
+            ),
+            "apply A committed v2 first"
+        );
+
+        // 6. S commits: must retry (or never commit torn Trusted (a=v2, b=b2)).
+        let (commit, _cleanup) = cache.try_commit_root_sweep_deferred(sweep_out).unwrap();
+        let a_fold = cache.fold_at(Path::new("a.md")).unwrap();
+        let b_fold = cache.fold_at(Path::new("b.md")).unwrap();
+        let currency = cache.guard_currency();
+        assert!(
+            matches!(commit, fs::SweepCommit::Retry),
+            "S_start < A_start with disagreeing feed absorb must return Retry (not torn Trusted); got commit={commit:?} a_is_v2={} b_is_b2={} currency={currency:?} r_v3_b2={}",
+            a_fold == fs::resident::ScopeFold::Value(v2_digest),
+            b_fold == fs::resident::ScopeFold::Value(b2_digest),
+            r_v3_b2.0
+        );
+
+        // Retry sweep converges cleanly to disk (v3, b2) as Trusted.
+        let retry_scope = fs::domain::Scope::load(&root).unwrap();
+        let retry_out = cache
+            .prepare_root_sweep(&root, retry_scope)
+            .run(&root)
+            .unwrap();
+        let (retry_commit, _cleanup2) = cache.try_commit_root_sweep_deferred(retry_out).unwrap();
+        assert!(
+            matches!(&retry_commit, fs::SweepCommit::Committed(r) if *r == r_v3_b2),
+            "retry sweep must commit r_v3_b2, got {retry_commit:?}"
+        );
+        assert_eq!(
+            cache.fold_at(Path::new("a.md")),
+            Ok(fs::resident::ScopeFold::Value(v3_digest))
+        );
+        assert_eq!(
+            cache.fold_at(Path::new("b.md")),
+            Ok(fs::resident::ScopeFold::Value(b2_digest))
+        );
+        assert_eq!(cache.guard_currency(), fs::stable::GuardCurrency::Trusted);
+    }
+
+    /// PR #705 R1 P1 (2/3): when `config_check` is `Echo` and
+    /// `finish_unlocked_paths_apply` returns `Invalidated` (because a newer
+    /// floor sweep started off-lock), `verify_commit_config` must NOT call
+    /// `cache.note_concurrent_membership()` before `commit_paths_apply` returns
+    /// `Retry`, or it bumps `membership_seq` and bounces the in-flight sweep
+    /// into a Retry/MissedEvent loop.
+    #[test]
+    fn commit_paths_apply_invalidated_config_echo_does_not_bump_membership_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        let config_rel = PathBuf::from(fs::domain::DOMAIN_CONFIG_PATH);
+        let config_abs = dir.path().join(&config_rel);
+        std::fs::create_dir_all(config_abs.parent().unwrap()).unwrap();
+        std::fs::write(&config_abs, "---\nignore:\n  - \"drafts/**\"\n---\n").unwrap();
+        std::fs::write(dir.path().join("a.md"), "# A\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        cache.root(&root).unwrap();
+
+        // Off-lock apply starts with meridian/domain.md in dirty paths (Echo).
+        let prep = prepare_paths_apply(&mut cache, vec![config_rel], Vec::new());
+        let out = read_paths_off_lock(&root, prep);
+
+        // A newer floor sweep starts while apply is off-lock.
+        let scope = fs::domain::Scope::load(&root).unwrap();
+        let sweep_prep = cache.prepare_root_sweep(&root, scope);
+        let sweep_out = sweep_prep.run(&root).unwrap();
+        let (_, mseq_before, _) = cache.mutation_seqs();
+
+        // commit_paths_apply must return Retry WITHOUT bumping membership_seq.
+        let outcome = commit_paths_apply(&mut cache, out);
+        assert!(
+            matches!(outcome, CommitPathsOutcome::Retry { .. }),
+            "expected Retry when newer floor sweep started off-lock"
+        );
+        let (_, mseq_after, _) = cache.mutation_seqs();
+        assert_eq!(
+            mseq_after, mseq_before,
+            "Invalidated Echo retry must not bump membership_seq"
+        );
+
+        // The in-flight floor sweep must still commit cleanly (no Retry bounce).
+        let (sweep_commit, _cleanup) = cache.try_commit_root_sweep_deferred(sweep_out).unwrap();
+        assert!(
+            matches!(sweep_commit, fs::SweepCommit::Committed(_)),
+            "in-flight floor sweep must commit cleanly after Invalidated Echo retry"
+        );
+    }
+
+    /// PR #704 R1 P1 (1/3): when `commit_rebaseline` hits `ConcurrentPaths`
+    /// (preserving a possibly stale write-door overlay onto `fresh` for
+    /// re-verification), it must call `note_loss` so `guard_currency()` stays
+    /// `Untrusted` (forcing `lock_current` to refuse/reconcile) and clear
+    /// `served_mirror` (`None`) instead of publishing the unverified patched
+    /// root to fast-path named reads.
+    #[test]
+    fn commit_rebaseline_concurrent_paths_stays_untrusted_and_clears_served_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::WorkspaceRoot(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("a.md"), "# A v1\n").unwrap();
+
+        let mut cache = fs::DomainCache::new();
+        let r1 = cache.root(&root).unwrap();
+        let mirror = cache.served_mirror();
+        assert_eq!(mirror.read().unwrap().clone(), Some(r1));
+
+        let prep = prepare_rebaseline(&mut cache);
+        // Disk moves to v2; off-lock fresh.root reads v2.
+        std::fs::write(dir.path().join("a.md"), "# A v2\n").unwrap();
+        let fresh = run_rebaseline_off_lock(&root, prep.feed_gen).unwrap();
+
+        // Delayed write-door overlay of older v1 lands on cache while off-lock.
+        let v1_digest = model::leaf_digest(b"# A stale overlay v1\n");
+        cache.overlay_leaf(Path::new("a.md"), v1_digest).unwrap();
+
+        let (applied, requeue_dirty, _cleanup) =
+            commit_rebaseline(&mut cache, prep.snap, fresh, RescanCause::InstanceChange);
+        assert_eq!(applied, Applied::Rebaselined(RescanCause::InstanceChange));
+        assert_eq!(requeue_dirty, vec![PathBuf::from("a.md")]);
+        assert!(
+            cache.pending_losses() > 0,
+            "commit_rebaseline with ConcurrentPaths must note_loss so pending_losses() > 0"
+        );
+        assert!(
+            matches!(
+                cache.guard_currency(),
+                fs::stable::GuardCurrency::Untrusted { .. }
+            ),
+            "commit_rebaseline with ConcurrentPaths must leave GuardCurrency::Untrusted"
+        );
+        assert_eq!(
+            mirror.read().unwrap().clone(),
+            None,
+            "commit_rebaseline with ConcurrentPaths must clear served_mirror instead of publishing unverified root"
+        );
     }
 
     #[test]
