@@ -3343,11 +3343,29 @@ impl SqlStore {
         memory_limit: Option<u64>,
         max_threads: Option<u64>,
     ) -> Result<SqlStore, ViewError> {
+        let mut path_mutated = false;
+        Self::open_limited_with_max_threads_tracked(
+            file,
+            memory_limit,
+            max_threads,
+            &mut path_mutated,
+        )
+    }
+
+    fn open_limited_with_max_threads_tracked(
+        file: &Path,
+        memory_limit: Option<u64>,
+        max_threads: Option<u64>,
+        path_mutated: &mut bool,
+    ) -> Result<SqlStore, ViewError> {
         let max_threads = max_threads.map(|cap| cap.max(1));
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent).map_err(ViewError::Io)?;
         }
         let fresh = !file.exists();
+        if fresh {
+            *path_mutated = true;
+        }
         let had_wal_at_open = wal_nonempty(file);
         let attach_span = timing::op::phase("sql.open.attach");
         let conn = match open_sql_cache(file) {
@@ -3363,6 +3381,7 @@ impl SqlStore {
                 if is_lock_error(&e) || is_memory_limit_error(&e) {
                     return Err(ViewError::Duckdb(e));
                 }
+                *path_mutated = true;
                 return Self::recreate(file, memory_limit, max_threads);
             }
         };
@@ -3425,6 +3444,7 @@ impl SqlStore {
             }
         }
         drop(store);
+        *path_mutated = true;
         Self::recreate(file, memory_limit, max_threads)
     }
 
@@ -3742,17 +3762,19 @@ impl SqlStore {
             Connection::open_in_memory()?,
         ));
         self.verify_file_op_still_valid("sql cache reopen")?;
-        match Self::open_limited_with_max_threads(&self.file, self.memory_limit, self.max_threads) {
+        let mut path_mutated = false;
+        match Self::open_limited_with_max_threads_tracked(
+            &self.file,
+            self.memory_limit,
+            self.max_threads,
+            &mut path_mutated,
+        ) {
             Ok(next) => self.replace_instance(next),
             Err(err) => {
-                // `open_limited_with_max_threads` never unlinks `&self.file` on
-                // pre-recreate lock or memory-limit errors; only refresh
-                // `opened_file_id` when the failure could have reached
-                // `Self::recreate`.
-                if !matches!(
-                    err,
-                    ViewError::Duckdb(ref e) if is_lock_error(e) || is_memory_limit_error(e)
-                ) {
+                // Only refresh `opened_file_id` when `open_limited_with_max_threads_tracked`
+                // actually created an absent file or entered `Self::recreate`,
+                // never inferring mutation from the error variant.
+                if path_mutated {
                     self.sync_identity_after_failed_reopen();
                 }
                 Err(err)
@@ -8333,6 +8355,52 @@ pub(crate) mod tests {
             store.pin().expect("pin").map(|p| p.fingerprint).as_deref(),
             Some("b3b:v2")
         );
+    }
+
+    /// PR #701 R7 P1 (`store.rs:3752`): when `recover_retired` enters
+    /// `Self::recreate` (after unlinking the old inode) and `Self::recreate`
+    /// fails with a memory-limit error, `opened_file_id` must still refresh to
+    /// the recreated path instead of wedging subsequent `recover_retired` calls
+    /// with `Busy`.
+    #[test]
+    fn recover_retired_recreate_oom_does_not_wedge_opened_file_id() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let docs = fixture_v1();
+
+        let mut store = SqlStore::open(&file).expect("open");
+        sync_ambient(&mut store, &docs, "b3b:v1");
+        let old_id = store.file_identity().get();
+        #[cfg(unix)]
+        let _pin_old_inode = std::fs::File::open(&file).expect("pin old inode");
+
+        // Drop `hist.pin` so `open_limited_with_max_threads` classifies the
+        // file as `OpenSchema::Recreate` and enters `Self::recreate`, then fail
+        // inside `Self::recreate` -> `adopt_base` with a 1-byte `memory_limit`.
+        store
+            .connection()
+            .execute_batch("DROP TABLE hist.pin; CHECKPOINT;")
+            .expect("drop hist.pin to trigger recreate");
+        InstancePolicy::retire(&store.policy, "test retire before corrupt recreate");
+        store.memory_limit = Some(1);
+        let err = store
+            .recover_retired()
+            .expect_err("recreate under 1-byte memory_limit must fail");
+        assert!(
+            err.is_memory_limit(),
+            "expected DuckDB memory_limit error, got {err}"
+        );
+        #[cfg(unix)]
+        assert_ne!(
+            sql_file_identity(&file),
+            old_id,
+            "Self::recreate unlinked old_id before failing with memory_limit"
+        );
+
+        store.memory_limit = None;
+        store
+            .recover_retired()
+            .expect("recover_retired must not wedge after OOM inside Self::recreate");
     }
 }
 
