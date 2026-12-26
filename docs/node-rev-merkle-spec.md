@@ -1284,11 +1284,16 @@ what the closure captures is its owner's. Owners share `Arc` allocations
 across generations, so these censuses take one `residency::census::Seen` and
 count each shared allocation once (or, for `GenerationMap` trees inside the
 host floor census, cache each immutable page's isolated subtree byte total on
-the page and diff additional live generations of the same workspace against
-earlier ones by skipping shared `Arc` subtrees via `contains_page` and shared
-value `Arc`s at the same key, producing the exact same total in O(1) when
-unchanged and O(|touched| log N) after an incremental publish; `Watcher`
-likewise maintains its baseline entries' byte sum incrementally across
+the page, tag each cold-built map with a lineage id inherited only on clone so
+disjoint cold rebuilds short-circuit directly to the cached isolated total in
+O(1), skip `prior` key lookups whenever a map's value sizer returns `0`, and
+diff same-lineage live generations of the same workspace against earlier ones
+by skipping shared `Arc` subtrees via `contains_page` and shared value `Arc`s
+at the same key up to a per-census unshared-page budget before falling back to
+cached `subtree_bytes` as a conservative upper bound that never under-charges,
+producing the exact same total in O(1) when unchanged and O(|touched| log N)
+after an incremental publish while keeping cold rebuilds and bulk edits bounded;
+`Watcher` likewise maintains its baseline entries' byte sum incrementally across
 `replace` and `advance` so `Watcher::heap_bytes` is O(1)). `Seen` keys an
 allocation by address and
 holds a clone of every `Arc` it counts until the census ends, so a census

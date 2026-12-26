@@ -3119,6 +3119,32 @@ impl Registry {
     }
 
     /// One census: the ticket it took and what it measured ([`Self::floor_census`]).
+    fn sum_live_generations(
+        engines: Vec<(PathBuf, Arc<WorkspaceEngine>)>,
+        held: Vec<(PathBuf, Arc<WorkspaceEngine>)>,
+        tracking: usize,
+    ) -> usize {
+        use model::allocation::arc_bytes;
+        let mut seen_ptrs: std::collections::HashSet<*const WorkspaceEngine> =
+            std::collections::HashSet::with_capacity(engines.len().saturating_add(held.len()));
+        let mut by_workspace: HashMap<PathBuf, Vec<Arc<WorkspaceEngine>>> = HashMap::new();
+        for (workspace, generation) in engines.into_iter().chain(held) {
+            if seen_ptrs.insert(Arc::as_ptr(&generation)) {
+                by_workspace.entry(workspace).or_default().push(generation);
+            }
+        }
+        let mut bytes = tracking;
+        for group in by_workspace.values() {
+            for (i, generation) in group.iter().enumerate() {
+                let prior: Vec<&WorkspaceEngine> = group[..i].iter().map(Arc::as_ref).collect();
+                bytes = bytes
+                    .saturating_add(arc_bytes::<WorkspaceEngine>())
+                    .saturating_add(generation.heap_bytes_delta(&prior));
+            }
+        }
+        bytes
+    }
+
     /// The generations are held under the host's generation-phase gate,
     /// shared, or exclusively when `alone` (the budget sweep's census: no
     /// other census holds a generation while it measures); the ticket is
@@ -3140,23 +3166,7 @@ impl Registry {
                 .iter()
                 .map(|(workspace, engine)| (workspace.clone(), Arc::clone(engine)))
                 .collect();
-            let mut seen_ptrs: std::collections::HashSet<*const WorkspaceEngine> =
-                std::collections::HashSet::with_capacity(engines.len().saturating_add(held.len()));
-            let mut by_workspace: HashMap<PathBuf, Vec<Arc<WorkspaceEngine>>> = HashMap::new();
-            for (workspace, generation) in engines.into_iter().chain(held) {
-                if seen_ptrs.insert(Arc::as_ptr(&generation)) {
-                    by_workspace.entry(workspace).or_default().push(generation);
-                }
-            }
-            let mut bytes = tracking;
-            for group in by_workspace.values() {
-                for (i, generation) in group.iter().enumerate() {
-                    let prior: Vec<&WorkspaceEngine> = group[..i].iter().map(Arc::as_ref).collect();
-                    bytes = bytes
-                        .saturating_add(arc_bytes::<WorkspaceEngine>())
-                        .saturating_add(generation.heap_bytes_delta(&prior));
-                }
-            }
+            let bytes = Self::sum_live_generations(engines, held, tracking);
             // Test-only: park here, the generations still held, when the
             // gate is armed (see the field docs).
             #[cfg(test)]

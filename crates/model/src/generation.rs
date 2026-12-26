@@ -2,12 +2,23 @@
 //! A branch stores each child's least key. Only leaves carry values.
 use std::borrow::Borrow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::allocation::{Seen, arc_bytes};
 
 const WIDTH: usize = 64;
 const UNSET_BYTES: usize = usize::MAX;
+/// Unshared-page visit cap for [`Page::diff_bytes`]: incremental publishes
+/// touch far fewer pages and stay byte-for-byte exact; bulk edits with a
+/// held prior generation fall back past this cap to cached `subtree_bytes`
+/// (a conservative upper bound that never under-charges the floor).
+const DIFF_PAGE_BUDGET: usize = 512;
+
+static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
+
+fn next_lineage() -> u64 {
+    NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug)]
 struct Page<K, V> {
@@ -63,6 +74,9 @@ impl<K, V> Page<K, V> {
 pub struct GenerationMap<K, V> {
     root: Arc<Page<K, V>>,
     len: usize,
+    /// Shared across clones and copy-on-write mutations of the same map;
+    /// distinct for every from-scratch build (`new`, `from_iter`).
+    lineage: u64,
 }
 
 fn child<K: Borrow<Q>, Q: Ord + ?Sized, V>(rows: &[(K, V)], key: &Q) -> usize {
@@ -130,6 +144,7 @@ impl<K: Ord + Clone, V: Clone> Page<K, V> {
     where
         K: Borrow<Q>,
     {
+        self.invalidate();
         let removed = match &mut self.kind {
             PageKind::Leaf(rows) => {
                 let i = rows.binary_search_by(|(k, _)| k.borrow().cmp(key)).ok()?;
@@ -162,7 +177,6 @@ impl<K: Ord + Clone, V: Clone> Page<K, V> {
                 removed
             }
         };
-        self.invalidate();
         Some(removed)
     }
 }
@@ -179,6 +193,7 @@ impl<K, V> GenerationMap<K, V> {
         Self {
             root: Arc::new(Page::leaf(Vec::new())),
             len: 0,
+            lineage: next_lineage(),
         }
     }
 
@@ -303,6 +318,9 @@ impl<K: Ord + Clone, V: Clone> GenerationMap<K, V> {
     where
         K: Borrow<Q>,
     {
+        if !self.contains_key(key) {
+            return None;
+        }
         let removed = Arc::make_mut(&mut self.root).remove(key)?;
         self.len -= 1;
         if let PageKind::Branch(rows) = &self.root.kind
@@ -317,6 +335,9 @@ impl<K: Ord + Clone, V: Clone> GenerationMap<K, V> {
     where
         K: Borrow<Q>,
     {
+        if !self.contains_key(key) {
+            return None;
+        }
         let mut page = &mut self.root;
         loop {
             let mutable = Arc::make_mut(page);
@@ -412,9 +433,11 @@ impl<K: Ord + Clone, V: Clone> FromIterator<(K, V)> for GenerationMap<K, V> {
                 .map(|rows| Arc::new(Page::branch(rows)))
                 .collect();
         }
-        level
-            .pop()
-            .map_or_else(Self::new, |root| Self { root, len })
+        level.pop().map_or_else(Self::new, |root| Self {
+            root,
+            len,
+            lineage: next_lineage(),
+        })
     }
 }
 
@@ -507,6 +530,7 @@ impl<K, V> Page<K, V> {
         key: &impl Fn(&K) -> usize,
         value: &impl Fn(&V) -> usize,
         value_shared: &impl Fn(&V, &V) -> bool,
+        budget: &mut usize,
     ) -> usize
     where
         K: Ord,
@@ -514,17 +538,23 @@ impl<K, V> Page<K, V> {
         if prior.iter().any(|map| map.contains_page(page)) {
             return 0;
         }
+        if *budget == 0 {
+            return page.subtree_bytes(key, value);
+        }
+        *budget -= 1;
         let mut bytes = arc_bytes::<Self>();
         match &page.kind {
             PageKind::Leaf(rows) => {
                 bytes = bytes.saturating_add(rows.capacity().saturating_mul(size_of::<(K, V)>()));
                 for (k, v) in rows {
                     bytes = bytes.saturating_add(key(k));
-                    let shared = prior
-                        .iter()
-                        .any(|map| map.get(k).is_some_and(|pv| value_shared(v, pv)));
-                    if !shared {
-                        bytes = bytes.saturating_add(value(v));
+                    let v_bytes = value(v);
+                    if v_bytes > 0
+                        && !prior
+                            .iter()
+                            .any(|map| map.get(k).is_some_and(|pv| value_shared(v, pv)))
+                    {
+                        bytes = bytes.saturating_add(v_bytes);
                     }
                 }
             }
@@ -534,7 +564,14 @@ impl<K, V> Page<K, V> {
                 for (k, p) in rows {
                     bytes = bytes
                         .saturating_add(key(k))
-                        .saturating_add(Self::diff_bytes(p, prior, key, value, value_shared));
+                        .saturating_add(Self::diff_bytes(
+                            p,
+                            prior,
+                            key,
+                            value,
+                            value_shared,
+                            budget,
+                        ));
                 }
             }
         }
@@ -613,10 +650,23 @@ impl<K: 'static, V: 'static> GenerationMap<K, V> {
     where
         K: Ord,
     {
-        if prior.is_empty() {
+        let same_lineage: Vec<&Self> = prior
+            .iter()
+            .copied()
+            .filter(|map| map.lineage == self.lineage)
+            .collect();
+        if same_lineage.is_empty() {
             return self.heap_bytes_isolated(key, value);
         }
-        Page::diff_bytes(&self.root, prior, &key, &value, &value_shared)
+        let mut budget = DIFF_PAGE_BUDGET;
+        Page::diff_bytes(
+            &self.root,
+            &same_lineage,
+            &key,
+            &value,
+            &value_shared,
+            &mut budget,
+        )
     }
 }
 
@@ -868,6 +918,88 @@ mod tests {
     }
 
     #[test]
+    fn remove_missing_key_on_shared_child_keeps_cached_bytes_exact() {
+        let mut g0: GenerationMap<String, u64> = GenerationMap::new();
+        for i in 0..300 {
+            g0.insert(format!("k{i:04}"), i);
+        }
+        let mut g1 = g0.clone();
+        // Detach only the root and left branch; right child remains shared with g0.
+        g1.insert("k0000".into(), 999);
+        let before = g1.heap_bytes_isolated(String::capacity, |_| 0);
+        assert_eq!(g1.remove("k0250_missing"), None);
+        assert_eq!(g1.get_mut("k0250_missing"), None);
+        let after_iso = g1.heap_bytes_isolated(String::capacity, |_| 0);
+        let after_seen = g1.heap_bytes(&mut Seen::default(), String::capacity, |_, _| 0);
+        assert_eq!(after_iso, before);
+        assert_eq!(after_iso, after_seen);
+    }
+
+    #[test]
+    fn disjoint_lineage_cold_rebuild_short_circuits_to_isolated_total() {
+        let g0: GenerationMap<String, Arc<String>> = (0..500)
+            .map(|i| (format!("doc-{i:04}.md"), Arc::new(format!("v0-{i}"))))
+            .collect();
+        let g1_cold: GenerationMap<String, Arc<String>> = (0..500)
+            .map(|i| (format!("doc-{i:04}.md"), Arc::new(format!("v1-{i}"))))
+            .collect();
+        let val_size = |v: &Arc<String>| arc_bytes::<String>() + v.capacity();
+        let val_seen = |v: &Arc<String>, seen: &mut Seen| {
+            if seen.first(v) {
+                arc_bytes::<String>() + v.capacity()
+            } else {
+                0
+            }
+        };
+        let mut seen = Seen::default();
+        let expected_g0 = g0.heap_bytes(&mut seen, String::capacity, val_seen);
+        let expected_g1 = g1_cold.heap_bytes(&mut seen, String::capacity, val_seen);
+        assert_eq!(
+            g0.heap_bytes_delta(&[], String::capacity, val_size, Arc::ptr_eq),
+            expected_g0
+        );
+        assert_eq!(
+            g1_cold.heap_bytes_delta(&[&g0], String::capacity, val_size, Arc::ptr_eq),
+            expected_g1
+        );
+    }
+
+    #[test]
+    fn bulk_edit_past_diff_budget_never_undercharges_and_stays_bounded() {
+        // Enough leaves (> DIFF_PAGE_BUDGET) that a bulk edit detaches past the cap.
+        let n = (DIFF_PAGE_BUDGET + 100) * (WIDTH / 2);
+        let g0: GenerationMap<String, Arc<String>> = (0..n)
+            .map(|i| (format!("doc-{i:06}.md"), Arc::new(format!("v0-{i}"))))
+            .collect();
+        let mut g1 = g0.clone();
+        for i in (0..n).step_by(WIDTH / 2) {
+            g1.insert(format!("doc-{i:06}.md"), Arc::new(format!("v1-{i}")));
+        }
+        let val_size = |v: &Arc<String>| arc_bytes::<String>() + v.capacity();
+        let val_seen = |v: &Arc<String>, seen: &mut Seen| {
+            if seen.first(v) {
+                arc_bytes::<String>() + v.capacity()
+            } else {
+                0
+            }
+        };
+        let mut seen = Seen::default();
+        let exact_g0 = g0.heap_bytes(&mut seen, String::capacity, val_seen);
+        let exact_g1 = g1.heap_bytes(&mut seen, String::capacity, val_seen);
+        let actual_g0 = g0.heap_bytes_delta(&[], String::capacity, val_size, Arc::ptr_eq);
+        let actual_g1 = g1.heap_bytes_delta(&[&g0], String::capacity, val_size, Arc::ptr_eq);
+        assert_eq!(actual_g0, exact_g0);
+        assert!(
+            actual_g1 >= exact_g1,
+            "bulk diff under-charged: {actual_g1} < {exact_g1}"
+        );
+        assert!(
+            actual_g0 + actual_g1 <= (exact_g0 + exact_g1) * 2,
+            "bulk diff exceeded 2x bound"
+        );
+    }
+
+    #[test]
     #[ignore = "368k-entry census measurement, run in release mode with --nocapture"]
     fn measure_368k_incremental_census() {
         use std::time::Instant;
@@ -911,8 +1043,8 @@ mod tests {
 
         let t_old_2 = Instant::now();
         let mut seen2 = Seen::default();
-        let old_2a = g0.heap_bytes(&mut seen2, String::capacity, val_seen);
-        let old_2b = g1.heap_bytes(&mut seen2, String::capacity, val_seen);
+        let old_base = g0.heap_bytes(&mut seen2, String::capacity, val_seen);
+        let old_next = g1.heap_bytes(&mut seen2, String::capacity, val_seen);
         let old_2_ms = t_old_2.elapsed().as_secs_f64() * 1000.0;
         drop(seen2);
 
@@ -926,15 +1058,15 @@ mod tests {
         let new_repeat_us = t_new_repeat.elapsed().as_secs_f64() * 1e6;
 
         let t_new_2 = Instant::now();
-        let new_2a = g0.heap_bytes_delta(&[], String::capacity, val_size, Arc::ptr_eq);
-        let new_2b = g1.heap_bytes_delta(&[&g0], String::capacity, val_size, Arc::ptr_eq);
+        let new_base = g0.heap_bytes_delta(&[], String::capacity, val_size, Arc::ptr_eq);
+        let new_next = g1.heap_bytes_delta(&[&g0], String::capacity, val_size, Arc::ptr_eq);
         let new_2_ms = t_new_2.elapsed().as_secs_f64() * 1000.0;
 
-        assert_eq!(g0_iso, old_2a);
+        assert_eq!(g0_iso, old_base);
         assert_eq!(new_1, old_1);
         assert_eq!(new_1_repeat, old_1);
-        assert_eq!(new_2a, old_2a);
-        assert_eq!(new_2b, old_2b);
+        assert_eq!(new_base, old_base);
+        assert_eq!(new_next, old_next);
         eprintln!(
             "368k census: cold_fill={cold_cache_ms:.2}ms | 1-gen old={old_1_ms:.2}ms new={new_1_ms:.3}ms repeat={new_repeat_us:.2}us | 2-gen old={old_2_ms:.2}ms new={new_2_ms:.3}ms"
         );

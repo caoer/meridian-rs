@@ -287,7 +287,7 @@ impl Slots {
             &prior_maps,
             String::capacity,
             |slot| model::allocation::arc_bytes::<Slot>().saturating_add(slot.heap_bytes()),
-            |a, b| Arc::ptr_eq(a, b),
+            Arc::ptr_eq,
         )
     }
 }

@@ -587,6 +587,21 @@ impl WorkspaceEngine {
     /// O(|touched| log N) after an incremental publish.
     #[must_use]
     pub fn heap_bytes_delta(&self, prior: &[&Self]) -> usize {
+        fn count_index<'a>(
+            idx: &'a Arc<model::CorpusIndex>,
+            seen_arcs: &mut Vec<&'a Arc<model::CorpusIndex>>,
+        ) -> usize {
+            if seen_arcs.iter().any(|pi| Arc::ptr_eq(pi, idx)) {
+                return 0;
+            }
+            let prior_refs: Vec<&model::CorpusIndex> =
+                seen_arcs.iter().map(AsRef::as_ref).collect();
+            let bytes = model::allocation::arc_bytes::<model::CorpusIndex>()
+                .saturating_add(idx.heap_bytes_delta(&prior_refs));
+            seen_arcs.push(idx);
+            bytes
+        }
+
         let Self {
             index,
             bodies,
@@ -615,20 +630,6 @@ impl WorkspaceEngine {
             {
                 prior_index_arcs.push(catalog.index());
             }
-        }
-        fn count_index<'a>(
-            idx: &'a Arc<model::CorpusIndex>,
-            seen_arcs: &mut Vec<&'a Arc<model::CorpusIndex>>,
-        ) -> usize {
-            if seen_arcs.iter().any(|pi| Arc::ptr_eq(pi, idx)) {
-                return 0;
-            }
-            let prior_refs: Vec<&model::CorpusIndex> =
-                seen_arcs.iter().map(|pi| pi.as_ref()).collect();
-            let bytes = model::allocation::arc_bytes::<model::CorpusIndex>()
-                .saturating_add(idx.heap_bytes_delta(&prior_refs));
-            seen_arcs.push(idx);
-            bytes
         }
 
         let mut index_bytes = count_index(index, &mut prior_index_arcs);
