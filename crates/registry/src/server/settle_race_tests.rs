@@ -1063,3 +1063,745 @@ fn enter_unlisted_bounded_refuses_over_cap_without_collapsing_or_dropping_looked
         "expected >=8 paths after unbounded enter_unlisted, got {pending:?}"
     );
 }
+
+/// PR #737 R1 P1 #1 (`registry.rs:2055-2068` + `feed/unwatched.rs:643-730`):
+/// A concurrent watcher event arriving while `apply_pending_and_lock_inner`
+/// transitions from `enter_unlisted` to `take` under `BoundedNonCollapsing` /
+/// `NonCollapsing` must NOT overflow `s.dirty` (`Overflow` collapse + `note_loss`),
+/// must NOT leak synthetic unwatched `differ` paths into `s.dirty`, and must
+/// NOT bump `unwatched.epoch` on a refused attempt.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn pr737_r1_p1_enter_unlisted_take_toctou_must_not_overflow_or_leak_synthetic_paths() {
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+
+    // Create an unwatched directory with 3 differing files so `unwatched.looked`
+    // holds synthetic unwatched diffs.
+    feed.set_fail_adds_max_watches(true);
+    let late = root.0.join("late");
+    std::fs::create_dir(&late).unwrap();
+    for i in 0..3 {
+        std::fs::write(
+            late.join(format!("u{i:02}.md")),
+            format!("# U{i}\n\nbody\n"),
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while feed.incomplete_watch_count() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(feed.incomplete_watch_count() >= 1);
+    assert_eq!(
+        feed.cookie_barrier(&root.0, DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    assert!(feed.has_unwatched_looked());
+
+    // Drain any watcher events from creating `late/` before seeding our exact
+    // watched dirty count (keeping `unwatched.looked` intact via `feed.take()`).
+    let _ = feed.take();
+    // Pre-fill `s.dirty` with 253 watched paths (253 + 3 synthetic == 256 ==
+    // MAX_VOUCH_DIRTY_PATHS), so entry checks pass, then inject 1 concurrent
+    // watcher event at the enter->take pause boundary to push past 256.
+    let watched: Vec<PathBuf> = (0..253)
+        .map(|i| PathBuf::from(format!("w{i:04}.md")))
+        .collect();
+    feed.note_dirty(watched.iter().map(PathBuf::as_path));
+
+    let epoch_before = feed.unwatched_epoch_for_test();
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    feed.set_pause_before_enter_take(arrived_tx, release_rx);
+
+    let err = thread::scope(|scope| {
+        let h = scope.spawn(|| {
+            registry
+                .apply_pending_and_lock_with_mode_checked_ref(
+                    &root.0,
+                    &cache,
+                    &cache,
+                    &feed,
+                    Some(Duration::from_secs(5)),
+                    crate::registry::ApplyMode::BoundedNonCollapsing,
+                )
+                .map(|_| ())
+        });
+        if let Err(e) = arrived_rx.recv_timeout(Duration::from_secs(2)) {
+            let _ = release_tx.send(());
+            let res = h.join().unwrap();
+            panic!(
+                "apply did not hit pause_before_enter_take ({e:?}); res={res:?}, in_doubt={}, has_looked={}",
+                feed.in_doubt(),
+                feed.has_unwatched_looked(),
+            );
+        }
+        feed.note_dirty([Path::new("concurrent_watcher_overflow.md")]);
+        let _ = release_tx.send(());
+        h.join().unwrap()
+    })
+    .expect_err("concurrent watcher event pushing batch past 256 must refuse WouldBlock");
+
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err:?}");
+    assert!(
+        !feed.in_doubt(),
+        "refused BoundedNonCollapsing apply must not collapse feed into doubt"
+    );
+    assert!(
+        feed.has_unwatched_looked(),
+        "refused BoundedNonCollapsing apply must restore unwatched.looked intact"
+    );
+    assert_eq!(
+        feed.unwatched_epoch_for_test(),
+        epoch_before,
+        "refused BoundedNonCollapsing apply must NOT bump unwatched.epoch"
+    );
+    assert!(
+        !feed.dirty_contains_for_test(Path::new("late/u00.md")),
+        "refused BoundedNonCollapsing apply must NOT leak synthetic unwatched path into s.dirty"
+    );
+}
+
+/// PR #737 R1 P1 #2 (`registry.rs:2398-2450`):
+/// `PendingRollback` and bounded/non-collapsing `Retry` refusals must NOT
+/// requeue synthetic unwatched paths (`differ`/`extra`) into `s.dirty` beside
+/// `restore_unwatched_looked(looked)`: if live watcher events fill `s.dirty`
+/// close to `DIRTY_CAP` while off-lock, requeuing synthetic paths overflows
+/// `DIRTY_CAP` and collapses `s.doubt = Some(Overflow)` on a non-collapsing mode.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr737_r1_p1_rollback_and_retry_must_not_requeue_synthetic_unwatched_paths() {
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+
+    feed.set_fail_adds_max_watches(true);
+    let late = root.0.join("late");
+    std::fs::create_dir(&late).unwrap();
+    for i in 0..4 {
+        std::fs::write(
+            late.join(format!("u{i:02}.md")),
+            format!("# U{i}\n\nbody\n"),
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while feed.incomplete_watch_count() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(feed.incomplete_watch_count() >= 1);
+    assert_eq!(
+        feed.cookie_barrier(&root.0, DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    assert!(feed.has_unwatched_looked());
+
+    // Drain any watcher events from creating `late/` (keeping `unwatched.looked`
+    // intact), then queue 1 real watcher path so `apply_paths_unlocked_inner`
+    // runs with 1 watcher path + 4 synthetic unwatched paths.
+    let _ = feed.take();
+    feed.note_dirty([Path::new("plan.md")]);
+
+    // Case A: `PendingRollback::drop` on budget expiry while `s.dirty` holds
+    // `DIRTY_CAP - 2` live watcher paths (room for 1 watcher path `plan.md`,
+    // NO room for 4 synthetic `late/u00..u03.md` paths).
+    {
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *registry.pause_in_feed_apply.lock().unwrap() =
+            Some((root.0.clone(), arrived_tx, release_rx));
+
+        let err = thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                registry
+                    .apply_pending_and_lock_with_mode_checked_ref(
+                        &root.0,
+                        &cache,
+                        &cache,
+                        &feed,
+                        Some(Duration::from_millis(200)),
+                        crate::registry::ApplyMode::BoundedNonCollapsing,
+                    )
+                    .map(|_| ())
+            });
+            if let Err(e) = arrived_rx.recv_timeout(Duration::from_secs(2)) {
+                let _ = release_tx.send(());
+                let res = h.join().unwrap();
+                panic!(
+                    "Case A did not hit pause_in_feed_apply ({e:?}); res={res:?}, in_doubt={}, has_looked={}",
+                    feed.in_doubt(),
+                    feed.has_unwatched_looked(),
+                );
+            }
+
+            // Hold `cache` past the 200 ms budget and fill `s.dirty` to
+            // `DIRTY_CAP - 2` with live watcher events.
+            let hold = cache.lock().unwrap();
+            let live: Vec<PathBuf> = (0..(crate::feed::DIRTY_CAP - 2))
+                .map(|i| PathBuf::from(format!("live_{i:04}.md")))
+                .collect();
+            feed.note_dirty(live.iter().map(PathBuf::as_path));
+            let _ = release_tx.send(());
+            thread::sleep(Duration::from_millis(260));
+            drop(hold);
+            h.join().unwrap()
+        })
+        .expect_err("budget expiry while cache held must return WouldBlock");
+
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err:?}");
+        assert!(
+            !feed.in_doubt(),
+            "PendingRollback must NOT requeue synthetic unwatched paths and overflow DIRTY_CAP into doubt"
+        );
+        assert!(
+            feed.has_unwatched_looked(),
+            "PendingRollback must restore unwatched.looked intact"
+        );
+        assert!(
+            !feed.dirty_contains_for_test(Path::new("late/u00.md")),
+            "PendingRollback must NOT leak synthetic unwatched path into s.dirty"
+        );
+    }
+
+    // Drain `s.dirty` back to clean and re-test Case B: `CommitPathsOutcome::Retry`
+    // cold-memo refusal with `s.dirty` at `DIRTY_CAP - 2`.
+    let _ = feed.take();
+    feed.note_dirty([Path::new("plan.md")]);
+    {
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *registry.pause_in_feed_apply.lock().unwrap() =
+            Some((root.0.clone(), arrived_tx, release_rx));
+
+        let err = thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                registry
+                    .apply_pending_and_lock_with_mode_checked_ref(
+                        &root.0,
+                        &cache,
+                        &cache,
+                        &feed,
+                        Some(Duration::from_secs(5)),
+                        crate::registry::ApplyMode::BoundedNonCollapsing,
+                    )
+                    .map(|_| ())
+            });
+            arrived_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("apply_paths_unlocked_inner must park at pause_in_feed_apply");
+
+            // Invalidate `memo` so `commit_paths_apply` returns `Retry` on a
+            // cold memo (`overlay_scope().is_err()`), and fill `s.dirty` to
+            // `DIRTY_CAP - 2`.
+            {
+                let mut memo = cache.lock().unwrap();
+                memo.invalidate_for_reobserve(&[Path::new("plan.md")]);
+            }
+            let live: Vec<PathBuf> = (0..(crate::feed::DIRTY_CAP - 2))
+                .map(|i| PathBuf::from(format!("retry_live_{i:04}.md")))
+                .collect();
+            feed.note_dirty(live.iter().map(PathBuf::as_path));
+            let _ = release_tx.send(());
+            h.join().unwrap()
+        })
+        .expect_err("cold-memo Retry under BoundedNonCollapsing must refuse WouldBlock");
+
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err:?}");
+        assert!(
+            !feed.in_doubt(),
+            "Retry refusal must NOT requeue synthetic unwatched paths and overflow DIRTY_CAP into doubt"
+        );
+        assert!(
+            feed.has_unwatched_looked(),
+            "Retry refusal must restore unwatched.looked intact"
+        );
+        assert!(
+            !feed.dirty_contains_for_test(Path::new("late/u00.md")),
+            "Retry refusal must NOT leak synthetic unwatched path into s.dirty"
+        );
+    }
+}
+
+/// PR #743 R1 P1 #1 (`feed.rs:2353-2383` non-Linux + `registry.rs:2076,9633` older):
+/// Bounded / non-collapsing refusal must inspect `sync.state` atomically WITHOUT
+/// releasing `sync.state` between `take()` and `requeue_pending()`. Releasing
+/// `sync.state` transiently clears `s.doubt` (letting `feed.in_doubt()` return
+/// `false` and `feed.age_mark()` mint a false-complete mark) and transiently
+/// drains `s.dirty` on a `> MAX_VOUCH_DIRTY_PATHS` refusal.
+///
+/// Runs cfg-independently (exercises `!has_unwatched_looked()` in
+/// `apply_pending_and_lock_inner`, which shares `WorkspaceFeed::take_bounded`
+/// with non-Linux `enter_unlisted_and_take_bounded` and
+/// `door_observation_vouched_strict`).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr743_r1_p1_1_bounded_take_must_be_atomic_without_requeue_gap() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+    let _ = feed.take();
+
+    // Part A: open `s.doubt` under `NonCollapsing` refusals must NEVER
+    // transiently clear `s.doubt` (observable via `feed.in_doubt()`).
+    feed.rescan(crate::feed::RescanCause::Overflow);
+    assert!(feed.in_doubt());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let false_clean_doubt = Arc::new(AtomicUsize::new(0));
+    let saw_complete_age_mark = Arc::new(AtomicUsize::new(0));
+    thread::scope(|scope| {
+        let stop_r = Arc::clone(&stop);
+        let feed_r = Arc::clone(&feed);
+        let doubt_hits = Arc::clone(&false_clean_doubt);
+        let mark_hits = Arc::clone(&saw_complete_age_mark);
+        let observer = scope.spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                if !feed_r.in_doubt() {
+                    doubt_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                let mark = feed_r.age_mark();
+                if feed_r.first_change_since(mark).is_some() {
+                    mark_hits.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        for _ in 0..2_000 {
+            let err = registry
+                .apply_pending_and_lock_with_mode_checked_ref(
+                    &root.0,
+                    &cache,
+                    &cache,
+                    &feed,
+                    Some(Duration::from_secs(2)),
+                    crate::registry::ApplyMode::NonCollapsing,
+                )
+                .map(|_| ())
+                .expect_err("NonCollapsing must refuse open doubt");
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            if false_clean_doubt.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        observer.join().unwrap();
+    });
+
+    let doubt_gaps = false_clean_doubt.load(Ordering::Relaxed);
+    let mark_gaps = saw_complete_age_mark.load(Ordering::Relaxed);
+    eprintln!(
+        "pr743_r1_p1_1 doubt-clear gap: false_clean_doubt={doubt_gaps}, false_complete_age_mark={mark_gaps}"
+    );
+    assert_eq!(
+        doubt_gaps, 0,
+        "NonCollapsing refusal must NOT transiently clear s.doubt across a take/requeue gap ({doubt_gaps} observed)"
+    );
+
+    // Part B: >256 watched paths under `BoundedNonCollapsing` refusal must NEVER
+    // transiently drain `s.dirty` across a take/requeue gap.
+    let _ = feed.take();
+    let watched: Vec<PathBuf> = (0..300)
+        .map(|i| PathBuf::from(format!("w_{i:04}.md")))
+        .collect();
+    feed.note_dirty(watched.iter().map(PathBuf::as_path));
+    assert!(feed.dirty_contains_for_test(Path::new("w_0000.md")));
+
+    let stop_b = Arc::new(AtomicBool::new(false));
+    let drained_dirty = Arc::new(AtomicUsize::new(0));
+    thread::scope(|scope| {
+        let stop_r = Arc::clone(&stop_b);
+        let feed_r = Arc::clone(&feed);
+        let drain_hits = Arc::clone(&drained_dirty);
+        let observer = scope.spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                if !feed_r.dirty_contains_for_test(Path::new("w_0000.md")) {
+                    drain_hits.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        for _ in 0..500 {
+            let err = registry
+                .apply_pending_and_lock_with_mode_checked_ref(
+                    &root.0,
+                    &cache,
+                    &cache,
+                    &feed,
+                    Some(Duration::from_secs(2)),
+                    crate::registry::ApplyMode::BoundedNonCollapsing,
+                )
+                .map(|_| ())
+                .expect_err("BoundedNonCollapsing must refuse 300 > 256 watched paths");
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            if drained_dirty.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+        }
+        stop_b.store(true, Ordering::Relaxed);
+        observer.join().unwrap();
+    });
+
+    let dirty_gaps = drained_dirty.load(Ordering::Relaxed);
+    eprintln!("pr743_r1_p1_1 dirty-drain gap: drained_dirty={dirty_gaps}");
+    assert_eq!(
+        dirty_gaps, 0,
+        "BoundedNonCollapsing refusal must NOT transiently drain s.dirty across a take/requeue gap ({dirty_gaps} observed)"
+    );
+}
+
+/// PR #743 R1 P1 #2 (`registry.rs:2372-2375`):
+/// When `CommitPathsOutcome::Done` returns `Applied::Requeued(_)` alongside
+/// `restore_unwatched_looked(looked)`, `feed.requeue_dirty(requeue_dirty)` must
+/// NOT insert synthetic unwatched paths into `s.dirty` (which overflows
+/// `DIRTY_CAP` into `RescanCause::Overflow` when live watcher events approach
+/// `DIRTY_CAP`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr743_r1_p1_2_applied_requeued_must_not_requeue_synthetic_unwatched_paths() {
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+
+    feed.set_fail_adds_max_watches(true);
+    let late = root.0.join("late");
+    std::fs::create_dir(&late).unwrap();
+    for i in 0..4 {
+        std::fs::write(
+            late.join(format!("u{i:02}.md")),
+            format!("# U{i}\n\nbody\n"),
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while feed.incomplete_watch_count() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(feed.incomplete_watch_count() >= 1);
+    assert_eq!(
+        feed.cookie_barrier(&root.0, DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    assert!(feed.has_unwatched_looked());
+
+    // Queue 1 real watcher path + 4 synthetic unwatched paths.
+    let _ = feed.take();
+    feed.note_dirty([Path::new("plan.md")]);
+
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *registry.pause_in_feed_apply.lock().unwrap() = Some((root.0.clone(), arrived_tx, release_rx));
+
+    let applied = thread::scope(|scope| {
+        let h = scope.spawn(|| {
+            registry
+                .apply_pending_and_lock_with_mode_checked_ref(
+                    &root.0,
+                    &cache,
+                    &cache,
+                    &feed,
+                    Some(Duration::from_secs(5)),
+                    crate::registry::ApplyMode::BoundedNonCollapsing,
+                )
+                .map(|(_memo, applied, _cleanup)| applied)
+        });
+
+        // Exhaust all 4 unlocked apply attempts so attempt 3 hits the terminal
+        // `CommitPathsOutcome::Done { applied: Applied::Requeued(_), requeue_dirty }`
+        // arm without relying on wall-clock budget jitter.
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("apply_paths_unlocked_inner must park at pause_in_feed_apply");
+        {
+            let mut memo = cache.lock().unwrap();
+            for i in 0..4 {
+                let rel = PathBuf::from(format!("late/u{i:02}.md"));
+                memo.overlay_leaf(&rel, model::leaf_digest(b"# Overlaid\n"))
+                    .unwrap();
+            }
+        }
+        // Re-arm for attempts 1..3 before releasing attempt 0.
+        let mut next_release = release_tx;
+        for attempt in 1..4 {
+            let (arrived_tx, next_arrived) = std::sync::mpsc::channel();
+            let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+            *registry.pause_in_feed_apply.lock().unwrap() =
+                Some((root.0.clone(), arrived_tx, rel_rx));
+            let _ = next_release.send(());
+            next_arrived
+                .recv_timeout(Duration::from_secs(5))
+                .expect("retry attempt must park at pause_in_feed_apply");
+            {
+                let mut memo = cache.lock().unwrap();
+                for i in 0..4 {
+                    let rel = PathBuf::from(format!("late/u{i:02}.md"));
+                    memo.overlay_leaf(
+                        &rel,
+                        model::leaf_digest(format!("# Overlaid-{attempt}\n").as_bytes()),
+                    )
+                    .unwrap();
+                }
+            }
+            next_release = rel_tx;
+        }
+        // Fill `s.dirty` to `DIRTY_CAP - 2` with live watcher paths (room for 1
+        // watcher path, NO room for 4 synthetic unwatched paths).
+        let live: Vec<PathBuf> = (0..(crate::feed::DIRTY_CAP - 2))
+            .map(|i| PathBuf::from(format!("requeued_live_{i:04}.md")))
+            .collect();
+        feed.note_dirty(live.iter().map(PathBuf::as_path));
+        let _ = next_release.send(());
+        h.join().unwrap()
+    })
+    .expect("Done(Applied::Requeued) must return Ok");
+
+    assert!(
+        matches!(applied, Some(crate::feed::Applied::Requeued(_))),
+        "expected Applied::Requeued(_), got {applied:?}"
+    );
+    assert!(
+        !feed.in_doubt(),
+        "Applied::Requeued must NOT requeue synthetic unwatched paths and overflow DIRTY_CAP into doubt"
+    );
+    assert!(
+        feed.has_unwatched_looked(),
+        "Applied::Requeued must restore unwatched.looked intact"
+    );
+    assert!(
+        !feed.dirty_contains_for_test(Path::new("late/u00.md")),
+        "Applied::Requeued must NOT leak synthetic unwatched path into s.dirty"
+    );
+}
+
+/// Regression guard for PR #743 R2 P1 #2 (red on `5c41e69dd`):
+/// When attempt 0 commits a partial batch and loops on
+/// `CommitPathsOutcome::Done { applied: Applied::Requeued(_), requeue_dirty, .. }`,
+/// `watcher_paths` MUST be narrowed to the paths still in `requeue_dirty`.
+/// Otherwise a subsequent `PendingRollback` (Part A) or terminal
+/// `CommitPathsOutcome::Retry` (Part B) re-queues already-applied watcher paths
+/// into `s.dirty`, which can overflow `DIRTY_CAP` into `RescanCause::Overflow`
+/// or breach `MAX_VOUCH_DIRTY_PATHS`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr743_r2_p1_2_applied_requeued_retry_must_narrow_watcher_paths() {
+    // Part A: PendingRollback on attempt 1 after attempt 0 committed 19 of 20
+    // watched paths and returned Applied::Requeued(19).
+    {
+        let (_dir, root, registry) = setup();
+        for i in 0..20 {
+            std::fs::write(
+                root.0.join(format!("w_{i:03}.md")),
+                format!("# W{i} v0\n\nbody\n"),
+            )
+            .unwrap();
+        }
+        let ring = registry.ring(&root.0);
+        let _ = ring.prime(&root, &registry).unwrap();
+        if !registry.has_ordered_live_feed(&root.0) {
+            return;
+        }
+        let cache = registry.domain_cache(&root.0);
+        let feed = registry.live_feed(&root.0).expect("live feed");
+        let _ = feed.take();
+
+        let watched: Vec<PathBuf> = (0..20)
+            .map(|i| PathBuf::from(format!("w_{i:03}.md")))
+            .collect();
+        for (i, rel) in watched.iter().enumerate() {
+            std::fs::write(root.0.join(rel), format!("# W{i} v1\n\nbody\n")).unwrap();
+        }
+        feed.note_dirty(watched.iter().map(PathBuf::as_path));
+
+        let (arrived0_tx, arrived0_rx) = std::sync::mpsc::channel();
+        let (rel0_tx, rel0_rx) = std::sync::mpsc::channel();
+        *registry.pause_in_feed_apply.lock().unwrap() =
+            Some((root.0.clone(), arrived0_tx, rel0_rx));
+
+        let err = thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                registry
+                    .apply_pending_and_lock_with_mode_checked_ref(
+                        &root.0,
+                        &cache,
+                        &cache,
+                        &feed,
+                        Some(Duration::from_millis(300)),
+                        crate::registry::ApplyMode::BoundedNonCollapsing,
+                    )
+                    .map(|_| ())
+            });
+
+            // Attempt 0: overlay ONLY w_019.md so w_000..w_018 commit (19 applied)
+            // and only w_019.md remains in `requeue_dirty`.
+            arrived0_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("attempt 0 must park");
+            {
+                let mut memo = cache.lock().unwrap();
+                memo.overlay_leaf(Path::new("w_019.md"), model::leaf_digest(b"# Overlaid\n"))
+                    .unwrap();
+            }
+            let (arrived1_tx, arrived1_rx) = std::sync::mpsc::channel();
+            let (rel1_tx, rel1_rx) = std::sync::mpsc::channel();
+            *registry.pause_in_feed_apply.lock().unwrap() =
+                Some((root.0.clone(), arrived1_tx, rel1_rx));
+            let _ = rel0_tx.send(());
+
+            // Attempt 1: fill `s.dirty` to `DIRTY_CAP - 5` (room for 1 remaining
+            // watcher path, NO room for all 20), then hold `cache` past the 300ms
+            // budget so `fs::lock_within` times out and runs `PendingRollback::drop`.
+            arrived1_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("attempt 1 must park");
+            let live: Vec<PathBuf> = (0..(crate::feed::DIRTY_CAP - 5))
+                .map(|i| PathBuf::from(format!("rollback_live_{i:04}.md")))
+                .collect();
+            feed.note_dirty(live.iter().map(PathBuf::as_path));
+            let hold_cache = cache.lock().unwrap();
+            let _ = rel1_tx.send(());
+            let res = h.join().unwrap();
+            drop(hold_cache);
+            res
+        })
+        .expect_err("attempt 1 lock timeout must return WouldBlock via PendingRollback");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            !feed.in_doubt(),
+            "PendingRollback after partial Applied::Requeued must NOT requeue already-applied watcher paths and overflow DIRTY_CAP"
+        );
+        assert!(
+            !feed.dirty_contains_for_test(Path::new("w_000.md")),
+            "already-applied watcher path w_000.md must NOT be requeued by PendingRollback"
+        );
+        assert!(
+            feed.dirty_contains_for_test(Path::new("w_019.md")),
+            "unapplied watcher path w_019.md MUST remain queued after PendingRollback"
+        );
+    }
+
+    // Part B: terminal CommitPathsOutcome::Retry (retry exhaustion under
+    // BoundedNonCollapsing) after attempt 0 committed 19 of 20 watched paths
+    // and returned Applied::Requeued(19).
+    {
+        let (_dir, root, registry) = setup();
+        for i in 0..20 {
+            std::fs::write(
+                root.0.join(format!("r_{i:03}.md")),
+                format!("# R{i} v0\n\nbody\n"),
+            )
+            .unwrap();
+        }
+        let ring = registry.ring(&root.0);
+        let _ = ring.prime(&root, &registry).unwrap();
+        if !registry.has_ordered_live_feed(&root.0) {
+            return;
+        }
+        let cache = registry.domain_cache(&root.0);
+        let feed = registry.live_feed(&root.0).expect("live feed");
+        let _ = feed.take();
+
+        let watched: Vec<PathBuf> = (0..20)
+            .map(|i| PathBuf::from(format!("r_{i:03}.md")))
+            .collect();
+        for (i, rel) in watched.iter().enumerate() {
+            std::fs::write(root.0.join(rel), format!("# R{i} v1\n\nbody\n")).unwrap();
+        }
+        feed.note_dirty(watched.iter().map(PathBuf::as_path));
+
+        let (arrived0_tx, arrived0_rx) = std::sync::mpsc::channel();
+        let (rel0_tx, rel0_rx) = std::sync::mpsc::channel();
+        *registry.pause_in_feed_apply.lock().unwrap() =
+            Some((root.0.clone(), arrived0_tx, rel0_rx));
+
+        let err = thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                registry
+                    .apply_pending_and_lock_with_mode_checked_ref(
+                        &root.0,
+                        &cache,
+                        &cache,
+                        &feed,
+                        Some(Duration::from_secs(5)),
+                        crate::registry::ApplyMode::BoundedNonCollapsing,
+                    )
+                    .map(|_| ())
+            });
+
+            // Attempt 0: overlay ONLY r_019.md -> Applied::Requeued(19), loops to attempt 1.
+            arrived0_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("attempt 0 must park");
+            {
+                let mut memo = cache.lock().unwrap();
+                memo.overlay_leaf(Path::new("r_019.md"), model::leaf_digest(b"# Overlaid\n"))
+                    .unwrap();
+            }
+            let mut next_release = rel0_tx;
+
+            // Attempts 1, 2, 3: bump concurrent membership so each returns
+            // `CommitPathsOutcome::Retry`, exhausting retries on attempt 3.
+            for _attempt in 1..4 {
+                let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+                let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+                *registry.pause_in_feed_apply.lock().unwrap() =
+                    Some((root.0.clone(), arrived_tx, rel_rx));
+                let _ = next_release.send(());
+                arrived_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("retry attempt must park");
+                {
+                    let mut memo = cache.lock().unwrap();
+                    memo.note_concurrent_membership();
+                }
+                next_release = rel_tx;
+            }
+
+            // Fill `s.dirty` to `DIRTY_CAP - 5` before releasing final attempt 3.
+            let live: Vec<PathBuf> = (0..(crate::feed::DIRTY_CAP - 5))
+                .map(|i| PathBuf::from(format!("retry_live_{i:04}.md")))
+                .collect();
+            feed.note_dirty(live.iter().map(PathBuf::as_path));
+            let _ = next_release.send(());
+            h.join().unwrap()
+        })
+        .expect_err("exhausted Retry under BoundedNonCollapsing must return WouldBlock");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            !feed.in_doubt(),
+            "terminal CommitPathsOutcome::Retry after partial Applied::Requeued must NOT requeue already-applied watcher paths and overflow DIRTY_CAP"
+        );
+        assert!(
+            !feed.dirty_contains_for_test(Path::new("r_000.md")),
+            "already-applied watcher path r_000.md must NOT be requeued by terminal Retry"
+        );
+        assert!(
+            feed.dirty_contains_for_test(Path::new("r_019.md")),
+            "unapplied watcher path r_019.md MUST remain queued after terminal Retry"
+        );
+    }
+}

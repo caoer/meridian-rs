@@ -2205,6 +2205,30 @@ The reason is `its caller closed the connection` or `the engine is stopping`;
 the target count is a `run`'s alone. A dropped op past the threshold prints its
 slow-op line as well.
 
+**The refused-write line.** Every wire write op the engine refuses (`splice`,
+`splice_set`, `create`, `remove`, `replicate`, `replicate_batch`, `script`)
+prints one line on the daemon log via `timing::say!`, regardless of
+`MRD_TIMING` or op duration, so write refusals can be counted on every desk:
+
+```text
+registry: refused write splice code=workspace_busy path=notes/doc.md on /ws duration_us=184 started_unix_ms=1792405850330 peer_pid=4417 actor=fc12bd14 lock_holder=door lock_held_us=842100
+```
+
+- `code` uses the wire vocabulary negotiated on the connection (v3 spells
+  `fingerprint_mismatch` / `fingerprint_unknown`).
+- `path` is ASCII-graphic escaped (like `actor`) so the line stays single-line
+  and whitespace-tokenizable; multi-file ops (`splice_set`, `replicate_batch`,
+  `script`) print the sole path or `<first>(+<rest>)`.
+- When `code=workspace_busy` (or `.meridian/write.lock` returned `WouldBlock`),
+  `lock_holder=<holder> lock_held_us=<us>` names the in-process holder (`door`,
+  `detect`, `backstop`, `prime`, `handover`, `run`) and how long it had held
+  the lock at the refusal instant, `lock_holder=external` when another OS
+  process held `.meridian/write.lock`, or `lock_holder=none` when the busy
+  refusal came from another bound (such as memo wait or admission deadline).
+- Cost: zero on accepted writes; per refused write, one ~150–220 B line format
+  and one `timing::say!` write, reusing the `WriteLock::holder` snapshot
+  recorded on `WouldBlock` without a second mutex lookup.
+
 ## Seam map (for reviewers)
 
 | Seam | Owner |
