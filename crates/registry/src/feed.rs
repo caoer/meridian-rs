@@ -2330,10 +2330,22 @@ impl WorkspaceFeed {
     }
 
     /// Off inotify no directory is unwatched.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
     #[allow(clippy::unused_self)]
     pub(crate) const fn enter_unlisted(&self, _memo: &mut fs::DomainCache) -> UnwatchedLooked {
         UnwatchedLooked
+    }
+
+    /// Off inotify no directory is unwatched.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[allow(clippy::unused_self)]
+    pub(crate) fn enter_unlisted_bounded(
+        &self,
+        _memo: &mut fs::DomainCache,
+        _refuse_collapse: bool,
+        _max_dirty: Option<usize>,
+    ) -> std::io::Result<UnwatchedLooked> {
+        Ok(UnwatchedLooked)
     }
 
     /// Off inotify no directory is unwatched.
@@ -2585,33 +2597,6 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .doubt
-    }
-
-    /// Peek without draining whether queued state already exceeds a
-    /// `NonCollapsing` / `BoundedNonCollapsing` bound (checked BEFORE
-    /// `enter_unlisted` so unwatched-dir diffs cannot overflow or collapse
-    /// `s.dirty` on a fast refusal).
-    pub(crate) fn pending_bounded_refusal(
-        &self,
-        max_dirty: usize,
-        refuse_collapse: bool,
-        bounded: bool,
-    ) -> Option<&'static str> {
-        let s = self
-            .sync
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if refuse_collapse && s.doubt.is_some() {
-            return Some("collapsing feed event");
-        }
-        if bounded && !s.removed_prefixes.is_empty() {
-            return Some("removed_prefixes");
-        }
-        if bounded && s.dirty.len() > max_dirty {
-            return Some("dirty batch over bound");
-        }
-        None
     }
 
     /// Whether the feed has an unabsorbed doubt collapse pending.
