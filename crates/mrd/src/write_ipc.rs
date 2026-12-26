@@ -176,6 +176,32 @@ middleware may be running) and may already be committed; still waiting for \
 the daemon's answer. Do not interrupt and re-send: a re-send of landed bytes \
 is a second write. If you must stop, read the file back before any retry.";
 
+/// Shared busy-retry budget for multi-write CLI commands (such as
+/// `mrd pin --refresh`). Tracks ONLY time lost to `workspace_busy` refusals
+/// and retry sleeps — never wall-clock time spent connecting, auto-spawning,
+/// or running healthy uncontended RPCs — and avoids `Instant` overflow for
+/// large `MERIDIAN_BUSY_WAIT_MS` values.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BusyBudget {
+    total: Duration,
+    spent: Duration,
+    attempts: usize,
+}
+
+impl BusyBudget {
+    pub(crate) fn from_env() -> Self {
+        Self::new(busy_wait_budget())
+    }
+
+    pub(crate) fn new(total: Duration) -> Self {
+        Self {
+            total,
+            spent: Duration::ZERO,
+            attempts: 0,
+        }
+    }
+}
+
 /// One write op on an open door, retrying `workspace_busy` refusals with
 /// jittered exponential backoff inside [`busy_wait_budget`] (`MERIDIAN_BUSY_WAIT_MS`,
 /// default 2 s). Only `workspace_busy` is retried — a busy refusal commits
@@ -183,39 +209,53 @@ is a second write. If you must stop, read the file back before any retry.";
 /// runs out, the refusal's message keeps the engine's words intact and appends
 /// how long the CLI waited and over how many attempts.
 pub(crate) fn call(door: &mut SocketDoor, request: &Value) -> Result<Value, Box<ErrorBody>> {
-    call_with_budget(door, request, busy_wait_budget())
+    let mut budget = BusyBudget::from_env();
+    call_with_shared_budget(door, request, &mut budget)
 }
 
-pub(crate) fn call_with_budget(
+#[cfg(test)]
+fn call_with_budget(
     door: &mut SocketDoor,
     request: &Value,
     budget: Duration,
 ) -> Result<Value, Box<ErrorBody>> {
-    let started = Instant::now();
+    let mut shared = BusyBudget::new(budget);
+    call_with_shared_budget(door, request, &mut shared)
+}
+
+/// As [`call`], debiting ONLY `workspace_busy` refusals and retry pauses
+/// against `budget` so multi-row commands (`mrd pin --refresh`) share one
+/// bounded retry budget without draining it on healthy RPCs or connect time.
+pub(crate) fn call_with_shared_budget(
+    door: &mut SocketDoor,
+    request: &Value,
+    budget: &mut BusyBudget,
+) -> Result<Value, Box<ErrorBody>> {
     let mut backoff = BUSY_RETRY_FLOOR;
     let mut rng = jitter_seed();
-    let mut attempts = 0usize;
 
     loop {
-        attempts += 1;
+        let attempt_started = Instant::now();
         match call_once(door, request) {
             Ok(body) => return Ok(body),
             Err(mut err) if err.code == wire::ErrorCode::WorkspaceBusy => {
-                if budget.is_zero() {
+                if budget.total.is_zero() {
                     return Err(err);
                 }
-                let spent = started.elapsed();
-                let Some(left) = budget.checked_sub(spent) else {
-                    annotate_busy_wait(&mut err, spent, attempts, budget);
+                budget.attempts += 1;
+                budget.spent = budget.spent.saturating_add(attempt_started.elapsed());
+                let Some(left) = budget.total.checked_sub(budget.spent) else {
+                    annotate_busy_wait(&mut err, budget.spent, budget.attempts, budget.total);
                     return Err(err);
                 };
                 if left.is_zero() {
-                    annotate_busy_wait(&mut err, spent, attempts, budget);
+                    annotate_busy_wait(&mut err, budget.spent, budget.attempts, budget.total);
                     return Err(err);
                 }
                 let wait = jittered_wait(&mut rng, backoff).min(left);
                 std::thread::sleep(wait);
-                let ceil = if started.elapsed() > DEFAULT_BUSY_WAIT {
+                budget.spent = budget.spent.saturating_add(wait);
+                let ceil = if budget.spent > DEFAULT_BUSY_WAIT {
                     BUSY_HOLD_RETRY_CEIL
                 } else {
                     BUSY_RETRY_CEIL
@@ -413,7 +453,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{call, call_with_budget};
+    use super::{BusyBudget, call, call_with_budget, call_with_shared_budget};
     use crate::script::wire_host::{GREET_CAP, SocketDoor, WriteHalt};
 
     /// A hello answer carrying THIS build's identity — the 0025 socket law
@@ -861,5 +901,77 @@ mod tests {
 
         assert_eq!(seen.load(Ordering::SeqCst), 1);
         assert_eq!(err.code, wire::ErrorCode::CasMismatch);
+    }
+
+    #[test]
+    fn shared_busy_budget_is_not_drained_by_healthy_calls_or_wall_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("daemon.sock");
+        let seen = Arc::new(AtomicUsize::new(0));
+        let served = daemon_that_answers_sequence(
+            &sock,
+            vec![
+                ok_write_frame().to_owned(),
+                busy_frame().to_owned(),
+                busy_frame().to_owned(),
+                ok_write_frame().to_owned(),
+            ],
+            Arc::clone(&seen),
+        );
+
+        let mut door = SocketDoor::connect(&sock, dir.path(), GREET_CAP).expect("hello");
+        let req = json!({"op": "splice", "path": "doc.md", "edits": []});
+        let mut budget = BusyBudget::new(Duration::from_millis(80));
+
+        // Healthy call and wall time longer than `budget.total` must not debit the busy budget.
+        let _ = call_with_shared_budget(&mut door, &req, &mut budget).expect("healthy call");
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(budget.spent, Duration::ZERO);
+
+        // Subsequent busy contention still has the full 80 ms retry budget.
+        let body = call_with_shared_budget(&mut door, &req, &mut budget)
+            .expect("busy call after wall-time elapsed must still retry");
+        served.join().expect("listener");
+
+        assert_eq!(seen.load(Ordering::SeqCst), 4);
+        assert_eq!(body["file_rev_after"], json!("bbbb"));
+    }
+
+    #[test]
+    fn depleted_shared_budget_still_annotates_busy_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("daemon.sock");
+        let seen = Arc::new(AtomicUsize::new(0));
+        let served = daemon_that_answers_sequence(
+            &sock,
+            vec![busy_frame().to_owned(); 64],
+            Arc::clone(&seen),
+        );
+
+        let mut door = SocketDoor::connect(&sock, dir.path(), GREET_CAP).expect("hello");
+        let req = json!({"op": "splice", "path": "doc.md", "edits": []});
+        let mut budget = BusyBudget::new(Duration::from_millis(50));
+
+        let err1 = call_with_shared_budget(&mut door, &req, &mut budget)
+            .expect_err("first call depletes shared budget");
+        assert!(
+            err1.message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("against a 50 ms busy-retry budget")
+        );
+
+        let before = seen.load(Ordering::SeqCst);
+        let err2 = call_with_shared_budget(&mut door, &req, &mut budget)
+            .expect_err("second call on depleted shared budget refuses immediately");
+        drop(door);
+        served.join().expect("listener");
+
+        assert_eq!(seen.load(Ordering::SeqCst), before + 1);
+        let msg2 = err2.message.unwrap_or_default();
+        assert!(
+            msg2.contains("[client waited ") && msg2.contains("against a 50 ms busy-retry budget"),
+            "depleted shared budget must still report client wait summary: {msg2}"
+        );
     }
 }

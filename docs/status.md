@@ -717,9 +717,10 @@ the daemon epoch, so `seq` is the ring's, never `0`.
 backoff (2 ms floor, 128 ms ceiling within 2 s, 500 ms ceiling past 2 s) inside
 a 2 s default budget (matching the daemon's ordinary write budget), overridden
 by `MERIDIAN_BUSY_WAIT_MS` (`0` disables retries for pure non-blocking
-refusal). Multi-row `mrd pin --refresh` shares one busy-retry deadline across
-the whole refresh and stops rehearsal on `workspace_busy` so an N-pin page
-never multiplies the wait by N. Only `workspace_busy` is retried — a busy
+refusal). Multi-row `mrd pin --refresh` shares one busy-retry budget across the whole
+refresh (debited only on `workspace_busy` waits, never on connect time or
+healthy RPCs) and stops rehearsal on `workspace_busy` so an N-pin page never
+multiplies the wait by N. Only `workspace_busy` is retried — a busy
 refusal commits nothing and
 the engine re-checks every guard (`--if-fingerprint`, `--scope`, `if_node_rev`,
 `if_file_rev`, pin proof) on each attempt, so a retry never lands on a moved

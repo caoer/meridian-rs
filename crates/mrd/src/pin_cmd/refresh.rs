@@ -16,7 +16,6 @@
 //! `--accept`, or a live-pass refusal / 2 bad invocation (including a down daemon).
 
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use wire::{ErrorBody, ErrorCode, HpathSeg, Path as WirePath, PinFact, PinSpec, ReadSel};
@@ -41,7 +40,7 @@ pub(super) fn run(args: &[String]) -> Result<(), Fail> {
         dry: parsed.dry,
         format: parsed.format,
         rows: Vec::new(),
-        busy_deadline: Instant::now() + write_ipc::busy_wait_budget(),
+        busy_budget: write_ipc::BusyBudget::from_env(),
     };
     let pins = match lock_pins(
         &workspace,
@@ -357,10 +356,11 @@ struct Run<'a> {
     dry: bool,
     format: Format,
     rows: Vec<Outcome>,
-    /// One shared busy-retry deadline for the whole `mrd pin --refresh` run
-    /// (pass 0 rehearsal + pass 1 live + pass 2 final-blob re-pin), so an
-    /// N-pin page never multiplies `busy_wait_budget()` by N.
-    busy_deadline: Instant,
+    /// One shared busy-retry budget for the whole `mrd pin --refresh` run
+    /// (pass 0 rehearsal + pass 1 live + pass 2 final-blob re-pin), debited
+    /// ONLY on `workspace_busy` waits so connect time and healthy RPCs never
+    /// drain it, while an N-pin page never multiplies the busy wait by N.
+    busy_budget: write_ipc::BusyBudget,
 }
 
 /// One pin splice for a refresh row inside `busy_budget`. Success is the
@@ -372,7 +372,7 @@ fn splice_pin(
     selector: &ReadSel,
     proof: Option<&str>,
     dry: bool,
-    busy_budget: Duration,
+    busy_budget: &mut write_ipc::BusyBudget,
 ) -> Result<PinFact, Box<ErrorBody>> {
     let pin = PinSpec {
         target: WirePath(row.target.clone()),
@@ -382,7 +382,8 @@ fn splice_pin(
         sec_rev: None,
         retire: None,
     };
-    let body = write_ipc::call_with_budget(door, &pin_request(page, &pin, dry), busy_budget)?;
+    let body =
+        write_ipc::call_with_shared_budget(door, &pin_request(page, &pin, dry), busy_budget)?;
     let body = write_ipc::project_body(&body);
     body.get("pin")
         .cloned()
@@ -419,7 +420,6 @@ impl Run<'_> {
     /// the live pass is reported now. Writes nothing. Shares one busy-retry deadline across all
     /// rows and stops immediately on `workspace_busy` so an N-pin page never multiplies the wait.
     fn rehearse(&mut self, door: &mut SocketDoor) {
-        let busy_deadline = self.busy_deadline;
         let mut busy_stop: Option<usize> = None;
         for (i, o) in self.rows.iter_mut().enumerate() {
             let selector = match &o.row.selector {
@@ -431,16 +431,28 @@ impl Run<'_> {
                 }
             };
             let recorded = Some(o.row.recorded.as_str());
-            let budget = busy_deadline.saturating_duration_since(Instant::now());
-            let proved = splice_pin(door, self.page, &o.row, selector, recorded, true, budget);
+            let proved = splice_pin(
+                door,
+                self.page,
+                &o.row,
+                selector,
+                recorded,
+                true,
+                &mut self.busy_budget,
+            );
             let (state, answer) = match proved {
-                Err(e) if e.code == ErrorCode::PinProofRequired => {
-                    let budget = busy_deadline.saturating_duration_since(Instant::now());
-                    (
-                        State::Drifted,
-                        splice_pin(door, self.page, &o.row, selector, None, true, budget),
-                    )
-                }
+                Err(e) if e.code == ErrorCode::PinProofRequired => (
+                    State::Drifted,
+                    splice_pin(
+                        door,
+                        self.page,
+                        &o.row,
+                        selector,
+                        None,
+                        true,
+                        &mut self.busy_budget,
+                    ),
+                ),
                 answer => (State::Ok, answer),
             };
             match answer {
@@ -533,9 +545,16 @@ impl Run<'_> {
                 continue; // a clean rehearsal leaves no such row
             };
             let accepting = o.state == State::Drifted;
-            let budget = self.busy_deadline.saturating_duration_since(Instant::now());
             let proof = (!accepting).then_some(o.row.recorded.as_str());
-            match splice_pin(door, self.page, &o.row, selector, proof, false, budget) {
+            match splice_pin(
+                door,
+                self.page,
+                &o.row,
+                selector,
+                proof,
+                false,
+                &mut self.busy_budget,
+            ) {
                 Ok(fact) => {
                     o.state = if accepting {
                         State::Accepted
@@ -594,7 +613,6 @@ impl Run<'_> {
             let (Ok(selector), Some(minted)) = (&o.row.selector, &o.fact) else {
                 continue; // every row pinned in pass 1 holds both
             };
-            let budget = self.busy_deadline.saturating_duration_since(Instant::now());
             let proof = minted.fingerprint.clone();
             match splice_pin(
                 door,
@@ -603,7 +621,7 @@ impl Run<'_> {
                 selector,
                 Some(proof.as_str()),
                 false,
-                budget,
+                &mut self.busy_budget,
             ) {
                 Ok(fact) => {
                     if o.state == State::Ok {
