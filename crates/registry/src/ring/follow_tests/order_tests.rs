@@ -1777,6 +1777,16 @@ fn handover_replaced_root_r1_p1_1_refuses_before_draining_debt() {
                 .prepare_unvouchable_unquiesced(&world.root, &world.registry)
                 .expect("direct retry of prepare_unvouchable_unquiesced must recover onto R2");
             assert_eq!(prep2, UnquiescedPrep::Prepared);
+        } else if mode == "flush_drain_only" {
+            assert!(
+                !world.ring.has_debt(),
+                "flush_drain_only must honestly abandon dead R1 debt under R2 flock without draining R2 so retries do not wedge"
+            );
+            let retry = world
+                .ring
+                .flush_drain_only(&world.root, &world.registry, Duration::from_secs(2))
+                .expect("retry of flush_drain_only after abandoning dead R1 debt must succeed");
+            assert!(!retry, "abandoned dead R1 debt must emit nothing on retry");
         } else {
             assert!(
                 world.ring.has_debt(),
@@ -3010,6 +3020,16 @@ fn handover_replaced_root_r3_p1_2b_concurrent_r2_warm_never_drains_r1_debt_off_r
                 .prepare_unvouchable_unquiesced(&world.root, &world.registry)
                 .expect("retry after abandoning R1 debt must succeed with existing Cache(R2)");
             assert_eq!(prep2, UnquiescedPrep::Prepared);
+        } else if mode == "flush_drain_only" {
+            assert!(
+                !world.ring.has_debt(),
+                "flush_drain_only must abandon dead R1 debt under R2 flock without draining R2"
+            );
+            let retry = world
+                .ring
+                .flush_drain_only(&world.root, &world.registry, Duration::from_secs(2))
+                .expect("retry of flush_drain_only after abandoning R1 debt must succeed");
+            assert!(!retry, "abandoned dead R1 debt must emit nothing on retry");
         } else {
             assert!(
                 world.ring.has_debt(),
@@ -6612,4 +6632,181 @@ fn pr751_r4_p1_cycle_prime_retry_cookie_timeout_does_not_arm_holdoff() {
         "PR #751 R4 P1 (Row 6): truncated attempt > 0 cookie timeout must use cookie_probe \
          (doubt_on_timeout = false) and NEVER collapse the shared feed or arm 60s COOKIE_HOLDOFF"
     );
+}
+
+/// Older P1 `flush-drain-only-replaced-root-wedge P1` (`ring.rs:1829-1833`):
+/// When a workspace primed on `R1` with open `R1` holes/debt has its root
+/// replaced `R1 -> R2` and `R2` has a persistent `.meridian` fault (regular
+/// file / read-only dir) so phase-1 puts it in `skipped_io`, quiesced phase-2
+/// `flush_drain_only` must check `!disk_matches_ring_root` BEFORE
+/// `require_published_cache` and attempt bounded `LiveOnly` abandon under
+/// `R2`'s flock — surfacing `IoError` (never wedging daemon succession in
+/// `WorkspaceBusy`) when `R2/.meridian` is persistently broken, and cleanly
+/// abandoning stale `R1` holes + returning `WorkspaceBusy` (non-wedging on
+/// retry) when `R2/.meridian` is healthy.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn flush_drain_only_replaced_root_broken_meridian_returns_io_error_not_busy() {
+    // Sub-case A: R1 -> R2 with broken R2/.meridian and retired R1 cache -> IoError (never WorkspaceBusy).
+    {
+        let mut world = World::new(false);
+        let _ = numbered_review(&mut world);
+        assert!(world.ring.has_untold(), "precondition: R1 open hole exists");
+
+        let moved = world.root.0.with_file_name("ws-fdo-broken-old");
+        std::fs::rename(&world.root.0, &moved).unwrap();
+        std::fs::create_dir_all(&world.root.0).unwrap();
+        std::fs::write(world.root.0.join("b.md"), body("b.md", 0)).unwrap();
+        std::fs::write(world.root.0.join(".meridian"), b"not-a-dir").unwrap();
+        let _ = world
+            .registry
+            .retire_if_published_root_invalid(&world.root.0);
+
+        let err = world
+            .ring
+            .flush_drain_only(&world.root, &world.registry, Duration::from_secs(2))
+            .expect_err("flush_drain_only on replaced root with broken .meridian must fail");
+        assert_eq!(
+            err.code,
+            ErrorCode::IoError,
+            "flush-drain-only-replaced-root-wedge P1 (Sub-case A): skipped_io replaced root \
+             with persistent .meridian fault must return IoError (never wedge quiesce in \
+             WorkspaceBusy); got {err:?}"
+        );
+    }
+
+    // Sub-case B: R1 -> R2 with broken R2/.meridian AND concurrently re-warmed Cache(R2) -> IoError.
+    {
+        let mut world = World::new(false);
+        let _ = numbered_review(&mut world);
+        assert!(world.ring.has_untold(), "precondition: R1 open hole exists");
+
+        let moved = world.root.0.with_file_name("ws-fdo-rewarmed-old");
+        std::fs::rename(&world.root.0, &moved).unwrap();
+        std::fs::create_dir_all(&world.root.0).unwrap();
+        std::fs::write(world.root.0.join("b.md"), body("b.md", 0)).unwrap();
+        let _ = world
+            .registry
+            .retire_if_published_root_invalid(&world.root.0);
+        let cache_r2 = world.registry.domain_cache(&world.root.0);
+        let _ = observe(&world.registry, &world.root, &cache_r2);
+        let _ = std::fs::remove_dir_all(world.root.0.join(".meridian"));
+        std::fs::write(world.root.0.join(".meridian"), b"not-a-dir").unwrap();
+
+        let err = world
+            .ring
+            .flush_drain_only(&world.root, &world.registry, Duration::from_secs(2))
+            .expect_err("flush_drain_only with re-warmed Cache(R2) and broken .meridian must fail");
+        assert_eq!(
+            err.code,
+            ErrorCode::IoError,
+            "flush-drain-only-replaced-root-wedge P1 (Sub-case B, re-warmed R2): must return \
+             IoError, not WorkspaceBusy; got {err:?}"
+        );
+    }
+
+    // Sub-case B2: R1 -> R2 with broken R2/.meridian and UNRETIRED stale Cache(R1) -> IoError on first call.
+    {
+        let mut world = World::new(false);
+        let _ = numbered_review(&mut world);
+        assert!(world.ring.has_untold(), "precondition: R1 open hole exists");
+
+        let moved = world.root.0.with_file_name("ws-fdo-unretired-old");
+        std::fs::rename(&world.root.0, &moved).unwrap();
+        std::fs::create_dir_all(&world.root.0).unwrap();
+        std::fs::write(world.root.0.join("b.md"), body("b.md", 0)).unwrap();
+        std::fs::write(world.root.0.join(".meridian"), b"not-a-dir").unwrap();
+
+        let err = world
+            .ring
+            .flush_drain_only(&world.root, &world.registry, Duration::from_secs(2))
+            .expect_err("flush_drain_only with unretired R1 cache and broken .meridian must fail");
+        assert_eq!(
+            err.code,
+            ErrorCode::IoError,
+            "flush-drain-only-replaced-root-wedge P1 (Sub-case B2, unretired R1 cache): must \
+             retire stale R1 cache pre-flock and return IoError immediately; got {err:?}"
+        );
+    }
+
+    // Sub-case C: R1 -> R2 with healthy R2/.meridian -> abandons dead R1 holes cleanly under R2
+    // flock and returns WorkspaceBusy (non-wedging: direct retry returns Ok(false)).
+    {
+        let mut world = World::new(false);
+        let _ = numbered_review(&mut world);
+        assert!(world.ring.has_untold(), "precondition: R1 open hole exists");
+        let seq_before = world.ring.seq();
+
+        let moved = world.root.0.with_file_name("ws-fdo-healthy-old");
+        std::fs::rename(&world.root.0, &moved).unwrap();
+        std::fs::create_dir_all(&world.root.0).unwrap();
+        std::fs::write(world.root.0.join("b.md"), body("b.md", 0)).unwrap();
+        let _ = world
+            .registry
+            .retire_if_published_root_invalid(&world.root.0);
+
+        let err = world
+            .ring
+            .flush_drain_only(&world.root, &world.registry, Duration::from_secs(2))
+            .expect_err(
+                "flush_drain_only on replaced healthy R2 must refuse once after abandoning",
+            );
+        assert_eq!(
+            err.code,
+            ErrorCode::WorkspaceBusy,
+            "healthy replaced R2 must return WorkspaceBusy once so phase 1 can reconcile R2; got {err:?}"
+        );
+        assert!(
+            world.ring.frames_after(seq_before).is_empty(),
+            "abandoned dead R1 holes must emit zero cross-root frames"
+        );
+        assert!(
+            !world.ring.has_untold_or_debt(),
+            "dead R1 holes and debt must be cleared after LiveOnly abandon"
+        );
+        let retry = world
+            .ring
+            .flush_drain_only(&world.root, &world.registry, Duration::from_secs(2))
+            .expect("retry after abandoning dead R1 holes must succeed");
+        assert!(!retry, "abandoned dead R1 holes must emit nothing on retry");
+    }
+
+    // Sub-case D (E2E): full handover prepare_subscribed_rings_unquiesced ->
+    // flush_subscribed_rings on a replaced root with persistently broken R2/.meridian
+    // and live R1 hole must route into skipped_io and succeed without wedging quiesce.
+    {
+        let mut world = World::new(false);
+        arm_hook(&world);
+        world.ring = world.registry.ring(&world.root.0);
+        world.sub = Some(world.registry.subscribe(&world.root.0));
+        world.ring.prime(&world.root, &world.registry).unwrap();
+        std::fs::write(world.root.0.join(THEIRS), card("review")).unwrap();
+        land_burst(&mut world);
+        world.put_at("notes/b.md", 0).unwrap();
+        assert!(world.ring.has_untold(), "precondition: R1 open hole exists");
+
+        let moved = world.root.0.with_file_name("ws-fdo-e2e-old");
+        std::fs::rename(&world.root.0, &moved).unwrap();
+        std::fs::create_dir_all(&world.root.0).unwrap();
+        std::fs::write(world.root.0.join("b.md"), body("b.md", 0)).unwrap();
+        std::fs::write(world.root.0.join(".meridian"), b"not-a-dir").unwrap();
+
+        let prepared = world
+            .registry
+            .prepare_subscribed_rings_unquiesced()
+            .expect("phase 1 must route persistently broken R2/.meridian into skipped_io");
+        assert!(
+            prepared.skipped_io.contains(&world.root.0),
+            "broken replaced R2/.meridian must land in prepared.skipped_io"
+        );
+        let flushed = world
+            .registry
+            .flush_subscribed_rings(Instant::now() + Duration::from_secs(2), &prepared);
+        assert!(
+            flushed.is_ok(),
+            "phase 2 flush_subscribed_rings must NOT wedge quiesce in WorkspaceBusy on \
+             skipped_io broken replaced root; got {flushed:?}"
+        );
+    }
 }

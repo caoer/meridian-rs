@@ -695,9 +695,11 @@ engine-side.
   before publishing; handover `acquire_handover_write_lock` and
   `map_prep_obs_err` evaluate `retire_if_published_root_invalid` unconditionally
   (even on `WouldBlock`/`TimedOut`/`ConnectionAborted`) and compare
-  `pre_root_id` and the expected `CheckedRoot` (with `try_abandon_replaced_root_under_flock`
-  checking live `R2` via `LiveOnly`, not stale `R1`, so a persistent fault on a
-  stable `R2` still surfaces `IoError` for `skipped_io`) so `NotFound`, an
+  `pre_root_id` and the expected `CheckedRoot` (with `try_abandon_replaced_root_under_flock` /
+  `try_abandon_replaced_root_under_flock_within` retiring stale invalid published
+  caches pre-flock and checking live `R2` via `LiveOnly`, not stale `R1`, so a
+  persistent fault on a stable `R2` still surfaces `IoError` for `skipped_io` in
+  both phase-1 `prepare_unvouchable_unquiesced` and phase-2 `flush_drain_only`) so `NotFound`, an
   invalid published root, or a concurrent `R2` re-publication maps to
   `WorkspaceBusy` after retiring/collapsing any live feed rather than leaking
   `IoError` into handover `skipped_io`).
@@ -2516,7 +2518,12 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   `ENOSPC`/`EROFS`/`EACCES`/`EIO`/`InvalidData`), and returns the per-path set
   of retryable faults. `drain` preserves debt on retryable `pin_bytes` refusals
   and clears it on lasting backing faults so handover flushes never wedge;
-  `flush_drain_only` (for `skipped_io` workspaces) refuses `WorkspaceBusy` only
+  `flush_drain_only` (for `skipped_io` workspaces) checks `!disk_matches_ring_root`
+  before `require_published_cache` and calls `try_abandon_replaced_root_under_flock_within`
+  (`LiveOnly`, bounded by the remaining drain deadline) so a persistently broken
+  replacement `.meridian` surfaces `IoError` (never wedging quiesce in
+  `WorkspaceBusy`) while a healthy replacement honestly abandons dead old-root
+  holes/debt before returning `WorkspaceBusy`; on an intact root it refuses `WorkspaceBusy` only
   on open holes, deadline expiry with live debt, or a retryable fault whose
   path still carries live debt in `watch.debt` (never on non-debt
   `watch.behind` faults or lasting retain faults), returning `Ok` when no holes
