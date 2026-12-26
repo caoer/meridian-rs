@@ -20761,7 +20761,6 @@ mod engine_tests {
 
         let store = reg.sql_store(&ws).expect("open store");
         let file_id_cell = store.lock().unwrap().file_identity();
-        let old_id = file_id_cell.get();
         store
             .lock()
             .unwrap()
@@ -20793,7 +20792,8 @@ mod engine_tests {
             new_id, disk_id,
             "shared SqlFileIdentity must match recreated inode"
         );
-        let _ = old_id;
+        #[cfg(not(unix))]
+        let _ = (new_id, disk_id);
 
         // Close without checkpoint so WAL replay proves new WAL survived old drop.
         store.lock().unwrap().prepare_close_without_checkpoint();
@@ -20848,10 +20848,7 @@ mod engine_tests {
         let reg_bg = Arc::clone(&reg);
         let start = Instant::now();
         let handle = std::thread::spawn(move || {
-            reg_bg.checkpoint_dirty_sql_stores_unquiesced(
-                Duration::from_secs(5),
-                Duration::from_secs(5),
-            )
+            reg_bg.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(5))
         });
         std::thread::sleep(Duration::from_millis(60));
         let promoted = reg.sql_store(&ws).expect("re-promote s1 into sql_stores");
@@ -20887,7 +20884,7 @@ mod engine_tests {
         let drop_thread_hook = Arc::clone(&drop_thread);
         s1.lock()
             .unwrap()
-            .set_before_close_for_test(Box::new(move || {
+            .set_before_close_hook(view::store::SqlCloseHook::new(move || {
                 *drop_thread_hook.lock().unwrap() = Some(std::thread::current().id());
             }));
 
