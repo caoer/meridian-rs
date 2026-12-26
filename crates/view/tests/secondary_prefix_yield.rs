@@ -38,16 +38,14 @@ fn anchor_fp(d: &Document, anchor_id: &str) -> String {
 }
 
 fn lock_block(object: &str, anchor_id: &str, fp: &str) -> String {
-    format!(
-        "```meridian-lock\n\
-         version: 1\n\
-         pins:\n\
-         - object: {object}\n\
-           path: [\"^{anchor_id}\"]\n\
-           fingerprint: {fp}\n\
-           hash: 0123456789abcdef0123456789abcdef01234567\n\
-         ```\n"
-    )
+    let mut l = lock::Lock::new();
+    l.upsert_pin(lock::PinEntry::new(
+        object,
+        "0123456789abcdef0123456789abcdef01234567",
+        lock::Selector::Path(vec![format!("^{anchor_id}")]),
+        fp,
+    ));
+    format!("{}\n", lock::render(&l))
 }
 
 /// Build a corpus with:

@@ -91,16 +91,16 @@ fn daemon_honors_secondary_prefix_across_links_pins_walk_and_sql() {
     .expect("non-empty span")
     .into_string();
 
+    let mut lock_file = lock::Lock::new();
+    lock_file.upsert_pin(lock::PinEntry::new(
+        "a1b2c3d4",
+        "0123456789abcdef0123456789abcdef01234567",
+        lock::Selector::Path(vec!["^n1".to_owned()]),
+        active_fp,
+    ));
     let sibling_body = format!(
-        "---\ntype: memo\n---\n# Sibling\n\nSee [[a1b2c3d4]].\n\n\
-         ```meridian-lock\n\
-         version: 1\n\
-         pins:\n\
-         - object: a1b2c3d4\n\
-           path: [\"^n1\"]\n\
-           fingerprint: {active_fp}\n\
-           hash: 0123456789abcdef0123456789abcdef01234567\n\
-         ```\n"
+        "---\ntype: memo\n---\n# Sibling\n\nSee [[a1b2c3d4]].\n\n{}\n",
+        lock::render(&lock_file)
     );
 
     write(&ws, "live/a1b2c3d4/a1b2c3d4.md", active_body);
