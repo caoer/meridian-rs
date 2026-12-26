@@ -417,7 +417,7 @@ fn key_mismatch(row: &Row, selector: &ReadSel, fact: &PinFact) -> Option<String>
 impl Run<'_> {
     /// Pass 0: one dry pin per row carrying its recorded fingerprint. `pin_proof_required` is the
     /// drift signal; the drifted row is rehearsed again proofless, so a refusal it would meet at
-    /// the live pass is reported now. Writes nothing. Shares one busy-retry deadline across all
+    /// the live pass is reported now. Writes nothing. Shares one busy-retry budget across all
     /// rows and stops immediately on `workspace_busy` so an N-pin page never multiplies the wait.
     fn rehearse(&mut self, door: &mut SocketDoor) {
         let mut busy_stop: Option<usize> = None;

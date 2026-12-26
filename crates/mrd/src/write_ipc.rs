@@ -253,8 +253,9 @@ pub(crate) fn call_with_shared_budget(
                     return Err(err);
                 }
                 let wait = jittered_wait(&mut rng, backoff).min(left);
+                let sleep_started = Instant::now();
                 std::thread::sleep(wait);
-                budget.spent = budget.spent.saturating_add(wait);
+                budget.spent = budget.spent.saturating_add(sleep_started.elapsed());
                 let ceil = if budget.spent > DEFAULT_BUSY_WAIT {
                     BUSY_HOLD_RETRY_CEIL
                 } else {

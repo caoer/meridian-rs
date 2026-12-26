@@ -1271,19 +1271,7 @@ fn commit(
             }
         }
         Err(error) => {
-            let path = script_path_summary(&paths);
-            crate::server::log_refused_write(
-                "script",
-                &path,
-                &error,
-                Rev::V3,
-                commit_started.elapsed(),
-                Some(ws),
-                crate::server::RefusedWriteMeta {
-                    peer_pid: request.peer_pid,
-                    actor: request.actor.as_deref().filter(|s| !s.is_empty()),
-                },
-            );
+            log_script_commit_refusal(ws, &paths, request, &error, commit_started.elapsed());
             let raw = v3_error_raw(&error);
             if matches!(error.code, ErrorCode::RootMismatch) {
                 CommitLeg::Conflict(raw)
@@ -1292,6 +1280,28 @@ fn commit(
             }
         }
     }
+}
+
+fn log_script_commit_refusal(
+    ws: &Path,
+    paths: &[String],
+    request: &ScriptArgs,
+    error: &ErrorBody,
+    elapsed: Duration,
+) {
+    let path = script_path_summary(paths);
+    crate::server::log_refused_write(
+        "script",
+        &path,
+        error,
+        Rev::V3,
+        elapsed,
+        Some(ws),
+        crate::server::RefusedWriteMeta {
+            peer_pid: request.peer_pid,
+            actor: request.actor.as_deref().filter(|s| !s.is_empty()),
+        },
+    );
 }
 
 /// The armed list grouped into §4.4 set members: one entry per distinct
@@ -3667,6 +3677,7 @@ sleep 0.5
             now: None,
             invocation: "scr-t1".to_owned(),
             token_count_endpoint: None,
+            peer_pid: None,
             run_seq: std::cell::Cell::new(0),
             reads_seen: std::cell::Cell::new(0),
             acts: std::cell::RefCell::new(Vec::new()),
