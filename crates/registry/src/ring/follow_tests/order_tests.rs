@@ -6479,3 +6479,49 @@ fn pr751_r2_p1_prime_debits_door_observation_queueing_waits_and_p2_wouldblock_re
         );
     }
 }
+
+/// PR #751 R3 P1 (`crates/registry/src/registry.rs:2181`):
+/// `door_observation_with_wait` passes `ApplyMode::SkipOnSweepFloor` into
+/// `apply_pending_and_lock_timed`; the initial `Mutex<DomainCache>` wait in
+/// that arm must use `lock_within_timed` so contention on `cache` is recorded
+/// in `obs_wait` and debited from `cycle_prime`'s `wait_remaining`.
+#[cfg(unix)]
+#[test]
+fn pr751_r3_p1_skip_on_sweep_floor_initial_memo_lock_debited() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws-skip-sweep-floor-lock-debit");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.md"), body("a.md", 0)).unwrap();
+    let mut config = crate::Config::for_cache_root(dir.path().join("cache"));
+    config.socket_path = dir.path().join("daemon.sock");
+    config.state_path = dir.path().join("state.json");
+    let registry = crate::in_process_registry(&config).unwrap();
+    let ws_root = fs::WorkspaceRoot(std::fs::canonicalize(&ws).unwrap());
+    let cache = registry.domain_cache(&ws_root.0);
+    let _ = observe(&registry, &ws_root, &cache);
+
+    let (res, obs_wait) = std::thread::scope(|scope| {
+        let reg_ref = &registry;
+        let ws_ref = &ws_root;
+        let cache_ref = &cache;
+        let memo_guard = cache.lock().unwrap();
+        let handle = scope.spawn(move || {
+            reg_ref.door_observation_with_wait(
+                &ws_ref.0,
+                cache_ref,
+                crate::registry::DOOR_COOKIE_TIMEOUT,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        drop(memo_guard);
+        handle.join().unwrap()
+    });
+
+    res.expect("door_observation_with_wait must succeed once memo lock is released");
+    assert!(
+        obs_wait >= Duration::from_millis(80),
+        "PR #751 R3 P1 (registry.rs:2181): SkipOnSweepFloor initial Mutex<DomainCache> wait \
+         (~120ms) must be recorded in door_observation_with_wait's queueing_wait \
+         (obs_wait={obs_wait:?})"
+    );
+}
