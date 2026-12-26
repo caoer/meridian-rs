@@ -3940,12 +3940,20 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
             .door_observation_vouched_strict(&self.ws_root.0, self.cache, budget, expected)
     }
 
-    fn note_dirty(&self, paths: &[&std::path::Path]) {
-        if let Some((published, Some(feed))) = self.registry.published_memo(&self.ws_root.0)
-            && Arc::ptr_eq(&published, self.cache)
-        {
-            feed.note_dirty(paths.iter().copied());
+    fn barrier_dirty_hint(&self) -> Option<Box<dyn wire_serve::write::BarrierDirtyHint>> {
+        struct FeedDirtyHint(Arc<crate::feed::WorkspaceFeed>);
+
+        impl wire_serve::write::BarrierDirtyHint for FeedDirtyHint {
+            fn note_dirty_under_memo(&self, paths: &[&std::path::Path]) {
+                self.0.note_dirty(paths.iter().copied());
+            }
         }
+
+        self.registry
+            .feed_of(&self.ws_root.0, self.cache)
+            .map(|feed| {
+                Box::new(FeedDirtyHint(feed)) as Box<dyn wire_serve::write::BarrierDirtyHint>
+            })
     }
 }
 
