@@ -3745,7 +3745,16 @@ impl SqlStore {
         match Self::open_limited_with_max_threads(&self.file, self.memory_limit, self.max_threads) {
             Ok(next) => self.replace_instance(next),
             Err(err) => {
-                self.sync_identity_after_failed_reopen();
+                // `open_limited_with_max_threads` never unlinks `&self.file` on
+                // pre-recreate lock or memory-limit errors; only refresh
+                // `opened_file_id` when the failure could have reached
+                // `Self::recreate`.
+                if !matches!(
+                    err,
+                    ViewError::Duckdb(ref e) if is_lock_error(e) || is_memory_limit_error(e)
+                ) {
+                    self.sync_identity_after_failed_reopen();
+                }
                 Err(err)
             }
         }
@@ -8272,6 +8281,10 @@ pub(crate) mod tests {
         let mut store = SqlStore::open(&file).expect("open");
         sync_ambient(&mut store, &docs, "b3a:v1");
         let old_id = store.file_identity().get();
+        // Hold an open fd on the old inode so the filesystem cannot recycle its
+        // inode number for the recreated file immediately after unlink.
+        #[cfg(unix)]
+        let _pin_old_inode = std::fs::File::open(&file).expect("pin old inode");
 
         // Force `Self::recreate` to fail inside `adopt_base` (`SET memory_limit='1KiB'`)
         // AFTER `Self::recreate` has already unlinked `old_id` and created a new inode.

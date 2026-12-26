@@ -6833,10 +6833,13 @@ impl Registry {
                 // exists — even on a different/unlinked inode, because DuckDB
                 // accesses `.wal` and `recover_retired`/`recreate` by path.
                 if let Some(entries) = closing.get(workspace) {
-                    // 1. Closing-first: any handle already mid-Drop (`upgrade() == None`).
+                    // 1. Closing-first: any handle already mid-Drop (`strong_count == 0`).
+                    //    Never call `Weak::upgrade()` here: dropping a temporary `Arc`
+                    //    if the last external caller releases concurrently would run
+                    //    `SqlStore::drop` (and shutdown `CHECKPOINT`) under these locks.
                     if let Some(wait_close) = entries
                         .iter()
-                        .find(|entry| entry.store.upgrade().is_none())
+                        .find(|entry| entry.store.strong_count() == 0)
                         .map(|entry| Arc::clone(&entry.flight))
                     {
                         if require_registered_and_existing {
@@ -6854,16 +6857,17 @@ impl Registry {
                         continue;
                     }
                     // 2. Single live same-inode detached handle (Unix only, live
-                    //    `SqlStore::opened_file_id` matching disk): reuse and
-                    //    re-promote into `sql_stores` when registered.
+                    //    `SqlStore::opened_file_id` matching disk): evaluate the
+                    //    full predicate BEFORE calling `Weak::upgrade()` so a
+                    //    rejected entry is never upgraded and dropped under lock.
                     let current_file_id = self.sql_file_identity(workspace);
                     let single_same_inode = if entries.len() == 1 {
                         let entry = &entries[0];
-                        entry.store.upgrade().filter(|_| {
-                            !entry.fencer.is_fenced()
-                                && current_file_id.is_some()
-                                && entry.file_id.get() == current_file_id
-                        })
+                        (!entry.fencer.is_fenced()
+                            && current_file_id.is_some()
+                            && entry.file_id.get() == current_file_id)
+                            .then(|| entry.store.upgrade())
+                            .flatten()
                     } else {
                         None
                     };
@@ -6966,14 +6970,15 @@ impl Registry {
                     }
                     // 3. Any live detached handle on a different/unlinked inode
                     //    (or unknown/non-Unix identity, or multiple entries):
-                    //    fence it lock-free so active writers/reopens stop
-                    //    immediately, then wait off-lock for its `SqlStore::drop`
-                    //    to return before opening a fresh store at this path.
-                    let wait_entry = &entries[0];
-                    wait_entry
-                        .fencer
-                        .fence("sql cache drawer replaced or unregistered; awaiting teardown");
-                    let wait_close = Arc::clone(&wait_entry.flight);
+                    //    fence every detached entry lock-free so active writers
+                    //    and reopens stop immediately, then wait off-lock for
+                    //    `SqlStore::drop` to return before opening a fresh store.
+                    for entry in entries {
+                        entry
+                            .fencer
+                            .fence("sql cache drawer replaced or unregistered; awaiting teardown");
+                    }
+                    let wait_close = Arc::clone(&entries[0].flight);
                     if require_registered_and_existing {
                         return Err(SqlStoreError::View(view::ViewError::Io(io::Error::new(
                             io::ErrorKind::WouldBlock,
@@ -22230,5 +22235,87 @@ mod engine_tests {
                 .expect("unregister must complete once closing-barrier drop finishes")
         );
         unreg_thread.join().unwrap();
+    }
+
+    /// PR #701 R6 P1 (`registry.rs:6839,6862`): `sql_store_inner` must NEVER
+    /// drop the last `Arc<Mutex<SqlStore>>` (even a temporary from
+    /// `Weak::upgrade()`) while holding `sql_stores`, `sql_opening`, or
+    /// `sql_closing`.
+    #[test]
+    fn sql_store_inner_never_drops_last_arc_under_registry_locks() {
+        use std::sync::atomic::AtomicBool;
+
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = workspace::canonicalize(&write_ws(home.path(), &[("a.md", "# A\n")])).unwrap();
+        reg.register(&ws);
+
+        let dropped_under_lock = Arc::new(AtomicBool::new(false));
+        for _ in 0..4 {
+            let s1 = reg.sql_store(&ws).expect("open s1");
+            let reg_hook = Arc::clone(&reg);
+            let flag_hook = Arc::clone(&dropped_under_lock);
+            s1.lock()
+                .unwrap()
+                .set_before_close_hook(view::store::SqlCloseHook::new(move || {
+                    if reg_hook.sql_stores.try_lock().is_err()
+                        || reg_hook.sql_closing.try_lock().is_err()
+                    {
+                        flag_hook.store(true, Ordering::SeqCst);
+                    }
+                }));
+
+            assert!(reg.unregister(&ws));
+            reg.register(&ws);
+            s1.lock().unwrap().fencer().fence("test R6 P1");
+
+            // Duplicate the fenced DetachedSqlHandle in `sql_closing[ws]` so
+            // scanning `entries` via `Weak::upgrade()` bumps `strong_count`
+            // from 1 -> 2 repeatedly while holding `sql_stores`/`sql_closing`.
+            {
+                let mut closing = reg.sql_closing.lock().unwrap();
+                let entries = closing.get_mut(&ws).expect("detached entry present");
+                let sample = entries.pop().expect("entry");
+                for _ in 0..20_000 {
+                    entries.push(DetachedSqlHandle {
+                        file_id: sample.file_id.clone(),
+                        fencer: sample.fencer.clone(),
+                        store: sample.store.clone(),
+                        snapshots: sample.snapshots.clone(),
+                        flight: Arc::clone(&sample.flight),
+                    });
+                }
+            }
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let reg_bg = Arc::clone(&reg);
+            let ws_bg = ws.clone();
+            let b_bg = Arc::clone(&barrier);
+            let caller = std::thread::spawn(move || {
+                b_bg.wait();
+                let _ = reg_bg.sql_store_until(
+                    &ws_bg,
+                    &|| false,
+                    Some(Instant::now() + Duration::from_millis(200)),
+                );
+            });
+            barrier.wait();
+            // Wait until `sql_store_inner` temporarily upgrades `s1` under lock
+            // (strong_count 1 -> 2), then drop our reference so the temporary
+            // upgrade drops the last Arc synchronously while locks are held.
+            let spin_deadline = Instant::now() + Duration::from_millis(80);
+            while Arc::strong_count(&s1) == 1 && Instant::now() < spin_deadline {
+                std::hint::spin_loop();
+            }
+            drop(s1);
+            caller.join().unwrap();
+
+            assert!(
+                !dropped_under_lock.load(Ordering::SeqCst),
+                "sql_store_inner must NEVER drop the last Arc<Mutex<SqlStore>> while holding sql_stores/sql_closing"
+            );
+            let _ = reg.unregister(&ws);
+            reg.register(&ws);
+        }
     }
 }
