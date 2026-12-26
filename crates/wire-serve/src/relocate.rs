@@ -6640,7 +6640,7 @@ mod tests {
         write(&root, "b/one.md", "[[d/x/old]]\n[[x/old]]\n");
         let err = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap_err();
         assert_eq!(err.code, ErrorCode::IoError);
-        let msg = err.message.as_deref().unwrap_or("");
+        let msg = err.cause.as_deref().unwrap_or("");
         assert!(
             msg.contains("b/one.md") && msg.contains(MOVE_JOURNAL_DIR),
             "fail-closed refusal must name path and journal: {msg}"
@@ -6790,7 +6790,7 @@ mod tests {
 
         let err_bad = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap_err();
         assert_eq!(err_bad.code, ErrorCode::IoError);
-        let bad_msg = err_bad.message.as_deref().unwrap_or("");
+        let bad_msg = err_bad.cause.as_deref().unwrap_or("");
         assert!(
             bad_msg.contains("b/one.md") && bad_msg.contains(MOVE_JOURNAL_DIR),
             "malformed pending must fail closed naming path and journal: {bad_msg}"
