@@ -190,7 +190,7 @@ fn requeue_commit_paths_apply_must_not_return_non_collapsing_members() {
                 vec![PathBuf::from("notes/other.md")],
                 "concurrently overlaid path must be requeued"
             );
-            assert!(requeue_prefixes.is_empty());
+            assert_eq!(requeue_prefixes, Vec::<PathBuf>::new());
             assert!(
                 applied.collapses_doubt(),
                 "commit_paths_apply with non-empty requeue_dirty must NOT return non-collapsing {applied:?}"
@@ -678,6 +678,7 @@ fn requeue_removed_prefix_does_not_note_concurrent_prefix_window() {
 /// containing the deleted `sub/unseen.md`, must refuse a guarded write on the
 /// phantom root, and must admit a guarded write on the true disk root.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn requeue_removed_prefix_in_flight_sweep_never_vouches_deleted_file() {
     let home = tempfile::tempdir().unwrap();
     let reg = registry_in(home.path());
