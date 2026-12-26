@@ -8850,6 +8850,42 @@ impl Registry {
         })
     }
 
+    /// Pre-warm the feed-maintained `.base` snapshot and out-of-domain link
+    /// fallback index beside a serving resident during succession
+    /// (`tasks/first-sql-after-takeover-slow`).
+    ///
+    /// Runs only for workspaces with a live feed and an existing on-disk
+    /// `sql.duckdb` cache (never opens `DuckDB` before handover), using a
+    /// non-doubting cookie probe so a slow desk cannot trip §6.7 holdoff.
+    /// Latency only: errors are ignored so succession never fails on it.
+    pub(crate) fn prewarm_sql_planes(&self, workspace: &Path) {
+        if fs::caller::check().is_err() || self.live_feed(workspace).is_none() {
+            return;
+        }
+        let sql_path =
+            cache::drawer_dir(&self.cache_root, workspace).join(view::store::SQL_CACHE_FILENAME);
+        if !sql_path.is_file() {
+            return;
+        }
+        let root = fs::WorkspaceRoot(workspace.to_path_buf());
+        let Ok(domain) = fs::domain::Domain::load(&root) else {
+            return;
+        };
+        let barrier = self.cookie_barrier_as(workspace, DOOR_COOKIE_TIMEOUT, false);
+        if barrier != Some(feed::CookieOutcome::Seen) || fs::caller::check().is_err() {
+            return;
+        }
+        let base_span = timing::op::phase("warm.base_walk");
+        let _ = self.base_walk_with_barrier(workspace, &domain, barrier, false);
+        base_span.stop();
+        if fs::caller::check().is_err() {
+            return;
+        }
+        let excl_span = timing::op::phase("warm.exclusion");
+        let _ = self.exclusion_index_with_barrier(workspace, &domain, barrier, false);
+        excl_span.stop();
+    }
+
     #[cfg(test)]
     pub(crate) fn base_flight_waits(&self) -> u64 {
         self.base_flights.waits.load(Ordering::SeqCst)
@@ -17601,6 +17637,86 @@ mod engine_tests {
                 feed::Pending::All(feed::RescanCause::InstanceChange)
             ),
             "Pending::All(InstanceChange) must remain requeued for an unlocked pass"
+        );
+    }
+
+    /// `prewarm_sql_planes` skips workspaces without an on-disk `sql.duckdb`,
+    /// and when `sql.duckdb` exists populates both feed-maintained secondary
+    /// planes (`.base` snapshot and out-of-domain link fallback index) so the
+    /// first post-takeover `sql` call hits `PlanePlan::Reuse` without walking.
+    #[test]
+    fn prewarm_sql_planes_populates_base_and_exclusion_when_sql_cache_exists_and_skips_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            ws.join("notes.base"),
+            "views:\n  - type: table\n    name: all\n",
+        )
+        .unwrap();
+        fs::write(ws.join("extra.txt"), "non-markdown\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let root = ::fs::WorkspaceRoot(canonical.clone());
+        let domain = ::fs::domain::Domain::load(&root).unwrap();
+
+        // 1. Without an on-disk `sql.duckdb`, `prewarm_sql_planes` must be a no-op.
+        let reg1 = Registry::new(
+            crate::state::StateStore::new(dir.path().join("state1.json")),
+            cache_dir.clone(),
+            Vec::new(),
+        );
+        reg1.register(&canonical);
+        reg1.warm_or_build(&canonical).unwrap();
+        reg1.prewarm_sql_planes(&canonical);
+        let feed1 = reg1.live_feed(&canonical).expect("live feed after warm");
+        assert!(
+            matches!(
+                feed1.plan_base_walk(&domain),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "prewarm_sql_planes must skip base walk when sql.duckdb does not exist"
+        );
+        assert!(
+            matches!(
+                feed1.plan_exclusion_index(&domain),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "prewarm_sql_planes must skip exclusion walk when sql.duckdb does not exist"
+        );
+
+        // Create `sql.duckdb` on disk and close it (simulating prior daemon).
+        let _ = reg1.sql_store(&canonical).unwrap();
+        assert!(reg1.close_sql_stores());
+        drop(reg1);
+
+        // 2. On a fresh successor registry sharing `cache_dir`, `prewarm_sql_planes`
+        //    must populate both planes to `PlanePlan::Reuse` before any `sql` call.
+        let reg2 = Registry::new(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+        );
+        reg2.register(&canonical);
+        reg2.warm_or_build(&canonical).unwrap();
+        reg2.prewarm_sql_planes(&canonical);
+        let feed2 = reg2.live_feed(&canonical).expect("live feed on successor");
+        assert!(
+            matches!(feed2.plan_base_walk(&domain), feed::PlanePlan::Reuse { .. }),
+            "prewarm_sql_planes must leave base_walk in PlanePlan::Reuse"
+        );
+        assert!(
+            matches!(
+                feed2.plan_exclusion_index(&domain),
+                feed::PlanePlan::Reuse { .. }
+            ),
+            "prewarm_sql_planes must leave exclusion_index in PlanePlan::Reuse"
+        );
+        assert!(
+            reg2.open_sql_workspaces().is_empty(),
+            "prewarm_sql_planes must never open DuckDB before handover"
         );
     }
 }
