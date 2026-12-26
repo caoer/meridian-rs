@@ -2280,6 +2280,127 @@ fn apply_rebaseline_unlocked_inner<'a>(
     Ok((memo, Some(outcome), cleanup))
 }
 
+/// Minimum remaining caller budget required before launching another unlocked
+/// apply retry (`Applied::Requeued` or `CommitPathsOutcome::Retry`). When a
+/// bounded caller has less than this left, keeping the already-held memo and
+/// returning cleanly beats dropping `memo` for an off-lock read whose re-lock
+/// would expire with `WouldBlock`.
+const UNLOCKED_APPLY_RETRY_MIN_BUDGET: Duration = Duration::from_millis(50);
+
+struct AppliedFlush<'a> {
+    feed: &'a feed::WorkspaceFeed,
+    count: u64,
+}
+
+impl AppliedFlush<'_> {
+    fn add(&mut self, n: u64) {
+        self.count = self.count.saturating_add(n);
+    }
+
+    fn take(&mut self) -> u64 {
+        std::mem::take(&mut self.count)
+    }
+}
+
+impl Drop for AppliedFlush<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.feed.note_applied(self.count);
+        }
+    }
+}
+
+enum RetryLookedOutcome {
+    Ready {
+        paths: Vec<PathBuf>,
+        prefixes: Vec<PathBuf>,
+    },
+    OverflowSweep(feed::Applied),
+    RefuseWouldBlock(&'static str),
+}
+
+/// Re-diff drained unwatched listings against the updated `memo` and enforce
+/// `ApplyMode::BoundedNonCollapsing` / `ApplyMode::NonCollapsing` caps before
+/// retrying an unlocked paths apply.
+fn merge_looked_for_retry(
+    feed: &feed::WorkspaceFeed,
+    memo: &mut fs::DomainCache,
+    looked: &mut feed::UnwatchedLooked,
+    mut paths: Vec<PathBuf>,
+    prefixes: Vec<PathBuf>,
+    bounded: bool,
+    refuse_collapse: bool,
+) -> RetryLookedOutcome {
+    if !looked.is_empty() {
+        if memo.overlay_scope().is_err() {
+            if bounded || refuse_collapse {
+                feed.restore_unwatched_looked(std::mem::take(looked));
+                feed.requeue_pending(feed::Pending::Updates {
+                    paths,
+                    removed_prefixes: prefixes,
+                });
+                return RetryLookedOutcome::RefuseWouldBlock(
+                    "refusing cold-memo apply retry under bounded/quiesced apply",
+                );
+            }
+            if memo.sweep_in_flight() {
+                memo.feed_gen().note_loss("cold-sweep-unwatched-look");
+            }
+            *looked = feed::UnwatchedLooked::default();
+        } else {
+            let extra = feed.diff_looked_against_memo(memo, looked);
+            if !extra.is_empty() {
+                let mut merged: BTreeSet<PathBuf> = paths.iter().cloned().collect();
+                merged.extend(extra);
+                if merged.len().saturating_add(prefixes.len()) > feed::DIRTY_CAP {
+                    if bounded || refuse_collapse {
+                        // `restore_unwatched_looked` keeps `extra` derivable from
+                        // `looked`; requeuing only original `paths` + `prefixes`
+                        // avoids overflowing `DIRTY_CAP` inside `requeue_pending`.
+                        feed.restore_unwatched_looked(std::mem::take(looked));
+                        feed.requeue_pending(feed::Pending::Updates {
+                            paths,
+                            removed_prefixes: prefixes,
+                        });
+                        return RetryLookedOutcome::RefuseWouldBlock(
+                            "refusing DIRTY_CAP overflow under bounded/quiesced apply",
+                        );
+                    }
+                    feed.bump_unwatched_epoch();
+                    memo.feed_gen()
+                        .note_loss(feed::RescanCause::Overflow.name());
+                    return RetryLookedOutcome::OverflowSweep(feed::Applied::Sweep(
+                        feed::RescanCause::Overflow,
+                    ));
+                }
+                if bounded && (!prefixes.is_empty() || merged.len() > MAX_VOUCH_DIRTY_PATHS) {
+                    feed.restore_unwatched_looked(std::mem::take(looked));
+                    feed.requeue_pending(feed::Pending::Updates {
+                        paths,
+                        removed_prefixes: prefixes,
+                    });
+                    return RetryLookedOutcome::RefuseWouldBlock(
+                        "refusing bounded apply retry with unbounded paths or removed prefixes",
+                    );
+                }
+                feed.bump_unwatched_epoch();
+                paths = merged.into_iter().collect();
+            }
+        }
+    }
+    if bounded && (!prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS) {
+        feed.restore_unwatched_looked(std::mem::take(looked));
+        feed.requeue_pending(feed::Pending::Updates {
+            paths,
+            removed_prefixes: prefixes,
+        });
+        return RetryLookedOutcome::RefuseWouldBlock(
+            "refusing bounded apply retry with unbounded paths or removed prefixes",
+        );
+    }
+    RetryLookedOutcome::Ready { paths, prefixes }
+}
+
 #[allow(clippy::too_many_lines)]
 #[expect(
     clippy::too_many_arguments,
@@ -2310,6 +2431,7 @@ fn apply_paths_unlocked_inner<'a>(
         ApplyMode::NonCollapsing | ApplyMode::BoundedNonCollapsing
     );
     let bounded = mode == ApplyMode::BoundedNonCollapsing;
+    let mut applied_acc = AppliedFlush { feed, count: 0 };
     for attempt in 0..MAX_UNLOCKED_APPLY_ATTEMPTS {
         let mut rollback = PendingRollback {
             feed,
@@ -2355,106 +2477,119 @@ fn apply_paths_unlocked_inner<'a>(
         }
         rollback.pending = None;
         looked = std::mem::take(&mut rollback.looked);
+        let has_retry_attempt = attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS;
+        let has_retry_budget = left().is_none_or(|rem| rem >= UNLOCKED_APPLY_RETRY_MIN_BUDGET);
+        let can_retry = has_retry_attempt && has_retry_budget;
         match feed::commit_paths_apply(&mut memo, out) {
+            feed::CommitPathsOutcome::Done {
+                applied: feed::Applied::Requeued(n),
+                requeue_dirty,
+                requeue_prefixes,
+            } if can_retry => {
+                applied_acc.add(n);
+                match merge_looked_for_retry(
+                    feed,
+                    &mut memo,
+                    &mut looked,
+                    requeue_dirty,
+                    requeue_prefixes,
+                    bounded,
+                    refuse_collapse,
+                ) {
+                    RetryLookedOutcome::Ready { paths, prefixes } => {
+                        cur_paths = paths;
+                        cur_prefixes = prefixes;
+                        held_memo = Some(memo);
+                    }
+                    RetryLookedOutcome::OverflowSweep(outcome) => {
+                        record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+                        return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
+                    }
+                    RetryLookedOutcome::RefuseWouldBlock(msg) => {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, msg));
+                    }
+                }
+            }
             feed::CommitPathsOutcome::Done {
                 applied,
                 requeue_dirty,
+                requeue_prefixes,
             } => {
+                let applied = match applied {
+                    feed::Applied::Members(n) => {
+                        feed::Applied::Members(applied_acc.take().saturating_add(n))
+                    }
+                    feed::Applied::Requeued(n) => {
+                        feed::Applied::Requeued(applied_acc.take().saturating_add(n))
+                    }
+                    other => other,
+                };
                 if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
                 } else if matches!(applied, feed::Applied::Requeued(_)) {
                     feed.restore_unwatched_looked(looked);
                 }
-                feed.requeue_dirty(requeue_dirty);
+                if !requeue_dirty.is_empty() || !requeue_prefixes.is_empty() {
+                    feed.requeue_pending(feed::Pending::Updates {
+                        paths: requeue_dirty,
+                        removed_prefixes: requeue_prefixes,
+                    });
+                }
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
                 return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
             }
             feed::CommitPathsOutcome::Retry {
-                mut paths,
+                paths,
                 kept_prefixes,
-            } if attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS => {
-                if !looked.is_empty() {
-                    if memo.overlay_scope().is_err() {
-                        if bounded || refuse_collapse {
-                            feed.restore_unwatched_looked(looked);
-                            feed.requeue_pending(feed::Pending::Updates {
-                                paths,
-                                removed_prefixes: kept_prefixes,
-                            });
-                            return Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "refusing cold-memo apply retry under bounded/quiesced apply",
-                            ));
-                        }
-                        if memo.sweep_in_flight() {
-                            memo.feed_gen().note_loss("cold-sweep-unwatched-look");
-                        }
-                        looked = feed::UnwatchedLooked::default();
-                    } else {
-                        let extra = feed.diff_looked_against_memo(&mut memo, &looked);
-                        if !extra.is_empty() {
-                            let mut merged: BTreeSet<PathBuf> = paths.iter().cloned().collect();
-                            merged.extend(extra);
-                            if merged.len().saturating_add(kept_prefixes.len()) > feed::DIRTY_CAP {
-                                if bounded || refuse_collapse {
-                                    // `restore_unwatched_looked` keeps `extra` derivable from
-                                    // `looked`; requeuing only original `paths` + `kept_prefixes`
-                                    // avoids overflowing `DIRTY_CAP` inside `requeue_pending`.
-                                    feed.restore_unwatched_looked(looked);
-                                    feed.requeue_pending(feed::Pending::Updates {
-                                        paths,
-                                        removed_prefixes: kept_prefixes,
-                                    });
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::WouldBlock,
-                                        "refusing DIRTY_CAP overflow under bounded/quiesced apply",
-                                    ));
-                                }
-                                feed.bump_unwatched_epoch();
-                                memo.feed_gen()
-                                    .note_loss(feed::RescanCause::Overflow.name());
-                                let outcome = feed::Applied::Sweep(feed::RescanCause::Overflow);
-                                record_apply_outcome(workspace, feed, &outcome, was_pending_all);
-                                return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
-                            }
-                            if bounded
-                                && (!kept_prefixes.is_empty()
-                                    || merged.len() > MAX_VOUCH_DIRTY_PATHS)
-                            {
-                                feed.restore_unwatched_looked(looked);
-                                feed.requeue_pending(feed::Pending::Updates {
-                                    paths,
-                                    removed_prefixes: kept_prefixes,
-                                });
-                                return Err(io::Error::new(
-                                    io::ErrorKind::WouldBlock,
-                                    "refusing bounded apply retry with unbounded paths or removed prefixes",
-                                ));
-                            }
-                            feed.bump_unwatched_epoch();
-                            paths = merged.into_iter().collect();
-                        }
+            } if can_retry => {
+                match merge_looked_for_retry(
+                    feed,
+                    &mut memo,
+                    &mut looked,
+                    paths,
+                    kept_prefixes,
+                    bounded,
+                    refuse_collapse,
+                ) {
+                    RetryLookedOutcome::Ready { paths, prefixes } => {
+                        cur_paths = paths;
+                        cur_prefixes = prefixes;
+                        held_memo = Some(memo);
+                    }
+                    RetryLookedOutcome::OverflowSweep(outcome) => {
+                        record_apply_outcome(workspace, feed, &outcome, was_pending_all);
+                        return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
+                    }
+                    RetryLookedOutcome::RefuseWouldBlock(msg) => {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, msg));
                     }
                 }
-                if bounded && (!kept_prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS) {
-                    feed.restore_unwatched_looked(looked);
+            }
+            feed::CommitPathsOutcome::Retry {
+                paths,
+                kept_prefixes,
+            } if has_retry_attempt => {
+                if !kept_prefixes.is_empty() && memo.sweep_in_flight() {
+                    memo.feed_gen().note_loss("requeue-removed-prefix");
+                }
+                if !paths.is_empty() || !kept_prefixes.is_empty() {
                     feed.requeue_pending(feed::Pending::Updates {
                         paths,
                         removed_prefixes: kept_prefixes,
                     });
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "refusing bounded apply retry with unbounded paths or removed prefixes",
-                    ));
                 }
-                cur_paths = paths;
-                cur_prefixes = kept_prefixes;
-                held_memo = Some(memo);
+                feed.restore_unwatched_looked(looked);
+                let applied = feed::Applied::Requeued(applied_acc.take());
+                record_apply_outcome(workspace, feed, &applied, was_pending_all);
+                return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
             }
             feed::CommitPathsOutcome::Retry {
                 paths,
                 kept_prefixes,
             } => {
+                if !kept_prefixes.is_empty() && memo.sweep_in_flight() {
+                    memo.feed_gen().note_loss("requeue-removed-prefix");
+                }
                 feed.requeue_pending(feed::Pending::Updates {
                     paths,
                     removed_prefixes: kept_prefixes,
@@ -17993,15 +18128,21 @@ mod engine_tests {
         let b2_digest = model::leaf_digest(&b2_bytes);
         let b2_root = out.committed.expect("real splice").delta.root_after.0;
 
-        // Release Caller A: commit must detect x.md in recent_overlays_since,
-        // drop stale B1 rather than regressing B2, and refuse to vouch the
-        // partial/requeued pass as current (`!vouched_a`), falling through to
-        // observe B2 on disk.
+        // Release Caller A: attempt 0 detects x.md in recent_overlays_since and
+        // skips stale B1 rather than regressing B2; attempt 1 retries x.md
+        // under the same apply_gate hold, reads B2 on disk as an echo, and
+        // vouches B2 without triggering a full-corpus floor sweep.
+        let sweeps_before = cache.lock().unwrap().sweeps();
         let _ = release_tx.send(());
         let (after_a_root, vouched_a) = caller_a.join().unwrap().unwrap();
         assert!(
-            !vouched_a,
-            "requeueing skipped x.md must not vouch the pass as current"
+            vouched_a,
+            "transient 1-file overlay must retry inside apply_paths_unlocked_inner and vouch B2"
+        );
+        assert_eq!(
+            cache.lock().unwrap().sweeps(),
+            sweeps_before,
+            "transient 1-file overlay must not escalate to a full-corpus floor sweep"
         );
         assert_eq!(
             after_a_root.0, b2_root,
