@@ -2584,16 +2584,16 @@ mod tests {
 
         // 1. Flipping Gone::Stopping inside `body` before calling `append` must
         //    be visible to `fs::caller::check()`.
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_watch = Arc::clone(&stop);
-        let _watch = fs::caller::watch_flag(move || {
-            stop_watch
+        let body_stop = Arc::new(AtomicBool::new(false));
+        let body_stop_watch = Arc::clone(&body_stop);
+        let body_watch = fs::caller::watch_flag(move || {
+            body_stop_watch
                 .load(Ordering::Acquire)
                 .then_some(fs::caller::Gone::Stopping)
         });
         let (check_in_body_err, dropped_in_body) =
             with_appender(&reg, &ws, &engine, |_append, _| {
-                stop.store(true, Ordering::Release);
+                body_stop.store(true, Ordering::Release);
                 let is_err = fs::caller::check().is_err();
                 Ok((is_err, fs::caller::dropped()))
             })
@@ -2608,14 +2608,14 @@ mod tests {
             Some(fs::caller::Gone::Stopping),
             "with_appender body must record Gone::Stopping when check fails"
         );
-        drop(_watch);
+        drop(body_watch);
 
         // 2. When `append` runs, it completes cleanly and does not leak a hold
         //    after returning to `body`.
-        let stop2 = Arc::new(AtomicBool::new(false));
-        let stop2_watch = Arc::clone(&stop2);
-        let _watch2 = fs::caller::watch_flag(move || {
-            stop2_watch
+        let append_stop = Arc::new(AtomicBool::new(false));
+        let append_stop_watch = Arc::clone(&append_stop);
+        let _append_watch = fs::caller::watch_flag(move || {
+            append_stop_watch
                 .load(Ordering::Acquire)
                 .then_some(fs::caller::Gone::Stopping)
         });
@@ -2624,7 +2624,7 @@ mod tests {
             let mut guard = store.lock().unwrap();
             let res = append(&mut guard);
             assert!(res.is_ok(), "append must succeed: {res:?}");
-            stop2.store(true, Ordering::Release);
+            append_stop.store(true, Ordering::Release);
             Ok(fs::caller::check().is_err())
         })
         .expect("append body returned Ok");
@@ -2636,9 +2636,9 @@ mod tests {
 
     /// PR #726 R2 P1 (`sql_op.rs:1181` on head `89c211f35`):
     /// A stop raised after `prepare_secondary_planes` completes must reach
-    /// `Registry::prewarm_sql` BEFORE it locks DuckDB and appends a changed
+    /// `Registry::prewarm_sql` BEFORE it locks `DuckDB` and appends a changed
     /// generation — otherwise an uncancelled `prewarm_sql` holds up daemon
-    /// stop/handover for the full DuckDB `sync_catalog_at` duration.
+    /// stop/handover for the full `DuckDB` `sync_catalog_at` duration.
     #[test]
     fn prewarm_sql_stops_before_append_when_stop_fires_after_barrier() {
         let home = tempfile::tempdir().unwrap();
@@ -2719,6 +2719,68 @@ mod tests {
         );
     }
 
+    fn assert_warm_read_waiter_aborts_on_stop(
+        reg: &Arc<Registry>,
+        ws: &Path,
+        label: &str,
+        release_blocker: impl FnOnce(),
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reg_waiter = Arc::clone(reg);
+        let ws_waiter = ws.to_path_buf();
+        let stop_waiter = Arc::clone(&stop);
+        let entered_waiter = Arc::clone(&entered);
+        let waiter = std::thread::spawn(move || {
+            let _watch = fs::caller::watch_flag(move || {
+                stop_waiter
+                    .load(Ordering::Acquire)
+                    .then_some(fs::caller::Gone::Stopping)
+            });
+            let probe = || {
+                entered_waiter.fetch_add(1, Ordering::AcqRel);
+                false
+            };
+            let res = super::warm_and_open_read(&reg_waiter, &ws_waiter, &probe, None);
+            let _ = done_tx.send((res.map(|opt| opt.is_some()), fs::caller::dropped()));
+        });
+
+        let wait_enter_deadline = Instant::now() + Duration::from_secs(15);
+        while entered.load(Ordering::Acquire) < 2 {
+            assert!(
+                Instant::now() < wait_enter_deadline,
+                "{label}: waiter never entered wait loop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let stop_at = Instant::now();
+        stop.store(true, Ordering::Release);
+        let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+        let elapsed = stop_at.elapsed();
+        release_blocker();
+        let Ok((res, dropped)) = outcome else {
+            let _ = waiter.join();
+            panic!(
+                "{label}: waiter inside with_appender body did not abort within 2s \
+                 after Gone::Stopping (blocked {elapsed:?})"
+            );
+        };
+        waiter.join().unwrap();
+        assert!(
+            !res.expect("caller stop must not surface as error"),
+            "{label}: waiter must return Ok(None) on Gone::Stopping"
+        );
+        assert_eq!(
+            dropped,
+            Some(fs::caller::Gone::Stopping),
+            "{label}: waiter must record Gone::Stopping (elapsed={elapsed:?})"
+        );
+    }
+
     /// PR #726 R2 P1 (`sql_op.rs:1181` on head `89c211f35`):
     /// Inside `try_with_appender_until`'s `body`, a caller parked in
     /// `sql_store_until` (`SqlOpenFlight::wait_for_caller`) or in
@@ -2727,8 +2789,6 @@ mod tests {
     /// `SQL_STORE_WAIT` / leader release because `hold()` masked `check()`).
     #[test]
     fn sql_op_open_wait_and_store_lock_wait_abort_on_caller_stop() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
         let home = tempfile::tempdir().unwrap();
         let cache = home.path().join("cache");
         std::fs::create_dir_all(&cache).unwrap();
@@ -2756,123 +2816,16 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("leader parked in pause_in_sql_open");
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(AtomicUsize::new(0));
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let reg_waiter = Arc::clone(&reg);
-        let ws_waiter = ws.clone();
-        let stop_waiter = Arc::clone(&stop);
-        let entered_waiter = Arc::clone(&entered);
-        let waiter = std::thread::spawn(move || {
-            let _watch = fs::caller::watch_flag(move || {
-                stop_waiter
-                    .load(Ordering::Acquire)
-                    .then_some(fs::caller::Gone::Stopping)
-            });
-            let probe = || {
-                entered_waiter.fetch_add(1, Ordering::AcqRel);
-                false
-            };
-            let res = super::warm_and_open_read(&reg_waiter, &ws_waiter, &probe, None);
-            let _ = done_tx.send((res.map(|opt| opt.is_some()), fs::caller::dropped()));
+        assert_warm_read_waiter_aborts_on_stop(&reg, &ws, "sql_store_until", || {
+            let _ = release_tx.send(());
+            assert!(leader.join().unwrap().is_ok());
         });
-
-        let wait_enter_deadline = Instant::now() + Duration::from_secs(15);
-        while entered.load(Ordering::Acquire) < 2 {
-            assert!(
-                Instant::now() < wait_enter_deadline,
-                "waiter never entered sql_store_until::wait_for_caller"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        let stop_at = Instant::now();
-        stop.store(true, Ordering::Release);
-        let leg1 = done_rx.recv_timeout(Duration::from_secs(2));
-        let leg1_elapsed = stop_at.elapsed();
-        let _ = release_tx.send(());
-        assert!(leader.join().unwrap().is_ok());
-        let (leg1_res, leg1_dropped) = match leg1 {
-            Ok(pair) => pair,
-            Err(_) => {
-                let _ = waiter.join();
-                panic!(
-                    "sql_store_until waiter inside with_appender body did not abort within 2s \
-                     after Gone::Stopping (blocked {leg1_elapsed:?})"
-                );
-            }
-        };
-        waiter.join().unwrap();
-        assert_eq!(
-            leg1_res.expect("caller stop must not surface as error"),
-            false,
-            "sql_store_until waiter must return Ok(None) on Gone::Stopping"
-        );
-        assert_eq!(
-            leg1_dropped,
-            Some(fs::caller::Gone::Stopping),
-            "sql_store_until waiter must record Gone::Stopping (elapsed={leg1_elapsed:?})"
-        );
 
         // Leg 2: waiter parked inside `lock_store_bounded_for_caller`.
         let store = reg.open_sql_store(&ws).expect("sql store open");
         let held_guard = store.lock().unwrap();
-
-        let stop2 = Arc::new(AtomicBool::new(false));
-        let entered2 = Arc::new(AtomicUsize::new(0));
-        let (done2_tx, done2_rx) = std::sync::mpsc::channel();
-        let reg_waiter2 = Arc::clone(&reg);
-        let ws_waiter2 = ws.clone();
-        let stop2_waiter = Arc::clone(&stop2);
-        let entered2_waiter = Arc::clone(&entered2);
-        let waiter2 = std::thread::spawn(move || {
-            let _watch = fs::caller::watch_flag(move || {
-                stop2_waiter
-                    .load(Ordering::Acquire)
-                    .then_some(fs::caller::Gone::Stopping)
-            });
-            let probe = || {
-                entered2_waiter.fetch_add(1, Ordering::AcqRel);
-                false
-            };
-            let res = super::warm_and_open_read(&reg_waiter2, &ws_waiter2, &probe, None);
-            let _ = done2_tx.send((res.map(|opt| opt.is_some()), fs::caller::dropped()));
+        assert_warm_read_waiter_aborts_on_stop(&reg, &ws, "store_lock", || {
+            drop(held_guard);
         });
-
-        let wait_enter2_deadline = Instant::now() + Duration::from_secs(15);
-        while entered2.load(Ordering::Acquire) < 2 {
-            assert!(
-                Instant::now() < wait_enter2_deadline,
-                "waiter2 never entered lock_store_bounded_for_caller"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        let stop2_at = Instant::now();
-        stop2.store(true, Ordering::Release);
-        let leg2 = done2_rx.recv_timeout(Duration::from_secs(2));
-        let leg2_elapsed = stop2_at.elapsed();
-        drop(held_guard);
-        let (leg2_res, leg2_dropped) = match leg2 {
-            Ok(pair) => pair,
-            Err(_) => {
-                let _ = waiter2.join();
-                panic!(
-                    "store-lock waiter inside with_appender body did not abort within 2s \
-                     after Gone::Stopping (blocked {leg2_elapsed:?})"
-                );
-            }
-        };
-        waiter2.join().unwrap();
-        assert_eq!(
-            leg2_res.expect("caller stop must not surface as error"),
-            false,
-            "store-lock waiter must return Ok(None) on Gone::Stopping"
-        );
-        assert_eq!(
-            leg2_dropped,
-            Some(fs::caller::Gone::Stopping),
-            "store-lock waiter must record Gone::Stopping (elapsed={leg2_elapsed:?})"
-        );
     }
 }
