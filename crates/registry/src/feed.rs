@@ -9045,4 +9045,39 @@ mod tests {
         feed.sync.root_lost.store(true, Ordering::Release);
         assert_eq!(feed.vouch_state(), VouchProbe::NeedsUnquiescedFloor);
     }
+
+    #[test]
+    fn await_sighting_exits_promptly_on_caller_cancel_without_collapsing_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        let losses = feed.sync.state.lock().unwrap().losses;
+
+        let started = Instant::now();
+        let _watch = fs::caller::watch_every(Duration::from_millis(5), move || {
+            (started.elapsed() >= Duration::from_millis(20)).then_some(fs::caller::Gone::Stopping)
+        });
+        let outcome =
+            feed.await_sighting(u64::MAX, losses, Instant::now() + Duration::from_secs(2), true);
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(outcome, BarrierAttempt::Unproven),
+            "cancelled await_sighting must return Unproven (not TimedOut); got {outcome:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled await_sighting must exit promptly, took {elapsed:?}"
+        );
+        let s = feed.sync.state.lock().unwrap();
+        assert!(
+            s.doubt.is_none(),
+            "caller cancellation must never collapse feed doubt"
+        );
+        assert!(
+            s.cookie_timeout_at.is_none(),
+            "caller cancellation must never start cookie timeout holdoff"
+        );
+    }
 }

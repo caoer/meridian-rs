@@ -327,3 +327,26 @@ fn probe_base_member(
 // Membership itself — the case-exact extension match and the two rules that
 // survive the swapped floor — is [`crate::walk_extension`], shared with the
 // `.canvas` carrier walk so one edit moves both.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_snapshot_from_aborts_on_caller_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        for i in 0..8 {
+            let sub = ws.join(format!("d{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("view.base"), "views: []\n").unwrap();
+        }
+        let root = WorkspaceRoot(ws);
+        let domain = Domain::load(&root).unwrap();
+
+        let _watch = crate::caller::watch(|| Some(crate::caller::Gone::Stopping));
+        let err = base_snapshot_from(&root, &domain, &Listings::none())
+            .expect_err("cancelled base_snapshot_from must abort instead of returning partial/ok");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+    }
+}

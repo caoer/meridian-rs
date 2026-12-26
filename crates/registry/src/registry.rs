@@ -18904,4 +18904,253 @@ mod engine_tests {
             "cancel_post_warm must skip post-warm base_walk"
         );
     }
+
+    fn seed_sql_cached_tree(dir: &Path, name: &str) -> (PathBuf, PathBuf, ::fs::domain::Domain) {
+        let ws = dir.join(name);
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        for i in 0..8 {
+            let sub = ws.join(format!("d{i}"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("doc.md"), format!("# D{i}\n")).unwrap();
+            fs::write(sub.join("notes.base"), "views: []\n").unwrap();
+            fs::write(sub.join("extra.txt"), "excluded\n").unwrap();
+        }
+        let can = workspace::canonicalize(&ws).unwrap();
+        let dom = ::fs::domain::Domain::load(&::fs::WorkspaceRoot(can.clone())).unwrap();
+        {
+            let prior = Registry::new(
+                crate::state::StateStore::new(dir.join(format!("state-seed-{name}.json"))),
+                cache_dir.clone(),
+                Vec::new(),
+            );
+            prior.register(&can);
+            prior.warm_or_build(&can).unwrap();
+            let _ = prior.sql_store(&can).unwrap();
+            assert!(prior.close_sql_stores());
+        }
+        (can, cache_dir, dom)
+    }
+
+    #[test]
+    fn in_flight_post_warm_base_walk_aborts_on_cancel_without_committing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_base_cancel");
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *cold.pause_in_base_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(Instant::now() < deadline, "cold_gate never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("post-warm drawer-rebuild reached pause_in_base_walk");
+
+        cold.cancel_post_warm();
+        let _ = release_tx.send(());
+        assert!(
+            cold.drain_cold_builds(Duration::from_secs(5)),
+            "cancelled post-warm base_walk must exit promptly"
+        );
+        let feed = cold.live_feed(&can).expect("live feed after warm");
+        assert!(
+            matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
+            "cancelled post-warm base_walk must NOT commit a snapshot to feed"
+        );
+        assert!(
+            matches!(
+                feed.plan_exclusion_index(&dom),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cancelled post-warm must NOT start exclusion_index"
+        );
+    }
+
+    #[test]
+    fn in_flight_post_warm_exclusion_walk_aborts_on_cancel_without_committing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_excl_cancel");
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *cold.pause_in_exclusion_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(Instant::now() < deadline, "cold_gate never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("post-warm drawer-rebuild reached pause_in_exclusion_walk");
+
+        cold.cancel_post_warm();
+        let _ = release_tx.send(());
+        assert!(
+            cold.drain_cold_builds(Duration::from_secs(5)),
+            "cancelled post-warm exclusion_index must exit promptly"
+        );
+        let feed = cold.live_feed(&can).expect("live feed after warm");
+        assert!(
+            matches!(
+                feed.plan_exclusion_index(&dom),
+                feed::PlanePlan::FullWalk { .. }
+            ),
+            "cancelled post-warm exclusion_index must NOT commit an index to feed"
+        );
+    }
+
+    #[test]
+    fn plane_flights_waiter_exits_promptly_when_caller_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_flight_wait");
+        let reg = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        reg.register(&can);
+        reg.warm_or_build(&can).unwrap();
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_base_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let r_lead = Arc::clone(&reg);
+        let c_lead = can.clone();
+        let d_lead = dom.clone();
+        let leader = std::thread::spawn(move || {
+            r_lead.base_walk_with_barrier(&c_lead, &d_lead, Some(feed::CookieOutcome::Seen), false)
+        });
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader parked in base_walk");
+
+        let (waiter_tx, waiter_rx) = std::sync::mpsc::channel();
+        let r_wait = Arc::clone(&reg);
+        let c_wait = can.clone();
+        let d_wait = dom.clone();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let _watch = ::fs::caller::watch_every(Duration::from_millis(5), move || {
+                (started.elapsed() >= Duration::from_millis(20))
+                    .then_some(::fs::caller::Gone::Stopping)
+            });
+            let res = r_wait.base_walk_with_barrier(
+                &c_wait,
+                &d_wait,
+                Some(feed::CookieOutcome::Seen),
+                false,
+            );
+            let _ = waiter_tx.send((res.map(|_| ()), started.elapsed()));
+        });
+
+        let wait_outcome = waiter_rx.recv_timeout(Duration::from_millis(500));
+        let _ = release_tx.send(());
+        let _ = leader.join();
+        let _ = waiter.join();
+
+        let (res, elapsed) = wait_outcome.expect("cancelled PlaneFlights waiter must not hang");
+        let err = res.expect_err("cancelled PlaneFlights waiter must return Err");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled waiter took too long: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn succession_grant_cancels_in_flight_post_warm_walk() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (can, cache_dir, dom) = seed_sql_cached_tree(dir.path(), "ws_grant_cancel");
+        let listener = UnixListener::bind(dir.path().join("daemon.sock")).unwrap();
+        let lock = cache::DrawerLock::try_acquire(dir.path()).unwrap().unwrap();
+        let succession = Arc::new(crate::succession::Succession::new(listener, lock));
+        let cold = Registry::new_shared(
+            crate::state::StateStore::new(dir.path().join("state2.json")),
+            cache_dir,
+            Vec::new(),
+            None,
+            None,
+        );
+        cold.register(&can);
+
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *cold.pause_in_base_walk.lock().unwrap() = Some((can.clone(), arrived_tx, release_rx));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cold.cold_gate(&can).unwrap() != ColdGate::Serve {
+            assert!(Instant::now() < deadline, "cold_gate never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        arrived_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("post-warm reached pause_in_base_walk");
+
+        let (resident, mut successor) = UnixStream::pair().unwrap();
+        let adoptee = std::thread::spawn(move || {
+            let _ = successor.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut reader = BufReader::new(successor.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            if line.contains("\"grant\":true") {
+                let _ = successor.write_all(b"{\"status\":\"adopted\"}\n");
+                let _ = successor.flush();
+                let mut released = String::new();
+                let _ = reader.read_line(&mut released);
+            }
+        });
+        let req = serde_json::json!({
+            "op": "handover",
+            "warm": [can.display().to_string()],
+            "primed": [],
+        })
+        .to_string();
+        let granted =
+            crate::succession::grant(&succession, &cold, &resident, &req, &|_| {}).unwrap();
+        adoptee.join().unwrap();
+        assert_eq!(
+            granted,
+            crate::succession::Granted::Handed,
+            "handover must complete even while optional post_warm is running"
+        );
+
+        let _ = release_tx.send(());
+        assert!(
+            cold.drain_cold_builds(Duration::from_secs(5)),
+            "post-warm walk must stop promptly once handover commits"
+        );
+        let feed = cold.live_feed(&can).expect("live feed");
+        assert!(
+            matches!(feed.plan_base_walk(&dom), feed::PlanePlan::FullWalk { .. }),
+            "succession::grant commit must cancel in-flight post-warm walk before it commits"
+        );
+    }
 }
