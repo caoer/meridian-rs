@@ -2322,7 +2322,16 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   `PRIME_FLOCK_BUDGET` (3 s: with the 2 s door cookie budget it leaves half of
   a client's 10 s deadline for the snapshot and the observation). Ordinary and
   backstop cycles keep the non-blocking try: a subscriber thread never blocks
-  on an unrelated writer in steady state. A flock still held at the budget
+  on an unrelated writer in steady state, nor does it run `WorkspaceRing::detect`
+  synchronously on its socket delivery loop. One per-ring background detect
+  worker drives `detect_unless` while the ring has live subscribers, leaving
+  each `push_loop` dedicated to draining `frames_for`, checking peer liveness
+  and idle deadlines, and flushing frames to the socket so committed `put`
+  deltas deliver without waiting for a `DETECT_FLOOR_CADENCE` backstop pass.
+  The detect worker installs `fs::caller::watch` against daemon shutdown and
+  handover quiesce (so unlocked `backstop_movers` walks abort promptly), exits
+  when `has_subscribers()` drops to zero, and is drained boundedly by daemon
+  teardown. A flock still held at the budget
   refuses the `sub` `workspace_busy` and leaves the watch unprimed; the
   engine never acks a root it did not observe under the flock, and folds no
   corpus under the ring's state lock, which every writer's ring advance takes.

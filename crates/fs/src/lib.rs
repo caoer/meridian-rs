@@ -785,6 +785,7 @@ pub fn backstop_movers(
     let on_disk = hash_domain(root, &snapshot.scope.domain)?;
     let mut movers = Vec::new();
     for rel in &on_disk {
+        caller::check()?;
         let Some(key) = StatKey::of_path(&root.0.join(rel))? else {
             movers.push(rel.clone());
             continue;
