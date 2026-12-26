@@ -9124,6 +9124,24 @@ impl Registry {
         self.currency_pass_until(workspace, timeout, None, then)
     }
 
+    /// Best-effort non-blocking check for whether the published memo already
+    /// carries unabsorbed event losses (`pending_losses() > 0`). Used purely
+    /// as a skip-wasted-work hint before `cookie_barrier`/`cookie_probe` so
+    /// concurrent callers on an `Untrusted` memo do not chain redundant
+    /// unwatched-directory looks into an in-flight floor sweep. Never used to
+    /// authorize vouching: if a concurrent sweep restores `Trusted` before
+    /// `apply_pending_and_lock_inner` acquires `memo`, the caller re-runs a
+    /// real cookie barrier before vouching.
+    fn published_memo_has_pending_losses(&self, workspace: &Path) -> bool {
+        let cache = self
+            .domain_caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(workspace)
+            .cloned();
+        cache.is_some_and(|c| c.try_lock().is_ok_and(|m| m.pending_losses() > 0))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn currency_pass_until<R>(
         &self,
@@ -9145,138 +9163,191 @@ impl Registry {
         // and whether the pass completed.
         let vouched_span = timing::phase("currency.vouched");
         let floor_span = timing::phase("currency.floor");
-        let feed = self.live_feed(workspace);
-        // Barrier FIRST, take-and-apply second: `Seen` proves every event
-        // before the sentinel write was delivered, so the apply that
-        // follows folds in everything this question must see. The wait
-        // parks on the feed handle, outside every registry lock.
-        //
-        // The outcome is kept UNCOLLAPSED. `None` is "no live feed" — a cold
-        // start; `Unproven` is a two-second timeout under contention. Folding
-        // both into one bool is what left the floor's rate unattributable.
-        if deadline.is_some_and(|end| Instant::now() >= end) {
-            return Err(deadline_would_block());
-        }
-        // A wait cut short by this write's own deadline says nothing about
-        // the stream, so it must not put the whole workspace in doubt.
-        let full = deadline.is_none() || timeout == DOOR_COOKIE_TIMEOUT;
-        let cookie = feed.as_ref().map(|feed| {
-            if full {
-                feed.cookie_barrier(workspace, timeout)
-            } else {
-                feed.cookie_probe(workspace, timeout)
-            }
-        });
         let left = || deadline.map(|end| end.saturating_duration_since(Instant::now()));
-        if deadline.is_some_and(|end| Instant::now() >= end) {
-            return Err(deadline_would_block());
-        }
-        let ((cache, cache_feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
-        // Never vouch a newly-entered feed with a `Seen` from a replaced feed,
-        // while preserving `None` (`FloorTrigger::NoFeed`) on cold starts where
-        // no barrier ran.
-        let cookie = match (&feed, &cache_feed) {
-            (Some(barriered), Some(current)) if Arc::ptr_eq(barriered, current) => cookie,
-            (None, _) | (_, None) => None,
-            _ => Some(feed::CookieOutcome::Unproven),
-        };
-        let trigger = loop {
-            let root_check = self.require_published_cache_root(workspace, &cache);
-            if root_check.is_err() {
-                break FloorTrigger::Collapse;
+        let full = deadline.is_none() || timeout == DOOR_COOKIE_TIMEOUT;
+
+        let mut resolved = None;
+        for attempt in 0..2 {
+            let feed = self.live_feed(workspace);
+            // Barrier FIRST, take-and-apply second: `Seen` proves every event
+            // before the sentinel write was delivered, so the apply that
+            // follows folds in everything this question must see. The wait
+            // parks on the feed handle, outside every registry lock.
+            //
+            // The outcome is kept UNCOLLAPSED. `None` is "no live feed" — a cold
+            // start; `Unproven` is a two-second timeout under contention. Folding
+            // both into one bool is what left the floor's rate unattributable.
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(deadline_would_block());
             }
-            let checked = root_check.ok();
-            let applied_res = if let Some(feed) = &cache_feed {
-                let budget = remaining_budget(deadline)?;
-                let applying = timing::op::phase("memo.apply");
-                let res = apply_pending_and_lock_inner(
-                    workspace,
-                    &cache,
-                    feed,
-                    budget,
-                    ApplyMode::SkipOnSweepFloor {
-                        cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
-                    },
-                    checked.as_ref(),
-                    #[cfg(test)]
-                    Some(&self.pause_in_feed_apply),
-                );
-                applying.stop();
-                match res {
-                    Ok(ok) => Some(ok),
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            && checked
-                                .as_ref()
-                                .is_some_and(|c| !c.still_matches(workspace)) =>
-                    {
-                        None
+            // When the published memo already carries unabsorbed event losses
+            // with no open feed doubt, a cookie barrier (and any unwatched-dir
+            // look behind it) cannot allow `vouch()` to succeed; skip it on
+            // attempt 0 so concurrent callers do not feed overlapping looks
+            // into an in-flight floor sweep. If a concurrent sweep restores
+            // `Trusted` before we lock `memo`, retry once with a real barrier
+            // rather than vouching without one.
+            let skip_barrier = attempt == 0
+                && feed
+                    .as_ref()
+                    .is_some_and(|f| matches!(f.vouch_state(), feed::VouchProbe::Vouched))
+                && self.published_memo_has_pending_losses(workspace);
+            // A wait cut short by this write's own deadline says nothing about
+            // the stream, so it must not put the whole workspace in doubt.
+            let cookie = if skip_barrier {
+                None
+            } else {
+                feed.as_ref().map(|feed| {
+                    if full {
+                        feed.cookie_barrier(workspace, timeout)
+                    } else {
+                        feed.cookie_probe(workspace, timeout)
                     }
-                    Err(e) => return Err(e),
-                }
-            } else {
-                let memo = match remaining_budget(deadline)? {
-                    Some(rem) => fs::lock_within(&cache, Some(rem))?,
-                    None => fs::lock_memo_for_caller(&cache)?,
-                };
-                if checked
-                    .as_ref()
-                    .is_some_and(|c| !c.still_matches(workspace))
-                {
-                    drop(memo);
-                    None
-                } else {
-                    Some((memo, None, feed::ApplyCleanup::default()))
-                }
+                })
             };
-            let Some((mut memo, applied, cleanup)) = applied_res else {
-                break FloorTrigger::Collapse;
-            };
-            if matches!(applied, Some(feed::Applied::DeferredForSweep)) {
-                let waiter = memo.defer_feed_absorb_waiter();
-                drop(memo);
-                drop(cleanup);
-                if let Err(e) = waiter.wait_until_resumed(deadline) {
-                    let (_, refused) = FloorTrigger::Collapse.currency();
-                    floor_span.stop_as(refused);
-                    return Err(e);
-                }
-                continue;
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(deadline_would_block());
             }
-            Self::bind_memo_stamps(&mut memo, ring);
-            let root_lost = checked
-                .as_ref()
-                .is_some_and(|c| !c.still_matches(workspace))
-                || cache_feed
-                    .as_ref()
-                    .is_some_and(|feed| feed.detect_root_lost());
-            let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-            match if root_lost {
-                Err(FloorTrigger::Collapse)
+            let ((cache, cache_feed), ring) = self.resolve_memo_and_ring(workspace, &left)?;
+            // Never vouch a newly-entered feed with a `Seen` from a replaced feed,
+            // while preserving `None` (`FloorTrigger::NoFeed`) on cold starts where
+            // no barrier ran.
+            let cookie = if skip_barrier {
+                None
             } else {
-                vouch(cookie, collapse, &mut memo)
-            } {
-                Ok(root) => {
-                    vouched_span.stop();
-                    let answer = then(&mut memo);
-                    let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
+                match (&feed, &cache_feed) {
+                    (Some(barriered), Some(current)) if Arc::ptr_eq(barriered, current) => cookie,
+                    (None, _) | (_, None) => None,
+                    _ => Some(feed::CookieOutcome::Unproven),
+                }
+            };
+            let mut retry_with_barrier = false;
+            let trigger = loop {
+                let root_check = self.require_published_cache_root(workspace, &cache);
+                if root_check.is_err() {
+                    break FloorTrigger::Collapse;
+                }
+                let checked = root_check.ok();
+                let applied_res = if let Some(feed) = &cache_feed {
+                    let budget = remaining_budget(deadline)?;
+                    let applying = timing::op::phase("memo.apply");
+                    let res = apply_pending_and_lock_inner(
+                        workspace,
+                        &cache,
+                        feed,
+                        budget,
+                        ApplyMode::SkipOnSweepFloor {
+                            cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
+                        },
+                        checked.as_ref(),
+                        #[cfg(test)]
+                        Some(&self.pause_in_feed_apply),
+                    );
+                    applying.stop();
+                    match res {
+                        Ok(ok) => Some(ok),
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                && checked
+                                    .as_ref()
+                                    .is_some_and(|c| !c.still_matches(workspace)) =>
+                        {
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    let memo = match remaining_budget(deadline)? {
+                        Some(rem) => fs::lock_within(&cache, Some(rem))?,
+                        None => fs::lock_memo_for_caller(&cache)?,
+                    };
+                    if checked
+                        .as_ref()
+                        .is_some_and(|c| !c.still_matches(workspace))
+                    {
+                        drop(memo);
+                        None
+                    } else {
+                        Some((memo, None, feed::ApplyCleanup::default()))
+                    }
+                };
+                let Some((mut memo, applied, cleanup)) = applied_res else {
+                    break FloorTrigger::Collapse;
+                };
+                if matches!(applied, Some(feed::Applied::DeferredForSweep)) {
+                    let waiter = memo.defer_feed_absorb_waiter();
                     drop(memo);
                     drop(cleanup);
-                    return Ok(CurrencyPass {
-                        root,
-                        vouched: true,
-                        answer,
-                        cache: Arc::clone(&cache),
-                        observation,
-                    });
+                    if let Err(e) = waiter.wait_until_resumed(deadline) {
+                        let (_, refused) = FloorTrigger::Collapse.currency();
+                        floor_span.stop_as(refused);
+                        return Err(e);
+                    }
+                    continue;
                 }
-                Err(trigger) => {
+                Self::bind_memo_stamps(&mut memo, ring);
+                let root_lost = checked
+                    .as_ref()
+                    .is_some_and(|c| !c.still_matches(workspace))
+                    || cache_feed
+                        .as_ref()
+                        .is_some_and(|feed| feed.detect_root_lost());
+                let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
+                if skip_barrier {
+                    if !root_lost
+                        && !collapse
+                        && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted)
+                    {
+                        retry_with_barrier = true;
+                        drop(memo);
+                        drop(cleanup);
+                        break FloorTrigger::Untrusted;
+                    }
+                    let trigger = if root_lost || collapse {
+                        FloorTrigger::Collapse
+                    } else if !matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) {
+                        FloorTrigger::Untrusted
+                    } else {
+                        FloorTrigger::NoOverlay
+                    };
                     drop(memo);
                     drop(cleanup);
                     break trigger;
                 }
+                match if root_lost {
+                    Err(FloorTrigger::Collapse)
+                } else {
+                    vouch(cookie, collapse, &mut memo)
+                } {
+                    Ok(root) => {
+                        vouched_span.stop();
+                        let answer = then(&mut memo);
+                        let observation = self.observations.fetch_add(1, Ordering::SeqCst) + 1;
+                        drop(memo);
+                        drop(cleanup);
+                        return Ok(CurrencyPass {
+                            root,
+                            vouched: true,
+                            answer,
+                            cache: Arc::clone(&cache),
+                            observation,
+                        });
+                    }
+                    Err(trigger) => {
+                        drop(memo);
+                        drop(cleanup);
+                        break trigger;
+                    }
+                }
+            };
+            if retry_with_barrier {
+                continue;
             }
-        };
+            resolved = Some((cache, cache_feed, trigger));
+            break;
+        }
+        let (cache, cache_feed, trigger) =
+            resolved.expect("currency_pass_until resolves in at most two attempts");
         let cache =
             self.retire_and_reborrow_if_replaced(workspace, cache, cache_feed.as_ref(), deadline)?;
         // The FALLBACK. Coalesced through strictly-linearizable wave
@@ -10005,112 +10076,148 @@ impl Registry {
             }
             None
         };
-        let cookie = feed.as_ref().filter(|_| ordered).map(|feed| {
-            if doubt_on_timeout {
-                feed.cookie_barrier(workspace, timeout)
+        let mut resolved = None;
+        for attempt in 0..2 {
+            let skip_barrier = attempt == 0
+                && ordered
+                && feed
+                    .as_ref()
+                    .is_some_and(|f| matches!(f.vouch_state(), feed::VouchProbe::Vouched))
+                && cache.try_lock().is_ok_and(|m| m.pending_losses() > 0);
+            let cookie = if skip_barrier {
+                None
             } else {
-                feed.cookie_probe(workspace, timeout)
-            }
-        });
-        // The door's SECOND bounded wait (card
-        // `engine-splice-timeout-hits-rotation-seals`). It gets its own full
-        // `timeout` rather than the cookie's remainder: a barrier that spent
-        // the whole budget without `Seen` is a normal degraded outcome — the
-        // floor pass below absorbs it — and must not then fail the write for
-        // want of a millisecond.
-        //
-        // WHAT THIS BOUNDS, EXACTLY: this wait plus the barrier's, plus the
-        // arm's own `domain_cache_within` budget, cap the door's QUEUEING at
-        // 6s — under the caller's 10s per-op deadline. It does NOT bound the
-        // op: the floor sweep below is O(corpus), though `Mutex<DomainCache>`
-        // is released across the filesystem walk, stat, and mover-read phase
-        // and re-acquired under the remaining lock budget so concurrent
-        // readers, reconciles, and write doors are never starved behind it.
-        let lock_wait_started = Instant::now();
-        let wait_deadline = lock_wait_started + timeout;
-        let (mut memo, applied, cleanup) = if let Some(feed) = &feed {
-            let mut rem = timeout;
-            loop {
-                match apply_pending_and_lock_inner(
-                    workspace,
-                    cache,
-                    feed,
-                    Some(rem),
-                    ApplyMode::SkipOnSweepFloor {
-                        cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
-                    },
-                    checked_root.as_ref(),
-                    #[cfg(test)]
-                    Some(&self.pause_in_feed_apply),
-                ) {
-                    Ok((memo, Some(feed::Applied::DeferredForSweep), cleanup)) => {
-                        let waiter = memo.defer_feed_absorb_waiter();
-                        drop(memo);
-                        drop(cleanup);
-                        if let Err(e) = waiter.wait_until_resumed(Some(wait_deadline)) {
+                feed.as_ref().filter(|_| ordered).map(|feed| {
+                    if doubt_on_timeout {
+                        feed.cookie_barrier(workspace, timeout)
+                    } else {
+                        feed.cookie_probe(workspace, timeout)
+                    }
+                })
+            };
+            // The door's SECOND bounded wait (card
+            // `engine-splice-timeout-hits-rotation-seals`). It gets its own full
+            // `timeout` rather than the cookie's remainder: a barrier that spent
+            // the whole budget without `Seen` is a normal degraded outcome — the
+            // floor pass below absorbs it — and must not then fail the write for
+            // want of a millisecond.
+            //
+            // WHAT THIS BOUNDS, EXACTLY: this wait plus the barrier's, plus the
+            // arm's own `domain_cache_within` budget, cap the door's QUEUEING at
+            // 6s — under the caller's 10s per-op deadline. It does NOT bound the
+            // op: the floor sweep below is O(corpus), though `Mutex<DomainCache>`
+            // is released across the filesystem walk, stat, and mover-read phase
+            // and re-acquired under the remaining lock budget so concurrent
+            // readers, reconciles, and write doors are never starved behind it.
+            let lock_wait_started = Instant::now();
+            let wait_deadline = lock_wait_started + timeout;
+            let (mut memo, applied, cleanup) = if let Some(feed) = &feed {
+                let mut rem = timeout;
+                loop {
+                    match apply_pending_and_lock_inner(
+                        workspace,
+                        cache,
+                        feed,
+                        Some(rem),
+                        ApplyMode::SkipOnSweepFloor {
+                            cookie_unproven: cookie != Some(feed::CookieOutcome::Seen),
+                        },
+                        checked_root.as_ref(),
+                        #[cfg(test)]
+                        Some(&self.pause_in_feed_apply),
+                    ) {
+                        Ok((memo, Some(feed::Applied::DeferredForSweep), cleanup)) => {
+                            let waiter = memo.defer_feed_absorb_waiter();
+                            drop(memo);
+                            drop(cleanup);
+                            if let Err(e) = waiter.wait_until_resumed(Some(wait_deadline)) {
+                                floor_span.stop_as(DOOR_LOCK_CONTENDED);
+                                return Err(e);
+                            }
+                            rem = wait_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                floor_span.stop_as(DOOR_LOCK_CONTENDED);
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "feed absorb deferred for retrying floor sweep",
+                                ));
+                            }
+                        }
+                        Ok(res) => break res,
+                        Err(e) => {
+                            if let Some(err) =
+                                self.retire_replaced_door_cache(workspace, cache, Some(feed))
+                            {
+                                let (_, refused) = FloorTrigger::Collapse.door();
+                                floor_span.stop_as(refused);
+                                return Err(err);
+                            }
                             floor_span.stop_as(DOOR_LOCK_CONTENDED);
                             return Err(e);
                         }
-                        rem = wait_deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                            return Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "feed absorb deferred for retrying floor sweep",
-                            ));
-                        }
                     }
-                    Ok(res) => break res,
+                }
+            } else {
+                match fs::lock_within(cache, Some(timeout)) {
+                    Ok(memo) => (memo, None, feed::ApplyCleanup::default()),
+                    // Refused BEFORE either arm was chosen: the memo lock stayed held
+                    // for its whole budget, which is a CONTENTION outcome and nothing
+                    // else. Silence here would take the observation out of both halves
+                    // of the pair — and the pair is the measurement, so a denominator
+                    // that shrinks under load is the same defect as a numerator that
+                    // does. It reports under its own name instead, with its cause,
+                    // like every other name in this grammar.
+                    //
+                    // The read plane has no counterpart and that ABSENCE is a fact,
+                    // not an oversight: it reaches this same `lock_within` through
+                    // `patched_cache_within` with a budget of `None`, which cannot
+                    // elapse. Same callee, same signature, different
+                    // REACHABLE ERROR SET — decided by one argument at the call site.
                     Err(e) => {
-                        if let Some(err) =
-                            self.retire_replaced_door_cache(workspace, cache, Some(feed))
-                        {
-                            let (_, refused) = FloorTrigger::Collapse.door();
-                            floor_span.stop_as(refused);
-                            return Err(err);
-                        }
                         floor_span.stop_as(DOOR_LOCK_CONTENDED);
                         return Err(e);
                     }
                 }
-            }
-        } else {
-            match fs::lock_within(cache, Some(timeout)) {
-                Ok(memo) => (memo, None, feed::ApplyCleanup::default()),
-                // Refused BEFORE either arm was chosen: the memo lock stayed held
-                // for its whole budget, which is a CONTENTION outcome and nothing
-                // else. Silence here would take the observation out of both halves
-                // of the pair — and the pair is the measurement, so a denominator
-                // that shrinks under load is the same defect as a numerator that
-                // does. It reports under its own name instead, with its cause,
-                // like every other name in this grammar.
-                //
-                // The read plane has no counterpart and that ABSENCE is a fact,
-                // not an oversight: it reaches this same `lock_within` through
-                // `patched_cache_within` with a budget of `None`, which cannot
-                // elapse. Same callee, same signature, different
-                // REACHABLE ERROR SET — decided by one argument at the call site.
-                Err(e) => {
-                    floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                    return Err(e);
+            };
+            let lock_wait_elapsed = lock_wait_started.elapsed();
+            let root_lost = feed.as_ref().is_some_and(|feed| feed.detect_root_lost());
+            let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
+            if skip_barrier {
+                let retry_with_barrier = !root_lost
+                    && !collapse
+                    && matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted);
+                let trigger = if root_lost || collapse {
+                    FloorTrigger::Collapse
+                } else if !matches!(memo.guard_currency(), fs::stable::GuardCurrency::Trusted) {
+                    FloorTrigger::Untrusted
+                } else {
+                    FloorTrigger::NoOverlay
+                };
+                drop(memo);
+                drop(cleanup);
+                if retry_with_barrier {
+                    continue;
                 }
+                resolved = Some((None, trigger, lock_wait_elapsed));
+                break;
             }
-        };
-        let lock_wait_elapsed = lock_wait_started.elapsed();
-        let root_lost = feed.as_ref().is_some_and(|feed| feed.detect_root_lost());
-        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
-        let (vouched_root, trigger) = if root_lost {
-            (None, FloorTrigger::Collapse)
-        } else if feed.is_some() && !ordered {
-            (None, FloorTrigger::StreamUnordered)
-        } else {
-            match vouch(cookie, collapse, &mut memo) {
-                Ok(root) => (Some(root), FloorTrigger::Collapse),
-                Err(trigger) => (None, trigger),
-            }
-        };
-        drop(memo);
-        drop(cleanup);
+            let (vouched_root, trigger) = if root_lost {
+                (None, FloorTrigger::Collapse)
+            } else if feed.is_some() && !ordered {
+                (None, FloorTrigger::StreamUnordered)
+            } else {
+                match vouch(cookie, collapse, &mut memo) {
+                    Ok(root) => (Some(root), FloorTrigger::Collapse),
+                    Err(trigger) => (None, trigger),
+                }
+            };
+            drop(memo);
+            drop(cleanup);
+            resolved = Some((vouched_root, trigger, lock_wait_elapsed));
+            break;
+        }
+        let (vouched_root, trigger, lock_wait_elapsed) =
+            resolved.expect("door_observation resolves in at most two attempts");
         if let Some(root) = vouched_root {
             if self.require_published_cache_root(workspace, cache).is_ok() {
                 vouched_span.stop();
@@ -10381,6 +10488,14 @@ impl Registry {
             return VouchedProbe::Unproven;
         }
         if self.require_published_cache_root(workspace, cache).is_err() {
+            return VouchedProbe::Unproven;
+        }
+        // An Untrusted memo cannot be vouched without a full floor sweep:
+        // when unwatched directories are owed, bail immediately instead of
+        // spending `budget` (up to 250 ms under `.meridian/write.lock`) on a
+        // `look_at_unwatched` that would also overlap an in-flight floor sweep.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if feed.has_unwatched_owed() && cache.try_lock().is_ok_and(|m| m.pending_losses() > 0) {
             return VouchedProbe::Unproven;
         }
         match feed.cookie_probe_outcome(workspace, budget) {

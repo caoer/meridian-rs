@@ -959,9 +959,22 @@ engine-side.
   suppresses the prefix so the older sweep cannot resurrect deleted files or
   revert edits; `S.started_order >= L.finished_at` ignores the prefix so the
   newer sweep keeps every fresher read as `Trusted`; and an overlapping window
-  (`S.started_order < L.finished_at && S.finished_order >= L.started_at`) keeps
-  the sweep's reads while noting `unwatched-look-overlapped-sweep` so guard
-  currency stays `Untrusted`. Prefix notes track their own sequence separate
+  (`S.started_order < L.finished_at && S.finished_order >= L.started_at`)
+  strips `out.fresh_dirs` under the prefix, keeps the sweep's reads, and notes
+  `unwatched-look-overlapped-sweep` only when the sweep and the post-look memo
+  disagree under that prefix (a vanished path still present in the memo, a
+  moved leaf whose digest differs from the memo's, or a concurrent path overlay
+  under the prefix not matched by the sweep's own moved/vanished diff, after
+  PR #711's digest-mismatch and unseen-`FeedAbsorb` retry checks) — when both
+  observed the identical leaf set and digests under the prefix, no phantom or
+  stale byte is possible and the sweep commits `Trusted`. Additionally, while a
+  published memo already carries unabsorbed event losses
+  (`pending_losses() > 0`) with no open feed doubt, `currency_pass_until`,
+  `door_observation`, and `door_observation_probe` skip redundant
+  `cookie_barrier` / `cookie_probe` unwatched-directory looks that can never
+  vouch an `Untrusted` memo (re-running a real cookie barrier before vouching
+  if a concurrent sweep restores `Trusted` in between), breaking the
+  overlapping-look sweep cascade. Prefix notes track their own sequence separate
   from path overlays (recording `evicted_prefix_seq` before incrementing
   `prefix_seq` for the newly inserted entry on cap eviction), so a
   scope-changing sweep (`scope_seen != out.scope`) with no concurrent path or
