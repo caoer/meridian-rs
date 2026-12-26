@@ -54,10 +54,19 @@ fn test_config(tmp: &TempDir) -> Config {
 /// production horizon is `DEFAULT_PUSH_WRITE_TIMEOUT` (10 s).
 const PUSH_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Short enough that the R2b gates finish in seconds. The production horizon is
-/// `DEFAULT_SUB_IDLE_WRITE_TIMEOUT` (45 min), which is coupled to D3's
-/// 30-minute client-side drain TTL — see that constant before re-tuning either.
+/// Short enough that the R2b drop gate finishes in seconds. The production
+/// horizon is `DEFAULT_SUB_IDLE_WRITE_TIMEOUT` (45 min), which is coupled to
+/// D3's 30-minute client-side drain TTL — see that constant before re-tuning
+/// either.
 const SUB_IDLE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Wider idle-write horizon for the R2b reset counterweight: under disk I/O
+/// load a single `external_edit` (`fs::write`) or a detect cycle whose locked
+/// cookie probe times out once before the next cadence publishes can take
+/// several seconds. Eight seconds with no inter-round sleep keeps >7 s of
+/// headroom per round while spanning two full horizons (>16 s), still inside
+/// `sub_push`'s 30 s backstop test.
+const SUB_IDLE_WRITE_RESET_HORIZON: Duration = Duration::from_secs(8);
 
 fn write_ws(root: &Path, files: &[(&str, &str)]) -> PathBuf {
     for (rel, content) in files {
@@ -1086,7 +1095,7 @@ fn a_frame_written_inside_the_horizon_resets_it() {
     let tmp = TempDir::new().unwrap();
     let ws = write_ws(&tmp.path().join("ws"), &[("plan.md", PLAN)]);
     let mut config = test_config(&tmp);
-    config.sub_idle_write_timeout = SUB_IDLE_WRITE_TIMEOUT;
+    config.sub_idle_write_timeout = SUB_IDLE_WRITE_RESET_HORIZON;
     let server = RunningServer::start(config).unwrap();
 
     let mut sub = Conn::open(server.socket_path());
@@ -1096,12 +1105,15 @@ fn a_frame_written_inside_the_horizon_resets_it() {
     let canonical = workspace::canonicalize(&ws).unwrap();
     let ring = server.registry().ring(&canonical);
 
-    // Edits spaced well inside the horizon, spanning several horizons in total.
-    // Each delivered frame must push the deadline out.
+    // Edits spaced inside the horizon, spanning more than two full horizons in
+    // total. Each delivered frame must push the deadline out. `DETECT_CADENCE`
+    // (250 ms) already paces consecutive rounds, so no inter-round sleep eats
+    // into the horizon.
     let started = Instant::now();
     let mut delivered = 0;
+    let mut round = 0usize;
     let mut rounds = String::new();
-    for round in 0..10 {
+    while started.elapsed() <= SUB_IDLE_WRITE_RESET_HORIZON * 2 || delivered < 4 {
         let at = started.elapsed();
         external_edit(&ws, "plan.md", &format!("# Goals\n\nrevision {round}\n"));
         let wrote = started.elapsed();
@@ -1129,13 +1141,13 @@ fn a_frame_written_inside_the_horizon_resets_it() {
             );
         }
         delivered += got;
-        std::thread::sleep(Duration::from_millis(500));
+        round += 1;
     }
     let spanned = started.elapsed();
     assert!(
-        spanned > SUB_IDLE_WRITE_TIMEOUT * 2,
+        spanned > SUB_IDLE_WRITE_RESET_HORIZON * 2,
         "control: the run must span more than one horizon or it proves nothing \
-         ({spanned:?} vs {SUB_IDLE_WRITE_TIMEOUT:?})"
+         ({spanned:?} vs {SUB_IDLE_WRITE_RESET_HORIZON:?})"
     );
     assert!(
         delivered >= 4,
