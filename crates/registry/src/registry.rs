@@ -2530,7 +2530,7 @@ fn apply_paths_unlocked_inner<'a>(
     mut held_memo: Option<fs::MemoGuard<'a, fs::DomainCache>>,
     feed: &feed::WorkspaceFeed,
     mut cur_paths: Vec<PathBuf>,
-    watcher_paths: Vec<PathBuf>,
+    mut watcher_paths: Vec<PathBuf>,
     mut cur_prefixes: Vec<PathBuf>,
     mut looked: feed::UnwatchedLooked,
     was_pending_all: bool,
@@ -2608,6 +2608,11 @@ fn apply_paths_unlocked_inner<'a>(
                 requeue_prefixes,
             } if can_retry => {
                 applied_acc.add(n);
+                // Narrow `watcher_paths` to the watcher-originated paths still
+                // remaining in `requeue_dirty` so a later `PendingRollback` or
+                // terminal `CommitPathsOutcome::Retry` never re-queues already-
+                // applied paths into `s.dirty`.
+                watcher_paths = filter_watcher_paths(watcher_paths, &requeue_dirty);
                 match merge_looked_for_retry(
                     feed,
                     &mut memo,
@@ -2660,6 +2665,8 @@ fn apply_paths_unlocked_inner<'a>(
                     } else {
                         requeue_dirty
                     }
+                } else if !looked.is_empty() {
+                    filter_watcher_paths(requeue_dirty, &watcher_paths)
                 } else {
                     requeue_dirty
                 };
@@ -2701,13 +2708,13 @@ fn apply_paths_unlocked_inner<'a>(
                 }
             }
             feed::CommitPathsOutcome::Retry {
-                paths,
+                paths: _,
                 kept_prefixes,
             } if has_retry_attempt => {
                 if !kept_prefixes.is_empty() && memo.sweep_in_flight() {
                     memo.feed_gen().note_loss("requeue-removed-prefix");
                 }
-                if !paths.is_empty() || !kept_prefixes.is_empty() {
+                if !watcher_paths.is_empty() || !kept_prefixes.is_empty() {
                     feed.requeue_pending(feed::Pending::Updates {
                         paths: watcher_paths,
                         removed_prefixes: kept_prefixes,
@@ -2725,10 +2732,12 @@ fn apply_paths_unlocked_inner<'a>(
                 if !kept_prefixes.is_empty() && memo.sweep_in_flight() {
                     memo.feed_gen().note_loss("requeue-removed-prefix");
                 }
-                feed.requeue_pending(feed::Pending::Updates {
-                    paths: watcher_paths,
-                    removed_prefixes: kept_prefixes,
-                });
+                if !watcher_paths.is_empty() || !kept_prefixes.is_empty() {
+                    feed.requeue_pending(feed::Pending::Updates {
+                        paths: watcher_paths,
+                        removed_prefixes: kept_prefixes,
+                    });
+                }
                 feed.restore_unwatched_looked(looked);
                 if bounded || refuse_collapse {
                     return Err(io::Error::new(
