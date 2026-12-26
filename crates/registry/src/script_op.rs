@@ -1287,7 +1287,7 @@ fn log_script_commit_refusal(
     paths: &[String],
     request: &ScriptArgs,
     error: &ErrorBody,
-    elapsed: Duration,
+    elapsed: std::time::Duration,
 ) {
     let path = script_path_summary(paths);
     crate::server::log_refused_write(
