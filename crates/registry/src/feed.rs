@@ -4020,7 +4020,7 @@ pub(crate) fn commit_paths_apply(
 ) -> CommitPathsOutcome {
     let config_rel = Path::new(fs::domain::DOMAIN_CONFIG_PATH);
     let snap_order = out.snap.started_order();
-    let diff = cache.finish_unlocked_apply(out.snap);
+    let diff = cache.finish_unlocked_paths_apply(out.snap);
 
     if let Some(early) = verify_commit_config(
         cache,
