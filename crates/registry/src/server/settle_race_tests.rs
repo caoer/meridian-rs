@@ -921,3 +921,69 @@ fn a_wide_guard_vouch_returns_not_applicable_during_cookie_holdoff() {
         "standing cookie holdoff must return NotApplicable instead of triggering a second floor sweep"
     );
 }
+
+/// PR #694 R2 P1: when an ordered live feed is degraded (`incomplete_watch_count() > 0`
+/// / `degraded_cause().is_some()`), `door_observation_vouched_bounded` (`DoorPlane::vouch_wide`)
+/// must return `VouchWide::NotApplicable` immediately without writing a cookie or
+/// running `look_at_unwatched` walks under `.meridian/write.lock`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_wide_guard_vouch_returns_not_applicable_when_feed_degraded_with_unwatched_dir() {
+    use wire_serve::write::{DoorFeed, VouchWide};
+
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+
+    // Force an unwatched directory populated with 500 markdown files so any
+    // accidental `cookie_probe_outcome` -> `look_at_unwatched` walk under
+    // `.meridian/write.lock` has measurable hold time.
+    feed.set_fail_adds_max_watches(true);
+    let late = root.0.join("late");
+    std::fs::create_dir(&late).unwrap();
+    for i in 0..500 {
+        std::fs::write(late.join(format!("f{i:03}.md")), format!("# F{i}\n\nbody\n")).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while feed.incomplete_watch_count() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        feed.incomplete_watch_count() >= 1,
+        "test must establish at least one unwatched directory"
+    );
+    assert!(
+        feed.degraded_cause().is_some(),
+        "unwatched directory must report degraded_cause().is_some()"
+    );
+
+    let plane = crate::ring::DoorPlane::new(&registry, &root, &ring, &cache);
+    let cookies_before = feed.cookie_written();
+    let lock = fs::WriteLock::acquire(&root).expect("acquire write.lock");
+    let hold_started = Instant::now();
+    let outcome = plane
+        .vouch_wide()
+        .expect("vouch_wide must not error on degraded feed");
+    let hold_elapsed = hold_started.elapsed();
+    drop(lock);
+    let cookies_written = feed.cookie_written().saturating_sub(cookies_before);
+
+    eprintln!(
+        "wide-guard degraded vouch_wide (unwatched dir, 500 files): outcome={outcome:?} write_lock_hold_us={} cookies_written={cookies_written}",
+        hold_elapsed.as_micros(),
+    );
+    assert_eq!(
+        outcome,
+        VouchWide::NotApplicable,
+        "degraded feed (unwatched dir) must return NotApplicable at entry instead of running cookie_probe_outcome + look_at_unwatched under write.lock"
+    );
+    assert_eq!(
+        cookies_written, 0,
+        "degraded feed must not write a cookie or walk unwatched dirs under write.lock"
+    );
+}
