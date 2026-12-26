@@ -2113,7 +2113,7 @@ mod tests {
     }
 
     /// PR #719 R1 P1: `synced_seq` must advance from infallible in-memory
-    /// commit state even when a follow-up DuckDB `guard.pin()` query would fail
+    /// commit state even when a follow-up `DuckDB` `guard.pin()` query would fail
     /// (e.g. OOM after `Raised::drop` restores steady `memory_limit`).
     #[test]
     fn synced_seq_records_committed_gen_when_pin_query_fails_after_commit() {
