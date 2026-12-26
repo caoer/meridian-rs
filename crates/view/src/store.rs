@@ -701,14 +701,21 @@ impl SqlStore {
     /// Best-effort clustering of `hist.frontmatter` by `(key, path, ord)` in its
     /// own transaction so `DuckDB` row-group zonemaps prune key-filtered queries.
     /// Skips tables that fit in a single physical row group (`<= SQL_ROW_GROUP_SIZE`
-    /// rows, where zonemaps cannot prune keys). Flushes uncheckpointed pages before
-    /// sorting (bailing out if pre-sort `CHECKPOINT` fails so sort buffers never
-    /// contend with gen-1 dirty pages) and checkpoints again after commit so
-    /// `Raised::drop` can lower `memory_limit` cleanly. Failures roll back cleanly
-    /// and never abort a committed cold build or compaction; any `CHECKPOINT` or
-    /// `COMMIT` failure that can invalidate the `ATTACH`ed catalog retires the
-    /// instance and attempts immediate reopen so no poisoned handle survives.
+    /// rows, where zonemaps cannot prune keys) and skips whenever an active read
+    /// holds the instance (`Arc::strong_count(&self.policy) != 1`), pausing new
+    /// snapshot reads for the duration so `CHECKPOINT` / DDL never collide with a
+    /// concurrent `snapshot: true` reader.
+    ///
+    /// Never calls `recover_retired()` in place: if any `CHECKPOINT`, `COMMIT`,
+    /// `ROLLBACK`, or DDL failure can invalidate the `ATTACH`ed catalog, this
+    /// method calls `retire_invalidated` and returns so the caller observes a
+    /// retired store (`sync_catalog_at` returns `Err` instead of `Ok` on a
+    /// silently recreated empty cache).
     pub(crate) fn try_cluster_frontmatter_best_effort(&mut self) {
+        let _pause = self.pause_snapshot_reader();
+        if Arc::strong_count(&self.policy) != 1 {
+            return;
+        }
         let multi_rg_sql = format!(
             "SELECT EXISTS(SELECT 1 FROM hist.frontmatter LIMIT 1 OFFSET {SQL_ROW_GROUP_SIZE})"
         );
@@ -723,7 +730,7 @@ impl SqlStore {
                     self.file.display(),
                 );
                 if is_invalidated_error(&err) {
-                    self.retire_and_try_recover("sql cache invalidated during frontmatter probe");
+                    self.retire_invalidated("sql cache invalidated during frontmatter probe");
                 }
                 return;
             }
@@ -736,7 +743,9 @@ impl SqlStore {
                 "sql-cache: {} frontmatter clustering skipped (pre-sort CHECKPOINT: {err})",
                 self.file.display(),
             );
-            self.retire_and_try_recover("sql cache frontmatter pre-sort checkpoint failed");
+            if !is_active_txn_checkpoint_error(&err) {
+                self.retire_invalidated("sql cache frontmatter pre-sort checkpoint failed");
+            }
             return;
         }
         self.uncheckpointed = wal_nonempty(&self.file);
@@ -746,7 +755,7 @@ impl SqlStore {
                 self.file.display(),
             );
             if is_invalidated_error(&err) {
-                self.retire_and_try_recover("sql cache invalidated during frontmatter begin");
+                self.retire_invalidated("sql cache invalidated during frontmatter begin");
             }
             return;
         }
@@ -760,12 +769,12 @@ impl SqlStore {
             Ok(()) => {
                 self.uncheckpointed = true;
                 if let Err(err) = self.conn.execute_batch("COMMIT") {
-                    let _ = self.conn.execute_batch("ROLLBACK");
+                    self.rollback_or_retire("sql cache frontmatter cluster rollback failed");
                     timing::say!(
                         "sql-cache: {} frontmatter clustering rolled back (COMMIT: {err})",
                         self.file.display(),
                     );
-                    self.retire_and_try_recover("sql cache frontmatter cluster commit failed");
+                    self.retire_invalidated("sql cache frontmatter cluster commit failed");
                     return;
                 }
                 if let Err(err) = self.conn.execute_batch("CHECKPOINT") {
@@ -773,35 +782,25 @@ impl SqlStore {
                         "sql-cache: {} post-cluster CHECKPOINT failed ({err})",
                         self.file.display(),
                     );
-                    self.retire_and_try_recover(
-                        "sql cache frontmatter post-cluster checkpoint failed",
-                    );
+                    if !is_active_txn_checkpoint_error(&err) {
+                        self.retire_invalidated(
+                            "sql cache frontmatter post-cluster checkpoint failed",
+                        );
+                    }
                     return;
                 }
                 self.uncheckpointed = wal_nonempty(&self.file);
             }
             Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                self.rollback_or_retire("sql cache frontmatter cluster rollback failed");
                 timing::say!(
                     "sql-cache: {} frontmatter clustering skipped ({err}); keeping unclustered layout",
                     self.file.display(),
                 );
                 if is_invalidated_error(&err) {
-                    self.retire_and_try_recover(
-                        "sql cache invalidated during frontmatter clustering",
-                    );
+                    self.retire_invalidated("sql cache invalidated during frontmatter clustering");
                 }
             }
-        }
-    }
-
-    fn retire_and_try_recover(&mut self, reason: &str) {
-        self.retire_invalidated(reason);
-        if let Err(reopen_err) = self.recover_retired() {
-            timing::say!(
-                "sql-cache: {} reopen after {reason} deferred ({reopen_err}); instance stays retired",
-                self.file.display(),
-            );
         }
     }
 }
@@ -2842,7 +2841,7 @@ impl SqlStore {
             // owns the file) — it is detectable by its message.
             Err(e) => {
                 attach_span.stop_as("sql.open.attach.err");
-                if is_lock_error(&e) {
+                if is_lock_error(&e) || is_memory_limit_error(&e) {
                     return Err(ViewError::Duckdb(e));
                 }
                 return Self::recreate(file, memory_limit, max_threads);
@@ -3321,7 +3320,15 @@ impl SqlStore {
     ) -> Result<Option<AppendCounts>, ViewError> {
         self.recover_retired()?;
         let base_fold = base.map(|b| b.fold);
-        let mut pin = self.pin()?;
+        let mut pin = match self.pin() {
+            Ok(pin) => pin,
+            Err(err) => {
+                if is_invalidated_view_error(&err) {
+                    self.retire_invalidated("sql cache invalidated before sync");
+                }
+                return Err(err);
+            }
+        };
         if let Some(p) = &pin
             && fingerprint_version(&p.fingerprint) != fingerprint_version(fingerprint)
         {
@@ -3451,6 +3458,7 @@ impl SqlStore {
         self.tighten_threads_if_needed(prev_max_rg_bytes)?;
         if counts.generation == 1 && self.policy.check().is_ok() {
             self.try_cluster_frontmatter_best_effort();
+            self.policy.check()?;
         }
         Ok(Some(counts))
     }
@@ -3599,7 +3607,12 @@ impl SqlStore {
         InstancePolicy::restore(&self.policy, &self.conn, &required)?;
 
         let mut body_text_txn = BodyTextTxn::new(self.body_text_rg);
-        self.conn.execute_batch("BEGIN")?;
+        if let Err(err) = self.conn.execute_batch("BEGIN") {
+            if is_invalidated_error(&err) {
+                self.retire_invalidated("sql cache invalidated at append begin");
+            }
+            return Err(err.into());
+        }
         let appended = (|| {
             let generation = Value::BigInt(plan.counts.generation);
             let mut rows = Rows::default();
@@ -3669,14 +3682,14 @@ impl SqlStore {
         let final_rg = match appended {
             Ok(rg) => {
                 if let Err(err) = self.conn.execute_batch("COMMIT") {
-                    let _ = self.conn.execute_batch("ROLLBACK");
+                    self.rollback_or_retire("sql cache append commit rollback failed");
                     self.retire_invalidated("sql cache append commit failed");
                     return Err(err.into());
                 }
                 rg
             }
             Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                self.rollback_or_retire("sql cache append rollback failed");
                 if is_invalidated_view_error(&e) {
                     self.retire_invalidated("sql cache invalidated during append");
                 }
@@ -4533,6 +4546,14 @@ impl SqlStore {
             .take();
     }
 
+    fn rollback_or_retire(&mut self, reason: &str) {
+        if let Err(err) = self.conn.execute_batch("ROLLBACK")
+            && !err.to_string().contains("no transaction is active")
+        {
+            self.retire_invalidated(reason);
+        }
+    }
+
     /// Flush the WAL into the database file explicitly so a caller (such as
     /// background compaction before closing its temporary file, or pre-quiesce
     /// handover preparation) can run checkpoint compression under its own
@@ -4567,14 +4588,14 @@ impl SqlStore {
                 }
                 if let Err(err) = write_body_text_rg(&self.conn, pin.generation, self.body_text_rg)
                 {
-                    let _ = self.conn.execute_batch("ROLLBACK");
+                    self.rollback_or_retire("sql cache checkpoint rollback failed");
                     if is_invalidated_error(&err) {
                         self.retire_invalidated("sql cache invalidated during checkpoint");
                     }
                     return Err(err.into());
                 }
                 if let Err(err) = self.conn.execute_batch("COMMIT") {
-                    let _ = self.conn.execute_batch("ROLLBACK");
+                    self.rollback_or_retire("sql cache checkpoint commit rollback failed");
                     self.retire_invalidated("sql cache checkpoint commit failed");
                     return Err(err.into());
                 }
@@ -5075,7 +5096,15 @@ pub(crate) fn is_memory_limit_error(e: &duckdb::Error) -> bool {
 /// by an earlier fatal error (such as a failed checkpoint or autocheckpoint)
 /// and must be detached and reattached before reuse?
 fn is_invalidated_message(text: &str) -> bool {
-    text.contains("has been invalidated") || text.contains("Detach and reattach")
+    text.contains("has been invalidated")
+        || text.contains("Detach and reattach")
+        || text.contains("FATAL Error")
+}
+
+/// Is this `DuckDB` error a normal non-invalidating refusal of `CHECKPOINT`
+/// because another transaction is active on the database?
+fn is_active_txn_checkpoint_error(e: &duckdb::Error) -> bool {
+    e.to_string().contains("Cannot CHECKPOINT: there are other")
 }
 
 fn is_invalidated_error(e: &duckdb::Error) -> bool {
@@ -9692,8 +9721,10 @@ mod column_miss_tests {
         }
         assert!(wal_nonempty(&file), "seed must leave multi-MiB WAL on disk");
 
-        // Case 1: idle store — failed pre-sort CHECKPOINT retires and immediately
-        // reopens cleanly so subsequent queries succeed.
+        // Case 1: idle store — failed pre-sort CHECKPOINT retires the
+        // invalidated attachment (never recovering in place silently), and an
+        // explicit `recover_retired()` reopens cleanly so subsequent queries
+        // see all 220 committed docs.
         {
             let mut store = SqlStore::open_limited(&file, Some(16 << 20)).unwrap();
             store
@@ -9702,9 +9733,13 @@ mod column_miss_tests {
                 .unwrap();
             store.try_cluster_frontmatter_best_effort();
             assert!(
-                !store.is_retired(),
-                "idle store must reopen cleanly after frontmatter pre-sort CHECKPOINT invalidation"
+                store.is_retired(),
+                "failed pre-sort CHECKPOINT must retire the invalidated attachment"
             );
+            store
+                .recover_retired()
+                .expect("explicit recover_retired reopens intact WAL cleanly");
+            assert!(!store.is_retired());
             let (_, rows) = store
                 .query("SELECT count(*) FROM doc")
                 .expect("reopened store must serve queries")
@@ -9712,8 +9747,8 @@ mod column_miss_tests {
             assert_eq!(rows[0][0], serde_json::json!(220));
         }
 
-        // Case 2: active read holds the old policy — reopen defers and the store
-        // stays marked retired until the read drops and `recover_retired` runs.
+        // Case 2: active read holds the policy — clustering skips immediately
+        // without running CHECKPOINT, retiring the store, or killing the read.
         {
             let store = SqlStore::open_limited(&file, Some(16 << 20)).unwrap();
             let shared = Arc::new(Mutex::new(store));
@@ -9726,22 +9761,90 @@ mod column_miss_tests {
                     .unwrap();
                 guard.try_cluster_frontmatter_best_effort();
                 assert!(
-                    guard.is_retired(),
-                    "store with active read must stay retired after CHECKPOINT invalidation"
+                    !guard.is_retired(),
+                    "clustering must skip cleanly while an active read holds the store"
                 );
                 read
             };
-            drop(held_read);
-            let mut guard = shared.lock().unwrap();
-            guard
-                .recover_retired()
-                .expect("recover_retired succeeds once active read drops");
-            assert!(!guard.is_retired());
-            let (_, rows) = guard
-                .query("SELECT count(*) FROM doc")
-                .expect("recovered store serves queries")
+            let (_, rows) = held_read
+                .run("SELECT count(*) FROM doc")
+                .expect("active read survives skipped clustering")
                 .expect("query returned rows");
             assert_eq!(rows[0][0], serde_json::json!(220));
+        }
+    }
+
+    /// PR #700 R1 P0: when `try_cluster_frontmatter_best_effort` fails `CHECKPOINT`
+    /// and the WAL cannot be replayed on reopen (torn WAL / IO error), `SqlStore`
+    /// must NEVER silently `recreate()` an empty gen-0 database and leave the
+    /// store unretired serving 0 rows.
+    #[test]
+    fn pr700_r1_p0_failed_cluster_checkpoint_never_recreates_empty_and_serves_zero_rows() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sql.duckdb");
+        let mut docs = model::Docs::new();
+        for i in 0_u64..220 {
+            let mut body = format!(
+                "---\nk0: a\nk1: b\nk2: c\nk3: d\nk4: e\nk5: f\nk6: g\nk7: h\nk8: i\nk9: j\n---\n# Doc {i}\n\n"
+            );
+            for line in 0_u64..400 {
+                let _ = writeln!(
+                    body,
+                    "row-{i}-{line}-payload-{:016x}-{:016x}",
+                    i.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(line),
+                    line.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ i,
+                );
+            }
+            let parsed = syntax::parse(&body);
+            docs.insert(format!("d{i:04}.md"), Arc::new(model::build(body, parsed)));
+        }
+        let corpus = model::RootedCorpus::ambient(&docs);
+        {
+            let mut seed = SqlStore::open_limited(&file, Some(64 << 20)).unwrap();
+            seed.conn
+                .execute_batch("PRAGMA checkpoint_threshold = '1GB'")
+                .unwrap();
+            let mut tiny = model::Docs::new();
+            let one = "# Seed\n\nhello\n".to_owned();
+            let parsed = syntax::parse(&one);
+            tiny.insert("seed.md".to_owned(), Arc::new(model::build(one, parsed)));
+            let tiny_corpus = model::RootedCorpus::ambient(&tiny);
+            seed.sync(&tiny, &tiny_corpus, None, None, "b3b:g1", None)
+                .unwrap();
+            seed.sync(&docs, &corpus, None, None, "b3b:g2", None)
+                .unwrap();
+            seed.prepare_close_without_checkpoint();
+        }
+        assert!(wal_nonempty(&file), "seed must leave multi-MiB WAL on disk");
+
+        let mut store = SqlStore::open_limited(&file, Some(16 << 20)).unwrap();
+        store
+            .conn
+            .execute_batch("SET memory_limit = '4MiB'")
+            .unwrap();
+        // Corrupt the on-disk WAL right before pre-sort CHECKPOINT OOMs,
+        // simulating a torn WAL / IO failure on reopen.
+        let mut wal = file.as_os_str().to_os_string();
+        wal.push(".wal");
+        std::fs::write(&wal, b"corrupt-torn-wal-payload").unwrap();
+
+        store.try_cluster_frontmatter_best_effort();
+
+        // Either the store is retired (so callers get an error and rebuild on
+        // the next sync), OR it still holds the committed 220 docs — NEVER an
+        // unretired empty gen-0 store answering 0 rows!
+        if !store.is_retired() {
+            let (_, rows) = store
+                .query("SELECT count(*) FROM doc")
+                .expect("unretired store must be queryable")
+                .expect("query returned rows");
+            assert_eq!(
+                rows[0][0],
+                serde_json::json!(220),
+                "unretired store must NEVER silently recreate empty and answer 0 rows"
+            );
         }
     }
 }
