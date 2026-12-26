@@ -581,10 +581,12 @@ impl WorkspaceEngine {
             .saturating_add(at_fingerprint.0.capacity())
     }
 
-    /// Exact heap this generation's metadata adds beyond `prior` generations of
+    /// Heap this generation's metadata adds beyond `prior` generations of
     /// the same workspace (merkle-spec §6.4), matching [`Self::heap_bytes`]
-    /// byte-for-byte without a full-corpus `Seen` walk: O(1) when cached and
-    /// O(|touched| log N) after an incremental publish.
+    /// byte-for-byte for incremental publishes (and falling back on bulk edits
+    /// past the detached-leaf budget to cached leaf `subtree_bytes` as a
+    /// conservative upper bound) without a full-corpus `Seen` walk: O(1) when
+    /// cached and O(|touched| log N) after an incremental publish.
     #[must_use]
     pub fn heap_bytes_delta(&self, prior: &[&Self]) -> usize {
         fn count_index<'a>(

@@ -8,11 +8,13 @@ use crate::allocation::{Seen, arc_bytes};
 
 const WIDTH: usize = 64;
 const UNSET_BYTES: usize = usize::MAX;
-/// Unshared-page visit cap for [`Page::diff_bytes`]: incremental publishes
-/// touch far fewer pages and stay byte-for-byte exact; bulk edits with a
-/// held prior generation fall back past this cap to cached `subtree_bytes`
-/// (a conservative upper bound that never under-charges the floor).
-const DIFF_PAGE_BUDGET: usize = 512;
+/// Unshared-leaf visit cap for [`Page::diff_bytes`]: incremental publishes
+/// touch far fewer leaves and stay byte-for-byte exact; bulk edits with a
+/// held prior generation always descend branches to skip shared subtrees via
+/// `contains_page` and fall back past this cap only on detached leaves via
+/// cached `subtree_bytes` (a conservative upper bound that never under-charges
+/// the floor and never double-charges shared child subtrees).
+const DIFF_LEAF_BUDGET: usize = 512;
 
 static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
 
@@ -530,7 +532,7 @@ impl<K, V> Page<K, V> {
         key: &impl Fn(&K) -> usize,
         value: &impl Fn(&V) -> usize,
         value_shared: &impl Fn(&V, &V) -> bool,
-        budget: &mut usize,
+        leaf_budget: &mut usize,
     ) -> usize
     where
         K: Ord,
@@ -538,14 +540,14 @@ impl<K, V> Page<K, V> {
         if prior.iter().any(|map| map.contains_page(page)) {
             return 0;
         }
-        if *budget == 0 {
-            return page.subtree_bytes(key, value);
-        }
-        *budget -= 1;
-        let mut bytes = arc_bytes::<Self>();
         match &page.kind {
             PageKind::Leaf(rows) => {
-                bytes = bytes.saturating_add(rows.capacity().saturating_mul(size_of::<(K, V)>()));
+                if *leaf_budget == 0 {
+                    return page.subtree_bytes(key, value);
+                }
+                *leaf_budget -= 1;
+                let mut bytes = arc_bytes::<Self>()
+                    .saturating_add(rows.capacity().saturating_mul(size_of::<(K, V)>()));
                 for (k, v) in rows {
                     bytes = bytes.saturating_add(key(k));
                     let v_bytes = value(v);
@@ -557,10 +559,12 @@ impl<K, V> Page<K, V> {
                         bytes = bytes.saturating_add(v_bytes);
                     }
                 }
+                bytes
             }
             PageKind::Branch(rows) => {
                 let row_size = size_of::<(K, Arc<Self>)>();
-                bytes = bytes.saturating_add(rows.capacity().saturating_mul(row_size));
+                let mut bytes =
+                    arc_bytes::<Self>().saturating_add(rows.capacity().saturating_mul(row_size));
                 for (k, p) in rows {
                     bytes = bytes
                         .saturating_add(key(k))
@@ -570,12 +574,12 @@ impl<K, V> Page<K, V> {
                             key,
                             value,
                             value_shared,
-                            budget,
+                            leaf_budget,
                         ));
                 }
+                bytes
             }
         }
-        bytes
     }
 }
 
@@ -632,13 +636,15 @@ impl<K: 'static, V: 'static> GenerationMap<K, V> {
         self.root.subtree_bytes(&key, &value)
     }
 
-    /// Exact heap this map adds beyond everything already counted in `prior`
-    /// (merkle-spec §6.4). When `prior` is empty, delegates to
+    /// Heap this map adds beyond everything already counted in `prior`
+    /// (merkle-spec §6.4). When `prior` has no same-lineage map, delegates to
     /// [`Self::heap_bytes_isolated`] in O(1) for cached subtrees; when `prior`
-    /// is non-empty, skips every shared `Arc` page subtree via O(log N)
+    /// has same-lineage maps, skips every shared `Arc` subtree via O(log N)
     /// `contains_page` and skips every value shared with `prior` at the same
-    /// key (`value_shared`), so incremental generations measure in
-    /// O(|touched| log N) without a full-corpus `Seen` walk.
+    /// key (`value_shared`), matching `Seen`-based [`Self::heap_bytes`]
+    /// byte-for-byte for incremental publishes up to `DIFF_LEAF_BUDGET`
+    /// detached leaves and falling back on additional detached leaves (never
+    /// shared subtrees) to cached `subtree_bytes` as a conservative upper bound.
     #[must_use]
     pub fn heap_bytes_delta(
         &self,
@@ -658,14 +664,14 @@ impl<K: 'static, V: 'static> GenerationMap<K, V> {
         if same_lineage.is_empty() {
             return self.heap_bytes_isolated(key, value);
         }
-        let mut budget = DIFF_PAGE_BUDGET;
+        let mut leaf_budget = DIFF_LEAF_BUDGET;
         Page::diff_bytes(
             &self.root,
             &same_lineage,
             &key,
             &value,
             &value_shared,
-            &mut budget,
+            &mut leaf_budget,
         )
     }
 }
@@ -966,8 +972,8 @@ mod tests {
 
     #[test]
     fn bulk_edit_past_diff_budget_never_undercharges_and_stays_bounded() {
-        // Enough leaves (> DIFF_PAGE_BUDGET) that a bulk edit detaches past the cap.
-        let n = (DIFF_PAGE_BUDGET + 100) * (WIDTH / 2);
+        // Enough leaves (> DIFF_LEAF_BUDGET) that a bulk edit detaches past the cap.
+        let n = (DIFF_LEAF_BUDGET + 100) * (WIDTH / 2);
         let g0: GenerationMap<String, Arc<String>> = (0..n)
             .map(|i| (format!("doc-{i:06}.md"), Arc::new(format!("v0-{i}"))))
             .collect();

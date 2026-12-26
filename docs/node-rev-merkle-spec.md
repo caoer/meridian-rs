@@ -1289,8 +1289,9 @@ disjoint cold rebuilds short-circuit directly to the cached isolated total in
 O(1), skip `prior` key lookups whenever a map's value sizer returns `0`, and
 diff same-lineage live generations of the same workspace against earlier ones
 by skipping shared `Arc` subtrees via `contains_page` and shared value `Arc`s
-at the same key up to a per-census unshared-page budget before falling back to
-cached `subtree_bytes` as a conservative upper bound that never under-charges,
+at the same key up to a per-census detached-leaf budget before falling back
+only on additional detached leaves (never shared branch subtrees) to cached
+`subtree_bytes` as a conservative upper bound that never under-charges,
 producing the exact same total in O(1) when unchanged and O(|touched| log N)
 after an incremental publish while keeping cold rebuilds and bulk edits bounded;
 `Watcher` likewise maintains its baseline entries' byte sum incrementally across

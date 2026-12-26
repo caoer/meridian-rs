@@ -276,9 +276,11 @@ impl Slots {
         })
     }
 
-    /// Exact heap these slots add beyond `prior` slot maps (merkle-spec §6.4),
-    /// matching [`Self::heap_bytes`] byte-for-byte in O(1) for cached subtrees
-    /// and O(|touched| log N) across incremental generations.
+    /// Heap these slots add beyond `prior` slot maps (merkle-spec §6.4),
+    /// matching [`Self::heap_bytes`] byte-for-byte for incremental publishes
+    /// (and falling back on bulk edits past the detached-leaf budget to cached
+    /// leaf `subtree_bytes` as a conservative upper bound) in O(1) for cached
+    /// subtrees and O(|touched| log N) across incremental generations.
     #[must_use]
     pub fn heap_bytes_delta(&self, prior: &[&Self]) -> usize {
         let prior_maps: Vec<&model::GenerationMap<String, Arc<Slot>>> =
