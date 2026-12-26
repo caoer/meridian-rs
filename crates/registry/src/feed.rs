@@ -2356,25 +2356,7 @@ impl WorkspaceFeed {
         refuse_collapse: bool,
         max_dirty: Option<usize>,
     ) -> std::io::Result<(UnwatchedLooked, Pending, Vec<PathBuf>)> {
-        let pending = self.take();
-        let refused = match &pending {
-            Pending::All(_) if refuse_collapse => true,
-            Pending::Paths(p) if max_dirty.is_some_and(|cap| p.len() > cap) => true,
-            Pending::Updates {
-                paths,
-                removed_prefixes,
-            } if max_dirty.is_some_and(|cap| !removed_prefixes.is_empty() || paths.len() > cap) => {
-                true
-            }
-            _ => false,
-        };
-        if refused {
-            self.requeue_pending(pending);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "refusing unbounded/collapsing pending under bounded/quiesced apply",
-            ));
-        }
+        let pending = self.take_bounded(refuse_collapse, max_dirty)?;
         let watcher_paths = match &pending {
             Pending::Paths(p) | Pending::Updates { paths: p, .. } => p.clone(),
             Pending::Clean | Pending::All(_) => Vec::new(),
@@ -2511,23 +2493,60 @@ impl WorkspaceFeed {
         }
     }
     /// Take whatever is pending, leaving the set clean.
+    #[cfg(test)]
+    pub(crate) fn take(&self) -> Pending {
+        self.take_bounded(false, None)
+            .expect("unbounded take never refuses")
+    }
+
+    /// Atomically inspect `sync.state` against bounded / non-collapsing limits
+    /// and take whatever is pending under ONE `sync.state` lock.
+    ///
+    /// On refusal (`s.doubt.is_some()` under `refuse_collapse`, or
+    /// `!s.removed_prefixes.is_empty()` / `s.dirty.len() > cap` under
+    /// `max_dirty = Some(cap)`), returns `Err(WouldBlock)` WITHOUT draining
+    /// `s.dirty`, clearing `s.doubt`, or writing [`TAKE_MARK`] on helper feeds.
     ///
     /// On the helper source a take that returns something first writes
     /// [`TAKE_MARK`], under the state lock: the kernel drops an event that
     /// repeats the previous one, and the mark puts an event of this process
     /// after every event the take consumes, so a later write to a taken
     /// member is announced (`docs/fsevents-helper.md` §4).
-    pub(crate) fn take(&self) -> Pending {
+    pub(crate) fn take_bounded(
+        &self,
+        refuse_collapse: bool,
+        max_dirty: Option<usize>,
+    ) -> std::io::Result<Pending> {
         let mut s = self
             .sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if refuse_collapse && s.doubt.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "refusing collapsing feed event under bounded/quiesced apply",
+            ));
+        }
+        if let Some(cap) = max_dirty {
+            if !s.removed_prefixes.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "refusing removed_prefixes under bounded apply",
+                ));
+            }
+            if s.dirty.len() > cap {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "refusing dirty batch over bound under bounded apply",
+                ));
+            }
+        }
         if s.helper && (s.doubt.is_some() || !s.dirty.is_empty() || !s.removed_prefixes.is_empty())
         {
             let _ = std::fs::write(&self.take_mark, b"1");
         }
-        s.take()
+        Ok(s.take())
     }
 
     /// Record an APPLY-BORN rescan ([`RescanCause::DomainConfig`], [`RescanCause::UnreadableMember`])

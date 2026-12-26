@@ -769,6 +769,14 @@ impl WorkspaceFeed {
                     "refusing collapsing feed event before unwatched enter under bounded/quiesced apply",
                 ));
             }
+            if s.doubt.is_some() {
+                s.unwatched.looked.clear();
+                if s.helper {
+                    let _ = std::fs::write(&self.take_mark, b"1");
+                }
+                let pending = s.take();
+                return Ok((UnwatchedLooked::default(), pending, Vec::new()));
+            }
             if let Some(cap) = max_dirty {
                 if !s.removed_prefixes.is_empty() {
                     return Err(std::io::Error::new(
@@ -822,9 +830,21 @@ impl WorkspaceFeed {
             return Ok((UnwatchedLooked::default(), pending, Vec::new()));
         }
         let had_differ = !differ.is_empty();
-        let synthetic: Vec<PathBuf> = differ
+        // Deduplicate `differ` (e.g. `meridian/domain.md` via both listing and
+        // `DOMAIN_CONFIG_PATH`, or nested `unwatched.looked` prefixes) before
+        // counting against `max_dirty`/`DIRTY_CAP`, and track total distinct
+        // member candidates so `s.events`/`record_change_time`/`s.feed.advance`
+        // match `FeedState::insert` even when paths were already in `s.dirty`.
+        let mut distinct_candidates = BTreeSet::new();
+        for path in differ {
+            if super::member_candidate(&path) {
+                distinct_candidates.insert(path);
+            }
+        }
+        let candidate_count = distinct_candidates.len() as u64;
+        let synthetic: Vec<PathBuf> = distinct_candidates
             .into_iter()
-            .filter(|p| super::member_candidate(p) && !s.dirty.contains(p))
+            .filter(|p| !s.dirty.contains(p))
             .collect();
         let total_paths = s.dirty.len().saturating_add(synthetic.len());
         if let Some(cap) = max_dirty
@@ -858,8 +878,8 @@ impl WorkspaceFeed {
         }
         if had_differ {
             s.unwatched.bump_epoch();
-            if !synthetic.is_empty() {
-                s.events += synthetic.len() as u64;
+            if candidate_count > 0 {
+                s.events += candidate_count;
                 s.record_change_time();
                 s.feed.advance();
             }

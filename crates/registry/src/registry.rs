@@ -1857,26 +1857,6 @@ pub(crate) enum ApplyMode {
     BoundedNonCollapsing,
 }
 
-fn bounded_refusal_reason(
-    pending: &feed::Pending,
-    refuse_collapse: bool,
-    bounded: bool,
-) -> Option<&'static str> {
-    match pending {
-        feed::Pending::All(_) if refuse_collapse => Some("collapsing feed event"),
-        feed::Pending::Paths(paths) if bounded && paths.len() > MAX_VOUCH_DIRTY_PATHS => {
-            Some("unbounded dirty paths")
-        }
-        feed::Pending::Updates {
-            paths,
-            removed_prefixes,
-        } if bounded && (!removed_prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS) => {
-            Some("unbounded dirty updates or removed prefixes")
-        }
-        _ => None,
-    }
-}
-
 /// Un-droppable, non-`Copy` proof that a published [`fs::DomainCache`] matched
 /// `workspace`'s recorded root identity at the borrow point, carrying the Unix
 /// `(dev, ino)` so every lock and commit point can re-verify
@@ -2073,14 +2053,8 @@ fn apply_pending_and_lock_inner<'a>(
         }
         (Some(memo), looked, pending, watcher_paths)
     } else {
-        let pending = feed.take();
-        if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
-            feed.requeue_pending(pending);
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("refusing {reason} under bounded/quiesced apply"),
-            ));
-        }
+        let pending =
+            feed.take_bounded(refuse_collapse, bounded.then_some(MAX_VOUCH_DIRTY_PATHS))?;
         if pending == feed::Pending::Clean {
             let memo = fs::lock_within(cache, left())?;
             if !check_apply_root(workspace, expected_root) {
@@ -2367,11 +2341,28 @@ fn apply_paths_unlocked_inner<'a>(
                 applied,
                 requeue_dirty,
             } => {
-                if matches!(applied, feed::Applied::Members(_)) {
+                let requeue_dirty = if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
+                    requeue_dirty
                 } else if matches!(applied, feed::Applied::Requeued(_)) {
+                    let had_looked = !looked.is_empty();
                     feed.restore_unwatched_looked(looked);
-                }
+                    if had_looked {
+                        // Synthetic unwatched diffs stay re-derivable from the
+                        // restored `looked`; requeue only watcher-originated
+                        // paths so `s.dirty` cannot overflow `DIRTY_CAP`.
+                        let watcher_set: BTreeSet<&Path> =
+                            watcher_paths.iter().map(PathBuf::as_path).collect();
+                        requeue_dirty
+                            .into_iter()
+                            .filter(|p| watcher_set.contains(p.as_path()))
+                            .collect()
+                    } else {
+                        requeue_dirty
+                    }
+                } else {
+                    requeue_dirty
+                };
                 feed.requeue_dirty(requeue_dirty);
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
                 return Ok((memo, Some(applied), feed::ApplyCleanup::default()));
@@ -9630,7 +9621,9 @@ impl Registry {
         if feed.has_unwatched_looked() {
             return false;
         }
-        let pending = feed.take();
+        let Ok(pending) = feed.take_bounded(true, Some(MAX_VOUCH_DIRTY_PATHS)) else {
+            return false;
+        };
         let (memo, applied, cleanup) = match pending {
             feed::Pending::Clean => {
                 let Ok(memo) = self.lock_published_memo(workspace, cache, Some(left())) else {
@@ -9638,17 +9631,10 @@ impl Registry {
                 };
                 (memo.into_memo(), None, feed::ApplyCleanup::default())
             }
-            feed::Pending::All(cause) => {
-                // Never run Rung::Rebaseline (whole-tree walk) or Sweep under
-                // `.meridian/write.lock`; requeue intact and fall back.
-                feed.requeue_pending(feed::Pending::All(cause));
-                return false;
+            feed::Pending::All(_) => {
+                unreachable!("take_bounded(true, ..) refuses Pending::All")
             }
             feed::Pending::Paths(paths) => {
-                if paths.len() > MAX_VOUCH_DIRTY_PATHS {
-                    feed.requeue_pending(feed::Pending::Paths(paths));
-                    return false;
-                }
                 let root = fs::WorkspaceRoot(workspace.to_path_buf());
                 let watcher_paths = paths.clone();
                 let Ok(res) = apply_paths_unlocked_inner(
@@ -9676,15 +9662,6 @@ impl Registry {
                 paths,
                 removed_prefixes,
             } => {
-                // Never expand removed_prefixes (up to 4,096 reads / 32,768 dir
-                // entries x 4 retries) or >MAX_VOUCH_DIRTY_PATHS under write.lock.
-                if !removed_prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS {
-                    feed.requeue_pending(feed::Pending::Updates {
-                        paths,
-                        removed_prefixes,
-                    });
-                    return false;
-                }
                 let root = fs::WorkspaceRoot(workspace.to_path_buf());
                 let watcher_paths = paths.clone();
                 let Ok(res) = apply_paths_unlocked_inner(
