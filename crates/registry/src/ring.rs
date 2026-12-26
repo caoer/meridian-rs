@@ -2741,15 +2741,19 @@ impl WorkspaceRing {
                 Work::Prime(_) => None,
             },
         };
-        let Ok(write_lock) = acquired.map(|lock| lock.timed(holder)) else {
-            // A write is in flight; its change keeps. A full cycle that lost
-            // the flock leaves the fallback clock unanchored and retries one
-            // cadence later, not on every tick: its unlocked passes are the
-            // expensive ones.
-            if full {
-                self.state().last_detect = Some(Instant::now());
+        let write_lock = match acquired {
+            Ok(lock) => lock.timed(holder),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // A write is in flight; its change keeps. A full cycle that lost
+                // the flock leaves the fallback clock unanchored and retries one
+                // cadence later, not on every tick: its unlocked passes are the
+                // expensive ones.
+                if full {
+                    self.state().last_detect = Some(Instant::now());
+                }
+                return Ok(unpublished(work));
             }
-            return Ok(unpublished(work));
+            Err(e) => return Err(io_error_body(&e)),
         };
 
         // Under `.meridian/write.lock`, NEVER run a full-corpus `door_floor_sweep`.
