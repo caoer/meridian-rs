@@ -3060,7 +3060,7 @@ impl SqlStore {
         init_cache_schema(&conn)?;
         let mut store = Self::adopt_base(conn, file, memory_limit, max_threads, true)?;
         store.body_text_rg_state = BodyTextRgState::Persisted;
-        Self::finalize_open(store, BodyTextRg::default())
+        Self::finalize_open(store, BodyTextRg::default(), 0)
     }
 
     /// Apply pure instance-global settings on a freshly-opened connection,

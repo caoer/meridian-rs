@@ -2248,7 +2248,7 @@ mod tests {
         // Seed v1 with a multi-MiB uncheckpointed WAL so v2's COMMIT triggers
         // autocheckpoint OOM under a 4 MiB limit.
         {
-            let store = reg.open_sql_store(&ws).expect("seed store open");
+            let store = reg.sql_store(&ws).expect("seed store open");
             let mut guard = store.lock().unwrap();
             guard
                 .connection()
