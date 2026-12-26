@@ -490,6 +490,46 @@ fn handover_replaced_root_flush_detect_stale_memo_root_id_and_replaced_under_flo
     );
 }
 
+/// Deterministic red-first regression for `write-lock-recreates-root` P1
+/// (pipeline #5355 failure at `replaced_root_handover_tests.rs:477`):
+/// When a workspace folder is moved away (`rename(ws, old)`) while a concurrent
+/// `WriteLock::acquire_within(&ws, ...)` arrives before `rename(replacement, ws)`,
+/// `acquire_within` MUST return `NotFound` and create nothing — never resurrect
+/// a ghost `ws/.meridian/write.lock` directory that makes `rename(replacement, ws)`
+/// fail with `ENOTEMPTY`.
+#[cfg(unix)]
+#[test]
+fn write_lock_acquire_during_root_swap_does_not_recreate_ghost_root_causing_enotempty() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let flock_ws = workspace(&reg, home.path(), "fd-swap-ghost");
+    let flock_root = fs::WorkspaceRoot(flock_ws.clone());
+    let replacement = home.path().join("fd-swap-ghost-new");
+    std::fs::create_dir_all(&replacement).unwrap();
+    std::fs::write(replacement.join("a.md"), "# A replaced\n").unwrap();
+
+    let moved = home.path().join("fd-swap-ghost-old");
+    std::fs::rename(&flock_ws, &moved).unwrap();
+    assert!(!flock_ws.exists(), "precondition: workspace moved away");
+
+    // A waiter / flush_detect calling WriteLock::acquire_within during the swap
+    // gap must get NotFound and leave the path absent so the second rename succeeds.
+    let err = fs::WriteLock::acquire_within(&flock_root, Duration::from_millis(50))
+        .expect_err("WriteLock::acquire_within during swap gap must fail NotFound");
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::NotFound,
+        "expected NotFound during swap gap, got {err:?}"
+    );
+    assert!(
+        !flock_ws.exists(),
+        "WriteLock::acquire_within must not recreate ghost root directory"
+    );
+
+    std::fs::rename(&replacement, &flock_ws)
+        .expect("rename(replacement, ws) must succeed without ENOTEMPTY from ghost .meridian");
+}
+
 // ---------------------------------------------------------------------------
 // PR #696 R1 P1 red-first gates (one-rule CheckedRoot borrow/lock/commit)
 // ---------------------------------------------------------------------------
