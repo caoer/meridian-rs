@@ -394,7 +394,18 @@ impl<'a> WriteCacheHandle<'a> {
         self.check_deadline()?;
         if !guards.is_empty() {
             let mut absorbed: BTreeMap<PathBuf, [u8; 32]> = BTreeMap::new();
-            for path in targets.iter().filter(|path| guards.cover(path)) {
+            // Always check `meridian/domain.md` FIRST whenever it is among the
+            // write's targets — even under a folder-only premise whose own
+            // scope does not cover `meridian/domain.md` (PR #708 R1 P1 #1) —
+            // so a foreign ignore-rule change never passes on stale membership.
+            for path in
+                targets
+                    .iter()
+                    .filter(|path| path.0 == fs::domain::DOMAIN_CONFIG_PATH)
+                    .chain(targets.iter().filter(|path| {
+                        path.0 != fs::domain::DOMAIN_CONFIG_PATH && guards.cover(path)
+                    }))
+            {
                 if let Some(leaf) = absorb_live_leaf(root, &mut memo, path)? {
                     absorbed.insert(PathBuf::from(&path.0), leaf.digest);
                     if let Some(cap) = captured.as_deref_mut() {
@@ -664,7 +675,7 @@ fn settled_root<'p>(
         // links or error ahead of guards.
         let mut memo =
             fs::lock_within(&door.cache, Some(bound)).map_err(|e| door_memo_refusal(&e))?;
-        take_in_live(root, &mut memo, target_paths).map_err(|e| io_to_wire(&e))?
+        take_in_live(root, &mut memo, target_paths).map_err(|e| door_memo_refusal(&e))?
     };
     if let Some(sink) = seq {
         sink.overwriting(overwriting);
@@ -3442,7 +3453,8 @@ fn splice_pin_commit_only_lock(
             1 + mw_entries.len()
                 + mw.births.len()
                 + usize::from(args.receipt.is_some())
-                + usize::from(promo_target_in_root.is_some()),
+                + usize::from(promo_target_in_root.is_some())
+                + usize::from(pinned_target.is_some()),
         );
         targets.push(&args.path);
         for entry in &mw_entries {
@@ -3456,6 +3468,11 @@ fn splice_pin_commit_only_lock(
         }
         if let Some(promo_path) = &promo_target_in_root {
             targets.push(promo_path);
+        }
+        if let Some(pinned_path) = &pinned_target
+            && promo_target_in_root.as_ref() != Some(pinned_path)
+        {
+            targets.push(pinned_path);
         }
 
         let root_before = settled_root(root, seq, door, targets.iter().copied())?;
@@ -8077,25 +8094,22 @@ pub fn relative_respelling(root: &fs::WorkspaceRoot, path: &str) -> Option<Strin
     fs::workspace_relative(root, path)
 }
 
-/// Whether the live `meridian/domain.md` bytes on disk still state the same
-/// domain scope that `memo` currently holds. A prose-only edit returns `true`;
-/// any ignore-rule change, config birth/removal, or non-UTF-8 config returns
-/// `false` so callers re-observe under the live domain instead of folding a
-/// config leaf under stale membership (merkle-spec §6.7).
-fn domain_config_scope_matches(
-    root: &fs::WorkspaceRoot,
-    memo: &fs::DomainCache,
-    live_bytes: Option<&[u8]>,
-) -> bool {
-    match live_bytes {
-        Some(bytes) => std::str::from_utf8(bytes).is_ok_and(|text| {
-            memo.overlay_scope()
-                .is_ok_and(|seen| *seen == fs::domain::Scope::markdown(text))
-        }),
-        None => memo.overlay_scope().is_ok_and(|seen| {
-            seen.config.is_none() && !root.0.join(fs::domain::CONFIG_FILE_NAME).exists()
-        }),
-    }
+/// Whether the live domain config on disk still states the same domain scope
+/// that `memo` currently holds. Uses [`fs::domain::Scope::load`] so regular
+/// files, symlinked `meridian/domain.md`, `mdfs_config.yaml`, and dual-config
+/// conflicts match [`fs::DomainCache::root`] identically without touching any
+/// corpus file beyond the two config surfaces.
+fn domain_config_scope_matches(root: &fs::WorkspaceRoot, memo: &fs::DomainCache) -> bool {
+    memo.overlay_scope()
+        .is_ok_and(|seen| fs::domain::Scope::load(root).is_ok_and(|live_scope| *seen == live_scope))
+}
+
+fn domain_config_moved_err() -> std::io::Error {
+    std::io::Error::new(
+        ErrorKind::WouldBlock,
+        "domain config rules changed outside ahead of the watcher — memo invalidated for \
+         off-lock re-observation; nothing was committed; transient, retry",
+    )
 }
 
 /// Read the live bytes of files a door is about to write INSIDE the caller's
@@ -8114,14 +8128,16 @@ fn domain_config_scope_matches(
 ///
 /// Without effect on a memo that holds no observation yet (seeding it reads
 /// the disk) or on non-config paths excluded by `memo.overlay_scope()` with no
-/// recorded leaf. When `meridian/domain.md`'s ignore rules changed outside
-/// ahead of the watcher, notes a loss and re-observes `memo.root(root)` rather
-/// than folding the config leaf under stale membership.
+/// recorded leaf. When `meridian/domain.md` is among `targets`, it is checked
+/// first; if its effective ignore rules or presence moved outside ahead of the
+/// watcher, the memo is invalidated in O(1) (`invalidate_for_reobserve`) and
+/// `WouldBlock` is returned so the caller releases locks and re-observes off
+/// `.meridian/write.lock` and `Mutex<DomainCache>`.
 ///
 /// # Errors
-/// Propagates non-absence/non-directory I/O errors from
-/// [`fs::read_member_nofollow`], [`fs::DomainCache::absorb_leaf`]/`absorb_remove`,
-/// or [`fs::DomainCache::root`].
+/// Propagates `WouldBlock` when `meridian/domain.md`'s effective scope moved
+/// outside, or non-absence/non-directory I/O errors from
+/// [`fs::read_member_nofollow`] or [`fs::DomainCache::absorb_leaf`]/`absorb_remove`.
 pub fn take_in_live<'a>(
     root: &fs::WorkspaceRoot,
     memo: &mut fs::DomainCache,
@@ -8130,15 +8146,32 @@ pub fn take_in_live<'a>(
     if memo.overlay_scope().is_err() {
         return Ok(BTreeMap::new());
     }
-    let mut overwriting = BTreeMap::new();
+    let mut ordered: Vec<&'a str> = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut has_domain_cfg = false;
     for path in targets {
         if !seen.insert(path) {
             continue;
         }
+        if path == fs::domain::DOMAIN_CONFIG_PATH {
+            has_domain_cfg = true;
+        } else {
+            ordered.push(path);
+        }
+    }
+    if has_domain_cfg {
+        ordered.insert(0, fs::domain::DOMAIN_CONFIG_PATH);
+    }
+
+    let mut overwriting = BTreeMap::new();
+    for path in ordered {
         let rel = FsPath::new(path);
         let is_domain_cfg = path == fs::domain::DOMAIN_CONFIG_PATH;
         let known = memo.leaf_digest(rel);
+        if is_domain_cfg && !domain_config_scope_matches(root, memo) {
+            memo.invalidate_for_reobserve(&[rel]);
+            return Err(domain_config_moved_err());
+        }
         if !is_domain_cfg
             && known.is_none()
             && !memo
@@ -8152,21 +8185,16 @@ pub fn take_in_live<'a>(
             Err(e) if e.kind() == ErrorKind::IsADirectory => None,
             Err(e) => return Err(e),
         };
-        if is_domain_cfg && !domain_config_scope_matches(root, memo, live.as_deref()) {
-            memo.feed_gen().note_loss("domain-config-outside-edit");
-            memo.root(root)?;
-        } else {
-            match live.as_deref() {
-                Some(bytes) => {
-                    let digest = model::leaf_digest(bytes);
-                    if known != Some(digest) {
-                        memo.absorb_leaf(rel, digest)?;
-                    }
+        match live.as_deref() {
+            Some(bytes) => {
+                let digest = model::leaf_digest(bytes);
+                if known != Some(digest) {
+                    memo.absorb_leaf(rel, digest)?;
                 }
-                None => {
-                    if known.is_some() {
-                        memo.absorb_remove(rel)?;
-                    }
+            }
+            None => {
+                if known.is_some() {
+                    memo.absorb_remove(rel)?;
                 }
             }
         }
@@ -8189,6 +8217,13 @@ fn absorb_live_leaf(
     path: &Path,
 ) -> Result<Option<LiveLeaf>, Box<ErrorBody>> {
     let rel = FsPath::new(&path.0);
+    if memo.overlay_scope().is_ok()
+        && path.0 == fs::domain::DOMAIN_CONFIG_PATH
+        && !domain_config_scope_matches(root, memo)
+    {
+        memo.invalidate_for_reobserve(&[rel]);
+        return Err(door_memo_refusal(&domain_config_moved_err()));
+    }
     let live = match fs::read_member_nofollow(&root.0, rel) {
         Ok(Some(bytes)) => {
             let digest = model::leaf_digest(&bytes);
@@ -8200,19 +8235,12 @@ fn absorb_live_leaf(
     };
     let live_digest = live.as_ref().map(|leaf| leaf.digest);
     let recorded = memo.leaf_digest(rel);
-    if memo.overlay_scope().is_ok() {
-        if path.0 == fs::domain::DOMAIN_CONFIG_PATH
-            && !domain_config_scope_matches(root, memo, live.as_ref().map(|l| l.bytes.as_slice()))
-        {
-            memo.feed_gen().note_loss("domain-config-outside-edit");
-            memo.root(root).map_err(|e| io_to_wire(&e))?;
-        } else if live_digest != recorded {
-            match live_digest {
-                Some(digest) => memo.absorb_leaf(rel, digest),
-                None => memo.absorb_remove(rel),
-            }
-            .map_err(|e| io_to_wire(&e))?;
+    if live_digest != recorded && memo.overlay_scope().is_ok() {
+        match live_digest {
+            Some(digest) => memo.absorb_leaf(rel, digest),
+            None => memo.absorb_remove(rel),
         }
+        .map_err(|e| io_to_wire(&e))?;
     }
     Ok(live)
 }

@@ -6679,11 +6679,7 @@ impl Registry {
             };
             drop(removed);
         }
-        self.floor_flights.remove(workspace);
-        self.cold_fill_flights.remove(workspace);
-        self.door_probe_flights.remove(workspace);
-        self.base_unproven_flights.remove(workspace);
-        self.exclusion_unproven_flights.remove(workspace);
+        self.remove_wave_flights(workspace);
         self.snapshot_samples
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6774,6 +6770,10 @@ impl Registry {
             };
             drop(removed);
         }
+        self.remove_wave_flights(workspace);
+    }
+
+    fn remove_wave_flights(&self, workspace: &Path) {
         self.floor_flights.remove(workspace);
         self.cold_fill_flights.remove(workspace);
         self.door_probe_flights.remove(workspace);
@@ -8892,10 +8892,11 @@ impl Registry {
             WaveEntry::Lead(guard) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 // If this caller already spent over half its probe budget
-                // waiting on an earlier wave, do not start a short-budget
-                // cascade cookie probe (PR #643 Row 8).
+                // waiting on an earlier wave, drop the guard (instead of
+                // `finish(false)`) so a fresher concurrent waiter can still
+                // lead without adopting a stale miss (PR #643 Row 8 / PR #708 R1 P2).
                 if left.is_zero() || left < budget / 2 {
-                    guard.finish(false);
+                    drop(guard);
                     return false;
                 }
                 let vouched = self
@@ -8907,6 +8908,9 @@ impl Registry {
             WaveEntry::Adopted(vouched) => vouched,
             WaveEntry::RunDirect => {
                 let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || left < budget / 2 {
+                    return false;
+                }
                 self.door_observation_vouched(workspace, cache, left)
                     .is_some()
             }
@@ -10366,11 +10370,7 @@ impl Registry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&key);
-        self.floor_flights.remove(&key);
-        self.cold_fill_flights.remove(&key);
-        self.door_probe_flights.remove(&key);
-        self.base_unproven_flights.remove(&key);
-        self.exclusion_unproven_flights.remove(&key);
+        self.remove_wave_flights(&key);
         // Kernel-stream release (the feed's Drop) and corpus drops run outside
         // every map lock.
         drop(feed);
@@ -10985,11 +10985,7 @@ impl Registry {
             }
         }
         for key in victims {
-            self.floor_flights.remove(key);
-            self.cold_fill_flights.remove(key);
-            self.door_probe_flights.remove(key);
-            self.base_unproven_flights.remove(key);
-            self.exclusion_unproven_flights.remove(key);
+            self.remove_wave_flights(key);
         }
         drop(caches);
         drop(feeds);
