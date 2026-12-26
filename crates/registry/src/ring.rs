@@ -114,6 +114,9 @@ pub struct WorkspaceRing {
     registered: bool,
     /// Live subscriptions — drives detection and reaper exemption.
     subscribers: AtomicUsize,
+    /// Single-flight claim for this ring's background detect worker thread so
+    /// N subscribers share at most one detector off their delivery loops.
+    detect_worker_running: AtomicBool,
     /// Active published write doors / run commits holding an eviction pin
     /// acquired under `Registry::rings` lock.
     active_doors: AtomicUsize,
@@ -438,6 +441,7 @@ impl WorkspaceRing {
             retention,
             registered,
             subscribers: AtomicUsize::new(0),
+            detect_worker_running: AtomicBool::new(false),
             active_doors: AtomicUsize::new(0),
             served: Mutex::new(BTreeMap::new()),
             next_sub: AtomicU64::new(0),
@@ -594,6 +598,25 @@ impl WorkspaceRing {
     #[must_use]
     pub fn has_subscribers(&self) -> bool {
         self.subscribers.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether a background detect worker is currently running for this ring.
+    #[must_use]
+    pub(crate) fn is_detect_worker_running(&self) -> bool {
+        self.detect_worker_running.load(Ordering::Acquire)
+    }
+
+    /// Atomically claim the single background detect worker slot for this ring.
+    #[must_use]
+    pub(crate) fn try_claim_detect_worker(&self) -> bool {
+        self.detect_worker_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Release the background detect worker slot when the worker thread exits.
+    pub(crate) fn release_detect_worker(&self) {
+        self.detect_worker_running.store(false, Ordering::Release);
     }
 
     /// Whether this ring was minted by `Registry::new_ring` (and must still be
