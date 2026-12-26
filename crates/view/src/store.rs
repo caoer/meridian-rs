@@ -1599,6 +1599,44 @@ fn first_mention(text: &str, (schema, name): &(String, String)) -> Option<usize>
         })
 }
 
+/// Callback fired on drop STRICTLY AFTER [`SqlStore`]'s `DuckDB` connection
+/// and `SnapshotReader` source have closed and released the OS file lock.
+pub struct SqlCloseHook(Option<Box<dyn FnOnce() + Send>>);
+
+impl SqlCloseHook {
+    /// Wrap a one-shot callback to run when this hook drops.
+    pub fn new(f: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(f)))
+    }
+}
+
+impl Drop for SqlCloseHook {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+impl fmt::Debug for SqlCloseHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqlCloseHook").finish_non_exhaustive()
+    }
+}
+
+fn sql_file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// The fingerprint-pinned append-only cache file, open read-write.
 ///
 /// The holder is the file's single writer for its lifetime (`DuckDB`'s own
@@ -1674,6 +1712,52 @@ pub struct SqlStore {
     /// checkpoint (`PRAGMA disable_checkpoint_on_shutdown`) and drops the handle
     /// without refusing handover, leaving the intact WAL for the successor.
     checkpoint_failed: bool,
+    /// Unix `(dev, ino)` of `self.file` captured at open and refreshed on every
+    /// in-place reopen/swap (`adopt_base` via `replace_instance`). Used in
+    /// `Drop` to disable shutdown checkpointing if the drawer file was unlinked
+    /// or replaced with a different inode.
+    opened_file_id: Option<(u64, u64)>,
+    /// Test-only hook invoked in `Drop` while `self.conn` is still open (after
+    /// `Arc::strong_count` reaches 0, before `DuckDB` teardown finishes).
+    before_close: Option<SqlCloseHook>,
+    /// MUST REMAIN THE FINAL FIELD of `SqlStore`. Rust drops fields in
+    /// declaration order after `Drop::drop` returns, so `self.conn` finishes
+    /// `DuckDB` shutdown `CHECKPOINT`, database close, and OS file unlock
+    /// strictly BEFORE this hook drops and signals `SqlCloseFlight`.
+    on_closed: Option<SqlCloseHook>,
+}
+
+impl Drop for SqlStore {
+    fn drop(&mut self) {
+        // Clear SnapshotSlot's cloned Connection before `self.conn` drops so
+        // `self.conn` is guaranteed to be the final DuckDB Connection whose
+        // drop finishes shutdown CHECKPOINT and file unlock before `on_closed`.
+        let mut slot = self
+            .snapshots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.source = None;
+        drop(slot);
+
+        // If the drawer file was unlinked or replaced on disk (or its inode
+        // could not be captured), disable DuckDB's implicit shutdown checkpoint
+        // so this detached handle does not touch `.wal`/`.tmp` at a path now
+        // owned by a newer instance.
+        #[cfg(unix)]
+        if self.opened_file_id.is_none() || sql_file_identity(&self.file) != self.opened_file_id {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA disable_checkpoint_on_shutdown");
+        }
+
+        if let Some(hook) = self.before_close.take() {
+            drop(hook);
+        }
+        // Never `.take()` `self.on_closed` here: it must drop as the final
+        // field AFTER `self.conn` has finished closing.
+    }
 }
 
 /// Running geometry of `hist.body_text`'s 2,048-row physical groups.
@@ -2778,13 +2862,29 @@ impl SqlStore {
     }
 
     fn replace_instance(&mut self, mut next: Self) -> Result<(), ViewError> {
-        next.snapshots = self.snapshots.clone();
+        next.snapshots = std::mem::take(&mut self.snapshots);
         next.synced_seq = self.synced_seq;
+        next.on_closed = self.on_closed.take();
+        next.before_close = self.before_close.take();
         *self = next;
         if Arc::strong_count(&self.snapshots.0) > 1 {
             self.snapshot_reader()?;
         }
         Ok(())
+    }
+
+    /// Install a callback that runs strictly after `self.conn` has finished
+    /// dropping (`DuckDB` shutdown `CHECKPOINT` + close + OS unlock). Preserved
+    /// across in-place reopens/swaps (`recover_retired`, `recreate`, `swap_in`).
+    pub fn set_on_closed(&mut self, hook: SqlCloseHook) {
+        self.on_closed = Some(hook);
+    }
+
+    /// Test helper: install a callback invoked inside `SqlStore::drop` BEFORE
+    /// `self.conn` drops (after `Arc::strong_count` hits 0).
+    #[doc(hidden)]
+    pub fn set_before_close_hook(&mut self, hook: SqlCloseHook) {
+        self.before_close = Some(hook);
     }
 
     /// Open the cache file at `file`, creating and initialising it when
@@ -3064,6 +3164,9 @@ impl SqlStore {
             uncheckpointed: dirty || wal_nonempty(file),
             synced_seq: 0,
             checkpoint_failed: false,
+            opened_file_id: sql_file_identity(file),
+            before_close: None,
+            on_closed: None,
         };
         apply_spill_containment(&store.conn, &store.spill_dir())?;
         // One completed 2,048-row group is eligible for optimistic disk
