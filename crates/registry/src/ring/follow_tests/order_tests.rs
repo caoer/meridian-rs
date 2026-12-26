@@ -1764,6 +1764,113 @@ fn handover_replaced_root_r1_p1_1_refuses_before_draining_debt() {
     }
 }
 
+/// PR #696 R2 P1 #2 & P1 #3:
+/// - P1 #2: mid-drain root replacement (parked at `pause_before_debt_absorb`
+///   inside `drain_inner`) must be caught under `state_to_push` via
+///   `&CheckedRoot`, refusing `WorkspaceBusy` without clearing debt or
+///   emitting cross-root frames.
+/// - P1 #3: `prepare_unvouchable_unquiesced` with pending debt on a replaced
+///   root must retire the stale published cache before returning
+///   `WorkspaceBusy` so subsequent succession retries do not wedge.
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r2_p1_2_and_3_mid_drain_swap_and_retire_on_debt() {
+    // Part A (R2 P1 #2): root replaced mid-drain while parked at
+    // `pause_before_debt_absorb` inside `drain_inner`.
+    let mut world = World::new(false);
+    let _ = numbered_review(&mut world);
+    let theirs = world.root.0.join(THEIRS);
+    let numbered = std::fs::read_to_string(&theirs).unwrap();
+    std::fs::write(&theirs, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world.ring.drain(&world.root, None, false);
+    }
+    assert!(world.ring.has_debt(), "debt pending before mid-drain swap");
+    std::fs::write(&theirs, &numbered).unwrap();
+    read(&world);
+    let seq_before = world.ring.seq();
+    if let Some(feed) = world.registry.live_feed(&world.root.0) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        feed.set_drop_root_self(true);
+    }
+
+    let (announce, announced) = std::sync::mpsc::channel();
+    let (resume, resumed) = std::sync::mpsc::channel();
+    *world.ring.pause_before_debt_absorb.lock().unwrap() = Some((announce, resumed));
+
+    let res = std::thread::scope(|s| {
+        let ring_ref = &world.ring;
+        let reg_ref = &world.registry;
+        let ws_ref = &world.root;
+        let handle = s.spawn(move || {
+            ring_ref.flush_detect_prewalked(ws_ref, reg_ref, Duration::from_secs(5))
+        });
+        announced
+            .recv_timeout(Duration::from_secs(10))
+            .expect("drain_inner parked at pause_before_debt_absorb");
+
+        let old_id = crate::feed::dir_identity(&world.root.0).unwrap();
+        let moved = world.root.0.with_file_name("ws-mid-drain-old");
+        std::fs::rename(&world.root.0, &moved).unwrap();
+        std::fs::create_dir_all(&world.root.0).unwrap();
+        assert_ne!(crate::feed::dir_identity(&world.root.0).unwrap(), old_id);
+        let target = world.root.0.join(THEIRS);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, &numbered).unwrap();
+
+        resume.send(()).unwrap();
+        handle.join().unwrap()
+    });
+
+    let err = res.expect_err("mid-drain root swap must refuse WorkspaceBusy");
+    assert_eq!(err.code, ErrorCode::WorkspaceBusy, "{err:?}");
+    assert!(
+        world.ring.has_debt(),
+        "mid-drain root swap must not clear R1 debt under state_to_push"
+    );
+    assert!(
+        world.ring.frames_after(seq_before).is_empty(),
+        "mid-drain root swap must not emit frames onto R1 ring"
+    );
+
+    // Part B (R2 P1 #3): prepare_unvouchable_unquiesced with pending debt on
+    // replaced root must retire the stale cache before returning WorkspaceBusy.
+    let mut world_b = World::new(false);
+    let _ = numbered_review(&mut world_b);
+    let theirs_b = world_b.root.0.join(THEIRS);
+    let numbered_b = std::fs::read_to_string(&theirs_b).unwrap();
+    std::fs::write(&theirs_b, "").unwrap();
+    for _ in 0..=LATE_WAITS {
+        world_b.ring.drain(&world_b.root, None, false);
+    }
+    assert!(world_b.ring.has_debt(), "debt pending");
+    if let Some(feed) = world_b.registry.live_feed(&world_b.root.0) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        feed.set_drop_root_self(true);
+    }
+    let old_id_b = crate::feed::dir_identity(&world_b.root.0).unwrap();
+    let moved_b = world_b.root.0.with_file_name("ws-debt-retire-old");
+    std::fs::rename(&world_b.root.0, &moved_b).unwrap();
+    std::fs::create_dir_all(&world_b.root.0).unwrap();
+    assert_ne!(
+        crate::feed::dir_identity(&world_b.root.0).unwrap(),
+        old_id_b
+    );
+    let target_b = world_b.root.0.join(THEIRS);
+    std::fs::create_dir_all(target_b.parent().unwrap()).unwrap();
+    std::fs::write(&target_b, &numbered_b).unwrap();
+
+    let err_b = world_b
+        .ring
+        .prepare_unvouchable_unquiesced(&world_b.root, &world_b.registry)
+        .expect_err("prepare_unvouchable_unquiesced must refuse replaced root before drain");
+    assert_eq!(err_b.code, ErrorCode::WorkspaceBusy, "{err_b:?}");
+    assert!(
+        world_b.registry.published_memo(&world_b.root.0).is_none(),
+        "prepare_unvouchable_unquiesced must retire stale replaced-root memo so retries do not wedge"
+    );
+}
+
 /// PR #657 R2 P1 #5b (3/4): `settle_step` must not publish an off-lock staged
 /// frame when `watch.debt` / `watch.body_ver` changed during `stage`, or it
 /// drops/double-fires hooks relative to the updated baseline.

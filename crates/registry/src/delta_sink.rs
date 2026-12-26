@@ -246,7 +246,7 @@ impl DeltaSink for RingSink<'_> {
                 live.insert((*file).to_owned(), bytes);
             }
             {
-                let (mut memo, _) = self.registry.lock_published_memo(
+                let mut memo = self.registry.lock_published_memo(
                     &root.0,
                     &cache,
                     Some(crate::registry::DOOR_COOKIE_TIMEOUT),

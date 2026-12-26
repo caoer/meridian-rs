@@ -650,3 +650,103 @@ fn handover_replaced_root_r1_door_floor_sweep_refuses_mid_swap_commit_on_publish
         "door_floor_sweep must not commit mid-swap walk into replaced published cache"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PR #696 R2 P0 + P1 red-first gates
+// ---------------------------------------------------------------------------
+
+/// R2 P0: concurrent `unregister` racing `domain_cache` / `patched_cache`
+/// (`budget == None`) must NEVER return `WouldBlock` out of `cache_within`
+/// or panic on `unreachable!("an unbounded memo acquisition cannot expire")`.
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r2_p0_patched_cache_never_panics_on_concurrent_unregister() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = Arc::new(registry_in(home.path()));
+    for i in 0..25 {
+        let ws = workspace(&reg, home.path(), &format!("p0-unreg-{i}"));
+        let _ = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+        let reg_u = Arc::clone(&reg);
+        let ws_u = ws.clone();
+        let reg_c = Arc::clone(&reg);
+        let ws_c = ws.clone();
+        std::thread::scope(|s| {
+            let unreg = s.spawn(move || {
+                let _ = reg_u.unregister(&ws_u);
+            });
+            let reader = s.spawn(move || {
+                let _ = reg_c.patched_cache(&ws_c);
+                let _ = reg_c.domain_cache(&ws_c);
+            });
+            unreg.join().unwrap();
+            reader.join().unwrap();
+        });
+    }
+}
+
+/// R2 P1 #1: `cache_within(apply_feed=true)` on a replaced root (both
+/// `FeedSlot::Failed` and live feed with `DELETE_SELF` dropped) must NOT hand
+/// back a still-`Trusted` `R1` cache with `applied == None` — `vouched_quiet`
+/// must return `false`, and `patched_cache` must report a collapsing `Applied::Sweep`
+/// with `memo.pending_losses() > 0`.
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r2_p1_1_vouched_quiet_never_returns_true_after_root_replace() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+
+    // Case A: live feed with DELETE_SELF dropped.
+    let ws_live = workspace(&reg, home.path(), "vq-live-replace");
+    let (root_live, _) = reg.currency_refresh(&ws_live, DOOR_COOKIE_TIMEOUT).unwrap();
+    let feed = reg.live_feed(&ws_live).expect("live feed");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    feed.set_drop_root_self(true);
+
+    let old_id = feed::dir_identity(&ws_live).unwrap();
+    let moved = home.path().join("vq-live-replace-old");
+    std::fs::rename(&ws_live, &moved).unwrap();
+    std::fs::create_dir_all(&ws_live).unwrap();
+    assert_ne!(feed::dir_identity(&ws_live).unwrap(), old_id);
+    std::fs::write(ws_live.join("a.md"), "# A replaced live\n").unwrap();
+
+    assert!(
+        !reg.vouched_quiet(&ws_live, &root_live),
+        "vouched_quiet must NEVER return true after root replacement on live feed"
+    );
+
+    // Case B: FeedSlot::Failed (no live feed).
+    let ws_failed = workspace(&reg, home.path(), "vq-failed-replace");
+    reg.fail_next_watcher_start(&ws_failed, "injected watch limit");
+    let _ = reg
+        .currency_refresh(&ws_failed, DOOR_COOKIE_TIMEOUT)
+        .unwrap();
+    let (cache_failed, _) = reg.published_memo(&ws_failed).unwrap();
+    assert!(
+        matches!(
+            cache_failed.lock().unwrap().guard_currency(),
+            fs::stable::GuardCurrency::Trusted
+        ),
+        "precondition: cache is Trusted before root replace"
+    );
+
+    let old_id_f = feed::dir_identity(&ws_failed).unwrap();
+    let moved_f = home.path().join("vq-failed-replace-old");
+    std::fs::rename(&ws_failed, &moved_f).unwrap();
+    std::fs::create_dir_all(&ws_failed).unwrap();
+    assert_ne!(feed::dir_identity(&ws_failed).unwrap(), old_id_f);
+    std::fs::write(ws_failed.join("a.md"), "# A replaced failed\n").unwrap();
+
+    let (returned, applied) = reg.patched_cache(&ws_failed);
+    assert!(
+        applied.as_ref().is_some_and(feed::Applied::collapses_doubt),
+        "patched_cache on replaced FeedSlot::Failed root must report collapsing Applied::Sweep, got {applied:?}"
+    );
+    assert!(
+        returned.lock().unwrap().pending_losses() > 0,
+        "retired R1 cache must be marked untrusted (pending_losses > 0)"
+    );
+    assert!(
+        reg.published_memo(&ws_failed).is_none(),
+        "replaced FeedSlot::Failed cache must be retired"
+    );
+}
