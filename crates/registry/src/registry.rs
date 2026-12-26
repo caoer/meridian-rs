@@ -8217,7 +8217,7 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         budget: Duration,
     ) -> bool {
-        let key = CacheKey::of(cache);
+        let key = CacheKey(Arc::downgrade(cache));
         let deadline = Instant::now() + budget;
         match self.door_probe_flights.enter_or_wait_within(
             workspace,
@@ -8227,6 +8227,13 @@ impl Registry {
         ) {
             WaveEntry::Lead(guard) => {
                 let left = deadline.saturating_duration_since(Instant::now());
+                // If this caller already spent over half its probe budget
+                // waiting on an earlier wave, do not start a short-budget
+                // cascade cookie probe (PR #643 Row 8).
+                if left.is_zero() || left < budget / 2 {
+                    guard.finish(false);
+                    return false;
+                }
                 let vouched = self
                     .door_observation_vouched(workspace, cache, left)
                     .is_some();

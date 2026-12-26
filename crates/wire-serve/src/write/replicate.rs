@@ -19,8 +19,8 @@ use wire::{
 
 use super::{
     Guards, ResidentDoor, absent_rev, acquire_write_lock, assemble_delta, cas_mismatch, close_hold,
-    commit_io_to_wire_in_root, door_cache, io_to_wire, machinery_contained,
-    occupant_rev, overlay_reserved, path_confined, read_live_bytes, settled_root,
+    commit_io_to_wire_in_root, door_cache, io_to_wire, machinery_contained, occupant_rev,
+    overlay_reserved, path_confined, read_live_bytes, settled_root,
 };
 use crate::{bad_request, load_doc};
 

@@ -3054,7 +3054,7 @@ fn absorb_live_leaf_reobserves_when_domain_md_ignore_rules_change_outside() {
             }),
         )
         .expect_err("narrowing domain.md outside must invalidate area folder premise");
-        assert_eq!(err.code, ErrorCode::RootMismatch, "{err:?}");
+        assert_eq!(err.code, ErrorCode::ScopeDoesNotCover, "{err:?}");
     }
 }
 
