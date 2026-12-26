@@ -1496,15 +1496,23 @@ it is `mrd daemon`.
   The entire quiesced span (drain plus the wait for `adopted`) is additionally
   capped by a single combined 7 s bound (`QUIESCE_BOUND`, strictly below the
   8 s `splice` admission deadline), so a slow drain narrows the remaining
-  `adopted` wait rather than summing `5 s + 5 s = 10 s` of parked callers. Closing open sql caches under
+  `adopted` wait rather than summing `5 s + 5 s = 10 s` of parked callers. If
+  the drain already exhausted `QUIESCE_BOUND` (zero remaining adopt time), the
+  resident resumes parked connections and sends a normal `grant:false`
+  (`reason:"busy"`) `Answer` before touching `pass()`, never a bare `aborted`
+  line as line 1. On `grant:true`, `Answer` carries an additive optional
+  `adopt_timeout_ms` field naming the resident's remaining adopt wait in
+  milliseconds so the successor bounds its pre-commit baseline adoption below
+  the resident's actual deadline. Closing open sql caches under
   `quiesce` (`close_clean_sql_stores`) runs only when every open cache is idle
   (no open in flight and no query holding a handle): any cache that is still
   dirty (writes or a non-empty WAL added between pre-quiesce preparation and
-  `quiesce`) or marked checkpoint-failed is closed with
-  `PRAGMA disable_checkpoint_on_shutdown`, so no `DuckDB` checkpoint runs while
-  callers are held and the small intact WAL is left on disk for the successor
-  to replay (the same rule daemon stop uses). Only a cache still in use refuses
-  (`busy: "a sql cache in use"`).
+  `quiesce`), marked checkpoint-failed, or whose mutex was poisoned is closed
+  with `PRAGMA disable_checkpoint_on_shutdown`, so no `DuckDB` checkpoint runs
+  while callers are held and the small intact WAL is left on disk for the
+  successor to replay (the same rule daemon stop uses; pre-quiesce idle close
+  applies the same conservative rule to poisoned stores). Only a cache still in
+  use refuses (`busy: "a sql cache in use"`).
 - **The commit.** The successor answers `{"adopted":true}`; the resident
   answers `{"released":true}` and exits 0 without saving and without removing
   the socket, pidfile or pointer. It ends the process without freeing its
@@ -1514,15 +1522,18 @@ it is `mrd daemon`.
   own backing store by path first, the one on-disk state the successor does
   not take over, and ends with `_exit`, running no exit-time destructor under its live threads. No `adopted` within 5 s → the resident
   answers `{"aborted":true}` and serves on with its own copies of every
-  descriptor. The successor serves on `released`, or on a connection closed
-  with neither word after its `adopted` (the resident died holding the
-  grant). It then writes the pidfile and pointer, re-reads the state file and
-  accepts. A resident that ends the exchange any earlier — it died, or it
-  gave the try up — passed nothing the successor keeps: the successor closes
-  what it received, which unlocks nothing, and asks again; once nothing
-  accepts on the socket it starts as `mrd daemon`, already warm (if a stopping
-  resident still holds the singleton lock when the socket closes, the successor
-  retries on the `busy` schedule instead of exiting).
+  descriptor. The successor inspects both any trailing bytes already buffered
+  after the `Answer` line (and continuation descriptor reads) and the reply
+  after `adopted`, and commits only when `adopted` succeeded, no `aborted`
+  arrived, and `released` was confirmed. On `aborted`, socket reset, or a
+  connection closed without `released`, the successor closes every descriptor
+  it received (which unlocks nothing) and probes the socket: if the resident
+  still accepts it retries on `busy` (preventing dual-daemon split-brain), and
+  if the resident died and nothing accepts on the socket it starts directly as
+  `mrd daemon`, already warm (if a stopping resident still holds the singleton
+  lock when the socket closes, the successor retries on the `busy` schedule
+  instead of exiting). On commit it writes the pidfile and pointer, re-reads
+  the state file and accepts.
 - **Aborting before commit.** A successor that receives `SIGINT`/`SIGTERM` or
   exits with an error before writing `{"adopted":true}` stops warming and
   waiting promptly, closes and removes its own residency backing store under

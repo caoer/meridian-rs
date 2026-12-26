@@ -122,6 +122,10 @@ struct Answer {
     /// ring's settled baseline root (empty for older residents).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     subscribed: Vec<SubscribedState>,
+    /// Remaining milliseconds the resident will wait for `adopted` (`grant:true`,
+    /// omitted on refusals and by older residents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adopt_timeout_ms: Option<u64>,
 }
 
 fn rev_word(rev: Rev) -> &'static str {
@@ -530,6 +534,9 @@ enum Undrained {
     SqlRebuild,
     /// Pre-handover flush of subscribed workspace rings did not settle in time.
     SubscribeFlush,
+    /// The quiesced drain exhausted the combined `QUIESCE_BOUND` with no time
+    /// left to wait for `adopted`.
+    QuiesceBudget,
 }
 
 impl Undrained {
@@ -542,7 +549,8 @@ impl Undrained {
             | Undrained::Background
             | Undrained::SqlCache
             | Undrained::SqlRebuild
-            | Undrained::SubscribeFlush => "busy",
+            | Undrained::SubscribeFlush
+            | Undrained::QuiesceBudget => "busy",
         }
     }
 
@@ -555,6 +563,7 @@ impl Undrained {
             Undrained::SqlCache => Some("a sql cache in use".to_owned()),
             Undrained::SqlRebuild => Some("a sql cache rebuild running".to_owned()),
             Undrained::SubscribeFlush => Some("flushing subscribed workspace changes".to_owned()),
+            Undrained::QuiesceBudget => Some("quiesce budget exhausted before adopt".to_owned()),
         }
     }
 }
@@ -590,6 +599,7 @@ fn refuse(stream: &UnixStream, registry: &Registry, why: Undrained) -> io::Resul
         warm: registry.warm_workspaces(),
         conns: Vec::new(),
         subscribed: subscribed_wire(registry),
+        adopt_timeout_ms: None,
     };
     let mut out = serde_json::to_string(&answer).map_err(io::Error::other)?;
     out.push('\n');
@@ -803,8 +813,8 @@ fn drain_quiesced<'a>(
 }
 
 /// Send the grant line with every descriptor and wait for `adopted` within
-/// `adopt_timeout`. `Ok(false)`: the successor did not adopt inside the bound
-/// (or no time remained in the combined quiesce budget).
+/// `adopt_timeout`. Callers must refuse before entering `pass` when
+/// `adopt_timeout` is zero so line 1 is always a valid `Answer`.
 fn pass(
     stream: &UnixStream,
     conns: Vec<ConnState>,
@@ -812,9 +822,7 @@ fn pass(
     mut fds: Vec<RawFd>,
     adopt_timeout: Duration,
 ) -> io::Result<bool> {
-    if adopt_timeout.is_zero() {
-        return Ok(false);
-    }
+    debug_assert!(!adopt_timeout.is_zero());
     let answer = Answer {
         status: "handover".to_owned(),
         grant: true,
@@ -823,6 +831,7 @@ fn pass(
         warm: Vec::new(),
         conns,
         subscribed,
+        adopt_timeout_ms: Some(u64::try_from(adopt_timeout.as_millis()).unwrap_or(u64::MAX)),
     };
     let mut out = serde_json::to_string(&answer).map_err(io::Error::other)?;
     out.push('\n');
@@ -851,6 +860,17 @@ pub(crate) fn grant(
     stream: &UnixStream,
     request: &str,
     resume: &dyn Fn(Parked),
+) -> io::Result<Granted> {
+    grant_with_quiesce_bound(succession, registry, stream, request, resume, QUIESCE_BOUND)
+}
+
+fn grant_with_quiesce_bound(
+    succession: &Arc<Succession>,
+    registry: &Registry,
+    stream: &UnixStream,
+    request: &str,
+    resume: &dyn Fn(Parked),
+    quiesce_bound: Duration,
 ) -> io::Result<Granted> {
     let claimed: Ask = serde_json::from_str(request).map_err(io::Error::other)?;
     if !covers(registry, &claimed.warm, claimed.primed.as_deref()) {
@@ -887,7 +907,7 @@ pub(crate) fn grant(
     if succession.quiesce.swap(true, Ordering::SeqCst) {
         return refuse(stream, registry, Undrained::Taken);
     }
-    let quiesce_deadline = Instant::now() + QUIESCE_BOUND;
+    let quiesce_deadline = Instant::now() + quiesce_bound;
     let _resume_on_panic = ResumeOnPanic { succession, resume };
     let background = match drain_quiesced(
         succession,
@@ -939,6 +959,12 @@ pub(crate) fn grant(
     let adopt_timeout = quiesce_deadline
         .saturating_duration_since(Instant::now())
         .min(ADOPT_BOUND);
+    if adopt_timeout.is_zero() {
+        drop((listener, singleton, background));
+        resume_all(succession, resume, "quiesce budget exhausted before adopt");
+        timing::say!("registry: handover refused ({})", Undrained::QuiesceBudget);
+        return refuse(stream, registry, Undrained::QuiesceBudget);
+    }
     let adopted = pass(stream, conns, subscribed, fds, adopt_timeout);
     if !matches!(adopted, Ok(true)) {
         let _ = put(stream, b"{\"aborted\":true}\n");
@@ -1113,7 +1139,7 @@ pub(crate) fn ask(
     warm: &[PathBuf],
     primed: &[PathBuf],
     stop: &AtomicBool,
-    mut adopt_check: impl FnMut(&[SubscribedState]) -> AdoptDecision,
+    mut adopt_check: impl FnMut(&[SubscribedState], Option<Duration>) -> AdoptDecision,
 ) -> io::Result<Offer> {
     if stop.load(Ordering::SeqCst) {
         return Err(handover_interrupted());
@@ -1159,8 +1185,18 @@ pub(crate) fn ask(
         drop(fds);
         return Ok(after_loss(socket));
     }
+    // When `Answer` exceeds one 4096 B recv chunk (or continuation reads run),
+    // a resident abort can already sit in `bytes[line_end + 1..]`. Catch it
+    // before running `adopt_check` or writing `adopted`.
+    if String::from_utf8_lossy(&bytes[line_end + 1..]).contains("\"aborted\"") {
+        drop(fds);
+        return Ok(after_loss(socket));
+    }
 
-    match adopt_check(&answer.subscribed) {
+    match adopt_check(
+        &answer.subscribed,
+        answer.adopt_timeout_ms.map(Duration::from_millis),
+    ) {
         AdoptDecision::Adopt => {}
         AdoptDecision::Interrupted => {
             drop(fds);
@@ -1195,7 +1231,11 @@ pub(crate) fn ask(
     let adopted = (&stream).write_all(b"{\"adopted\":true}\n");
     let mut word = Vec::new();
     let _ = (&stream).read_to_end(&mut word);
-    if adopted.is_err() || String::from_utf8_lossy(&word).contains("\"aborted\"") {
+    let trailing = String::from_utf8_lossy(&bytes[line_end + 1..]);
+    let reply = String::from_utf8_lossy(&word);
+    let aborted = trailing.contains("\"aborted\"") || reply.contains("\"aborted\"");
+    let released = trailing.contains("\"released\"") || reply.contains("\"released\"");
+    if adopted.is_err() || aborted || !released {
         drop(fds);
         return Ok(after_loss(socket));
     }
@@ -1320,7 +1360,7 @@ mod tests {
 
         let offer = std::thread::scope(|scope| {
             let asking = scope.spawn(|| {
-                ask(&socket, &[], &[], &AtomicBool::new(false), |_| {
+                ask(&socket, &[], &[], &AtomicBool::new(false), |_, _| {
                     AdoptDecision::Adopt
                 })
             });
@@ -1353,7 +1393,7 @@ mod tests {
 
         let offer = std::thread::scope(|scope| {
             let asking = scope.spawn(|| {
-                ask(&socket, &[], &[], &AtomicBool::new(false), |_| {
+                ask(&socket, &[], &[], &AtomicBool::new(false), |_, _| {
                     AdoptDecision::Adopt
                 })
             });
@@ -1388,7 +1428,7 @@ mod tests {
 
         let (result, received_word) = std::thread::scope(|scope| {
             let asking = scope.spawn(|| {
-                ask(&socket, &[], &[], &stop, |_| {
+                ask(&socket, &[], &[], &stop, |_, _| {
                     // Simulate SIGTERM arriving during adopt_check even when
                     // baseline matching itself succeeds: the final stop check
                     // MUST run after adopt_check and abort before `adopted`.
@@ -2410,7 +2450,7 @@ mod tests {
                 &[corpus.clone(), sibling.clone()],
                 std::slice::from_ref(&corpus),
                 &AtomicBool::new(false),
-                |_| AdoptDecision::Adopt,
+                |_, _| AdoptDecision::Adopt,
             );
             let ask_ms = ask_start.elapsed().as_secs_f64() * 1000.0;
             let was_granted = matches!(offer, Ok(Offer::Granted { .. }));
@@ -2566,6 +2606,203 @@ mod tests {
             reg.close_idle_clean_sql_stores_locked(),
             1,
             "close_idle_clean_sql_stores_locked must recover and close a poisoned clean store"
+        );
+    }
+
+    /// PR #741 R1 this-PR P1: when the quiesced drain exhausts `QUIESCE_BOUND`
+    /// (`adopt_timeout == Duration::ZERO`), `grant` MUST refuse with a valid
+    /// `Answer { grant: false, reason: "busy" }` BEFORE `pass()`, never emit a
+    /// bare `{"aborted":true}\n` as line 1 that crashes `ask()` with `InvalidData`.
+    #[test]
+    fn pr741_r1_p1_zero_adopt_timeout_returns_busy_not_invalid_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+        let socket = tmp.path().join("daemon.sock");
+        let (resident_stream, mut accept_holder) = (
+            {
+                let l = succession.listener.lock().unwrap();
+                l.as_ref().unwrap().try_clone().unwrap()
+            },
+            (),
+        );
+        let _ = &mut accept_holder;
+        let stop = AtomicBool::new(false);
+
+        let (grant_res, offer_res) = std::thread::scope(|scope| {
+            let asking = scope.spawn(|| {
+                ask(&socket, &[], &[], &stop, |_, _| AdoptDecision::Adopt)
+            });
+            let (conn, _) = resident_stream.accept().unwrap();
+            let mut req = String::new();
+            BufReader::new(&conn).read_line(&mut req).unwrap();
+            assert!(is_handover(req.trim()));
+            let g = grant_with_quiesce_bound(
+                &succession,
+                &registry,
+                &conn,
+                req.trim(),
+                &|_| {},
+                Duration::ZERO,
+            );
+            drop(conn);
+            (g, asking.join().unwrap())
+        });
+
+        assert!(matches!(grant_res, Ok(Granted::Kept)), "{grant_res:?}");
+        let offer = offer_res.expect("ask() must not fail with InvalidData on zero adopt_timeout");
+        assert!(
+            matches!(offer, Offer::Busy(Some(ref why)) if why.contains("quiesce budget")),
+            "expected Offer::Busy naming quiesce budget, got {offer:?}"
+        );
+        assert!(
+            !succession.quiescing(),
+            "resident must resume serving after zero-adopt refusal"
+        );
+    }
+
+    /// PR #741 R1 older P0: when `Answer` exceeds 4096 bytes and the resident
+    /// aborts (`{"aborted":true}\n` coalescing into `bytes[line_end+1..]`) then
+    /// drops the socket without reading `adopted`, `ask()` MUST NOT return
+    /// `Offer::Granted` (dual-daemon split-brain).
+    #[test]
+    fn pr741_r1_p0_oversize_answer_followed_by_abort_must_not_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let lock = DrawerLock::try_acquire(tmp.path()).unwrap().unwrap();
+        let stop = AtomicBool::new(false);
+
+        let subscribed: Vec<SubscribedState> = (0..80)
+            .map(|i| SubscribedState {
+                workspace: tmp
+                    .path()
+                    .join(format!("workspace-long-padding-name-{i:04}")),
+                root: Some(format!(
+                    "root-hash-padding-{i:04}-0123456789abcdef0123456789abcdef"
+                )),
+                pending_frames: Vec::new(),
+            })
+            .collect();
+        let answer = Answer {
+            status: "handover".to_owned(),
+            grant: true,
+            reason: None,
+            busy: None,
+            warm: Vec::new(),
+            conns: Vec::new(),
+            subscribed,
+            adopt_timeout_ms: Some(2000),
+        };
+        let mut out = serde_json::to_string(&answer).unwrap();
+        out.push('\n');
+        assert!(
+            out.len() > 4096,
+            "Answer must exceed 4096 B, got {}",
+            out.len()
+        );
+
+        let offer = std::thread::scope(|scope| {
+            let resident_thread = scope.spawn(|| {
+                let (conn, _) = listener.accept().unwrap();
+                let mut req = String::new();
+                BufReader::new(&conn).read_line(&mut req).unwrap();
+                assert!(is_handover(req.trim()));
+                let fds = [listener.as_raw_fd(), lock.held().as_raw_fd()];
+                send_with_fds(&conn, &out.as_bytes()[..4096], &fds).unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+                let mut rest = Vec::from(&out.as_bytes()[4096..]);
+                rest.extend_from_slice(b"{\"aborted\":true}\n");
+                put(&conn, &rest).unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+                drop(conn);
+                std::thread::sleep(Duration::from_millis(200));
+            });
+            let res = ask(&sock, &[], &[], &stop, |_, _| AdoptDecision::Adopt).unwrap();
+            resident_thread.join().unwrap();
+            res
+        });
+
+        assert!(
+            matches!(offer, Offer::Busy(None)),
+            "oversize Answer + resident abort must return Busy, never Granted: {offer:?}"
+        );
+        assert!(
+            DrawerLock::try_acquire(tmp.path()).unwrap().is_none(),
+            "resident keeps its singleton lock"
+        );
+    }
+
+    /// PR #741 R1 older P0: closing the handover stream after `adopted` without
+    /// confirming `{"released":true}` MUST NOT return `Offer::Granted`.
+    #[test]
+    fn pr741_r1_p0_eof_without_released_must_not_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let lock = DrawerLock::try_acquire(tmp.path()).unwrap().unwrap();
+        let stop = AtomicBool::new(false);
+
+        let offer = std::thread::scope(|scope| {
+            let asking = scope.spawn(|| {
+                ask(&sock, &[], &[], &stop, |_, _| AdoptDecision::Adopt)
+            });
+            let stream = asked(&listener);
+            send_with_fds(
+                &stream,
+                b"{\"status\":\"handover\",\"grant\":true,\"adopt_timeout_ms\":3000}\n",
+                &[listener.as_raw_fd(), lock.held().as_raw_fd()],
+            )
+            .unwrap();
+            let mut word = String::new();
+            BufReader::new(&stream).read_line(&mut word).unwrap();
+            assert!(word.contains("\"adopted\""));
+            // Drop without sending `{"released":true}\n` while listener stays alive.
+            drop(stream);
+            asking.join().unwrap().unwrap()
+        });
+
+        assert!(
+            matches!(offer, Offer::Busy(None)),
+            "EOF without released must return Busy while resident listens, got {offer:?}"
+        );
+    }
+
+    /// PR #741 R1 P2: `Answer` on `grant:true` carries `adopt_timeout_ms` matching
+    /// the resident's remaining adopt wait.
+    #[test]
+    fn pr741_r1_p2_answer_carries_adopt_timeout_ms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+        let socket = tmp.path().join("daemon.sock");
+        let resident_listener = {
+            let l = succession.listener.lock().unwrap();
+            l.as_ref().unwrap().try_clone().unwrap()
+        };
+        let stop = AtomicBool::new(false);
+        let seen_timeout = Arc::new(Mutex::new(None));
+        let seen_bg = Arc::clone(&seen_timeout);
+
+        let (grant_res, offer_res) = std::thread::scope(|scope| {
+            let asking = scope.spawn(|| {
+                ask(&socket, &[], &[], &stop, |_, timeout| {
+                    *seen_bg.lock().unwrap() = timeout;
+                    AdoptDecision::Adopt
+                })
+            });
+            let (conn, _) = resident_listener.accept().unwrap();
+            let mut req = String::new();
+            BufReader::new(&conn).read_line(&mut req).unwrap();
+            let g = grant(&succession, &registry, &conn, req.trim(), &|_| {});
+            drop(conn);
+            (g, asking.join().unwrap())
+        });
+
+        assert!(matches!(grant_res, Ok(Granted::Handed)), "{grant_res:?}");
+        assert!(matches!(offer_res, Ok(Offer::Granted { .. })), "{offer_res:?}");
+        let observed = *seen_timeout.lock().unwrap();
+        assert!(
+            matches!(observed, Some(d) if !d.is_zero() && d <= ADOPT_BOUND),
+            "expected 0 < adopt_timeout_ms <= ADOPT_BOUND, got {observed:?}"
         );
     }
 }

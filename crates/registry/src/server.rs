@@ -1203,95 +1203,157 @@ fn decline_adopt(allow_resync: bool, why: String) -> AdoptDecision {
 
 /// Reconcile each pre-primed subscribed ring silently to the resident's final
 /// baseline root before sending `adopted`, under one shared deadline below
-/// `ADOPT_BOUND`. Never silently adopts over a `DiskMoved` or unprimed ring:
-/// declines with `Resync` while `allow_resync`, else `Busy` so the resident
-/// serves on with zero loss.
+/// the resident's remaining adopt timeout (or `ADOPT_CHECK_BUDGET` for older
+/// residents). Budget/watch timeouts return `Busy` directly so handover enters
+/// exponential backoff instead of repeating 200 ms `Resync` quiesce bursts;
+/// genuine `DiskMoved` races still decline with `Resync` while `allow_resync`,
+/// else `Busy`, so the resident serves on with zero loss.
+#[allow(clippy::too_many_lines)]
 fn adopt_subscribed_baselines(
     registry: &Registry,
     subscribed: &[SubscribedState],
     unprimable_subscribed: &[PathBuf],
     allow_resync: bool,
+    adopt_timeout: Option<Duration>,
     stop: &AtomicBool,
 ) -> AdoptDecision {
-    let deadline = Instant::now() + ADOPT_CHECK_BUDGET;
-    // Bound any floor walk inside `sync_baseline_silent` to the adopt deadline
-    // so an unordered or unproven feed cannot outlast the resident's
-    // `ADOPT_BOUND` while callers are held (`docs/wire-contract.md` §A.3).
-    let _watch = fs::caller::watch_every(Duration::from_millis(20), move || {
-        (Instant::now() >= deadline).then_some(fs::caller::Gone::Stopping)
-    });
-    for entry in subscribed {
-        if stop.load(Ordering::SeqCst) {
-            return AdoptDecision::Interrupted;
-        }
-        let Some(expected) = entry.root.as_ref() else {
-            continue;
-        };
-        if !entry.workspace.is_dir() {
-            continue;
-        }
-        if unprimable_subscribed.contains(&entry.workspace) {
-            timing::say!(
-                "registry: adopting without pre-primed baseline for {} (may LOSS)",
-                entry.workspace.display()
-            );
-            continue;
-        }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return decline_adopt(
-                allow_resync,
-                "subscribed baseline sync exceeded adopt budget".to_owned(),
-            );
-        }
-        let ws_root = fs::WorkspaceRoot(entry.workspace.clone());
-        let ring = registry.ring(&entry.workspace);
-        if ring.watch_root().is_none()
-            && let Err(e) = ring.prime_beside(&ws_root, registry)
-        {
-            return decline_adopt(
-                allow_resync,
-                format!(
-                    "pre-prime failed during adopt for {}: {e:?}",
-                    entry.workspace.display()
-                ),
-            );
-        }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return decline_adopt(
-                allow_resync,
-                "subscribed baseline sync exceeded adopt budget".to_owned(),
-            );
-        }
-        let target = Root(expected.clone());
-        match ring.sync_baseline_silent(&ws_root, registry, Some(&target), rem) {
-            Ok(SyncOutcome::Matched(_)) => {}
-            Ok(SyncOutcome::DiskMoved(_)) => {
-                return decline_adopt(
-                    allow_resync,
-                    format!(
-                        "subscribed workspace {} moved during handover",
-                        entry.workspace.display()
-                    ),
-                );
-            }
-            Err(e) => {
-                return decline_adopt(
-                    allow_resync,
-                    format!(
-                        "subscribed baseline sync failed for {}: {e:?}",
-                        entry.workspace.display()
-                    ),
-                );
-            }
+    struct StopDone(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for StopDone {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
         }
     }
+
     if stop.load(Ordering::SeqCst) {
-        AdoptDecision::Interrupted
-    } else {
-        AdoptDecision::Adopt
+        return AdoptDecision::Interrupted;
     }
+    if subscribed.is_empty() {
+        return AdoptDecision::Adopt;
+    }
+    let budget = adopt_timeout.map_or(ADOPT_CHECK_BUDGET, |t| {
+        let margin = (t / 5).min(Duration::from_secs(1));
+        t.saturating_sub(margin).min(ADOPT_CHECK_BUDGET)
+    });
+    let deadline = Instant::now() + budget;
+    let cancel = Arc::new(AtomicBool::new(stop.load(Ordering::SeqCst)));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    thread::scope(|scope| {
+        let cancel_tx = Arc::clone(&cancel);
+        let done_bg = Arc::clone(&done);
+        scope.spawn(move || {
+            let (lock, cv) = &*done_bg;
+            let mut finished = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*finished {
+                if stop.load(Ordering::SeqCst) {
+                    cancel_tx.store(true, Ordering::SeqCst);
+                    break;
+                }
+                let (g, _) = cv
+                    .wait_timeout(finished, Duration::from_millis(20))
+                    .unwrap_or_else(PoisonError::into_inner);
+                finished = g;
+            }
+        });
+        let _stop_done = StopDone(Arc::clone(&done));
+        let cancel_watch = Arc::clone(&cancel);
+        // Bound any floor walk inside `sync_baseline_silent` to both `stop` and
+        // the adopt deadline so an unordered or unproven feed cannot outlast
+        // the resident's `adopt_timeout` while callers are held (`docs/wire-contract.md` §A.3).
+        let _watch = fs::caller::watch_every(Duration::from_millis(20), move || {
+            (cancel_watch.load(Ordering::SeqCst) || Instant::now() >= deadline)
+                .then_some(fs::caller::Gone::Stopping)
+        });
+        for entry in subscribed {
+            if stop.load(Ordering::SeqCst) {
+                return AdoptDecision::Interrupted;
+            }
+            let Some(expected) = entry.root.as_ref() else {
+                continue;
+            };
+            if !entry.workspace.is_dir() {
+                continue;
+            }
+            if unprimable_subscribed.contains(&entry.workspace) {
+                timing::say!(
+                    "registry: adopting without pre-primed baseline for {} (may LOSS)",
+                    entry.workspace.display()
+                );
+                continue;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return AdoptDecision::Busy(
+                    "subscribed baseline sync exceeded adopt budget".to_owned(),
+                );
+            }
+            let ws_root = fs::WorkspaceRoot(entry.workspace.clone());
+            let ring = registry.ring(&entry.workspace);
+            if ring.watch_root().is_none()
+                && let Err(e) = ring.prime_beside(&ws_root, registry)
+            {
+                if stop.load(Ordering::SeqCst) {
+                    return AdoptDecision::Interrupted;
+                }
+                if Instant::now() >= deadline {
+                    return AdoptDecision::Busy(format!(
+                        "pre-prime exceeded adopt budget for {}: {e:?}",
+                        entry.workspace.display()
+                    ));
+                }
+                return decline_adopt(
+                    allow_resync,
+                    format!(
+                        "pre-prime failed during adopt for {}: {e:?}",
+                        entry.workspace.display()
+                    ),
+                );
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return AdoptDecision::Busy(
+                    "subscribed baseline sync exceeded adopt budget".to_owned(),
+                );
+            }
+            let target = Root(expected.clone());
+            match ring.sync_baseline_silent(&ws_root, registry, Some(&target), rem) {
+                Ok(SyncOutcome::Matched(_)) => {}
+                Ok(SyncOutcome::DiskMoved(_)) => {
+                    return decline_adopt(
+                        allow_resync,
+                        format!(
+                            "subscribed workspace {} moved during handover",
+                            entry.workspace.display()
+                        ),
+                    );
+                }
+                Err(e) => {
+                    if stop.load(Ordering::SeqCst) {
+                        return AdoptDecision::Interrupted;
+                    }
+                    if Instant::now() >= deadline || e.message.contains("stopping") {
+                        return AdoptDecision::Busy(format!(
+                            "subscribed baseline sync exceeded adopt budget for {}: {e:?}",
+                            entry.workspace.display()
+                        ));
+                    }
+                    return decline_adopt(
+                        allow_resync,
+                        format!(
+                            "subscribed baseline sync failed for {}: {e:?}",
+                            entry.workspace.display()
+                        ),
+                    );
+                }
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            AdoptDecision::Interrupted
+        } else {
+            AdoptDecision::Adopt
+        }
+    })
 }
 
 enum WarmStep {
@@ -1720,12 +1782,13 @@ impl RunningServer {
                 continue;
             };
             let allow_resync = adopt_resyncs < MAX_ADOPT_RESYNCS;
-            let adopt_check = |subscribed: &[SubscribedState]| {
+            let adopt_check = |subscribed: &[SubscribedState], adopt_timeout: Option<Duration>| {
                 adopt_subscribed_baselines(
                     &registry,
                     subscribed,
                     &targets.unprimable_subscribed,
                     allow_resync,
+                    adopt_timeout,
                     stop,
                 )
             };
@@ -11417,5 +11480,53 @@ mod push_loop_floor_tests {
         );
 
         server.shutdown();
+    }
+
+    /// PR #741 R1 older P1: when `adopt_subscribed_baselines` exhausts its adopt
+    /// budget (`adopt_timeout == Some(Duration::ZERO)`), it MUST return
+    /// `AdoptDecision::Busy` directly even when `allow_resync == true` so
+    /// handover enters exponential backoff instead of repeating 200 ms `Resync`
+    /// quiesce bursts; and `stop == true` returns `AdoptDecision::Interrupted`.
+    #[test]
+    fn pr741_r1_adopt_subscribed_baselines_budget_returns_busy_and_stop_interrupts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let reg = Registry::new(
+            crate::state::StateStore::new(tmp.path().join("state.json")),
+            tmp.path().to_path_buf(),
+            Vec::new(),
+        );
+        let subscribed = vec![SubscribedState {
+            workspace: canonical,
+            root: Some("0000000000000000".to_owned()),
+            pending_frames: Vec::new(),
+        }];
+        let stop = AtomicBool::new(false);
+        let decision = adopt_subscribed_baselines(
+            &reg,
+            &subscribed,
+            &[],
+            true,
+            Some(Duration::ZERO),
+            &stop,
+        );
+        assert!(
+            matches!(decision, AdoptDecision::Busy(ref why) if why.contains("adopt budget")),
+            "zero adopt budget must return Busy (not Resync) even with allow_resync=true, got {decision:?}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let interrupted = adopt_subscribed_baselines(
+            &reg,
+            &subscribed,
+            &[],
+            true,
+            Some(Duration::from_secs(4)),
+            &stop,
+        );
+        assert_eq!(interrupted, AdoptDecision::Interrupted);
     }
 }

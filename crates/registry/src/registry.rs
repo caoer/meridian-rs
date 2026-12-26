@@ -4067,10 +4067,10 @@ impl Registry {
     /// rule [`Self::close_sql_stores_for_stop`] uses). Closes nothing on `Err`.
     fn try_lock_sql_store(
         store: &Mutex<view::store::SqlStore>,
-    ) -> Option<std::sync::MutexGuard<'_, view::store::SqlStore>> {
+    ) -> Option<(std::sync::MutexGuard<'_, view::store::SqlStore>, bool)> {
         match store.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Ok(guard) => Some((guard, false)),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some((p.into_inner(), true)),
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }
@@ -4096,13 +4096,13 @@ impl Registry {
             }
         }
         for (ws, handle) in &*stores {
-            if let Some(mut guard) = Self::try_lock_sql_store(&handle.store)
-                && (!guard.is_clean_for_close() || guard.checkpoint_failed())
+            if let Some((mut guard, poisoned)) = Self::try_lock_sql_store(&handle.store)
+                && (poisoned || !guard.is_clean_for_close() || guard.checkpoint_failed())
             {
                 let wal_bytes = guard.wal_bytes();
                 guard.prepare_close_without_checkpoint();
                 timing::say!(
-                    "registry: quiesced sql close skipped checkpoint on {} (wal_bytes={wal_bytes})",
+                    "registry: quiesced sql close skipped checkpoint on {} (wal_bytes={wal_bytes}, poisoned={poisoned})",
                     ws.display()
                 );
             }
@@ -4254,8 +4254,8 @@ impl Registry {
             .iter()
             .filter(|(_, handle)| {
                 Arc::strong_count(&handle.store) == 1
-                    && Self::try_lock_sql_store(&handle.store).is_some_and(|guard| {
-                        guard.is_clean_for_close() || guard.checkpoint_failed()
+                    && Self::try_lock_sql_store(&handle.store).is_some_and(|(guard, poisoned)| {
+                        poisoned || guard.is_clean_for_close() || guard.checkpoint_failed()
                     })
             })
             .map(|(key, _)| key.clone())
@@ -4263,9 +4263,8 @@ impl Registry {
         let closed = idle_closable.len();
         for key in idle_closable {
             if let Some(handle) = stores.remove(&key) {
-                if let Some(mut guard) = Self::try_lock_sql_store(&handle.store)
-                    && !guard.is_clean_for_close()
-                    && guard.checkpoint_failed()
+                if let Some((mut guard, poisoned)) = Self::try_lock_sql_store(&handle.store)
+                    && (poisoned || (!guard.is_clean_for_close() && guard.checkpoint_failed()))
                 {
                     guard.prepare_close_without_checkpoint();
                 }
