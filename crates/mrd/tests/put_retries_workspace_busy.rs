@@ -176,14 +176,14 @@ fn put_refuses_with_wait_summary_when_budget_runs_out() {
     let warm = sb.run(&ws, &["read", "doc.md"], None, &[]);
     assert!(warm.status.success(), "warm read: {}", stderr(&warm));
 
-    let _lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone())).expect("acquire write.lock");
+    let lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone())).expect("acquire write.lock");
     let out = sb.run(
         &ws,
         &["put", "doc.md", "--force", "--json"],
         Some(BETA_EDIT),
         &[("MERIDIAN_BUSY_WAIT_MS", "600")],
     );
-    drop(_lock);
+    drop(lock);
     let _ = daemon.kill();
     let _ = daemon.wait();
 
@@ -225,7 +225,7 @@ fn put_with_zero_busy_wait_refuses_immediately() {
     let warm = sb.run(&ws, &["read", "doc.md"], None, &[]);
     assert!(warm.status.success(), "warm read: {}", stderr(&warm));
 
-    let _lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone())).expect("acquire write.lock");
+    let lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone())).expect("acquire write.lock");
     let started = Instant::now();
     let out = sb.run(
         &ws,
@@ -234,7 +234,7 @@ fn put_with_zero_busy_wait_refuses_immediately() {
         &[("MERIDIAN_BUSY_WAIT_MS", "0")],
     );
     let elapsed = started.elapsed();
-    drop(_lock);
+    drop(lock);
     let _ = daemon.kill();
     let _ = daemon.wait();
 
@@ -319,18 +319,11 @@ fn guarded_put_refuses_when_premise_moves_during_busy_wait() {
     );
 }
 
-/// Every other CLI write verb routed through `write_ipc` (`mrd pin`,
-/// `mrd pin --retire`, `mrd rm`, `mrd retire mark`) also retries past a busy
-/// `write.lock`.
-#[test]
-fn pin_rm_and_retire_mark_retry_past_busy_lock() {
-    let sb = sandbox();
-    let ws = sb.workspace();
-
+fn setup_pin_rm_retire_workspace(ws: &Path) {
     // `mrd pin` requires a git work tree to compute the target blob oid.
     let git_init = Command::new("git")
         .args(["init", "-q"])
-        .current_dir(&ws)
+        .current_dir(ws)
         .status()
         .expect("git init");
     assert!(git_init.success(), "git init");
@@ -361,59 +354,49 @@ fn pin_rm_and_retire_mark_retry_past_busy_lock() {
         "# Guide\n\n## Usage\n\nUse legacy_token carefully.\n",
     )
     .expect("guide.md");
+}
+
+fn read_file_rev(sb: &Sandbox, ws: &Path, path: &str) -> String {
+    let out = sb.run(ws, &["read", path, "--json"], None, &[]);
+    assert!(out.status.success(), "read {path}: {}", stderr(&out));
+    serde_json::from_str::<Value>(&stdout(&out)).expect("read json")["read"]["file_rev"]
+        .as_str()
+        .expect("read.file_rev")
+        .to_owned()
+}
+
+/// Every other CLI write verb routed through `write_ipc` (`mrd pin`,
+/// `mrd pin --retire`, `mrd rm`, `mrd retire mark`) also retries past a busy
+/// `write.lock`.
+#[test]
+fn pin_rm_and_retire_mark_retry_past_busy_lock() {
+    let sb = sandbox();
+    let ws = sb.workspace();
+    setup_pin_rm_retire_workspace(&ws);
 
     let (mut daemon, _log_path) = sb.start_daemon_logged();
-    let warm = sb.run(&ws, &["read", "target.md", "--json"], None, &[]);
-    assert!(warm.status.success(), "warm target: {}", stderr(&warm));
-    let target_toc: Value = serde_json::from_str(&stdout(&warm)).expect("target json");
-    let target_rev = target_toc["read"]["file_rev"]
-        .as_str()
-        .expect("target read.file_rev")
-        .to_owned();
+    let _ = read_file_rev(&sb, &ws, "target.md");
 
-    // 1. mrd pin
-    let h = hold_write_lock_for(&ws, Duration::from_millis(250));
-    let pin = sb.run(&ws, &["pin", "doc.md", "target.md#Target"], None, &[]);
-    h.join().expect("holder");
-    assert_eq!(
-        pin.status.code(),
-        Some(0),
-        "mrd pin must retry past busy lock: stdout={} stderr={}",
-        stdout(&pin),
-        stderr(&pin)
-    );
+    for (label, args) in [
+        ("mrd pin", vec!["pin", "doc.md", "target.md#Target"]),
+        (
+            "mrd pin --retire",
+            vec!["pin", "--retire", "doc.md", "target.md#Target"],
+        ),
+    ] {
+        let h = hold_write_lock_for(&ws, Duration::from_millis(250));
+        let out = sb.run(&ws, &args, None, &[]);
+        h.join().expect("holder");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label} must retry past busy lock: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+    }
 
-    // 2. mrd pin --retire (drops the pin so target.md has no inbound referrers)
-    let h = hold_write_lock_for(&ws, Duration::from_millis(250));
-    let unpin = sb.run(
-        &ws,
-        &["pin", "--retire", "doc.md", "target.md#Target"],
-        None,
-        &[],
-    );
-    h.join().expect("holder");
-    assert_eq!(
-        unpin.status.code(),
-        Some(0),
-        "mrd pin --retire must retry past busy lock: stdout={} stderr={}",
-        stdout(&unpin),
-        stderr(&unpin)
-    );
-
-    // Re-read target.md rev in case pin promoted an anchor into it.
-    let reread = sb.run(&ws, &["read", "target.md", "--json"], None, &[]);
-    assert!(
-        reread.status.success(),
-        "reread target: {}",
-        stderr(&reread)
-    );
-    let target_rev_now =
-        serde_json::from_str::<Value>(&stdout(&reread)).expect("reread json")["read"]["file_rev"]
-            .as_str()
-            .unwrap_or(&target_rev)
-            .to_owned();
-
-    // 3. mrd rm
+    let target_rev_now = read_file_rev(&sb, &ws, "target.md");
     let h = hold_write_lock_for(&ws, Duration::from_millis(250));
     let rm = sb.run(
         &ws,
@@ -431,7 +414,6 @@ fn pin_rm_and_retire_mark_retry_past_busy_lock() {
     );
     assert!(!ws.join("target.md").exists(), "target.md must be removed");
 
-    // 4. mrd retire mark (takes --expect-root from `mrd retire report --json`)
     let report = sb.run(
         &ws,
         &["retire", "report", "--id", "old-term", "--json"],
@@ -508,7 +490,7 @@ fn pin_refresh_shares_one_busy_budget_across_all_rows() {
         assert_eq!(pin.status.code(), Some(0), "pin {name}: {}", stderr(&pin));
     }
 
-    let _lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone())).expect("acquire write.lock");
+    let lock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone())).expect("acquire write.lock");
     let started = Instant::now();
     let out = sb.run(
         &ws,
@@ -517,7 +499,7 @@ fn pin_refresh_shares_one_busy_budget_across_all_rows() {
         &[("MERIDIAN_BUSY_WAIT_MS", "300")],
     );
     let elapsed = started.elapsed();
-    drop(_lock);
+    drop(lock);
     let _ = daemon.kill();
     let _ = daemon.wait();
 
