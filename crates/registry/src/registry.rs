@@ -356,6 +356,13 @@ struct DetachedSqlHandle {
     flight: Arc<SqlCloseFlight>,
 }
 
+struct UnregisterSqlDetach {
+    handle: Option<SqlHandle>,
+    open_flight: Option<Arc<SqlOpenFlight>>,
+    detached_fencers: Vec<view::store::SqlFencer>,
+    closing_flights: Vec<Arc<SqlCloseFlight>>,
+}
+
 /// Published memo `Arc` paired with the workspace root's Unix `(dev, ino)`
 /// captured at cold entry, stored in [`Registry::memo_root_ids`].
 #[cfg(unix)]
@@ -4757,20 +4764,12 @@ impl Registry {
             });
     }
 
-    fn detach_sql_handle_on_unregister(
-        &self,
-        key: &Path,
-    ) -> (
-        Option<SqlHandle>,
-        Option<Arc<SqlOpenFlight>>,
-        Vec<view::store::SqlFencer>,
-        Vec<Arc<SqlCloseFlight>>,
-    ) {
+    fn detach_sql_handle_on_unregister(&self, key: &Path) -> UnregisterSqlDetach {
         let mut stores = self
             .sql_stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let flight = {
+        let open_flight = {
             let opening = self
                 .sql_opening
                 .lock()
@@ -4781,7 +4780,7 @@ impl Registry {
                 Arc::clone(f)
             })
         };
-        let removed = stores.remove(key);
+        let handle = stores.remove(key);
         self.snapshot_samples
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -4803,7 +4802,7 @@ impl Registry {
                 }
             }
         }
-        if let Some(handle) = &removed {
+        if let Some(handle) = &handle {
             handle.fencer.set_detached();
             if Arc::strong_count(&handle.store) > 1 {
                 Self::push_detached_live(&mut closing, key.to_path_buf(), handle);
@@ -4812,7 +4811,12 @@ impl Registry {
                 Self::push_closing_barrier(&mut closing, key.to_path_buf(), handle);
             }
         }
-        (removed, flight, detached_fencers, closing_flights)
+        UnregisterSqlDetach {
+            handle,
+            open_flight,
+            detached_fencers,
+            closing_flights,
+        }
     }
 
     /// Close every open sql cache that no query or compaction currently holds,
@@ -11583,8 +11587,12 @@ impl Registry {
         // `sql` call instead of the cold build the removal asked for. Cancel
         // any open in flight so it neither resurrects a handle nor races drawer
         // removal.
-        let (sql_store, sql_flight, detached_fencers, closing_flights) =
-            self.detach_sql_handle_on_unregister(&key);
+        let UnregisterSqlDetach {
+            handle: sql_store,
+            open_flight: sql_flight,
+            detached_fencers,
+            closing_flights,
+        } = self.detach_sql_handle_on_unregister(&key);
         if let Some(flight) = sql_flight {
             flight.wait();
         }
