@@ -3218,7 +3218,7 @@ impl SqlStore {
             }
             ReopenPathState::Created(id) => {
                 self.opened_file_id.set(id);
-                self.unlinked_by_self = id.is_none();
+                self.unlinked_by_self = false;
             }
         }
     }
@@ -3647,15 +3647,9 @@ impl SqlStore {
                 conn
             }
             Err(e) => {
-                // Keep `Unlinked` on a `Conflicting lock` error so a racing
-                // foreign lock-holder's inode is never adopted. On non-lock
-                // failures (e.g. a partial file left on disk), record the
-                // created inode if present.
-                if !is_lock_error(&e)
-                    && let Some(id) = sql_file_identity(file)
-                {
-                    *path_state = ReopenPathState::Created(Some(id));
-                }
+                // Never stat `file` unlocked on `open_sql_cache` failure: fail
+                // closed with the prior `Unlinked` / `Unchanged` state so a
+                // racing foreign file or directory at `file` is never adopted.
                 return Err(ViewError::Duckdb(e));
             }
         };
@@ -5205,8 +5199,11 @@ impl SqlStore {
                 self.file.display()
             )));
         }
+        // Capture `built`'s inode BEFORE `rename` so a racing foreign file
+        // placed at `&self.file` between `rename` and `open` is never adopted.
+        let built_id = sql_file_identity(built);
         std::fs::rename(built, &self.file).map_err(ViewError::Io)?;
-        let mut path_state = ReopenPathState::Created(sql_file_identity(&self.file));
+        let mut path_state = ReopenPathState::Created(built_id);
         match Self::open_limited_with_max_threads_tracked(
             &self.file,
             self.memory_limit,
@@ -8551,6 +8548,97 @@ pub(crate) mod tests {
         assert_eq!(store.file_identity().get(), None);
         assert!(store.unlinked_by_self);
         let _ = foreign_id;
+    }
+
+    /// PR #750 R2 P1 #1 (`store.rs:3219-3222,5205-5206`): `ReopenPathState::Created(None)`
+    /// must NEVER set `unlinked_by_self = true` (only `ReopenPathState::Unlinked` may).
+    #[test]
+    fn apply_reopen_path_state_created_none_keeps_unlinked_by_self_false() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let mut store = SqlStore::open(&file).expect("open");
+        assert!(!store.unlinked_by_self);
+
+        store.apply_reopen_path_state(ReopenPathState::Created(None));
+        assert!(
+            !store.unlinked_by_self,
+            "ReopenPathState::Created(None) must keep unlinked_by_self == false"
+        );
+    }
+
+    /// PR #750 R2 P1 #2 (`store.rs:3654-3658`) + R2 P2 advisory:
+    /// (a) `recreate_tracked` must NEVER record `ReopenPathState::Created(_)` when
+    /// `open_sql_cache` returns `Err` (even for a non-lock error while a foreign
+    /// entry stands at `file`);
+    /// (b) `open_limited_with_max_threads_tracked` leaves `ReopenPathState::Unchanged`
+    /// when a foreign lock-holder returns `Conflicting lock`.
+    #[test]
+    fn recreate_tracked_failed_open_never_adopts_foreign_inode() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+
+        // (a) Race a foreign directory creation against `recreate_tracked` so
+        // `open_sql_cache` fails with a non-lock IO error while a foreign entry
+        // stands at `file`. On a736ce57e, `recreate_tracked` stats `file`
+        // unlocked on `Err` and spuriously records `Created(Some(dir_ino))`.
+        let mut hit_open_err_with_foreign_entry = false;
+        for _ in 0..40 {
+            let _ = std::fs::remove_dir_all(&file);
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(wal_path(&file));
+            let f_bg = file.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let racer = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let _ = std::fs::create_dir(&f_bg);
+                    std::thread::yield_now();
+                }
+            });
+            let mut path_state = ReopenPathState::Unchanged;
+            let res = SqlStore::recreate_tracked(&file, None, None, &mut path_state);
+            stop.store(true, Ordering::Relaxed);
+            racer.join().unwrap();
+            if let Err(ViewError::Duckdb(_)) = res
+                && file.is_dir()
+            {
+                hit_open_err_with_foreign_entry = true;
+                assert!(
+                    !matches!(path_state, ReopenPathState::Created(_)),
+                    "recreate_tracked must NEVER record Created(_) when open_sql_cache fails, got {path_state:?}"
+                );
+                break;
+            }
+            drop(res);
+        }
+        assert!(
+            hit_open_err_with_foreign_entry,
+            "expected to trigger non-lock open_sql_cache failure over racing foreign directory"
+        );
+
+        // (b) Existing valid file hitting pre-recreate `memory_limit` error in
+        // `adopt_base` leaves `ReopenPathState::Unchanged` (never claims `Created`
+        // or `Unlinked`).
+        let _ = std::fs::remove_dir_all(&file);
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(wal_path(&file));
+        let seed = SqlStore::open(&file).expect("seed valid file");
+        let seed_id = seed.file_identity().get();
+        drop(seed);
+        let mut oom_state = ReopenPathState::Unchanged;
+        let oom_res =
+            SqlStore::open_limited_with_max_threads_tracked(&file, Some(1), None, &mut oom_state);
+        assert!(
+            matches!(oom_res, Err(ref e) if e.is_memory_limit()),
+            "expected memory_limit error on 1-byte limit, got {oom_res:?}"
+        );
+        assert!(
+            matches!(oom_state, ReopenPathState::Unchanged),
+            "pre-recreate OOM on existing file must keep ReopenPathState::Unchanged, got {oom_state:?}"
+        );
+        #[cfg(unix)]
+        assert_eq!(sql_file_identity(&file), seed_id);
+        let _ = seed_id;
     }
 }
 

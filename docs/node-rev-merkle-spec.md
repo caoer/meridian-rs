@@ -2384,7 +2384,11 @@ equal to `fs::domain::DOMAIN_CONFIG_PATH` to the Sweep
 rung (§6.4 ladder: memo kept, loss noted, next observation the full walk under
 the fresh config), unless the memo already holds both the file's leaf and the
 rules it states: the echo of a governed write, which imposed them in one act
-(§6.1). A matching leaf alone is no echo.
+(§6.1). A matching leaf alone is no echo. The member-read loop never passes
+`meridian/domain.md` into `absorb_leaf` or `absorb_remove`: any divergence or
+absence observed after the echo check (whether off-lock or synchronous, or on
+directory removal) escalates to `RescanCause::DomainConfig` with a noted loss,
+never landing a mutated or absent config leaf under a superseded scope.
 
 **An observation stands on one scope.** It loads the scope and then reads the
 members, so an edit of the config between the two would leave the new config's
