@@ -16986,10 +16986,17 @@ mod engine_tests {
         );
 
         let sweeps_ran = cache.lock().unwrap().sweeps() - sweeps_before;
-        assert_eq!(
-            sweeps_ran, 2,
-            "6 concurrent cookie_unproven callers must coalesce into 2 sweeps, ran {sweeps_ran}"
-        );
+        if r1_root == expected_v1 {
+            assert_eq!(
+                sweeps_ran, 2,
+                "6 concurrent cookie_unproven callers with no Wave-1 concurrent absorb must coalesce into 2 sweeps, ran {sweeps_ran}"
+            );
+        } else {
+            assert!(
+                sweeps_ran == 2 || sweeps_ran == 3,
+                "6 concurrent cookie_unproven callers with a Wave-1 concurrent FeedAbsorb retry must coalesce into 2 or 3 sweeps, ran {sweeps_ran}"
+            );
+        }
     }
 
     /// Regression for `base.snapshot` fan-out during `cookie_unproven`.

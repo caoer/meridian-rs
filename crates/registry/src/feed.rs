@@ -3681,6 +3681,8 @@ pub(crate) fn apply(
         }
         return Applied::Members(0);
     }
+    let apply_started = fs::ObservationOrder::now();
+    let mut_seq_before = cache.mutation_seqs().2;
     let mut applied = 0u64;
     let paths = match apply_removed_prefixes(root, cache, paths, &kept_prefixes, &mut applied) {
         Ok(paths) => paths,
@@ -3719,8 +3721,16 @@ pub(crate) fn apply(
     }
     // Only a take applied whole speaks for a directory: on every return above,
     // a sweep that runs now keeps what it read there.
-    for prefix in &kept_prefixes {
-        cache.note_concurrent_prefix(prefix);
+    if !kept_prefixes.is_empty() {
+        let finished_at = fs::ObservationOrder::now();
+        for prefix in &kept_prefixes {
+            cache.note_concurrent_prefix_window_since(
+                prefix,
+                apply_started,
+                finished_at,
+                mut_seq_before,
+            );
+        }
     }
     Applied::Members(applied)
 }
@@ -4215,6 +4225,7 @@ pub(crate) fn commit_paths_apply(
         };
     }
 
+    let mut_seq_before = cache.mutation_seqs().2;
     let mut applied = 0u64;
     let mut requeue_dirty = Vec::new();
     let complete = apply_commit_entries(
@@ -4254,7 +4265,12 @@ pub(crate) fn commit_paths_apply(
     if !out.original_prefixes.is_empty() {
         let finished_at = fs::ObservationOrder::now();
         for prefix in &out.original_prefixes {
-            cache.note_concurrent_prefix_window(prefix, snap_order, finished_at);
+            cache.note_concurrent_prefix_window_since(
+                prefix,
+                snap_order,
+                finished_at,
+                mut_seq_before,
+            );
         }
     }
 
