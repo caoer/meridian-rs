@@ -3224,6 +3224,34 @@ impl Registry {
     }
 
     /// One census: the ticket it took and what it measured ([`Self::floor_census`]).
+    fn sum_live_generations(
+        engines: &[(PathBuf, Arc<WorkspaceEngine>)],
+        held: &[(PathBuf, Arc<WorkspaceEngine>)],
+        tracking: usize,
+    ) -> usize {
+        use model::allocation::arc_bytes;
+        let mut seen_ptrs: std::collections::HashSet<*const WorkspaceEngine> =
+            std::collections::HashSet::with_capacity(engines.len().saturating_add(held.len()));
+        let mut by_workspace: HashMap<&Path, Vec<&WorkspaceEngine>> = HashMap::new();
+        for (workspace, generation) in engines.iter().chain(held.iter()) {
+            if seen_ptrs.insert(Arc::as_ptr(generation)) {
+                by_workspace
+                    .entry(workspace.as_path())
+                    .or_default()
+                    .push(generation.as_ref());
+            }
+        }
+        let mut bytes = tracking;
+        for group in by_workspace.values() {
+            for (i, generation) in group.iter().enumerate() {
+                bytes = bytes
+                    .saturating_add(arc_bytes::<WorkspaceEngine>())
+                    .saturating_add(generation.heap_bytes_delta(&group[..i]));
+            }
+        }
+        bytes
+    }
+
     /// The generations are held under the host's generation-phase gate,
     /// shared, or exclusively when `alone` (the budget sweep's census: no
     /// other census holds a generation while it measures); the ticket is
@@ -3238,22 +3266,14 @@ impl Registry {
             let _alone = alone.then(|| host.census_alone());
             let ticket = host.ticket();
             let (held, tracking) = host.live_generations();
-            let engines: Vec<Arc<WorkspaceEngine>> = self
+            let engines: Vec<(PathBuf, Arc<WorkspaceEngine>)> = self
                 .engines
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .values()
-                .cloned()
+                .iter()
+                .map(|(workspace, engine)| (workspace.clone(), Arc::clone(engine)))
                 .collect();
-            let mut seen = crate::residency::census::Seen::default();
-            let mut bytes = tracking;
-            for generation in engines.iter().chain(&held) {
-                if seen.first(generation) {
-                    bytes = bytes
-                        .saturating_add(arc_bytes::<WorkspaceEngine>())
-                        .saturating_add(generation.heap_bytes(&mut seen));
-                }
-            }
+            let bytes = Self::sum_live_generations(&engines, &held, tracking);
             // Test-only: park here, the generations still held, when the
             // gate is armed (see the field docs).
             #[cfg(test)]
@@ -4920,7 +4940,7 @@ impl Registry {
                     if let Some(host) = &self.residency {
                         // The host floor reaches this generation for as long
                         // as anything holds it (merkle-spec §6.4).
-                        host.published(&engine);
+                        host.published(canonical.clone(), &engine);
                         self.charge_floor();
                     }
                     releasing.stop();

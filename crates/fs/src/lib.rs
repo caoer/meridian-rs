@@ -9644,6 +9644,7 @@ pub type BaselineBytes = BTreeMap<String, (Vec<u8>, [u8; 32])>;
 pub struct Watcher {
     _root: WorkspaceRoot,
     baseline: Option<BTreeMap<String, BaselineEntry>>,
+    baseline_entries_bytes: usize,
     retention: Option<Arc<dyn model::bytes::ByteRetention>>,
 }
 
@@ -9684,17 +9685,19 @@ impl LeafDiff {
     }
 }
 
+fn entry_heap(path_capacity: usize, entry: &BaselineEntry) -> usize {
+    let BaselineEntry { identity: _, body } = entry;
+    path_capacity.saturating_add(match body {
+        BaselineBody::Memory(raw) => raw.heap_bytes(),
+        BaselineBody::Retained(handle) => model::allocation::arc_dyn_bytes(&**handle),
+    })
+}
+
 /// The map's nodes, each path, and each body's buffer or handle.
 fn entries_heap(entries: &BTreeMap<String, BaselineEntry>) -> usize {
     let nodes = model::allocation::btree_bytes::<String, BaselineEntry>(entries.len());
     entries.iter().fold(nodes, |bytes, (path, entry)| {
-        let BaselineEntry { identity: _, body } = entry;
-        bytes
-            .saturating_add(path.capacity())
-            .saturating_add(match body {
-                BaselineBody::Memory(raw) => raw.heap_bytes(),
-                BaselineBody::Retained(handle) => model::allocation::arc_dyn_bytes(&**handle),
-            })
+        bytes.saturating_add(entry_heap(path.capacity(), entry))
     })
 }
 
@@ -9837,11 +9840,16 @@ impl Watcher {
         let Watcher {
             _root: root,
             baseline,
+            baseline_entries_bytes,
             retention: _,
         } = self;
         let mut bytes = root.0.capacity();
         if let Some(baseline) = baseline {
-            bytes = bytes.saturating_add(entries_heap(baseline));
+            bytes = bytes
+                .saturating_add(model::allocation::btree_bytes::<String, BaselineEntry>(
+                    baseline.len(),
+                ))
+                .saturating_add(*baseline_entries_bytes);
         }
         bytes
     }
@@ -9851,6 +9859,7 @@ impl Watcher {
         Watcher {
             _root: root,
             baseline: None,
+            baseline_entries_bytes: 0,
             retention: None,
         }
     }
@@ -9928,6 +9937,9 @@ impl Watcher {
     /// Publish a complete prepared baseline. Release the returned old versions
     /// after the host has published its ring/root/scope state too.
     pub fn replace(&mut self, prepared: PreparedBaseline) -> PreparedBaseline {
+        self.baseline_entries_bytes = prepared.0.iter().fold(0usize, |bytes, (path, entry)| {
+            bytes.saturating_add(entry_heap(path.capacity(), entry))
+        });
         PreparedBaseline(self.baseline.replace(prepared.0).unwrap_or_default())
     }
 
@@ -9939,14 +9951,24 @@ impl Watcher {
         };
         let mut retired = BTreeMap::new();
         for path in removals {
-            if let Some(old) = baseline.remove(path) {
-                retired.insert(path.clone(), old);
+            if let Some((old_path, old)) = baseline.remove_entry(path) {
+                self.baseline_entries_bytes = self
+                    .baseline_entries_bytes
+                    .saturating_sub(entry_heap(old_path.capacity(), &old));
+                retired.insert(old_path, old);
             }
         }
         for (path, entry) in prepared.0 {
-            if let Some(old) = baseline.insert(path.clone(), entry) {
-                retired.insert(path, old);
+            if let Some((old_path, old)) = baseline.remove_entry(&path) {
+                self.baseline_entries_bytes = self
+                    .baseline_entries_bytes
+                    .saturating_sub(entry_heap(old_path.capacity(), &old));
+                retired.insert(old_path, old);
             }
+            self.baseline_entries_bytes = self
+                .baseline_entries_bytes
+                .saturating_add(entry_heap(path.capacity(), &entry));
+            baseline.insert(path, entry);
         }
         PreparedBaseline(retired)
     }
@@ -16342,5 +16364,53 @@ mod stable_trust_tests {
         assert!(within.is_some());
         assert_ne!(within.unwrap(), first);
         assert_eq!(cache.leaves_read(), reads_before + 5);
+    }
+
+    #[test]
+    fn watcher_incremental_heap_bytes_matches_full_walk() {
+        use crate::{PreparedBaseline, Watcher, entries_heap};
+
+        let root = WorkspaceRoot(PathBuf::from("/tmp/watcher-heap-test"));
+        let mut watcher = Watcher::new(root.clone());
+        let expected = |w: &Watcher| {
+            let Watcher {
+                _root: r, baseline, ..
+            } = w;
+            r.0.capacity() + baseline.as_ref().map_or(0, entries_heap)
+        };
+        assert_eq!(watcher.heap_bytes(), expected(&watcher));
+
+        let mut initial = PreparedBaseline::default();
+        for i in 0..32 {
+            initial.insert_memory(
+                format!("dir/page-{i:03}.md"),
+                model::bytes::SharedBytes::from(format!("# Page {i}\n").into_bytes()),
+            );
+        }
+        let _ = watcher.replace(initial);
+        assert_eq!(watcher.heap_bytes(), expected(&watcher));
+
+        // Advance: replace one with a key that has extra String capacity, add one, remove two.
+        let mut movers = PreparedBaseline::default();
+        let mut oversized_key = String::with_capacity(256);
+        oversized_key.push_str("dir/page-005.md");
+        movers.insert_memory(
+            oversized_key,
+            model::bytes::SharedBytes::from(vec![b'x'; 512]),
+        );
+        movers.insert_memory(
+            "dir/new-page.md".into(),
+            model::bytes::SharedBytes::from(vec![b'y'; 128]),
+        );
+        let retired = watcher.advance(
+            movers,
+            &[
+                "dir/page-000.md".into(),
+                "dir/page-010.md".into(),
+                "dir/missing.md".into(),
+            ],
+        );
+        assert_eq!(retired.0.len(), 3);
+        assert_eq!(watcher.heap_bytes(), expected(&watcher));
     }
 }
