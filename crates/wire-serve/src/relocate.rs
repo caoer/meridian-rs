@@ -190,32 +190,99 @@ fn is_directory_io_error(e: &std::io::Error) -> bool {
     }
 }
 
-fn parse_pending_transition(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Option<Option<PendingTransition>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedPending {
+    Absent,
+    Valid(PendingTransition),
+    Malformed,
+}
+
+fn parse_pending_transition(obj: &serde_json::Map<String, serde_json::Value>) -> ParsedPending {
     let Some(val) = obj.get("pending") else {
-        return Some(None);
+        return ParsedPending::Absent;
     };
-    let p_obj = val.as_object()?;
-    let post = p_obj.get("post")?.as_str()?.to_owned();
-    let minted_map = p_obj.get("minted")?.as_object()?;
+    let Some(p_obj) = val.as_object() else {
+        return ParsedPending::Malformed;
+    };
+    let (Some(post), Some(minted_map)) = (
+        p_obj.get("post").and_then(serde_json::Value::as_str),
+        p_obj.get("minted").and_then(serde_json::Value::as_object),
+    ) else {
+        return ParsedPending::Malformed;
+    };
     let mut minted = BTreeMap::new();
     for (k, v) in minted_map {
-        minted.insert(k.clone(), v.as_str()?.to_owned());
+        let Some(dest) = v.as_str() else {
+            return ParsedPending::Malformed;
+        };
+        minted.insert(k.clone(), dest.to_owned());
     }
     let retired = match p_obj.get("retired") {
         None => BTreeSet::new(),
-        Some(serde_json::Value::Array(arr)) => arr
-            .iter()
-            .map(|item| item.as_str().map(str::to_owned))
-            .collect::<Option<BTreeSet<String>>>()?,
-        Some(_) => return None,
+        Some(serde_json::Value::Array(arr)) => {
+            let Some(set) = arr
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect::<Option<BTreeSet<String>>>()
+            else {
+                return ParsedPending::Malformed;
+            };
+            set
+        }
+        Some(_) => return ParsedPending::Malformed,
     };
-    Some(Some(PendingTransition {
-        post,
+    ParsedPending::Valid(PendingTransition {
+        post: post.to_owned(),
         minted,
         retired,
-    }))
+    })
+}
+
+/// Resolve `(post, minted, is_confirmed)` for a journal entry whose live bytes
+/// differ from `pre_hex`, applying fail-closed Option A when an outside edit
+/// collides with an uncollapsed `pending` transition that alters `minted`
+/// (`move.md` §9).
+fn resolve_pending_state(
+    journal_rel: &str,
+    path: &str,
+    live_hex: &str,
+    post_hex: &str,
+    mut minted: BTreeMap<String, String>,
+    pending: Option<PendingTransition>,
+) -> Result<(String, BTreeMap<String, String>, bool), Box<ErrorBody>> {
+    let Some(pending) = pending else {
+        let confirmed = live_hex == post_hex;
+        return Ok((post_hex.to_owned(), minted, confirmed));
+    };
+    if live_hex == pending.post {
+        for old_key in &pending.retired {
+            minted.remove(old_key);
+        }
+        for (k, v) in pending.minted {
+            minted.insert(k, v);
+        }
+        return Ok((pending.post, minted, true));
+    }
+    if live_hex == post_hex {
+        return Ok((post_hex.to_owned(), minted, true));
+    }
+    let mut after_minted = minted.clone();
+    for old_key in &pending.retired {
+        after_minted.remove(old_key);
+    }
+    for (k, v) in &pending.minted {
+        after_minted.insert(k.clone(), v.clone());
+    }
+    if after_minted == minted {
+        return Ok((post_hex.to_owned(), minted, false));
+    }
+    let pending_keys: Vec<&str> = pending.minted.keys().map(String::as_str).collect();
+    let retired_keys: Vec<&str> = pending.retired.iter().map(String::as_str).collect();
+    Err(io_refusal(format!(
+        "ambiguous move recovery journal `{journal_rel}` for `{path}`: an uncollapsed pending \
+         transition (minted={pending_keys:?}, retired={retired_keys:?}) collided with an outside \
+         edit before retry. Inspect links in `{path}` and remove `{journal_rel}` before retrying."
+    )))
 }
 
 /// Read the recorded resuming state for `(old, new)` without blocking on FIFOs
@@ -271,7 +338,7 @@ fn read_move_journal(
         ) else {
             continue;
         };
-        let (mut minted, legacy_full_path) = match obj.get("minted") {
+        let (minted, legacy_full_path) = match obj.get("minted") {
             None => (BTreeMap::new(), true),
             Some(serde_json::Value::Object(map)) => {
                 let mut parsed = BTreeMap::new();
@@ -288,8 +355,10 @@ fn read_move_journal(
             }
             Some(_) => continue,
         };
-        let Some(pending) = parse_pending_transition(obj) else {
-            continue;
+        let pending = match parse_pending_transition(obj) {
+            ParsedPending::Absent => None,
+            ParsedPending::Valid(p) => Some(p),
+            ParsedPending::Malformed => continue,
         };
         let live = match fs::read_member_nofollow(&root.0, FsPath::new(path)) {
             Ok(Some(live)) => live,
@@ -301,21 +370,8 @@ fn read_move_journal(
         if live_hex == pre_hex {
             continue;
         }
-        let mut post = post_hex.to_owned();
-        let is_confirmed = if let Some(pending) = pending
-            && live_hex == pending.post
-        {
-            post = pending.post;
-            for old_key in &pending.retired {
-                minted.remove(old_key);
-            }
-            for (k, v) in pending.minted {
-                minted.insert(k, v);
-            }
-            true
-        } else {
-            live_hex == post
-        };
+        let (post, minted, is_confirmed) =
+            resolve_pending_state(&rel, path, &live_hex, post_hex, minted, pending)?;
         let rec = JournalEntry {
             pre: pre_hex.to_owned(),
             post,
@@ -6123,9 +6179,10 @@ mod tests {
         // `b/one.md`.
         let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
-                if step == Step::JournalWritten {
-                    panic!("simulated crash after pre-commit journal write");
-                }
+                assert!(
+                    step != Step::JournalWritten,
+                    "simulated crash after pre-commit journal write"
+                );
             });
         }));
         assert!(crash.is_err(), "simulated crash must unwind");
@@ -6393,9 +6450,10 @@ mod tests {
         // writes pre-commit `planned_entries`, and crashes before commit.
         let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = relocate_inner(&root, &args("a/p", "d/x"), &mut |step| {
-                if step == Step::JournalWritten {
-                    panic!("simulated crash after pre-commit journal write");
-                }
+                assert!(
+                    step != Step::JournalWritten,
+                    "simulated crash after pre-commit journal write"
+                );
             });
         }));
         assert!(crash.is_err(), "simulated crash must unwind");
@@ -6455,9 +6513,7 @@ mod tests {
         // then crashes at `Step::Renaming` BEFORE rename or journal rewrite.
         let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
-                if step == Step::Renaming {
-                    panic!("simulated post-commit crash before rename");
-                }
+                assert!(step != Step::Renaming, "simulated post-commit crash before rename");
             });
         }));
         assert!(crash.is_err());
@@ -6533,5 +6589,88 @@ mod tests {
                 .map(String::as_str),
             Some("d/x/old.md")
         );
+    }
+
+    /// PR #707 R3 P1 (Option A fail-closed refusal): when an uncollapsed
+    /// `pending` transition alters `minted` (including a destination change on
+    /// an existing key) and an outside edit modifies the file before retry,
+    /// `read_move_journal` must fail closed naming the path and journal file
+    /// instead of silently guessing.
+    #[test]
+    fn uncollapsed_pending_with_outside_edit_fails_closed_when_minted_differs() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        let err1 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        write(&root, "x/old.md", "# Intruder\n");
+
+        // Run 2 commits `b/one.md` (`[[d/x/old]]`) and crashes before collapse.
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+                assert!(step != Step::Renaming, "simulated post-commit crash before rename");
+            });
+        }));
+        assert!(crash.is_err());
+
+        // Outside edit mutates `b/one.md` (`H2 -> H3`), making `live_hex`
+        // match neither `post` nor `pending.post`.
+        write(&root, "b/one.md", "[[d/x/old]]\n[[x/old]]\n");
+        let err = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        let msg = err.message.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("b/one.md") && msg.contains(MOVE_JOURNAL_DIR),
+            "fail-closed refusal must name path and journal: {msg}"
+        );
+        assert!(root.0.join("a/p/old.md").exists());
+        assert_eq!(read(&root, "b/one.md"), "[[d/x/old]]\n[[x/old]]\n");
+
+        // Tightening #1: a pending destination change on an existing key also
+        // fails closed (full `BTreeMap` equality `M1' == M1`).
+        let dest_change = resolve_pending_state(
+            ".meridian/move-journal/test.json",
+            "b/one.md",
+            "h3",
+            "h1",
+            BTreeMap::from([("x/old".to_owned(), "d/x/old.md".to_owned())]),
+            Some(PendingTransition {
+                post: "h2".to_owned(),
+                minted: BTreeMap::from([("x/old".to_owned(), "e/x/old.md".to_owned())]),
+                retired: BTreeSet::new(),
+            }),
+        );
+        assert!(dest_change.is_err(), "dest change on existing key must fail closed");
+    }
+
+    /// PR #707 R3 P1 companion: when an uncollapsed `pending` transition
+    /// leaves `minted` identical (e.g. a non-minting `disambig_item` rewrite),
+    /// an outside edit before retry still admits cleanly as `edited`.
+    #[test]
+    fn uncollapsed_pending_with_outside_edit_admits_when_minted_unchanged() {
+        let (post, minted, confirmed) = resolve_pending_state(
+            ".meridian/move-journal/test.json",
+            "b/one.md",
+            "h3",
+            "h1",
+            BTreeMap::from([("x/old".to_owned(), "d/x/old.md".to_owned())]),
+            Some(PendingTransition {
+                post: "h2".to_owned(),
+                minted: BTreeMap::new(),
+                retired: BTreeSet::new(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(post, "h1");
+        assert!(!confirmed);
+        assert_eq!(minted.get("x/old").map(String::as_str), Some("d/x/old.md"));
     }
 }

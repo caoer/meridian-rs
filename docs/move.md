@@ -353,14 +353,17 @@ under `.meridian/move-journal/` (written via temp file + `fsync` + atomic
 `rename` + directory sync, syncing newly created parent directories, read
 non-blocking without following symlinks and propagating non-absence I/O errors
 on the journal file, aborting before any write if the journal cannot be
-persisted); during this pre-commit write, uncommitted upgrades (including
-non-minting rewrites of already-journaled files) are staged in a separate
-per-entry `pending` transition (`{ post, minted, retired }`) without mutating
-committed `(post, minted)`: on retry `read_move_journal` collapses `pending`
-into committed `(post, (minted - pending.retired) ∪ pending.minted)` and
-classifies the file as confirmed iff `live == pending.post`, and otherwise
-discards `pending` (classifying `live == post` as confirmed and anything else
-as outside-edited against committed state); on a caught partial failure,
+persisted); during this pre-commit write, uncommitted Run 2+ upgrades
+(including non-minting rewrites of already-journaled files) are staged in a
+separate per-entry `pending` transition (`{ post, minted, retired }`) without
+mutating committed `(post, minted)`: on retry `read_move_journal` collapses
+`pending` into committed `(post, (minted - pending.retired) ∪ pending.minted)`
+and classifies the file as confirmed when `live == pending.post`, discards
+`pending` and classifies the file as confirmed when `live == post`, and on an
+outside edit (`live ∉ {pre, post, pending.post}`) discards `pending` when
+`((minted - pending.retired) ∪ pending.minted) == minted` (full map equality)
+and otherwise fails closed with an I/O refusal naming the path, journal file,
+and pending keys rather than guessing; on a caught partial failure,
 `sync_journal_after_failure` collapses only confirmed-committed (unrestored)
 entries and clears `pending`.
 Disambiguation-only rewrites commit ahead of rewrites that mint
