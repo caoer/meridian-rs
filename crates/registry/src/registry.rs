@@ -20730,7 +20730,9 @@ mod engine_tests {
         );
 
         drop(s1);
-        let s2 = reg.sql_store(&ws).expect("fresh s2 opens after fenced s1 drops");
+        let s2 = reg
+            .sql_store(&ws)
+            .expect("fresh s2 opens after fenced s1 drops");
         assert!(!s2.lock().unwrap().fencer().is_fenced());
     }
 
@@ -20787,7 +20789,10 @@ mod engine_tests {
         let new_id = file_id_cell.get();
         let disk_id = reg.sql_file_identity(&ws);
         #[cfg(unix)]
-        assert_eq!(new_id, disk_id, "shared SqlFileIdentity must match recreated inode");
+        assert_eq!(
+            new_id, disk_id,
+            "shared SqlFileIdentity must match recreated inode"
+        );
         let _ = old_id;
 
         // Close without checkpoint so WAL replay proves new WAL survived old drop.
@@ -20887,7 +20892,11 @@ mod engine_tests {
             }));
 
         let guards = reg.begin_sql_read_drain();
-        assert_eq!(guards.len(), 1, "detached handle must yield a ReadDrainGuard");
+        assert_eq!(
+            guards.len(),
+            1,
+            "detached handle must yield a ReadDrainGuard"
+        );
         assert_eq!(
             Arc::strong_count(&s1),
             1,
