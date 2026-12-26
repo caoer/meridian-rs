@@ -558,11 +558,20 @@ fn append_secondary_prefixes(
     generation: i64,
     prefixes: &[String],
 ) -> Result<(), duckdb::Error> {
-    conn.execute_batch(CREATE_SECONDARY_PREFIXES_SQL)?;
+    let has_gen: i64 = conn.query_row(
+        "SELECT count(*) FROM duckdb_columns() \
+         WHERE schema_name = 'hist' AND table_name = 'secondary_prefixes' AND column_name = 'gen'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_gen == 0 {
+        conn.execute_batch("DROP TABLE IF EXISTS hist.secondary_prefixes")?;
+        conn.execute_batch(CREATE_SECONDARY_PREFIXES_SQL)?;
+    }
     let encoded = serde_json::to_string(prefixes).unwrap_or_else(|_| "[]".to_owned());
     conn.execute(
         "INSERT INTO hist.secondary_prefixes (gen, prefixes) VALUES (?, ?)",
-        duckdb::params![generation, encoded],
+        duckdb::params![generation, &encoded],
     )?;
     Ok(())
 }
@@ -572,7 +581,12 @@ pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<St
         .prepare("SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1")
     {
         Ok(stmt) => stmt,
-        Err(ref err) if is_missing_secondary_prefixes_table(err) => return Ok(None),
+        Err(ref err)
+            if is_missing_secondary_prefixes_table(err)
+                || is_legacy_secondary_prefixes_schema(err) =>
+        {
+            return Ok(None);
+        }
         Err(err) => return Err(err.into()),
     };
     let mut rows = stmt.query([])?;
@@ -588,6 +602,11 @@ pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<St
 fn is_missing_secondary_prefixes_table(err: &duckdb::Error) -> bool {
     let msg = err.to_string();
     msg.contains("secondary_prefixes") && msg.contains("does not exist")
+}
+
+fn is_legacy_secondary_prefixes_schema(err: &duckdb::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("secondary_prefixes") && msg.contains("gen")
 }
 
 fn body_tables_present(conn: &Connection) -> Result<bool, ViewError> {
@@ -3906,6 +3925,19 @@ impl SqlStore {
     /// The file's current committed pin (`gen > 0`), `None` for a fresh
     /// (never-appended) file carrying only the `gen = 0` schema sentinel.
     ///
+    /// Committed `secondary:` prefixes recorded in this store (empty when the
+    /// file predates `hist.secondary_prefixes`). Uses the in-memory manifest
+    /// when warm, avoiding any SQL query on steady checks.
+    ///
+    /// # Errors
+    /// Propagates any unexpected `DuckDB` or decoding error.
+    pub fn committed_secondary_prefixes(&self) -> Result<Vec<String>, ViewError> {
+        if let Some(manifest) = &self.manifest {
+            return Ok(manifest.secondary_prefixes.clone());
+        }
+        Ok(read_secondary_prefixes(&self.conn)?.unwrap_or_default())
+    }
+
     /// # Errors
     /// The pin ledger cannot be read (treated by [`SqlStore::open`] as a
     /// delete-and-recreate condition).
@@ -4080,8 +4112,8 @@ impl SqlStore {
         } else {
             (BTreeSet::new(), Vec::new())
         };
-        let live_secondary = docs.index().secondary_prefixes();
-        let secondary_changed = manifest.secondary_prefixes.as_slice() != live_secondary;
+        let live_secondary = docs.secondary_prefixes();
+        let secondary_changed = manifest.secondary_prefixes.as_slice() != live_secondary.as_ref();
         if let Some(p) = &pin {
             // FOUR witnesses, one no-op check: base motion (`base-projection.md`
             // §7), rooted-row motion, and `secondary:` prefix changes append
@@ -4183,7 +4215,7 @@ impl SqlStore {
         );
         manifest.remove_docs(&removed);
         manifest.rooted.refresh_all_witnesses(corpus, mounts);
-        manifest.secondary_prefixes = live_secondary.to_vec();
+        manifest.secondary_prefixes = live_secondary.into_owned();
         manifest.generation = counts.generation;
         self.manifest = Some(manifest);
         self.tighten_threads_if_needed(prev_max_rg_bytes)?;

@@ -991,6 +991,7 @@ fn still_served(registry: &Registry, ws: &Path) -> Result<Arc<WorkspaceEngine>, 
 
 struct BuiltCompact {
     synced_seq: u64,
+    secondary_prefixes: Vec<String>,
     sample: Option<(String, crate::engine::SampleStamp)>,
 }
 
@@ -1007,11 +1008,14 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<BuiltCompact, St
     if let Some(hook) = ON_COMPACT_STORE_OPEN.take() {
         hook(&built);
     }
-    let mut at: Option<(String, crate::engine::SampleStamp)> = None;
+    let mut at: Option<(String, Vec<String>, crate::engine::SampleStamp)> = None;
     let mut synced_seq = 0u64;
     for _ in 0..=CATCH_UP {
         let engine = still_served(registry, ws)?;
-        if at.as_ref().map(|(fp, _)| fp.as_str()) == Some(engine.at_fingerprint.0.as_str()) {
+        if at.as_ref().is_some_and(|(fp, sec, _)| {
+            fp.as_str() == engine.at_fingerprint.0.as_str()
+                && sec.as_slice() == engine.index.secondary_prefixes()
+        }) {
             break;
         }
         crate::sql_op::with_appender_for_compact(registry, ws, &engine, |append, _| {
@@ -1019,7 +1023,11 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<BuiltCompact, St
         })
         .map_err(|e| Stopped::Failed(format!("the rebuild's append failed: {}", describe(&e))))?;
         synced_seq = synced_seq.max(engine.generation_seq());
-        at = Some((engine.at_fingerprint.0.clone(), engine.sample_stamp()));
+        at = Some((
+            engine.at_fingerprint.0.clone(),
+            engine.index.secondary_prefixes().to_vec(),
+            engine.sample_stamp(),
+        ));
         #[cfg(test)]
         if let Some(hook) = AFTER_COLD_BUILD.take() {
             hook().map_err(Stopped::Failed)?;
@@ -1043,7 +1051,14 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<BuiltCompact, St
     let pinned = built
         .pin()
         .map_err(|e| Stopped::Failed(format!("cannot verify the rebuild's pin: {e}")))?;
-    if pinned.as_ref().map(|p| p.fingerprint.as_str()) != at.as_ref().map(|(fp, _)| fp.as_str()) {
+    let committed_sec = built
+        .committed_secondary_prefixes()
+        .map_err(|e| Stopped::Failed(format!("cannot verify the rebuild's secondary set: {e}")))?;
+    if pinned.as_ref().map(|p| p.fingerprint.as_str()) != at.as_ref().map(|(fp, _, _)| fp.as_str())
+        || at
+            .as_ref()
+            .is_some_and(|(_, sec, _)| sec.as_slice() != committed_sec.as_slice())
+    {
         return Err(Stopped::Failed(
             "the rebuild file lost its pin before swap".to_owned(),
         ));
@@ -1054,9 +1069,14 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<BuiltCompact, St
             "the rebuild file did not close cleanly".to_owned(),
         ));
     }
+    let (secondary_prefixes, sample) = match at {
+        Some((fp, sec, stamp)) => (sec, Some((fp, stamp))),
+        None => (Vec::new(), None),
+    };
     Ok(BuiltCompact {
         synced_seq,
-        sample: at,
+        secondary_prefixes,
+        sample,
     })
 }
 
@@ -1075,12 +1095,20 @@ fn swap(
 ) -> Result<Duration, Stopped> {
     let give_up = Instant::now() + SWAP_GIVE_UP;
     loop {
-        still_served(registry, ws)?;
+        let engine = still_served(registry, ws)?;
         let live = registry
             .sql_store(ws)
             .map_err(|e| Stopped::Failed(format!("cannot open the sql cache: {e}")))?;
         let mut store = live.lock().unwrap_or_else(PoisonError::into_inner);
         if store.wait_for_reads(SWAP_WAIT) {
+            if engine.index.secondary_prefixes() != built.secondary_prefixes.as_slice()
+                && store.committed_secondary_prefixes().ok().as_deref()
+                    != Some(built.secondary_prefixes.as_slice())
+            {
+                return Err(Stopped::Failed(
+                    "secondary_prefixes moved past the compaction rebuild before swap".to_owned(),
+                ));
+            }
             let started = Instant::now();
             return match registry.while_open_sql_store(ws, &live, || {
                 store.swap_in(file)?;

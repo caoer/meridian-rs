@@ -1066,3 +1066,169 @@ fn sql_store_secondary_toggle_skips_unique_non_colliding_secondary_referrers() {
         counts.changed
     );
 }
+
+#[test]
+fn sql_store_self_heals_legacy_single_column_secondary_prefixes_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+
+    let domain_with_sec = "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n";
+    {
+        let mut store = SqlStore::open(&db_path).unwrap();
+        let pre = IndexOverrideCatalog::new(duplicate_corpus(Some(domain_with_sec)), &[]);
+        store
+            .sync_catalog(
+                &pre,
+                &model::catalog::RootedCatalog::ambient(&pre),
+                None,
+                None,
+                "b3:same_fp",
+                None,
+            )
+            .unwrap();
+    }
+    // Replace `hist.secondary_prefixes` with the short-lived 1-column schema.
+    {
+        let conn = duckdb::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE hist.secondary_prefixes; \
+             CREATE TABLE hist.secondary_prefixes (prefixes TEXT NOT NULL); \
+             INSERT INTO hist.secondary_prefixes (prefixes) VALUES ('[]');",
+        )
+        .unwrap();
+    }
+
+    let mut store = SqlStore::open(&db_path).unwrap();
+    let docs = duplicate_corpus(Some(domain_with_sec));
+    store
+        .sync(
+            &docs,
+            &RootedCorpus::ambient(&docs),
+            None,
+            None,
+            "b3:same_fp",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md' AND target_raw='a1b2c3d4'"
+        )
+        .as_deref(),
+        Some("live/a1b2c3d4/a1b2c3d4.md")
+    );
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1"
+        )
+        .as_deref(),
+        Some("[\"past/\"]")
+    );
+}
+
+#[test]
+fn sql_store_reprojects_cross_root_links_when_mounted_root_toggles_secondary_at_same_fp() {
+    #[derive(Debug)]
+    struct FpCatalog {
+        inner: IndexOverrideCatalog,
+        fp: String,
+    }
+    impl model::catalog::DocumentCatalog for FpCatalog {
+        fn revisions(&self) -> Box<dyn Iterator<Item = (&str, &model::NodeRev)> + '_> {
+            self.inner.revisions()
+        }
+        fn revision(&self, path: &str) -> Option<&model::NodeRev> {
+            self.inner.revision(path)
+        }
+        fn index(&self) -> &model::CorpusIndex {
+            self.inner.index()
+        }
+        fn link_roots(&self) -> std::collections::BTreeSet<addr::MountName> {
+            self.inner.link_roots()
+        }
+        fn pin(
+            &self,
+            path: &str,
+        ) -> std::io::Result<Option<Box<dyn model::catalog::DocumentLease + '_>>> {
+            self.inner.pin(path)
+        }
+        fn fingerprint(&self) -> Option<&str> {
+            Some(&self.fp)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql.duckdb");
+    let mut store = SqlStore::open(&db_path).unwrap();
+
+    let mut ambient_docs = Docs::new();
+    ambient_docs.insert(
+        "note.md".to_owned(),
+        doc("note.md", "# Note\n\nSee [[remote:item1]].\n"),
+    );
+    let ambient = model::catalog::EagerCatalog::new(&ambient_docs);
+
+    let mut remote_docs = Docs::new();
+    remote_docs.insert(
+        "active/nested/item1.md".to_owned(),
+        doc("active/nested/item1.md", "# Active\n"),
+    );
+    remote_docs.insert("old/item1.md".to_owned(), doc("old/item1.md", "# Old\n"));
+
+    let mount_name = addr::MountName::parse("remote").unwrap();
+    let mounts = addr::MountSet::new([mount_name.clone()]);
+
+    // Gen 1: remote root has no `secondary:`, so shorter `old/item1.md` wins.
+    let remote_v1 = FpCatalog {
+        inner: IndexOverrideCatalog::new(remote_docs.clone(), &[]),
+        fp: "b3:remote_same".to_owned(),
+    };
+    let corpus_v1 =
+        model::catalog::RootedCatalog::ambient(&ambient).with_root(mount_name.clone(), &remote_v1);
+    store
+        .sync_catalog(
+            &ambient,
+            &corpus_v1,
+            Some(&mounts),
+            None,
+            "b3:amb_same",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_root_path FROM link WHERE src_path='note.md'"
+        )
+        .as_deref(),
+        Some("old/item1.md")
+    );
+
+    // Gen 2: remote root toggles `secondary: ["old/"]` at the SAME fingerprint.
+    let remote_v2 = FpCatalog {
+        inner: IndexOverrideCatalog::new(remote_docs, &["old/"]),
+        fp: "b3:remote_same".to_owned(),
+    };
+    let corpus_v2 =
+        model::catalog::RootedCatalog::ambient(&ambient).with_root(mount_name, &remote_v2);
+    store
+        .sync_catalog(
+            &ambient,
+            &corpus_v2,
+            Some(&mounts),
+            None,
+            "b3:amb_same",
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store_opt_str(
+            &store,
+            "SELECT dest_root_path FROM link WHERE src_path='note.md'"
+        )
+        .as_deref(),
+        Some("active/nested/item1.md")
+    );
+}

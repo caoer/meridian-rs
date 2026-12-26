@@ -423,7 +423,10 @@ struct RootedLinkRow {
 pub(crate) enum RootState {
     Unbound,
     BoundNoCorpus,
-    BoundFingerprint(String),
+    BoundFingerprint {
+        fingerprint: String,
+        secondary_prefixes: Vec<String>,
+    },
 }
 
 fn rooted_mount_of(row: &RootedLinkRow) -> Option<addr::MountName> {
@@ -441,12 +444,15 @@ fn current_root_state(
     if !mounts.is_some_and(|m| m.is_bound(root)) {
         return Some(RootState::Unbound);
     }
-    if corpus.root_index(root).is_none() {
+    let Some(index) = corpus.root_index(root) else {
         return Some(RootState::BoundNoCorpus);
-    }
+    };
     corpus
         .root_fingerprint(root)
-        .map(|fp| RootState::BoundFingerprint(fp.to_owned()))
+        .map(|fp| RootState::BoundFingerprint {
+            fingerprint: fp.to_owned(),
+            secondary_prefixes: index.secondary_prefixes().to_vec(),
+        })
 }
 
 /// In-memory index of rooted wikilink/embed rows, grouped by target mount root

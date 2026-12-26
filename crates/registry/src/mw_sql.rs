@@ -142,6 +142,9 @@ impl<'a> ResidentSql<'a> {
         let Ok(domain) = fs::domain::Domain::load(&fs::WorkspaceRoot(self.ws.to_path_buf())) else {
             return Ok(None);
         };
+        if engine.index.secondary_prefixes() != domain.secondary_prefixes() {
+            return Ok(None);
+        }
         let Some(feed) = self.registry.live_feed(self.ws) else {
             return Ok(None);
         };
@@ -200,6 +203,8 @@ impl<'a> ResidentSql<'a> {
         if pin.fingerprint != head.0
             || !base.complete
             || pin.base_fold.as_deref() != Some(base.fold.as_str())
+            || guard.committed_secondary_prefixes().ok().as_deref()
+                != Some(domain.secondary_prefixes())
         {
             return Ok(None);
         }
