@@ -2412,14 +2412,14 @@ fn remove_look_timeout_under_memo_contention_switches_off_vouching_after_one_sta
     b.feed.set_look_dir_delay(None);
 
     let total_attempts = attempts.load(Ordering::SeqCst);
-    let (total_hold_us, hold_count) = flock_hold_door_stats(&ledger);
+    let (total_micros, hold_count) = flock_hold_door_stats(&ledger);
     if total_attempts > 0 {
         holds_ms.push((
             total_attempts - 1,
-            total_hold_us.saturating_sub(prev_hold_us) / 1000,
+            total_micros.saturating_sub(prev_hold_us) / 1000,
         ));
     }
-    let total_hold_ms = total_hold_us / 1000;
+    let total_hold_ms = total_micros / 1000;
     eprintln!(
         "MEASURE remove_look_timeout_under_memo_contention: attempts={total_attempts} \
          hold_count={hold_count} holds_ms={holds_ms:?} total_hold_ms={total_hold_ms}"
