@@ -13,9 +13,9 @@ use super::{
     Admission, CommitRequest, CommitSetEntry, CommitSetRequest, CreateArgs, DoorFeed,
     GUARDED_READS_IN_HOLD, Guards, LockWriteArgs, PendingPromotion, ReferrerCheck, RemoveArgs,
     RemoveGuardOutcome, ResidentDoor, ResidentRemoveGuard, SpliceArgs, SpliceSetArgs, WriteCache,
-    before_guarded_fallback_read, before_memo_hold, commit_batch, commit_set, create_with_cache,
-    door_cache, lock_write_with_cache, mint_fingerprint, remove_with_guard, span_range, splice,
-    splice_set_with_cache, splice_until,
+    before_commit_lock, before_guarded_fallback_read, before_memo_hold, commit_batch, commit_set,
+    create_with_cache, door_cache, lock_write_with_cache, mint_fingerprint, remove_with_guard,
+    span_range, splice, splice_set_with_cache, splice_until,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -1518,12 +1518,29 @@ fn cross_mount_receipt_rollback_reconciles_memo_off_lock() {
         READ,
         "area/target.md must be restored to its pre-image"
     );
-    let memo = cache.lock().unwrap();
-    assert_eq!(
-        memo.leaf_digest(std::path::Path::new("area/target.md")),
-        Some(model::leaf_digest(READ.as_bytes())),
-        "DomainCache must reconcile area/target.md back to its restored pre-image digest"
-    );
+    {
+        let mut memo = cache.lock().unwrap();
+        assert!(
+            memo.overlay_root().is_err(),
+            "post-rename rollback must invalidate DomainCache baseline in O(paths)"
+        );
+        assert!(
+            memo.leaf_digest(std::path::Path::new("area/target.md"))
+                .is_none(),
+            "post-rename rollback must strip rolled-back target from DomainCache"
+        );
+        assert_eq!(
+            memo.served_mirror().read().unwrap().clone(),
+            None,
+            "post-rename rollback must clear served_mirror off the rolled-back phantom root"
+        );
+        let _ = memo.root(&root).expect("next observation re-baselines");
+        assert_eq!(
+            memo.leaf_digest(std::path::Path::new("area/target.md")),
+            Some(model::leaf_digest(READ.as_bytes())),
+            "next observation after rollback must restore pre-image digest"
+        );
+    }
 }
 
 struct RefreshFeed {
@@ -2152,21 +2169,33 @@ fn non_barrier_rollback_reconciles_memo_and_mirror() {
         READ,
         "area/target.md must be restored on disk"
     );
-    let memo = cache.lock().unwrap();
-    assert_eq!(
-        memo.leaf_digest(std::path::Path::new("area/target.md")),
-        Some(model::leaf_digest(READ.as_bytes())),
-        "non-barrier rollback must reconcile area/target.md in DomainCache"
-    );
-    let expected_live = fs::DomainCache::default()
-        .root(&root)
-        .expect("fresh live root");
-    let mirrored = memo.served_mirror().read().unwrap().clone();
-    assert_eq!(
-        mirrored,
-        Some(expected_live),
-        "non-barrier rollback must refresh served_mirror to the live restored root"
-    );
+    {
+        let mut memo = cache.lock().unwrap();
+        assert!(
+            memo.overlay_root().is_err(),
+            "non-barrier rollback must invalidate DomainCache baseline"
+        );
+        assert!(
+            memo.leaf_digest(std::path::Path::new("area/target.md"))
+                .is_none(),
+            "non-barrier rollback must strip rolled-back target from DomainCache"
+        );
+        let mirrored = memo.served_mirror().read().unwrap().clone();
+        assert_eq!(
+            mirrored, None,
+            "non-barrier rollback must clear served_mirror off the rolled-back phantom root"
+        );
+        let expected_live = fs::DomainCache::default()
+            .root(&root)
+            .expect("fresh live root");
+        let reobserved = memo.root(&root).expect("next observation re-baselines");
+        assert_eq!(reobserved, expected_live);
+        assert_eq!(
+            memo.served_mirror().read().unwrap().clone(),
+            Some(expected_live),
+            "next observation after non-barrier rollback must restore served_mirror"
+        );
+    }
 }
 
 /// PR #686 R2 P1 #2: `reconcile_memo_after_rollback` must refresh
@@ -2232,27 +2261,33 @@ fn cross_mount_receipt_rollback_refreshes_served_mirror() {
     let expected_live = fs::DomainCache::default()
         .root(&root)
         .expect("fresh live root");
-    let mirrored = cache
-        .lock()
-        .unwrap()
-        .served_mirror()
-        .read()
-        .unwrap()
-        .clone();
+    let mut memo = cache.lock().unwrap();
+    let mirrored = memo.served_mirror().read().unwrap().clone();
     assert_eq!(
-        mirrored,
+        mirrored, None,
+        "reconcile_memo_after_rollback must clear served_mirror off the rolled-back phantom root"
+    );
+    assert_eq!(
+        memo.root(&root).expect("next observation re-baselines"),
+        expected_live
+    );
+    assert_eq!(
+        memo.served_mirror().read().unwrap().clone(),
         Some(expected_live),
-        "reconcile_memo_after_rollback must update served_mirror off the rolled-back phantom root"
+        "next observation after rollback must restore served_mirror to the live restored root"
     );
 }
 
-/// PR #686 R2 P1 #2 (scope case): when a rolled-back commit touched
-/// `meridian/domain.md` and a concurrent reader observed the rolled-back scope
-/// (pruning previously attested leaves), `reconcile_memo_after_rollback` must
-/// re-observe the restored scope so domain membership and `served_mirror` both
-/// return to the pre-commit state.
+/// Rollback contract Row 4 (PR #686 R3 P1 #1a): when a rolled-back commit
+/// touched `meridian/domain.md` and a concurrent reader observed the
+/// rolled-back scope (pruning previously attested leaves),
+/// `reconcile_memo_after_rollback` must invalidate `DomainCache` in O(paths)
+/// under `Mutex<DomainCache>` (never calling `memo.root(root)` synchronously
+/// under lock), clear `served_mirror` to `None`, force any in-flight unlocked
+/// sweep to return `SweepCommit::Retry`, and allow the next off-lock sweep to
+/// restore full membership and `served_mirror`.
 #[test]
-fn domain_config_rollback_restores_scope_and_mirror() {
+fn domain_config_rollback_invalidates_off_lock_without_full_walk() {
     let (_dir, root, cache) = ws();
     std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
     std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
@@ -2296,6 +2331,11 @@ fn domain_config_rollback_restores_scope_and_mirror() {
         now: Some("2026-12-25T23:45:00Z".into()),
         promotion: None,
     };
+
+    // Start an unlocked sweep before commit so we verify invalidate_for_reobserve
+    // forces it to Retry rather than committing stale/transient scope results.
+    let pre_scope = fs::domain::Scope::load(&root).expect("pre_scope");
+    let inflight_prep = cache.lock().unwrap().prepare_root_sweep(&root, pre_scope);
 
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fired_h = Arc::clone(&fired);
@@ -2345,11 +2385,55 @@ fn domain_config_rollback_restores_scope_and_mirror() {
         !root.0.join(fs::domain::DOMAIN_CONFIG_PATH).exists(),
         "meridian/domain.md birth must be rolled back on disk"
     );
+
+    // Immediately after rollback: cache must be invalidated off-lock (no
+    // synchronous memo.root under lock, no phantom served_mirror).
+    {
+        let mut memo = cache.lock().unwrap();
+        assert!(
+            memo.overlay_root().is_err(),
+            "domain-config rollback must invalidate baseline instead of running memo.root under lock"
+        );
+        let mirrored = memo.served_mirror().read().unwrap().clone();
+        assert_eq!(
+            mirrored, None,
+            "domain-config rollback must clear served_mirror to None"
+        );
+    }
+
+    // The in-flight sweep must Retry, never yield or commit.
+    let inflight_out = inflight_prep.run(&root).expect("inflight sweep run");
+    let inflight_res = cache
+        .lock()
+        .unwrap()
+        .try_commit_root_sweep(inflight_out)
+        .expect("inflight try_commit");
+    assert!(
+        matches!(inflight_res, fs::SweepCommit::Retry),
+        "in-flight sweep across domain-config rollback must Retry, got {inflight_res:?}"
+    );
+
+    // Next off-lock sweep under restored scope restores full membership and mirror.
+    let restored_scope = fs::domain::Scope::load(&root).expect("restored scope");
+    let next_prep = cache
+        .lock()
+        .unwrap()
+        .prepare_root_sweep(&root, restored_scope);
+    let next_out = next_prep.run(&root).expect("next off-lock sweep");
+    let next_res = cache
+        .lock()
+        .unwrap()
+        .try_commit_root_sweep(next_out)
+        .expect("next try_commit");
+    assert!(
+        matches!(next_res, fs::SweepCommit::Committed(_)),
+        "off-lock re-baseline after domain-config rollback must commit, got {next_res:?}"
+    );
     let memo = cache.lock().unwrap();
     assert_eq!(
         memo.leaf_digest(std::path::Path::new("area/target.md")),
         Some(model::leaf_digest(READ.as_bytes())),
-        "reconcile_memo_after_rollback must restore domain membership after domain config rollback"
+        "off-lock re-baseline must restore domain membership after domain config rollback"
     );
     let expected_live = fs::DomainCache::default()
         .root(&root)
@@ -2358,6 +2442,450 @@ fn domain_config_rollback_restores_scope_and_mirror() {
     assert_eq!(
         mirrored,
         Some(expected_live),
-        "reconcile_memo_after_rollback must restore served_mirror after domain config rollback"
+        "off-lock re-baseline must restore served_mirror after domain config rollback"
+    );
+}
+
+/// Rollback contract Row 2/3 error arm (PR #686 R3 P1 #1b): when reading a
+/// restored candidate leaf hits an I/O error (`EACCES`) during
+/// `reconcile_memo_after_rollback`, it must NOT swallow the error leaving a
+/// rolled-back phantom `served_mirror` — it must invalidate the cache to
+/// `None` / no baseline instead.
+#[cfg(unix)]
+#[test]
+fn reconcile_read_error_invalidates_instead_of_swallowing_phantom_mirror() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.receipt = Some(ReceiptAddr {
+        path: Path("a_receipts/log.md".into()),
+        anchor: "r-000104".into(),
+    });
+
+    let area_dir = root.0.join("area");
+    let _restore_mode = RestoreDirMode(area_dir.clone());
+    let fsync_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fsync_calls_h = Arc::clone(&fsync_calls);
+    let cache_h = Arc::clone(&cache);
+    let root_h = root.clone();
+    let area_h = area_dir.clone();
+
+    let err = fs::with_force_cross_mount_receipt(|| {
+        fs::with_on_fsync_dir(
+            move |_dir| {
+                let n = fsync_calls_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // Barrier fsync: concurrent reader stamps phantom root in served_mirror,
+                    // outsider edits receipt so verify_receipt fails and rolls back.
+                    let _ = cache_h.lock().unwrap().root(&root_h).expect("reader root");
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                } else if n == 1 {
+                    // Rollback restore fsync: area/target.md is restored on disk;
+                    // make area/ unreadable so reconcile_memo_after_rollback hits EACCES.
+                    std::fs::set_permissions(&area_h, std::fs::Permissions::from_mode(0o000))
+                        .expect("chmod 000");
+                }
+            },
+            || {
+                splice(&root, None, &sp, &[], resident)
+                    .expect_err("outsider receipt edit must conflict and roll back")
+            },
+        )
+    });
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+    let mut memo = cache.lock().unwrap();
+    assert!(
+        memo.overlay_root().is_err(),
+        "reconcile I/O error must invalidate baseline rather than swallowing phantom state"
+    );
+    let mirrored = memo.served_mirror().read().unwrap().clone();
+    assert_eq!(
+        mirrored, None,
+        "reconcile I/O error must clear served_mirror instead of retaining phantom root"
+    );
+}
+
+/// Rollback contract Row 2/3 (PR #686 R3 P1 #2, older row on main):
+/// an in-flight unlocked sweep that reads transient renamed bytes `D2` during a
+/// `D1 -> D2 -> D1` rollback must NOT commit `D2` into `DomainCache` or
+/// `served_mirror` once rollback finishes.
+#[test]
+fn rollback_roundtrip_blocks_inflight_unlocked_sweep_from_committing_phantom() {
+    let (_dir, root, cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let head = {
+        let mut memo = cache.lock().unwrap();
+        memo.root(&root).expect("seed");
+        memo.overlay_root().expect("root")
+    };
+    let observe = || Ok(head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.receipt = Some(ReceiptAddr {
+        path: Path("a_receipts/log.md".into()),
+        anchor: "r-000201".into(),
+    });
+
+    let scope = fs::domain::Scope::load(&root).expect("scope");
+    let prep = Some(cache.lock().unwrap().prepare_root_sweep(&root, scope));
+    let prep_slot = Arc::new(Mutex::new(prep));
+    let out_slot: Arc<Mutex<Option<fs::RootSweepOutput>>> = Arc::new(Mutex::new(None));
+
+    let rename_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rename_calls_h = Arc::clone(&rename_calls);
+    let prep_h = Arc::clone(&prep_slot);
+    let out_h = Arc::clone(&out_slot);
+    let root_h = root.clone();
+
+    let err = fs::with_before_rename(
+        move |dst| {
+            if dst.ends_with("area/target.md") {
+                let n = rename_calls_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                } else if n == 1 {
+                    let prep = prep_h.lock().unwrap().take().expect("prep");
+                    let out = prep.run(&root_h).expect("unlocked sweep run");
+                    *out_h.lock().unwrap() = Some(out);
+                }
+            }
+        },
+        || {
+            splice(&root, None, &sp, &[], resident)
+                .expect_err("outsider receipt edit must conflict and roll back")
+        },
+    );
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.0.join("area/target.md")).unwrap(),
+        READ,
+        "area/target.md must be restored to D1 on disk"
+    );
+
+    let out = out_slot.lock().unwrap().take().expect("sweep output");
+    let res = cache
+        .lock()
+        .unwrap()
+        .try_commit_root_sweep(out)
+        .expect("try_commit_root_sweep");
+    assert!(
+        matches!(res, fs::SweepCommit::Retry),
+        "in-flight unlocked sweep across rollback must Retry instead of committing phantom D2, got {res:?}"
+    );
+
+    let mut memo = cache.lock().unwrap();
+    assert!(
+        memo.leaf_digest(std::path::Path::new("area/target.md"))
+            .is_none(),
+        "in-flight unlocked sweep must never commit rolled-back phantom D2 into DomainCache"
+    );
+    assert_eq!(
+        memo.served_mirror().read().unwrap().clone(),
+        None,
+        "served_mirror must be cleared off any rolled-back phantom root"
+    );
+    let expected_live = fs::DomainCache::default()
+        .root(&root)
+        .expect("fresh live root");
+    assert_eq!(
+        memo.root(&root).expect("next observation re-baselines"),
+        expected_live
+    );
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("area/target.md")),
+        Some(model::leaf_digest(READ.as_bytes())),
+        "next observation after rollback must restore D1"
+    );
+    assert_eq!(
+        memo.served_mirror().read().unwrap().clone(),
+        Some(expected_live),
+        "served_mirror must reflect live restored root after re-observation"
+    );
+}
+
+/// Rollback contract Row 2/3 cold-sweep edge (`scope_seen.is_none()`):
+/// when a cold unlocked sweep starts before any baseline exists in `DomainCache`
+/// and reads transient renamed bytes `D2` during rollback,
+/// `reconcile_memo_after_rollback` must route to `invalidate_for_reobserve` so
+/// the cold sweep returns `SweepCommit::Retry` instead of committing `D2`.
+#[test]
+fn cold_sweep_during_rollback_retries_instead_of_committing_phantom() {
+    let (_dir, root, _seeded_cache) = ws();
+    std::fs::create_dir_all(root.0.join("a_receipts")).expect("mkdir a_receipts");
+    std::fs::write(root.0.join("a_receipts/log.md"), "# Receipts\n").expect("seed receipt");
+    let cold_cache = Arc::new(Mutex::new(fs::DomainCache::default()));
+    let dummy_head = fs::DomainCache::default().root(&root).expect("dummy head");
+    let observe = || Ok(dummy_head.clone());
+    let resident = Some(ResidentDoor {
+        cache: &cold_cache,
+        observe: &observe,
+        sql_world: None,
+        feed: None,
+    });
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.force = true;
+    sp.receipt = Some(ReceiptAddr {
+        path: Path("a_receipts/log.md".into()),
+        anchor: "r-000202".into(),
+    });
+
+    // Cold sweep starts while cold_cache.scope_seen is None.
+    let scope = fs::domain::Scope::load(&root).expect("scope");
+    let prep = Some(cold_cache.lock().unwrap().prepare_root_sweep(&root, scope));
+    let prep_slot = Arc::new(Mutex::new(prep));
+    let out_slot: Arc<Mutex<Option<fs::RootSweepOutput>>> = Arc::new(Mutex::new(None));
+
+    let rename_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rename_calls_h = Arc::clone(&rename_calls);
+    let prep_h = Arc::clone(&prep_slot);
+    let out_h = Arc::clone(&out_slot);
+    let root_h = root.clone();
+
+    let err = fs::with_before_rename(
+        move |dst| {
+            if dst.ends_with("area/target.md") {
+                let n = rename_calls_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    std::fs::write(
+                        root_h.0.join("a_receipts/log.md"),
+                        "# Receipts\n- outsider\n",
+                    )
+                    .expect("outsider receipt edit");
+                } else if n == 1 {
+                    let prep = prep_h.lock().unwrap().take().expect("prep");
+                    let out = prep.run(&root_h).expect("cold sweep run");
+                    *out_h.lock().unwrap() = Some(out);
+                }
+            }
+        },
+        || {
+            splice(&root, None, &sp, &[], resident)
+                .expect_err("outsider receipt edit must conflict and roll back")
+        },
+    );
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+
+    let out = out_slot.lock().unwrap().take().expect("cold sweep output");
+    let res = cold_cache
+        .lock()
+        .unwrap()
+        .try_commit_root_sweep(out)
+        .expect("try_commit_root_sweep");
+    assert!(
+        matches!(res, fs::SweepCommit::Retry),
+        "cold sweep that observed transient D2 during rollback must Retry, got {res:?}"
+    );
+}
+
+/// PR #643 Row 3(a): `settled_root` must read live bytes INSIDE the `door.cache`
+/// lock, never before it; otherwise an outside edit to `v2` absorbed into the
+/// memo while `settled_root` waits on the lock is rewound back to stale `v1`.
+#[test]
+fn settled_root_does_not_rewind_memo_to_stale_v1_read_before_memo_lock() {
+    let (_dir, root, cache) = ws();
+    let v2_digest = model::leaf_digest(THEIRS.as_bytes());
+    let head0 = {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_root().expect("head0")
+    };
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let holder_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let holder_slot = Arc::clone(&holder_handle);
+    let root_h = root.clone();
+    let cache_h = Arc::clone(&cache);
+    before_commit_lock(move || {
+        let h = std::thread::spawn(move || {
+            let mut memo = cache_h.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            // Give an unmended pre-lock read time to acquire the uncontested
+            // write lock, capture v1, and park on `cache.lock()`.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            std::fs::write(root_h.0.join("area/target.md"), THEIRS).expect("write v2");
+            memo.absorb_leaf(std::path::Path::new("area/target.md"), v2_digest)
+                .expect("absorb v2");
+        });
+        locked_rx.recv().unwrap();
+        *holder_slot.lock().unwrap() = Some(h);
+    });
+
+    let observe = || Ok(head0.clone());
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.if_root = None;
+    sp.force = true;
+
+    let err = splice(
+        &root,
+        None,
+        &sp,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect_err("disk moved to v2 so splice must refuse write_conflict");
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+
+    if let Some(h) = holder_handle.lock().unwrap().take() {
+        h.join().unwrap();
+    }
+    let memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("area/target.md")),
+        Some(v2_digest),
+        "settled_root must not rewind memo from v2 back to stale v1"
+    );
+}
+
+/// PR #643 Row 3(b): `settled_root` must read targets via `read_member_nofollow`
+/// so a pipe or symlink does not follow symlinks, leak outside bytes into
+/// `overwriting`, or error `IoError` ahead of `world_guard` (`if_root`).
+#[cfg(unix)]
+#[test]
+fn settled_root_does_not_follow_symlinks_or_error_on_pipe_before_guards() {
+    #[derive(Debug, Default)]
+    struct RecordOverwriting {
+        seen: Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+    impl crate::seq::SeqSink for RecordOverwriting {
+        fn allocate(&self, _: &Root, _: &Root, _: &[wire::DeltaFile]) -> u64 {
+            0
+        }
+        fn overwriting(&self, files: BTreeMap<String, Vec<u8>>) {
+            *self.seen.lock().unwrap() = files;
+        }
+        fn committed(&self, _: &wire::DeltaFrame) {}
+    }
+
+    fn run_replaced(
+        replace: impl FnOnce(&fs::WorkspaceRoot, &std::path::Path) + 'static,
+        label: &str,
+    ) {
+        let (_dir, root, cache) = ws();
+        let head0 = {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_root().expect("head0")
+        };
+        let target_abs = root.0.join("area/target.md");
+        let root_h = root.clone();
+        before_commit_lock(move || replace(&root_h, &target_abs));
+        let sink = RecordOverwriting::default();
+        let observe = || {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_root()
+        };
+        let mut sp = args(Premise {
+            scope: None,
+            value: PremiseValue::Absent,
+        });
+        sp.premises.clear();
+        sp.if_root = Some(Root(head0.0.clone()));
+        sp.force = true;
+        let err = splice(
+            &root,
+            Some(&sink),
+            &sp,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err(label);
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{label}: {err:?}");
+        assert!(
+            !sink.seen.lock().unwrap().contains_key("area/target.md"),
+            "{label}: settled_root must not capture non-member/symlink bytes into overwriting"
+        );
+    }
+
+    // 1. FIFO at target -> RootMismatch, not IoError.
+    run_replaced(
+        |_root, target_abs| {
+            std::fs::remove_file(target_abs).unwrap();
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(target_abs)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        },
+        "FIFO at target",
+    );
+
+    // 2. Symlink to a directory -> RootMismatch, not IoError.
+    run_replaced(
+        |root, target_abs| {
+            let subdir = root.0.join("area/sub");
+            std::fs::create_dir(&subdir).unwrap();
+            std::fs::remove_file(target_abs).unwrap();
+            std::os::unix::fs::symlink(&subdir, target_abs).unwrap();
+        },
+        "symlink to dir",
+    );
+
+    // 3. Symlink to an outside regular file -> RootMismatch, no outside bytes in overwriting.
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside_file = outside_dir.path().join("secret.md");
+    std::fs::write(&outside_file, "# Outside Secret\n").unwrap();
+    run_replaced(
+        move |_root, target_abs| {
+            std::fs::remove_file(target_abs).unwrap();
+            std::os::unix::fs::symlink(&outside_file, target_abs).unwrap();
+        },
+        "symlink to outside regular file",
     );
 }

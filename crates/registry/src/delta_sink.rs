@@ -21,7 +21,6 @@
 //! next cycle reconciles the change as external (actor-absent), degraded but
 //! never wrong — matching the push loop's own log-and-retry posture.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -245,16 +244,7 @@ impl DeltaSink for RingSink<'_> {
                         "workspace root replaced or memo retired before commit",
                     )
                 })?;
-            let mut live = BTreeMap::new();
-            for file in files {
-                let bytes = match std::fs::read(root.0.join(file)) {
-                    Ok(bytes) => Some(bytes),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e),
-                };
-                live.insert((*file).to_owned(), bytes);
-            }
-            {
+            let overwriting = {
                 let mut memo = fs::lock_within(&cache, Some(crate::registry::DOOR_COOKIE_TIMEOUT))?;
                 #[cfg(unix)]
                 if let Some(expected) = expected_root_id
@@ -268,14 +258,9 @@ impl DeltaSink for RingSink<'_> {
                 }
                 #[cfg(not(unix))]
                 let _ = expected_root_id;
-                wire_serve::write::take_in_live(root, &mut memo, &live)?;
-            }
-            let there = live.into_iter();
-            plane.overwriting(
-                there
-                    .filter_map(|(rel, bytes)| Some((rel, bytes?)))
-                    .collect(),
-            );
+                wire_serve::write::take_in_live(root, &mut memo, files.iter().copied())?
+            };
+            plane.overwriting(overwriting);
             plane.observe()
         })();
         if res.is_err() {
