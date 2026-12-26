@@ -374,8 +374,8 @@ fn requeue_vouched_quiet_variants_refuse_stale_overlay_root() {
         let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
         let r_bg = Arc::clone(&reg);
         let ws_bg = ws.clone();
-        let r0_bg = r0.clone();
-        let caller = std::thread::spawn(move || r_bg.vouched_quiet(&ws_bg, &r0_bg));
+        let expected_root = r0.clone();
+        let caller = std::thread::spawn(move || r_bg.vouched_quiet(&ws_bg, &expected_root));
 
         arrived
             .recv_timeout(WAIT)
@@ -407,9 +407,9 @@ fn requeue_vouched_quiet_variants_refuse_stale_overlay_root() {
         let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
         let r_bg = Arc::clone(&reg);
         let ws_bg = ws.clone();
-        let r0_bg = r0.clone();
+        let expected_root = r0.clone();
         let caller = std::thread::spawn(move || {
-            r_bg.vouched_quiet_within(&ws_bg, &r0_bg, Some(WAIT))
+            r_bg.vouched_quiet_within(&ws_bg, &expected_root, Some(WAIT))
                 .unwrap()
         });
 
@@ -443,10 +443,10 @@ fn requeue_vouched_quiet_variants_refuse_stale_overlay_root() {
         let (arrived, mut release) = arm(&reg.pause_in_feed_apply, &ws);
         let r_bg = Arc::clone(&reg);
         let ws_bg = ws.clone();
-        let r0_bg = r0.clone();
+        let expected_root = r0.clone();
         let scope_bg = scope.clone();
         let caller =
-            std::thread::spawn(move || r_bg.vouched_quiet_under(&ws_bg, &r0_bg, &scope_bg));
+            std::thread::spawn(move || r_bg.vouched_quiet_under(&ws_bg, &expected_root, &scope_bg));
 
         arrived
             .recv_timeout(WAIT)
@@ -567,11 +567,10 @@ fn requeue_door_observation_vouched_strict_refuses_stale_overlay_root() {
 
     let (instance_id, losses, leaf_seq, scope) = {
         let memo = cache.lock().unwrap();
-        let snap = memo.backstop_snapshot().unwrap();
         (
             memo.instance_id(),
             memo.pending_losses(),
-            snap.leaf_seq(),
+            memo.leaf_seq(),
             memo.overlay_scope().unwrap().clone(),
         )
     };
