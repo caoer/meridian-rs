@@ -1999,22 +1999,16 @@ fn apply_pending_and_lock_inner<'a>(
                 return Ok((memo, None, feed::ApplyCleanup::default()));
             }
         }
-        // Refuse an already-queued collapsing or unbounded batch before
-        // `enter_unlisted` so `NonCollapsing`/`BoundedNonCollapsing` neither
-        // drains `unwatched.looked` nor lets `s.insert()` overflow and collapse
-        // `s.dirty` on a fast refusal.
-        if let Some(reason) =
-            feed.pending_bounded_refusal(MAX_VOUCH_DIRTY_PATHS, refuse_collapse, bounded)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("refusing {reason} under bounded/quiesced apply"),
-            ));
-        }
-        // `enter_unlisted` diffs unwatched directories against `memo` and
-        // injects differing paths into `feed` (or overflows `doubt`), so it
-        // MUST run before `feed.take()`.
-        let looked = feed.enter_unlisted(&mut memo);
+        // `enter_unlisted_bounded` checks `s.doubt`, `s.removed_prefixes`,
+        // `MAX_VOUCH_DIRTY_PATHS`, and `DIRTY_CAP` atomically under
+        // `sync.state` before draining `unwatched.looked` or inserting diffs,
+        // restoring `looked` intact on refusal so bounded/non-collapsing modes
+        // never overflow `s.dirty` or lose `looked`.
+        let looked = feed.enter_unlisted_bounded(
+            &mut memo,
+            refuse_collapse,
+            bounded.then_some(MAX_VOUCH_DIRTY_PATHS),
+        )?;
         let pending = feed.take();
         if let Some(reason) = bounded_refusal_reason(&pending, refuse_collapse, bounded) {
             feed.restore_unwatched_looked(looked);
@@ -2333,6 +2327,17 @@ fn apply_paths_unlocked_inner<'a>(
             } if attempt + 1 < MAX_UNLOCKED_APPLY_ATTEMPTS => {
                 if !looked.is_empty() {
                     if memo.overlay_scope().is_err() {
+                        if bounded || refuse_collapse {
+                            feed.restore_unwatched_looked(looked);
+                            feed.requeue_pending(feed::Pending::Updates {
+                                paths,
+                                removed_prefixes: kept_prefixes,
+                            });
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "refusing cold-memo apply retry under bounded/quiesced apply",
+                            ));
+                        }
                         if memo.sweep_in_flight() {
                             memo.feed_gen().note_loss("cold-sweep-unwatched-look");
                         }
@@ -2340,14 +2345,16 @@ fn apply_paths_unlocked_inner<'a>(
                     } else {
                         let extra = feed.diff_looked_against_memo(&mut memo, &looked);
                         if !extra.is_empty() {
-                            feed.bump_unwatched_epoch();
-                            let mut merged: BTreeSet<PathBuf> = paths.into_iter().collect();
+                            let mut merged: BTreeSet<PathBuf> = paths.iter().cloned().collect();
                             merged.extend(extra);
                             if merged.len().saturating_add(kept_prefixes.len()) > feed::DIRTY_CAP {
                                 if bounded || refuse_collapse {
+                                    // `restore_unwatched_looked` keeps `extra` derivable from
+                                    // `looked`; requeuing only original `paths` + `kept_prefixes`
+                                    // avoids overflowing `DIRTY_CAP` inside `requeue_pending`.
                                     feed.restore_unwatched_looked(looked);
                                     feed.requeue_pending(feed::Pending::Updates {
-                                        paths: merged.into_iter().collect(),
+                                        paths,
                                         removed_prefixes: kept_prefixes,
                                     });
                                     return Err(io::Error::new(
@@ -2355,12 +2362,28 @@ fn apply_paths_unlocked_inner<'a>(
                                         "refusing DIRTY_CAP overflow under bounded/quiesced apply",
                                     ));
                                 }
+                                feed.bump_unwatched_epoch();
                                 memo.feed_gen()
                                     .note_loss(feed::RescanCause::Overflow.name());
                                 let outcome = feed::Applied::Sweep(feed::RescanCause::Overflow);
                                 record_apply_outcome(workspace, feed, &outcome, was_pending_all);
                                 return Ok((memo, Some(outcome), feed::ApplyCleanup::default()));
                             }
+                            if bounded
+                                && (!kept_prefixes.is_empty()
+                                    || merged.len() > MAX_VOUCH_DIRTY_PATHS)
+                            {
+                                feed.restore_unwatched_looked(looked);
+                                feed.requeue_pending(feed::Pending::Updates {
+                                    paths,
+                                    removed_prefixes: kept_prefixes,
+                                });
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "refusing bounded apply retry with unbounded paths or removed prefixes",
+                                ));
+                            }
+                            feed.bump_unwatched_epoch();
                             paths = merged.into_iter().collect();
                         }
                     }
