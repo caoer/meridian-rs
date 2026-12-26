@@ -2248,3 +2248,45 @@ fn r3_p0_noncollapsing_applies_unwatched_edit_and_preserves_looked_on_doubt() {
 
     b.server.shutdown();
 }
+
+/// `door_observation_probe`'s `ProbeOutcome::LookTimedOut` arm runs under
+/// `.meridian/write.lock` and must never execute `Rung::Rebaseline` on a queued
+/// `Pending::All(InstanceChange)`. It must requeue `Pending::All` intact and
+/// return `LookTimedOut` without bumping `memo.instance_id()`.
+#[test]
+fn door_observation_probe_look_timed_out_refuses_pending_all_rebaseline_and_requeues() {
+    let b = bench();
+    for i in 0..8 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    let cache = b.server.registry.domain_cache(&b.ws);
+    let instance_id = cache.lock().unwrap().instance_id();
+
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(40)));
+    b.feed.rescan(crate::feed::RescanCause::InstanceChange);
+    let probe =
+        b.server
+            .registry
+            .door_observation_probe(&b.ws, &cache, Duration::from_millis(80));
+    b.feed.set_look_dir_delay(None);
+
+    assert!(
+        matches!(probe, crate::registry::VouchedProbe::LookTimedOut),
+        "expected LookTimedOut on slow unwatched look (got {probe:?})"
+    );
+    assert_eq!(
+        cache.lock().unwrap().instance_id(),
+        instance_id,
+        "LookTimedOut arm must not run Rung::Rebaseline under write.lock"
+    );
+    assert!(
+        matches!(
+            b.feed.take(),
+            crate::feed::Pending::All(crate::feed::RescanCause::InstanceChange)
+        ),
+        "Pending::All(InstanceChange) must stay requeued after LookTimedOut"
+    );
+
+    b.server.shutdown();
+}

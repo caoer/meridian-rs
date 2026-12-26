@@ -17873,6 +17873,121 @@ mod engine_tests {
         );
     }
 
+    /// `door_observation_probe` runs under `.meridian/write.lock` (for
+    /// `flush_detect`, `remove_op`, and `door_observation_vouched`) and must
+    /// never execute `Rung::Rebaseline` (`Pending::All(InstanceChange)`); it
+    /// must requeue the pending rescan intact and return `Unproven`.
+    #[test]
+    fn door_observation_probe_refuses_pending_all_rebaseline_and_requeues() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(dir.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.feed_of(&canonical, &cache).expect("live feed");
+        if !reg.stream_ordered(Some(&feed)) {
+            return;
+        }
+        let instance_id = cache.lock().unwrap().instance_id();
+
+        feed.rescan(feed::RescanCause::InstanceChange);
+        let probe = reg.door_observation_probe(&canonical, &cache, Duration::from_millis(250));
+        assert!(
+            matches!(probe, VouchedProbe::Unproven),
+            "Pending::All(InstanceChange) must never vouch under write.lock (got {probe:?})"
+        );
+        assert_eq!(
+            cache.lock().unwrap().instance_id(),
+            instance_id,
+            "Rung::Rebaseline must not have run under write.lock"
+        );
+        assert!(
+            matches!(
+                feed.take(),
+                feed::Pending::All(feed::RescanCause::InstanceChange)
+            ),
+            "Pending::All(InstanceChange) must remain requeued for an unlocked pass"
+        );
+    }
+
+    /// `door_observation_probe` must refuse unbounded dirty-path batches
+    /// (`> MAX_VOUCH_DIRTY_PATHS`) and `removed_prefixes` expansion under
+    /// `.meridian/write.lock`, requeuing both intact for an unlocked pass.
+    #[test]
+    fn door_observation_probe_refuses_unbounded_paths_and_removed_prefixes_and_requeues() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+
+        let reg = Arc::new(Registry::new(
+            crate::state::StateStore::new(dir.path().join("state.json")),
+            cache_dir,
+            Vec::new(),
+        ));
+        reg.register(&canonical);
+        reg.currency_refresh(&canonical, DOOR_COOKIE_TIMEOUT)
+            .unwrap();
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.feed_of(&canonical, &cache).expect("live feed");
+        if !reg.stream_ordered(Some(&feed)) {
+            return;
+        }
+
+        // Case 1: >256 dirty paths must be refused and requeued intact.
+        let many_paths: Vec<PathBuf> = (0..260).map(|i| PathBuf::from(format!("f{i}.md"))).collect();
+        feed.requeue_pending(feed::Pending::Paths(many_paths));
+        let probe = reg.door_observation_probe(&canonical, &cache, Duration::from_millis(250));
+        assert!(
+            matches!(probe, VouchedProbe::Unproven),
+            "unbounded dirty paths must return Unproven under write.lock (got {probe:?})"
+        );
+        match feed.take() {
+            feed::Pending::Paths(paths) => {
+                assert_eq!(paths.len(), 260, "unbounded dirty paths must be requeued intact");
+            }
+            other => panic!("expected requeued Pending::Paths(260), got {other:?}"),
+        }
+
+        // Case 2: non-empty removed_prefixes must be refused and requeued intact.
+        feed.requeue_pending(feed::Pending::Updates {
+            paths: Vec::new(),
+            removed_prefixes: vec![PathBuf::from("sub")],
+        });
+        let probe = reg.door_observation_probe(&canonical, &cache, Duration::from_millis(250));
+        assert!(
+            matches!(probe, VouchedProbe::Unproven),
+            "removed_prefixes must return Unproven under write.lock (got {probe:?})"
+        );
+        match feed.take() {
+            feed::Pending::Updates {
+                removed_prefixes, ..
+            } => {
+                assert_eq!(
+                    removed_prefixes,
+                    vec![PathBuf::from("sub")],
+                    "removed_prefixes must be requeued intact"
+                );
+            }
+            other => panic!("expected requeued Pending::Updates with removed_prefixes, got {other:?}"),
+        }
+    }
+
     #[test]
     fn preopen_sql_store_skips_cold_workspace_and_respects_open_cache_budget() {
         let dir = tempfile::tempdir().unwrap();
