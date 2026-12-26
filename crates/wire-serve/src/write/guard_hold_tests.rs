@@ -13,9 +13,9 @@ use super::{
     Admission, CommitRequest, CommitSetEntry, CommitSetRequest, CreateArgs, DoorFeed,
     GUARDED_READS_IN_HOLD, Guards, LockWriteArgs, PendingPromotion, ReferrerCheck, RemoveArgs,
     RemoveGuardOutcome, ResidentDoor, ResidentRemoveGuard, SpliceArgs, SpliceSetArgs, WriteCache,
-    before_guarded_fallback_read, before_memo_hold, commit_batch, commit_set, create_with_cache,
-    door_cache, lock_write_with_cache, mint_fingerprint, remove_with_guard, span_range, splice,
-    splice_set_with_cache, splice_until,
+    before_commit_lock, before_guarded_fallback_read, before_memo_hold, commit_batch, commit_set,
+    create_with_cache, door_cache, lock_write_with_cache, mint_fingerprint, remove_with_guard,
+    span_range, splice, splice_set_with_cache, splice_until,
 };
 use crate::guard::{Origin, Premise, PremiseValue};
 
@@ -2717,5 +2717,175 @@ fn cold_sweep_during_rollback_retries_instead_of_committing_phantom() {
     assert!(
         matches!(res, fs::SweepCommit::Retry),
         "cold sweep that observed transient D2 during rollback must Retry, got {res:?}"
+    );
+}
+
+/// PR #643 Row 3(a): `settled_root` must read live bytes INSIDE the `door.cache`
+/// lock, never before it; otherwise an outside edit to `v2` absorbed into the
+/// memo while `settled_root` waits on the lock is rewound back to stale `v1`.
+#[test]
+fn settled_root_does_not_rewind_memo_to_stale_v1_read_before_memo_lock() {
+    let (_dir, root, cache) = ws();
+    let v2_digest = model::leaf_digest(THEIRS.as_bytes());
+    let head0 = {
+        let mut memo = cache.lock().unwrap();
+        memo.overlay_root().expect("head0")
+    };
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let holder_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let holder_slot = Arc::clone(&holder_handle);
+    let root_h = root.clone();
+    let cache_h = Arc::clone(&cache);
+    before_commit_lock(move || {
+        let h = std::thread::spawn(move || {
+            let mut memo = cache_h.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            // Give an unmended pre-lock read time to acquire the uncontested
+            // write lock, capture v1, and park on `cache.lock()`.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            std::fs::write(root_h.0.join("area/target.md"), THEIRS).expect("write v2");
+            memo.absorb_leaf(std::path::Path::new("area/target.md"), v2_digest)
+                .expect("absorb v2");
+        });
+        locked_rx.recv().unwrap();
+        *holder_slot.lock().unwrap() = Some(h);
+    });
+
+    let observe = || Ok(head0.clone());
+    let mut sp = args(Premise {
+        scope: None,
+        value: PremiseValue::Absent,
+    });
+    sp.premises.clear();
+    sp.if_root = None;
+    sp.force = true;
+
+    let err = splice(
+        &root,
+        None,
+        &sp,
+        &[],
+        Some(ResidentDoor {
+            cache: &cache,
+            observe: &observe,
+            sql_world: None,
+            feed: None,
+        }),
+    )
+    .expect_err("disk moved to v2 so splice must refuse write_conflict");
+    assert_eq!(err.code, ErrorCode::WriteConflict, "{err:?}");
+
+    if let Some(h) = holder_handle.lock().unwrap().take() {
+        h.join().unwrap();
+    }
+    let memo = cache.lock().unwrap();
+    assert_eq!(
+        memo.leaf_digest(std::path::Path::new("area/target.md")),
+        Some(v2_digest),
+        "settled_root must not rewind memo from v2 back to stale v1"
+    );
+}
+
+/// PR #643 Row 3(b): `settled_root` must read targets via `read_member_nofollow`
+/// so a pipe or symlink does not follow symlinks, leak outside bytes into
+/// `overwriting`, or error `IoError` ahead of `world_guard` (`if_root`).
+#[cfg(unix)]
+#[test]
+fn settled_root_does_not_follow_symlinks_or_error_on_pipe_before_guards() {
+    #[derive(Debug, Default)]
+    struct RecordOverwriting {
+        seen: Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+    impl crate::seq::SeqSink for RecordOverwriting {
+        fn allocate(&self, _: &Root, _: &Root, _: &[wire::DeltaFile]) -> u64 {
+            0
+        }
+        fn overwriting(&self, files: BTreeMap<String, Vec<u8>>) {
+            *self.seen.lock().unwrap() = files;
+        }
+        fn committed(&self, _: &wire::DeltaFrame) {}
+    }
+
+    fn run_replaced(
+        replace: impl FnOnce(&fs::WorkspaceRoot, &std::path::Path) + 'static,
+        label: &str,
+    ) {
+        let (_dir, root, cache) = ws();
+        let head0 = {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_root().expect("head0")
+        };
+        let target_abs = root.0.join("area/target.md");
+        let root_h = root.clone();
+        before_commit_lock(move || replace(&root_h, &target_abs));
+        let sink = RecordOverwriting::default();
+        let observe = || {
+            let mut memo = cache.lock().unwrap();
+            memo.overlay_root()
+        };
+        let mut sp = args(Premise {
+            scope: None,
+            value: PremiseValue::Absent,
+        });
+        sp.premises.clear();
+        sp.if_root = Some(Root(head0.0.clone()));
+        sp.force = true;
+        let err = splice(
+            &root,
+            Some(&sink),
+            &sp,
+            &[],
+            Some(ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        )
+        .expect_err(label);
+        assert_eq!(err.code, ErrorCode::RootMismatch, "{label}: {err:?}");
+        assert!(
+            !sink.seen.lock().unwrap().contains_key("area/target.md"),
+            "{label}: settled_root must not capture non-member/symlink bytes into overwriting"
+        );
+    }
+
+    // 1. FIFO at target -> RootMismatch, not IoError.
+    run_replaced(
+        |_root, target_abs| {
+            std::fs::remove_file(target_abs).unwrap();
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(target_abs)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        },
+        "FIFO at target",
+    );
+
+    // 2. Symlink to a directory -> RootMismatch, not IoError.
+    run_replaced(
+        |root, target_abs| {
+            let subdir = root.0.join("area/sub");
+            std::fs::create_dir(&subdir).unwrap();
+            std::fs::remove_file(target_abs).unwrap();
+            std::os::unix::fs::symlink(&subdir, target_abs).unwrap();
+        },
+        "symlink to dir",
+    );
+
+    // 3. Symlink to an outside regular file -> RootMismatch, no outside bytes in overwriting.
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside_file = outside_dir.path().join("secret.md");
+    std::fs::write(&outside_file, "# Outside Secret\n").unwrap();
+    run_replaced(
+        move |_root, target_abs| {
+            std::fs::remove_file(target_abs).unwrap();
+            std::os::unix::fs::symlink(&outside_file, target_abs).unwrap();
+        },
+        "symlink to outside regular file",
     );
 }
