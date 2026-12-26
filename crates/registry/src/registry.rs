@@ -40,6 +40,10 @@ mod cold_entry_tests;
 #[path = "replaced_root_handover_tests.rs"]
 mod replaced_root_handover_tests;
 
+#[cfg(test)]
+#[path = "requeue_vouch_tests.rs"]
+mod requeue_vouch_tests;
+
 /// The outcome of a [`Registry::register`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisterOutcome {
@@ -2170,6 +2174,8 @@ fn apply_paths_unlocked_inner<'a>(
             } => {
                 if matches!(applied, feed::Applied::Members(_)) {
                     looked.note_prefixes(&mut memo);
+                } else if matches!(applied, feed::Applied::Requeued(_)) {
+                    feed.restore_unwatched_looked(looked);
                 }
                 feed.requeue_dirty(requeue_dirty);
                 record_apply_outcome(workspace, feed, &applied, was_pending_all);
@@ -2239,6 +2245,16 @@ fn record_apply_outcome(
             feed.note_applied(*n);
             timing::say!(
                 "feed: applied {n} dirty member(s) into the resident memo for {}",
+                workspace.display()
+            );
+        }
+        feed::Applied::Requeued(n) => {
+            if *n > 0 {
+                feed.note_applied(*n);
+            }
+            timing::say!(
+                "feed: applied {n} dirty member(s) and re-queued concurrently overlaid \
+                 path(s) for {} — root not vouched current",
                 workspace.display()
             );
         }
@@ -9126,7 +9142,7 @@ impl Registry {
                     Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
-                    None,
+                    Some(&self.pause_in_feed_apply),
                 ) else {
                     return false;
                 };
@@ -9160,7 +9176,7 @@ impl Registry {
                     Some(&checked),
                     &|| Some(left()),
                     #[cfg(test)]
-                    None,
+                    Some(&self.pause_in_feed_apply),
                 ) else {
                     return false;
                 };
