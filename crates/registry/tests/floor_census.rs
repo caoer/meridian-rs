@@ -525,3 +525,69 @@ fn every_floor_census_covers_what_its_owner_frees() {
         .collect();
     generation("tiny-generation", &tiny_docs);
 }
+
+#[test]
+fn workspace_engine_heap_bytes_delta_matches_seen_across_incremental_generations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let mut initial = Vec::new();
+    for n in 0..260 {
+        let rel = format!("dir-{}/doc-{n:04}.md", n % 7);
+        let body = format!(
+            "---\naliases: [shared-alias-{}, unique-{n}]\n---\n# Doc {n}\n\n[[doc-{:04}]]\n",
+            n % 13,
+            (n + 1) % 260
+        );
+        initial.push((rel, body.into_bytes()));
+    }
+    let root = write_tree(&ws, &initial);
+    let host = Arc::new(registry::residency::Host::new(
+        registry::residency::controller::Controller::new(1 << 30),
+        registry::raw_store::RawStore::new(&tmp.path().join("backing")).unwrap(),
+    ));
+    let mut config = registry::Config::for_cache_root(tmp.path().join("cache"));
+    config.socket_path = tmp.path().join("daemon.sock");
+    config.state_path = tmp.path().join("state.json");
+    config.residency = Some(Arc::clone(&host));
+    let reg = registry::in_process_registry(&config).unwrap();
+    reg.register(&root.0);
+
+    reg.warm_or_build(&root.0).unwrap();
+    let g0 = reg.engine_snapshot(&root.0).unwrap();
+
+    // Generation 1: modify an existing doc's alias, add a new doc, remove one.
+    std::fs::write(
+        root.0.join("dir-0/doc-0000.md"),
+        "---\naliases: [shared-alias-0, renamed-zero]\n---\n# Doc 0 edited\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.0.join("dir-0/doc-9999.md"),
+        "---\naliases: [shared-alias-1]\n---\n# Doc 9999\n",
+    )
+    .unwrap();
+    std::fs::remove_file(root.0.join("dir-1/doc-0001.md")).unwrap();
+    reg.warm_or_build(&root.0).unwrap();
+    let g1 = reg.engine_snapshot(&root.0).unwrap();
+
+    // Generation 2: another edit while g0 and g1 are both held.
+    std::fs::write(
+        root.0.join("dir-2/doc-0002.md"),
+        "---\naliases: [unique-2, extra-alias]\n---\n# Doc 2 edited\n",
+    )
+    .unwrap();
+    reg.warm_or_build(&root.0).unwrap();
+    let g2 = reg.engine_snapshot(&root.0).unwrap();
+
+    let mut seen = registry::residency::census::Seen::default();
+    let expected_g0 = g0.heap_bytes(&mut seen);
+    let expected_g1 = g1.heap_bytes(&mut seen);
+    let expected_g2 = g2.heap_bytes(&mut seen);
+
+    assert_eq!(g0.heap_bytes_delta(&[]), expected_g0);
+    assert_eq!(g1.heap_bytes_delta(&[g0.as_ref()]), expected_g1);
+    assert_eq!(
+        g2.heap_bytes_delta(&[g0.as_ref(), g1.as_ref()]),
+        expected_g2
+    );
+}

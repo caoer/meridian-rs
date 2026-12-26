@@ -1450,7 +1450,7 @@ fn settle_after_single_outside_edit_does_not_enumerate_corpus() {
 
         // Write door calls WorkspaceRing::settle under flock.
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
-        let settled_root = ring
+        let (settled_root, _checked) = ring
             .settle(&registry, &root, &cache, None, None, &Bodies::new())
             .unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;
@@ -1515,7 +1515,7 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
             )
             .unwrap();
         }
-        world
+        let _ = world
             .ring
             .settle(
                 &world.registry,
@@ -1541,7 +1541,7 @@ fn settle_moved_matches_full_diff_for_adds_edits_removes_echo_and_rescope() {
             )
             .unwrap();
         }
-        world
+        let _ = world
             .ring
             .settle(
                 &world.registry,
@@ -1685,7 +1685,7 @@ fn settle_after_overlapped_commit_chain_root_stays_o_moved_and_matches_full_diff
         //    (compare against force_whole from the exact same chain_root watch state).
         ring.follow_whole.store(force_whole, Ordering::SeqCst);
         let before = ring.settle_leaves_touched.load(Ordering::SeqCst);
-        let settled_root = ring
+        let (settled_root, _checked) = ring
             .settle(&registry, &root, &cache, None, None, &Bodies::new())
             .unwrap();
         let touched = ring.settle_leaves_touched.load(Ordering::SeqCst) - before;

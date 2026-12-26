@@ -81,13 +81,31 @@ const MOVE_JOURNAL_DIR: &str = ".meridian/move-journal";
 
 static JOURNAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Uncommitted pre-commit transition attached to an existing journal entry
+/// before `commit_unsynced` runs (`move.md` §9). Committed `(post, minted)`
+/// stay untouched until either `sync_journal_after_failure` collapses a
+/// confirmed commit or `read_move_journal` observes `live_hex == pending.post`
+/// after a crash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingTransition {
+    pre: Option<String>,
+    post: String,
+    minted: BTreeMap<String, String>,
+    retired: BTreeSet<String>,
+}
+
 /// Pre-image and post-image BLAKE3 hex digests plus minted ambient
 /// `(link_key -> post-move dest path)` pairs recorded for one journaled file.
+/// `pending` carries an uncommitted pre-commit upgrade without mutating
+/// committed `(post, minted)`; `read_move_journal` collapses it on
+/// `live_hex == pending.post`, discards it when `live_hex` matches committed
+/// `post` or `pending.pre` (or when `pending` leaves `minted` unchanged), and
+/// otherwise fails closed under Option A (`move.md` §9).
 /// `legacy_full_path` stays orthogonally true when merging on top of a
 /// pre-upgrade journal entry that predated per-entry `minted` maps, so Run 1's
 /// full-path links remain protected even when Run 2 records newly minted keys.
 /// `retired` holds link keys replaced during an upgrade (e.g. suffix -> full
-/// path) so merging prunes the superseded key instead of leaving it behind.
+/// path) so merging prunes the superseded key once committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JournalEntry {
     pre: String,
@@ -95,9 +113,19 @@ struct JournalEntry {
     minted: BTreeMap<String, String>,
     legacy_full_path: bool,
     retired: BTreeSet<String>,
+    pending: Option<PendingTransition>,
 }
 
-fn merge_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry) {
+fn stage_pending_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry) {
+    existing.pending = Some(PendingTransition {
+        pre: Some(incoming.pre.clone()),
+        post: incoming.post.clone(),
+        minted: incoming.minted.clone(),
+        retired: incoming.retired.clone(),
+    });
+}
+
+fn merge_committed_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry) {
     existing.post.clone_from(&incoming.post);
     existing.legacy_full_path |= incoming.legacy_full_path;
     for old_key in &incoming.retired {
@@ -106,6 +134,7 @@ fn merge_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry) {
     for (k, v) in &incoming.minted {
         existing.minted.insert(k.clone(), v.clone());
     }
+    existing.pending = None;
 }
 
 /// Recorded recovery state for `(old, new)`: each path that may have minted
@@ -163,6 +192,105 @@ fn is_directory_io_error(e: &std::io::Error) -> bool {
     {
         false
     }
+}
+
+fn parse_pending_transition(
+    journal_rel: &str,
+    path: &str,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<PendingTransition>, Box<ErrorBody>> {
+    let malformed = || {
+        io_refusal(format!(
+            "malformed `pending` transition in move recovery journal `{journal_rel}` for \
+             `{path}`. Fix or clear `{path}`'s `pending` field in `{journal_rel}` (do not \
+             delete the whole journal if sibling entries remain) before retrying."
+        ))
+    };
+    let val = match obj.get("pending") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let p_obj = val.as_object().ok_or_else(malformed)?;
+    let pre = match p_obj.get("pre") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or_else(malformed)?.to_owned()),
+    };
+    let post = p_obj
+        .get("post")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(malformed)?
+        .to_owned();
+    let minted_map = p_obj
+        .get("minted")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(malformed)?;
+    let mut minted = BTreeMap::new();
+    for (k, v) in minted_map {
+        minted.insert(k.clone(), v.as_str().ok_or_else(malformed)?.to_owned());
+    }
+    let retired = match p_obj.get("retired") {
+        None | Some(serde_json::Value::Null) => BTreeSet::new(),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<BTreeSet<String>>>()
+            .ok_or_else(malformed)?,
+        Some(_) => return Err(malformed()),
+    };
+    Ok(Some(PendingTransition {
+        pre,
+        post,
+        minted,
+        retired,
+    }))
+}
+
+/// Resolve `(post, minted, is_confirmed)` for a journal entry whose live bytes
+/// differ from `pre_hex`, applying fail-closed Option A when an outside edit
+/// collides with an uncollapsed `pending` transition that alters `minted`
+/// (`move.md` §9).
+fn resolve_pending_state(
+    journal_rel: &str,
+    path: &str,
+    live_hex: &str,
+    post_hex: &str,
+    mut minted: BTreeMap<String, String>,
+    pending: Option<PendingTransition>,
+) -> Result<(String, BTreeMap<String, String>, bool), Box<ErrorBody>> {
+    let Some(pending) = pending else {
+        let confirmed = live_hex == post_hex;
+        return Ok((post_hex.to_owned(), minted, confirmed));
+    };
+    if live_hex == pending.post {
+        for old_key in &pending.retired {
+            minted.remove(old_key);
+        }
+        for (k, v) in pending.minted {
+            minted.insert(k, v);
+        }
+        return Ok((pending.post, minted, true));
+    }
+    if live_hex == post_hex || pending.pre.as_deref() == Some(live_hex) {
+        return Ok((post_hex.to_owned(), minted, live_hex == post_hex));
+    }
+    let mut after_minted = minted.clone();
+    for old_key in &pending.retired {
+        after_minted.remove(old_key);
+    }
+    for (k, v) in &pending.minted {
+        after_minted.insert(k.clone(), v.clone());
+    }
+    if after_minted == minted {
+        return Ok((post_hex.to_owned(), minted, false));
+    }
+    let pending_keys: Vec<&str> = pending.minted.keys().map(String::as_str).collect();
+    let retired_keys: Vec<&str> = pending.retired.iter().map(String::as_str).collect();
+    Err(io_refusal(format!(
+        "ambiguous move recovery journal `{journal_rel}` for `{path}`: an uncollapsed pending \
+         transition (minted={pending_keys:?}, retired={retired_keys:?}) collided with an outside \
+         edit before retry. Inspect links in `{path}` and resolve its entry in `{journal_rel}` \
+         (do not delete the whole journal if sibling entries remain) before retrying."
+    )))
 }
 
 /// Read the recorded resuming state for `(old, new)` without blocking on FIFOs
@@ -235,6 +363,7 @@ fn read_move_journal(
             }
             Some(_) => continue,
         };
+        let pending = parse_pending_transition(&rel, path, obj)?;
         let live = match fs::read_member_nofollow(&root.0, FsPath::new(path)) {
             Ok(Some(live)) => live,
             Ok(None) => continue,
@@ -245,14 +374,17 @@ fn read_move_journal(
         if live_hex == pre_hex {
             continue;
         }
+        let (post, minted, is_confirmed) =
+            resolve_pending_state(&rel, path, &live_hex, post_hex, minted, pending)?;
         let rec = JournalEntry {
             pre: pre_hex.to_owned(),
-            post: post_hex.to_owned(),
+            post,
             minted,
             legacy_full_path,
             retired: BTreeSet::new(),
+            pending: None,
         };
-        if live_hex == post_hex {
+        if is_confirmed {
             journal.confirmed.insert(path.clone());
         } else {
             journal.edited.insert(path.clone(), live_hex);
@@ -330,6 +462,54 @@ fn ensure_real_dir(path: &FsPath, kind: &str) -> Result<(), Box<ErrorBody>> {
     }
 }
 
+fn journal_entry_to_json(v: &JournalEntry) -> serde_json::Value {
+    let mut rec = serde_json::Map::new();
+    rec.insert("pre".to_owned(), serde_json::Value::String(v.pre.clone()));
+    rec.insert("post".to_owned(), serde_json::Value::String(v.post.clone()));
+    if !v.legacy_full_path || !v.minted.is_empty() {
+        let m: serde_json::Map<String, serde_json::Value> = v
+            .minted
+            .iter()
+            .map(|(mk, mv)| (mk.clone(), serde_json::Value::String(mv.clone())))
+            .collect();
+        rec.insert("minted".to_owned(), serde_json::Value::Object(m));
+    }
+    if v.legacy_full_path {
+        rec.insert("legacy_full_path".to_owned(), serde_json::Value::Bool(true));
+    }
+    if let Some(pending) = &v.pending {
+        let mut p_obj = serde_json::Map::new();
+        if let Some(pre) = &pending.pre {
+            p_obj.insert("pre".to_owned(), serde_json::Value::String(pre.clone()));
+        }
+        p_obj.insert(
+            "post".to_owned(),
+            serde_json::Value::String(pending.post.clone()),
+        );
+        let pm: serde_json::Map<String, serde_json::Value> = pending
+            .minted
+            .iter()
+            .map(|(mk, mv)| (mk.clone(), serde_json::Value::String(mv.clone())))
+            .collect();
+        p_obj.insert("minted".to_owned(), serde_json::Value::Object(pm));
+        if !pending.retired.is_empty() {
+            p_obj.insert(
+                "retired".to_owned(),
+                serde_json::Value::Array(
+                    pending
+                        .retired
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        rec.insert("pending".to_owned(), serde_json::Value::Object(p_obj));
+    }
+    serde_json::Value::Object(rec)
+}
+
 /// Durably persist the per-move journal entry via a unique temp file +
 /// `fs::honest_sync` + atomic `rename(2)` + directory sync, never opening or
 /// following a symlink/FIFO at the destination path.
@@ -347,23 +527,7 @@ fn write_move_journal(
 
     let entries_json: serde_json::Map<String, serde_json::Value> = entries
         .iter()
-        .map(|(k, v)| {
-            let mut rec = serde_json::Map::new();
-            rec.insert("pre".to_owned(), serde_json::Value::String(v.pre.clone()));
-            rec.insert("post".to_owned(), serde_json::Value::String(v.post.clone()));
-            if !v.legacy_full_path || !v.minted.is_empty() {
-                let m: serde_json::Map<String, serde_json::Value> = v
-                    .minted
-                    .iter()
-                    .map(|(mk, mv)| (mk.clone(), serde_json::Value::String(mv.clone())))
-                    .collect();
-                rec.insert("minted".to_owned(), serde_json::Value::Object(m));
-            }
-            if v.legacy_full_path {
-                rec.insert("legacy_full_path".to_owned(), serde_json::Value::Bool(true));
-            }
-            (k.clone(), serde_json::Value::Object(rec))
-        })
+        .map(|(k, v)| (k.clone(), journal_entry_to_json(v)))
         .collect();
     let mut obj = serde_json::Map::new();
     obj.insert("old".to_owned(), serde_json::Value::String(old.to_owned()));
@@ -518,7 +682,7 @@ fn sync_journal_after_failure(
     for (path, rec) in surviving_new {
         remaining
             .entry(path.clone())
-            .and_modify(|existing| merge_journal_entry(existing, rec))
+            .and_modify(|existing| merge_committed_journal_entry(existing, rec))
             .or_insert_with(|| rec.clone());
     }
     if remaining.is_empty() {
@@ -579,6 +743,8 @@ enum Step {
     Planned,
     /// Under the lock, the plan is current and nothing has landed.
     Landing,
+    /// The pre-commit move journal has been written; no file has committed yet.
+    JournalWritten,
     /// Every rewrite has landed; OLD is about to be renamed.
     Renaming,
     /// OLD is at NEW; the read-back has not run.
@@ -1706,29 +1872,45 @@ fn land(
         .filter(|(path, _)| spec.resuming_minted.contains_key(path.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    if !new_items.is_empty() {
+    let has_journal_updates = !new_items.is_empty()
+        || disambig_items
+            .iter()
+            .any(|item| prior_entries.contains_key(&item.path));
+    if has_journal_updates {
         let mut planned_entries = prior_entries.clone();
-        for item in &new_items {
+        for item in disambig_items
+            .iter()
+            .filter(|item| prior_entries.contains_key(&item.path))
+            .chain(new_items.iter())
+        {
             let incoming = JournalEntry {
                 pre: leaf_digest_hex(&item.pre_image),
                 post: leaf_digest_hex(&item.post_image),
                 minted: item.minted.clone(),
                 legacy_full_path: false,
                 retired: item.retired.clone(),
+                pending: None,
             };
+            // Attach uncommitted upgrades to `existing.pending` without
+            // mutating committed `(post, minted)` so `read_move_journal`
+            // collapses `pending` on `live == pending.post`, discards it when
+            // `live` matches `post` or `pending.pre` (or leaves `minted`
+            // unchanged), and fails closed otherwise (`move.md` §9).
             planned_entries
                 .entry(item.path.clone())
-                .and_modify(|existing| merge_journal_entry(existing, &incoming))
+                .and_modify(|existing| stage_pending_journal_entry(existing, &incoming))
                 .or_insert(incoming);
         }
         if let Err(err) = write_move_journal(root, &ops.old, &ops.new, &planned_entries, None) {
             sync_journal_after_failure(root, ops, &prior_entries, &BTreeMap::new(), None);
             return Err(err);
         }
+        at(Step::JournalWritten);
     }
     let mut committed: Vec<CommittedItem> = Vec::with_capacity(total);
     let mut dirs_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
     for item in disambig_items.into_iter().chain(new_items) {
+        let track_in_journal = !item.minted.is_empty() || prior_entries.contains_key(&item.path);
         match item.staged.commit_unsynced() {
             Ok(parent) => {
                 if !parent.as_os_str().is_empty() {
@@ -1740,6 +1922,7 @@ fn land(
                     post_image: item.post_image,
                     minted: item.minted,
                     retired: item.retired,
+                    track_in_journal,
                 });
             }
             Err(e) => {
@@ -1765,7 +1948,7 @@ fn land(
                 }
                 let committed_new: BTreeMap<String, JournalEntry> = committed
                     .iter()
-                    .filter(|c| !c.minted.is_empty())
+                    .filter(|c| c.track_in_journal)
                     .map(|c| {
                         (
                             c.path.clone(),
@@ -1775,6 +1958,7 @@ fn land(
                                 minted: c.minted.clone(),
                                 legacy_full_path: false,
                                 retired: c.retired.clone(),
+                                pending: None,
                             },
                         )
                     })
@@ -2333,12 +2517,13 @@ struct CommittedItem {
     post_image: Vec<u8>,
     minted: BTreeMap<String, String>,
     retired: BTreeSet<String>,
+    track_in_journal: bool,
 }
 
 /// Restore every committed file whose live bytes still match what this move
 /// wrote (compare-and-replace under the write lock), never overwriting a newer
 /// save by an outside writer. Returns `(remaining, surviving_new)`: how many
-/// files do not hold their pre-image afterwards and the subset of minted
+/// files do not hold their pre-image afterwards and the subset of tracked
 /// paths that could not be restored.
 fn rollback_committed_tracked(
     root: &fs::WorkspaceRoot,
@@ -2358,7 +2543,7 @@ fn rollback_committed_tracked(
             .is_ok_and(|live| live == item.pre_image);
         if !restored {
             remaining += 1;
-            if !item.minted.is_empty() {
+            if item.track_in_journal {
                 surviving_new.insert(
                     item.path.clone(),
                     JournalEntry {
@@ -2367,6 +2552,7 @@ fn rollback_committed_tracked(
                         minted: item.minted.clone(),
                         legacy_full_path: false,
                         retired: item.retired.clone(),
+                        pending: None,
                     },
                 );
             }
@@ -2385,6 +2571,7 @@ fn rollback_committed(root: &fs::WorkspaceRoot, committed: &[(String, Vec<u8>, V
             post_image: post.clone(),
             minted: BTreeMap::new(),
             retired: BTreeSet::new(),
+            track_in_journal: false,
         })
         .collect();
     rollback_committed_tracked(root, &tracked).0
@@ -4875,6 +5062,7 @@ mod tests {
                 minted: BTreeMap::from([("a/old".to_owned(), "a/old.md".to_owned())]),
                 legacy_full_path: false,
                 retired: BTreeSet::new(),
+                pending: None,
             },
         );
         write_move_journal(&root, "a/Old.md", "a/old.md", &entries, Some(stranded_rel)).unwrap();
@@ -5196,6 +5384,7 @@ mod tests {
                 minted: BTreeMap::from([("c/old".to_owned(), "c/old.md".to_owned())]),
                 legacy_full_path: false,
                 retired: BTreeSet::new(),
+                pending: None,
             },
         );
         write_move_journal(&root, "a/old.md", "c/old.md", &entries, None).unwrap();
@@ -5716,6 +5905,7 @@ mod tests {
             minted: BTreeMap::from([("x/old".to_owned(), "d/x/old.md".to_owned())]),
             legacy_full_path: true,
             retired: BTreeSet::new(),
+            pending: None,
         };
         let incoming = JournalEntry {
             pre: "pre".to_owned(),
@@ -5723,16 +5913,36 @@ mod tests {
             minted: BTreeMap::from([("d/x/old".to_owned(), "d/x/old.md".to_owned())]),
             legacy_full_path: false,
             retired: BTreeSet::from(["x/old".to_owned()]),
+            pending: None,
         };
-        merge_journal_entry(&mut existing, &incoming);
+        let mut planned = existing.clone();
+        stage_pending_journal_entry(&mut planned, &incoming);
+        assert_eq!(planned.post, "post1");
+        assert!(
+            planned.minted.contains_key("x/old") && !planned.minted.contains_key("d/x/old"),
+            "pre-commit stage must leave committed (post, minted) untouched"
+        );
+        let pending = planned.pending.as_ref().expect("pending staged");
+        assert_eq!(pending.post, "post2");
+        assert!(pending.minted.contains_key("d/x/old"));
+        assert!(pending.retired.contains("x/old"));
+        assert!(
+            planned.legacy_full_path,
+            "staging pending transition must never drop legacy_full_path fallback"
+        );
+        merge_committed_journal_entry(&mut existing, &incoming);
         assert_eq!(existing.post, "post2");
+        assert!(
+            existing.pending.is_none(),
+            "committed merge must clear pending transition"
+        );
         assert!(
             existing.legacy_full_path,
             "merging new minted keys must never drop legacy_full_path fallback"
         );
         assert!(
             !existing.minted.contains_key("x/old"),
-            "retired suffix key must be pruned on upgrade"
+            "retired suffix key must be pruned on committed upgrade"
         );
         assert_eq!(
             existing.minted.get("d/x/old").map(String::as_str),
@@ -5942,5 +6152,664 @@ mod tests {
             "move through symlink into custom-ignored dir must be refused as out-of-domain"
         );
         assert!(root.0.join("a/old.md").exists());
+    }
+
+    /// PR #665 R3 P1 #1 (`relocate.rs:1711-1725`): pre-commit `planned_entries`
+    /// must NOT prune `incoming.retired` minted keys before `commit_unsynced`
+    /// runs. If the process crashes after writing the pre-commit journal and
+    /// before committing the upgrade, the prior minted key must remain in the
+    /// journal so Run 3 still recognizes and upgrades it instead of leaving it
+    /// on the intruder.
+    #[test]
+    fn pre_commit_planned_entries_keeps_retired_key_across_crash_before_commit() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        // Run 1: commits b/one.md (`[[p/old]]` -> `[[x/old]]`) and aborts on
+        // b/two.md conflict before renaming OLD.
+        let err = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n");
+
+        // Intruder creates `x/old.md` before Run 2.
+        write(&root, "x/old.md", "# Intruder\n");
+
+        // Run 2: plans the upgrade `[[x/old]]` -> `[[d/x/old]]` (retiring
+        // `x/old`), persists `planned_entries`, and crashes BEFORE committing
+        // `b/one.md`.
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+                assert!(
+                    step != Step::JournalWritten,
+                    "simulated crash after pre-commit journal write"
+                );
+            });
+        }));
+        assert!(crash.is_err(), "simulated crash must unwind");
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[x/old]]\n",
+            "b/one.md was not committed before the crash"
+        );
+
+        // Verify the journal on disk still retains the un-committed `x/old`
+        // minted key alongside the planned `d/x/old`.
+        let jpath = root.0.join(move_journal_rel("a/p/old.md", "d/x/old.md"));
+        let jval: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&jpath).unwrap()).unwrap();
+        assert!(
+            jval["entries"]["b/one.md"]["minted"]
+                .as_object()
+                .is_some_and(|m| m.contains_key("x/old")),
+            "pre-commit planned_entries must retain retired key x/old until commit: {jval}"
+        );
+
+        // Run 3: must recognize `[[x/old]]` as minted and upgrade it to
+        // `[[d/x/old]]` instead of keeping it on the intruder `x/old.md`.
+        let retry = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[d/x/old]]\n",
+            "crash between pre-commit journal write and commit must not hijack [[x/old]] onto intruder"
+        );
+    }
+
+    /// PR #665 R3 P1 #1 companion: once an upgraded file IS confirmed committed
+    /// and a later file fails (without rolling back the upgraded file),
+    /// `sync_journal_after_failure` DOES prune the retired suffix key.
+    #[test]
+    fn committed_upgrade_prunes_retired_key_on_partial_failure() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("b/three.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        // Run 1: commits b/one.md (`[[x/old]]`), aborts on b/two.md.
+        let err1 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict1\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n");
+
+        // Intruder creates `x/old.md`.
+        write(&root, "x/old.md", "# Intruder\n");
+
+        // Run 2: commits b/one.md (`[[d/x/old]]`) and b/two.md (`[[d/x/old]]`),
+        // then hits a write-conflict on b/three.md (`landed > 0`, no rollback).
+        let err2 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/three.md", "[[p/old]]\n\n# Conflict2\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[d/x/old]]\n");
+
+        // `sync_journal_after_failure` pruned retired `x/old` for the confirmed
+        // committed `b/one.md` while keeping `d/x/old`.
+        let jpath = root.0.join(move_journal_rel("a/p/old.md", "d/x/old.md"));
+        let jval: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&jpath).unwrap()).unwrap();
+        let minted = jval["entries"]["b/one.md"]["minted"].as_object().unwrap();
+        assert!(
+            !minted.contains_key("x/old"),
+            "confirmed-committed upgrade must prune retired key x/old: {jval}"
+        );
+        assert_eq!(
+            minted.get("d/x/old").and_then(serde_json::Value::as_str),
+            Some("d/x/old.md")
+        );
+
+        // User legitimately adds a link to the intruder `[[x/old]]` before Run 3;
+        // Run 3 must leave that new link pointing at `x/old.md` and keep
+        // `[[d/x/old]]` pointing at the moved page.
+        write(&root, "b/one.md", "[[d/x/old]]\n[[x/old]]\n");
+        let retry = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(read(&root, "b/one.md"), "[[d/x/old]]\n[[x/old]]\n");
+    }
+
+    /// PR #665 R3 P1 #2 (`query/src/relocate.rs:482-484,:532-536`): on an
+    /// upward directory move (`drafts/notes` -> `notes`), an already-rewritten
+    /// rooted wikilink (`[[wiki:notes/foo]]`) must not emit a no-op rewrite
+    /// that disqualifies an outside-edited resuming file or canvas in
+    /// `resolve_edited_resuming` and hijacks its sibling minted link onto an
+    /// unmoved twin.
+    #[test]
+    fn upward_move_outside_edited_file_with_rooted_link_keeps_resuming_minted() {
+        let mut move_args = args("drafts/notes", "notes");
+        move_args.root_names = vec!["wiki".to_owned()];
+
+        // Sub-case A1: `.canvas` text node with rooted wikilink alongside
+        // sibling ambient link.
+        let board_before = r#"{"nodes":[{"id":"1","type":"text","text":"[[wiki:drafts/notes/foo]]\n[[drafts/notes/bar]]","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        let second_canvas = r#"{"nodes":[{"id":"1","type":"text","text":"[[drafts/notes/bar]]","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        let (_tmp_c, root_c) = corpus(&[
+            ("drafts/notes/foo.md", "# Foo\n"),
+            ("drafts/notes/bar.md", "# Bar\n"),
+            ("x/notes/bar.md", "# Twin Bar\n"),
+            ("b/a-board.canvas", board_before),
+            ("b/z-board.canvas", second_canvas),
+        ]);
+        let err_c = relocate_inner(&root_c, &move_args, &mut |step| {
+            if step == Step::Landing {
+                write(
+                    &root_c,
+                    "b/z-board.canvas",
+                    r#"{"nodes":[{"id":"1","type":"text","text":"[[drafts/notes/bar]] conflict","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#,
+                );
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err_c.code, ErrorCode::IoError);
+        let committed_board = read(&root_c, "b/a-board.canvas");
+        assert!(
+            committed_board.contains("[[wiki:notes/foo]]")
+                && committed_board.contains("[[notes/bar]]"),
+            "{committed_board}"
+        );
+        let edited_board = r#"{"nodes":[{"id":"1","type":"text","text":"[[wiki:notes/foo]]\n[[notes/bar]]\n# note","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        write(&root_c, "b/a-board.canvas", edited_board);
+        let retry_c = relocate(&root_c, &move_args).unwrap();
+        assert!(retry_c.applied);
+        assert_eq!(
+            read(&root_c, "b/a-board.canvas"),
+            edited_board,
+            "already-rewritten canvas rooted wikilink must not disqualify outside-edited resuming canvas"
+        );
+
+        // Sub-case A2: markdown file with `[[drafts/notes/bar]]` committed in
+        // Run 1, then outside-edited to add an already-post-move rooted
+        // wikilink `[[wiki:notes/foo]]`.
+        let (_tmp, root) = corpus(&[
+            ("drafts/notes/foo.md", "# Foo\n"),
+            ("drafts/notes/bar.md", "# Bar\n"),
+            ("x/notes/bar.md", "# Twin Bar\n"),
+            ("b/one.md", "[[drafts/notes/bar]]\n"),
+            ("b/two.md", "[[drafts/notes/bar]]\n"),
+        ]);
+        let err = relocate_inner(&root, &move_args, &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[drafts/notes/bar]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[notes/bar]]\n");
+
+        // Outside edit moves b/one.md into `journal.edited` with an
+        // already-post-move rooted wikilink `[[wiki:notes/foo]]`.
+        write(
+            &root,
+            "b/one.md",
+            "[[wiki:notes/foo]]\n[[notes/bar]]\n# note\n",
+        );
+
+        let retry = relocate(&root, &move_args).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[wiki:notes/foo]]\n[[notes/bar]]\n# note\n",
+            "already-rewritten rooted wikilink must not disqualify outside-edited resuming file"
+        );
+    }
+
+    /// PR #665 R3 P1 #2 (`query/src/relocate.rs:532-536`): on an upward
+    /// directory move (`drafts/notes` -> `notes`), an already-repointed
+    /// `meridian-lock` pin (`object: "[[notes/foo]]"`) must not emit a no-op
+    /// repoint that disqualifies an outside-edited resuming file in
+    /// `resolve_edited_resuming` and hijacks its sibling minted link onto an
+    /// unmoved twin.
+    #[test]
+    fn upward_move_outside_edited_file_with_meridian_lock_keeps_resuming_minted() {
+        let mut move_args = args("drafts/notes", "notes");
+        move_args.root_names = vec!["wiki".to_owned()];
+
+        let mut lock = lock::Lock::new();
+        lock.upsert_pin(lock::PinEntry::new(
+            "drafts/notes/foo",
+            "9ae3f1deadbeef",
+            lock::Selector::Path(vec!["Foo".to_owned()]),
+            "fp1.span2.b3.a8222f5a",
+        ));
+        let pinner_before = format!("[[drafts/notes/bar]]\n\n{}\n", lock::render(&lock));
+        let (_tmp2, root2) = corpus(&[
+            ("drafts/notes/foo.md", "# Foo\n"),
+            ("drafts/notes/bar.md", "# Bar\n"),
+            ("x/notes/bar.md", "# Twin Bar\n"),
+            ("b/one.md", pinner_before.as_str()),
+            ("b/two.md", "[[drafts/notes/bar]]\n"),
+        ]);
+
+        let err2 = relocate_inner(&root2, &move_args, &mut |step| {
+            if step == Step::Landing {
+                write(&root2, "b/two.md", "[[drafts/notes/bar]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::IoError);
+        let committed_pinner = read(&root2, "b/one.md");
+        assert!(
+            committed_pinner.starts_with("[[notes/bar]]\n"),
+            "{committed_pinner}"
+        );
+        assert!(
+            committed_pinner.contains("object: \"[[notes/foo]]\""),
+            "{committed_pinner}"
+        );
+
+        // Outside edit moves b/one.md into `journal.edited`.
+        let edited_pinner = format!("{committed_pinner}# note\n");
+        write(&root2, "b/one.md", &edited_pinner);
+
+        let retry2 = relocate(&root2, &move_args).unwrap();
+        assert!(retry2.applied);
+        assert_eq!(
+            read(&root2, "b/one.md"),
+            edited_pinner,
+            "already-repointed meridian-lock row must not disqualify outside-edited resuming file"
+        );
+    }
+
+    /// PR #707 R1 P1 (`relocate.rs:101,:1729`): pre-commit `planned_entries`
+    /// must retain prior confirmed `post` digests (`prior_posts`) across a
+    /// crash at `Step::JournalWritten` so an untouched file stays classified as
+    /// `journal.confirmed` even when a new file under `OLD` would otherwise
+    /// disqualify it in `resolve_edited_resuming`.
+    #[test]
+    fn pre_commit_planned_entries_keeps_prior_post_confirmed_across_crash() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n[[p/extra]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        // Run 1: commits b/one.md (`H0 -> H1`: `[[x/old]]\n[[p/extra]]\n`) and
+        // aborts on b/two.md conflict before renaming OLD.
+        let err = relocate_inner(&root, &args("a/p", "d/x"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n[[p/extra]]\n");
+
+        // Intruder creates `x/old.md` AND a new file `a/p/extra.md` lands under
+        // `OLD` (making `[[p/extra]]` now resolve to a moved page).
+        write(&root, "x/old.md", "# Intruder\n");
+        write(&root, "a/p/extra.md", "# Extra\n");
+
+        // Run 2: admits b/one.md via `journal.confirmed`, plans `H1 -> H2`,
+        // writes pre-commit `planned_entries`, and crashes before commit.
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = relocate_inner(&root, &args("a/p", "d/x"), &mut |step| {
+                assert!(
+                    step != Step::JournalWritten,
+                    "simulated crash after pre-commit journal write"
+                );
+            });
+        }));
+        assert!(crash.is_err(), "simulated crash must unwind");
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n[[p/extra]]\n");
+
+        // Verify `read_move_journal` still classifies untouched b/one.md as
+        // `confirmed` (discarding uncommitted `pending`) with zero stranded
+        // uncommitted minted keys.
+        let journal = read_move_journal(&root, "a/p", "d/x", &root.0.join("a/p")).unwrap();
+        assert!(
+            journal.confirmed.contains("b/one.md"),
+            "untouched file must stay confirmed after pre-commit crash: {journal:?}"
+        );
+        assert!(
+            !journal.entries["b/one.md"].minted.contains_key("d/x/old"),
+            "pre-commit crash must not strand uncommitted minted keys: {journal:?}"
+        );
+
+        // Run 3: must upgrade `[[x/old]]` -> `[[d/x/old]]` AND rewrite
+        // `[[p/extra]]` -> `[[x/extra]]` instead of hijacking `[[x/old]]` onto
+        // intruder `x/old.md`.
+        let retry = relocate(&root, &args("a/p", "d/x")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[d/x/old]]\n[[x/extra]]\n",
+            "pre-commit crash must not demote confirmed file and hijack [[x/old]] onto intruder"
+        );
+    }
+
+    /// PR #707 R2 P1 (`relocate.rs:106-126,:281-295`): on a post-commit crash
+    /// (after `H1 -> H2` commits, before `sync_journal_after_failure` / rename),
+    /// `read_move_journal` must collapse `pending` into committed `(post,
+    /// minted - pending.retired + pending.minted)`, clear `pending`, and prune
+    /// retired keys so a subsequent legitimate link to the retired key is not
+    /// hijacked.
+    #[test]
+    fn post_commit_crash_collapses_pending_and_prunes_retired_key() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        let err1 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n");
+
+        write(&root, "x/old.md", "# Intruder\n");
+
+        // Run 2 commits `b/one.md` (`[[d/x/old]]`) and `b/two.md` (`[[d/x/old]]`),
+        // then crashes at `Step::Renaming` BEFORE rename or journal rewrite.
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+                assert!(
+                    step != Step::Renaming,
+                    "simulated post-commit crash before rename"
+                );
+            });
+        }));
+        assert!(crash.is_err());
+        assert_eq!(read(&root, "b/one.md"), "[[d/x/old]]\n");
+
+        // `read_move_journal` sees `live_hex == pending.post` -> collapses
+        // `pending`, prunes retired `x/old`, keeps `d/x/old`, and confirms.
+        let old_abs = root.0.join("a/p/old.md");
+        let journal = read_move_journal(&root, "a/p/old.md", "d/x/old.md", &old_abs).unwrap();
+        assert!(journal.confirmed.contains("b/one.md"));
+        let entry = &journal.entries["b/one.md"];
+        assert!(
+            !entry.minted.contains_key("x/old"),
+            "post-commit crash must collapse pending and prune retired x/old: {entry:?}"
+        );
+        assert_eq!(
+            entry.minted.get("d/x/old").map(String::as_str),
+            Some("d/x/old.md")
+        );
+        assert!(entry.pending.is_none());
+    }
+
+    /// PR #707 R2 older P1 (`relocate.rs:1743-1758,:1821,:2417`): an
+    /// already-journaled file taking a non-minting (`disambig_items`) rewrite
+    /// on retry must update its journal `post` digest so a later partial
+    /// failure keeps it classified as `confirmed` rather than demoting it to
+    /// `edited`.
+    #[test]
+    fn already_journaled_disambig_item_updates_post_on_partial_failure() {
+        let (_tmp, root) = corpus(&[
+            ("very-long-old/p/old.md", "# Old\n"),
+            ("medium/c/other.md", "# Unmoved Other\n"),
+            ("b/one.md", "[[p/old]]\n[[c/other]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        // Run 1: commits b/one.md (`[[x/old]]\n[[c/other]]\n`), aborts on b/two.md.
+        let err1 = relocate_inner(&root, &args("very-long-old/p", "d/x"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict1\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n[[c/other]]\n");
+
+        // Before Run 2: `very-long-old/p/c/other.md` (26 chars > 17 chars for
+        // `medium/c/other.md`) is added; before the move `[[c/other]]` still
+        // resolves to unmoved `medium/c/other.md`, while after the move
+        // `d/x/c/other.md` (14 chars) would shadow it — forcing a pure
+        // disambiguation rewrite `[[c/other]]` -> `[[medium/c/other]]` with
+        // empty `minted` (`disambig_items`), while `b/two.md` conflicts.
+        write(&root, "very-long-old/p/c/other.md", "# Moved Shadow\n");
+        let err2 = relocate_inner(&root, &args("very-long-old/p", "d/x"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict2\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n[[medium/c/other]]\n");
+
+        let old_abs = root.0.join("very-long-old/p");
+        let journal = read_move_journal(&root, "very-long-old/p", "d/x", &old_abs).unwrap();
+        assert!(
+            journal.confirmed.contains("b/one.md"),
+            "journaled disambig item must stay confirmed after partial failure: {journal:?}"
+        );
+        assert_eq!(
+            journal.entries["b/one.md"]
+                .minted
+                .get("x/old")
+                .map(String::as_str),
+            Some("d/x/old.md")
+        );
+    }
+
+    /// PR #707 R3 P1 (Option A fail-closed refusal): when an uncollapsed
+    /// `pending` transition alters `minted` (including a destination change on
+    /// an existing key) and an outside edit modifies the file before retry,
+    /// `read_move_journal` must fail closed naming the path and journal file
+    /// instead of silently guessing.
+    #[test]
+    fn uncollapsed_pending_with_outside_edit_fails_closed_when_minted_differs() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        let err1 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        write(&root, "x/old.md", "# Intruder\n");
+
+        // Run 2 commits `b/one.md` (`[[d/x/old]]`) and crashes before collapse.
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+                assert!(
+                    step != Step::Renaming,
+                    "simulated post-commit crash before rename"
+                );
+            });
+        }));
+        assert!(crash.is_err());
+
+        // Outside edit mutates `b/one.md` (`H2 -> H3`), making `live_hex`
+        // match neither `post` nor `pending.post`.
+        write(&root, "b/one.md", "[[d/x/old]]\n[[x/old]]\n");
+        let err = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        let msg = err.cause.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("b/one.md") && msg.contains(MOVE_JOURNAL_DIR),
+            "fail-closed refusal must name path and journal: {msg}"
+        );
+        assert!(root.0.join("a/p/old.md").exists());
+        assert_eq!(read(&root, "b/one.md"), "[[d/x/old]]\n[[x/old]]\n");
+
+        // Tightening #1: a pending destination change on an existing key also
+        // fails closed (full `BTreeMap` equality `M1' == M1`).
+        let dest_change = resolve_pending_state(
+            ".meridian/move-journal/test.json",
+            "b/one.md",
+            "h3",
+            "h1",
+            BTreeMap::from([("x/old".to_owned(), "d/x/old.md".to_owned())]),
+            Some(PendingTransition {
+                pre: Some("h1".to_owned()),
+                post: "h2".to_owned(),
+                minted: BTreeMap::from([("x/old".to_owned(), "e/x/old.md".to_owned())]),
+                retired: BTreeSet::new(),
+            }),
+        );
+        assert!(
+            dest_change.is_err(),
+            "dest change on existing key must fail closed"
+        );
+    }
+
+    /// PR #707 R3 P1 companion: when an uncollapsed `pending` transition
+    /// leaves `minted` identical (e.g. a non-minting `disambig_item` rewrite),
+    /// an outside edit before retry still admits cleanly as `edited`.
+    #[test]
+    fn uncollapsed_pending_with_outside_edit_admits_when_minted_unchanged() {
+        let (post, minted, confirmed) = resolve_pending_state(
+            ".meridian/move-journal/test.json",
+            "b/one.md",
+            "h3",
+            "h1",
+            BTreeMap::from([("x/old".to_owned(), "d/x/old.md".to_owned())]),
+            Some(PendingTransition {
+                pre: Some("h1".to_owned()),
+                post: "h2".to_owned(),
+                minted: BTreeMap::new(),
+                retired: BTreeSet::new(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(post, "h1");
+        assert!(!confirmed);
+        assert_eq!(minted.get("x/old").map(String::as_str), Some("d/x/old.md"));
+    }
+
+    /// PR #707 R4 P1 (`relocate.rs:116-122,:245-286`): an admitted outside-edited
+    /// resuming file (`H1_edit`) whose Run 2 upgrade crashes at
+    /// `Step::JournalWritten` (before `commit_unsynced`) must match
+    /// `pending.pre`, discard `pending`, stay `edited` with `M1`, and converge
+    /// cleanly on Run 3 instead of hitting a false-positive Option A refusal.
+    #[test]
+    fn outside_edited_resuming_file_survives_pre_commit_crash_via_pending_pre() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        let err1 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n");
+
+        // Outside edit produces `H1_edit` before Run 2, AND intruder creates
+        // `x/old.md` so Run 2 plans an upgrade `H1_edit -> H2` retiring `x/old`.
+        write(&root, "b/one.md", "[[x/old]]\n# note\n");
+        write(&root, "x/old.md", "# Intruder\n");
+
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+                assert!(
+                    step != Step::JournalWritten,
+                    "simulated crash after pre-commit journal write"
+                );
+            });
+        }));
+        assert!(crash.is_err());
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n# note\n");
+
+        // Run 3 sees `live_hex == pending.pre` (`H1_edit`), discards `pending`,
+        // classifies `edited` with `M1`, and upgrades `[[x/old]]` -> `[[d/x/old]]`.
+        let retry = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[d/x/old]]\n# note\n",
+            "untouched outside-edited resuming file must converge via pending.pre after crash"
+        );
+    }
+
+    /// PR #707 R5 P1 (`relocate.rs:204-219,:373-377`): operator edits setting
+    /// `"pending": null` (or `"pre": null` / `"retired": null`) must be treated
+    /// as absent while preserving committed `(post, minted)`, and a malformed
+    /// `"pending"` field must fail closed with `IoError` instead of silently
+    /// dropping the entry.
+    #[test]
+    fn pending_null_clears_transition_and_malformed_pending_fails_closed() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        let err1 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        write(&root, "x/old.md", "# Intruder\n");
+
+        // Sub-case A: `"pre": null` and `"retired": null` parse as `None` / empty.
+        let null_fields = serde_json::json!({
+            "pending": {
+                "pre": null,
+                "post": "h2",
+                "minted": { "d/x/old": "d/x/old.md" },
+                "retired": null
+            }
+        });
+        let null_obj = null_fields.as_object().unwrap();
+        let parsed = parse_pending_transition("j.json", "b/one.md", null_obj)
+            .unwrap()
+            .expect("pending with null pre/retired parses as valid");
+        assert!(parsed.pre.is_none());
+        assert!(parsed.retired.is_empty());
+
+        // Sub-case B: malformed `"pending"` fails closed instead of silently
+        // stripping `b/one.md`'s committed `minted` entry.
+        let jpath = root.0.join(move_journal_rel("a/p/old.md", "d/x/old.md"));
+        let mut bad_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&jpath).unwrap()).unwrap();
+        bad_val["entries"]["b/one.md"]["pending"] = serde_json::json!("typo");
+        std::fs::write(&jpath, bad_val.to_string()).unwrap();
+
+        let err_bad = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap_err();
+        assert_eq!(err_bad.code, ErrorCode::IoError);
+        let bad_msg = err_bad.cause.as_deref().unwrap_or("");
+        assert!(
+            bad_msg.contains("b/one.md") && bad_msg.contains(MOVE_JOURNAL_DIR),
+            "malformed pending must fail closed naming path and journal: {bad_msg}"
+        );
+        assert!(root.0.join("a/p/old.md").exists());
+
+        // Sub-case C: operator clears `"pending"` with `"pending": null`
+        // (e.g. `jq '.entries[p].pending = null'`) — committed `minted` stays
+        // intact and upgrades `[[x/old]]` -> `[[d/x/old]]`.
+        let mut null_val = bad_val;
+        null_val["entries"]["b/one.md"]["pending"] = serde_json::Value::Null;
+        std::fs::write(&jpath, null_val.to_string()).unwrap();
+
+        let retry = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[d/x/old]]\n",
+            "pending: null must preserve committed minted and upgrade [[x/old]] -> [[d/x/old]]"
+        );
     }
 }

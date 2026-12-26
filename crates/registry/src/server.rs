@@ -1359,7 +1359,7 @@ fn warm_beside(
         let tx = tx.clone();
         let stopping = Arc::clone(&cancel);
         handles.push(thread::spawn(move || {
-            let _watch = fs::caller::watch(move || {
+            let _watch = fs::caller::watch_flag(move || {
                 stopping
                     .load(Ordering::SeqCst)
                     .then_some(fs::caller::Gone::Stopping)
@@ -1579,6 +1579,12 @@ pub struct RunningServer {
     /// and any detached `DuckDB` file handles atomically without running C++
     /// atexit destructors under the live `DuckDB` thread.
     sql_preopen_detached: bool,
+    /// True when non-handover `stop()` timed out draining foreground SQL reads,
+    /// `sql_compact`, or closing `sql_stores`: like `sql_preopen_detached`,
+    /// `stop()` keeps the singleton flock held and `stop_process()` exits via
+    /// `_exit(0)` so the kernel releases both the singleton flock and any
+    /// still-open `DuckDB` locks atomically.
+    sql_stop_detached: bool,
     saver: Option<JoinHandle<()>>,
     registry: Arc<Registry>,
     socket_path: PathBuf,
@@ -1966,6 +1972,7 @@ impl RunningServer {
             prewarm: Some(prewarm),
             sql_preopen,
             sql_preopen_detached: false,
+            sql_stop_detached: false,
             saver: Some(saver),
             registry,
             socket_path: config.socket_path,
@@ -2044,7 +2051,7 @@ impl RunningServer {
         // is settled after the stop.
         self.stop();
         before_exit();
-        if !self.handed_over() && !self.sql_preopen_detached {
+        if !self.handed_over() && !self.sql_preopen_detached && !self.sql_stop_detached {
             return;
         }
         self.registry.abort_residency_store();
@@ -2070,8 +2077,41 @@ impl RunningServer {
         self.shutdown.store(true, Ordering::SeqCst);
         self.detect_workers.stop();
         self.stop_serving();
-        if !self.sql_preopen_detached {
+        if !self.handed_over() && !self.sql_preopen_detached {
+            self.drain_and_close_sql_for_stop();
+        }
+        if !self.sql_preopen_detached && !self.sql_stop_detached {
             self.succession.release_singleton();
+        }
+    }
+
+    /// Drain foreground SQL reads and `sql_compact`, then close all open
+    /// `sql_stores` BEFORE releasing the singleton flock on a non-handover
+    /// stop (`stop-releases-singleton-first`), so a replacement daemon never
+    /// acquires the singleton while this process still holds `DuckDB` file
+    /// locks. If any reader, compaction, or in-use handle remains past the
+    /// bound, marks `sql_stop_detached` so the singleton stays held until
+    /// process exit.
+    fn drain_and_close_sql_for_stop(&mut self) {
+        let _sql_read_drain = self.registry.begin_sql_read_drain();
+        let deadline = Instant::now() + self.drain_cold_builds;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let remaining_readers = self.succession.wait_reading_drained(rem);
+        while self.registry.sql_compaction().is_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if remaining_readers > 0 || self.registry.sql_compaction().is_running() {
+            self.sql_stop_detached = true;
+            timing::say!(
+                "registry: shutdown while sql reads ({remaining_readers}) or compaction remain active; keeping singleton until exit"
+            );
+            return;
+        }
+        if !self.registry.close_sql_stores_for_stop(deadline) {
+            self.sql_stop_detached = true;
+            timing::say!(
+                "registry: shutdown while sql stores remain active; keeping singleton until exit"
+            );
         }
     }
 
@@ -2563,12 +2603,6 @@ fn ensure_detect_worker(
                 ring: Arc::clone(&worker_ring),
                 workers: Arc::clone(&worker_pool),
             };
-            let stopping = Arc::clone(&worker_shutdown);
-            let quiescing = Arc::clone(&worker_succession);
-            let _watch = fs::caller::watch(move || {
-                (stopping.load(Ordering::SeqCst) || quiescing.quiescing())
-                    .then_some(fs::caller::Gone::Stopping)
-            });
             loop {
                 if worker_shutdown.load(Ordering::SeqCst)
                     || worker_succession.handed()
@@ -2576,17 +2610,34 @@ fn ensure_detect_worker(
                 {
                     break;
                 }
-                if !worker_succession.quiescing()
-                    && let Err(e) = worker_ring.detect_unless(&worker_ws, &worker_reg, || {
-                        worker_shutdown.load(Ordering::SeqCst) || worker_succession.quiescing()
-                    })
-                    && !worker_shutdown.load(Ordering::SeqCst)
-                    && !worker_succession.quiescing()
-                {
-                    timing::say!(
-                        "registry: watch reconcile ({}): {e:?}",
-                        worker_ws.0.display()
-                    );
+                if !worker_succession.quiescing() {
+                    // Per-pass `caller::watch` so an abandoned handover's
+                    // `quiescing()` never latches `Gone::Stopping` across
+                    // `resume_all` (PR #715 R1 P1 #1), and disconnecting the
+                    // last subscriber aborts an in-flight floor pass promptly
+                    // without acquiring `.meridian/write.lock` (P1 #2).
+                    let stopping = Arc::clone(&worker_shutdown);
+                    let quiescing = Arc::clone(&worker_succession);
+                    let ring_watch = Arc::clone(&worker_ring);
+                    let _watch = fs::caller::watch(move || {
+                        (stopping.load(Ordering::SeqCst)
+                            || quiescing.quiescing()
+                            || !ring_watch.has_subscribers())
+                        .then_some(fs::caller::Gone::Stopping)
+                    });
+                    if let Err(e) = worker_ring.detect_unless(&worker_ws, &worker_reg, || {
+                        worker_shutdown.load(Ordering::SeqCst)
+                            || worker_succession.quiescing()
+                            || !worker_ring.has_subscribers()
+                    }) && !worker_shutdown.load(Ordering::SeqCst)
+                        && !worker_succession.quiescing()
+                        && worker_ring.has_subscribers()
+                    {
+                        timing::say!(
+                            "registry: watch reconcile ({}): {e:?}",
+                            worker_ws.0.display()
+                        );
+                    }
                 }
                 if worker_shutdown.load(Ordering::SeqCst)
                     || worker_succession.handed()
@@ -4679,26 +4730,20 @@ fn dispatch_read(
             if cursor.is_some() {
                 check_anchor(&registry.ring(ws))?;
             }
-            // On an unprimed cold workspace, enter the §3.2 cold gate BEFORE
-            // taking `SubGuard` (`registry.subscribe(ws)`): while the drawer
-            // warms, refused `corpus_warming` callers never advertise
-            // `needs_handover()` on an unprimed ring or stamp
+            // On an already-primed workspace, claim `SubGuard` atomically under
+            // the `rings` lock so the reaper cannot evict the ring between the
+            // primed check and the claim. On an unprimed cold workspace, enter
+            // the §3.2 cold gate BEFORE taking `SubGuard` (`registry.subscribe`):
+            // while the drawer warms, refused `corpus_warming` callers never
+            // advertise `needs_handover()` on an unprimed ring or stamp
             // `last_unsubscribed` (60 s frame retention) on drop, and never
             // block on `cycle_gate` or run a duplicate full-corpus snapshot.
-            if !registry.has_primed_ring(ws) {
+            let guard = if let Some(guard) = registry.subscribe_if_primed(ws) {
+                guard
+            } else {
                 cold_gate_wire(registry, ws)?;
-            }
-            // The claim is taken HERE, at fetch, under the rings map lock
-            // (`Registry::subscribe`) — linearized against the reaper's
-            // decide-and-remove, so from this line the workspace is
-            // reaper-exempt (U20b) and the ring cannot be orphaned under the
-            // prime below or before the ack renders. Subscribing in
-            // `push_loop` instead left a window between the acked `sub` and
-            // the loop's own subscribe that the reaper could win (CI run
-            // 31276217830, deterministic on the 2-core runner); a bare
-            // fetch-then-claim left the same window one level down. A refused
-            // `sub` drops the guard on return — the transient claim releases.
-            let guard = registry.subscribe(ws);
+                registry.subscribe(ws)
+            };
             let ring = Arc::clone(guard.ring());
             check_anchor(&ring)?;
             // Prime before ack: first reconcile adopts baseline silently;
@@ -8714,6 +8759,165 @@ mod read_during_batch_apply_tests {
         server.shutdown();
     }
 
+    fn parse_slow_op_duration_us(line: &str) -> u64 {
+        line.split_whitespace()
+            .find_map(|tok| tok.strip_prefix("duration_us="))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("missing duration_us= in slow op line: {line}"))
+    }
+
+    fn parse_slow_op_phase_us(line: &str, name: &str) -> Option<u64> {
+        let prefix = format!("{name}=");
+        let rest = line.split_whitespace().find_map(|tok| {
+            let tok = tok.trim_start_matches("phases_us[").trim_end_matches(']');
+            tok.strip_prefix(&prefix)
+        })?;
+        rest.split('x').next().unwrap_or(rest).parse::<u64>().ok()
+    }
+
+    /// A non-pin splice whose pre-lock `stage_batch` (temp write + fsync) is
+    /// slow must log that time under its own `write.stage` phase and name each
+    /// pre-lock step (`write.resolve`, `write.load`, `write.middleware`,
+    /// `write.check`, `write.stage`) so the slow-op line accounts for its whole
+    /// duration outside `flock.hold.door`.
+    #[test]
+    fn slow_op_splice_logs_stage_batch_and_prelock_phases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(&tmp, &[("note.md", "# Note\n\nv1\n")]);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let obj: Map<String, Value> = serde_json::from_value(json!({
+            "id": 1,
+            "op": "splice",
+            "path": "note.md",
+            "actor": "stage-timing-test",
+            "force": true,
+            "edits": [{
+                "target": {"hpath": [{"h": "Note"}]},
+                "edit": {"match": {"old": "v1", "new": "v2"}},
+            }],
+        }))
+        .unwrap();
+        let (resp, _) = fs::with_on_stage_file(
+            |_| std::thread::sleep(Duration::from_millis(150)),
+            || serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None),
+        );
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp.ok, "splice succeeded: {resp:?}");
+        let line = lines
+            .iter()
+            .find(|l| l.contains("slow op splice"))
+            .unwrap_or_else(|| panic!("expected slow op splice line: {lines:?}"));
+        eprintln!("SPLICE_SLOW_OP_LINE {line}");
+
+        for phase in [
+            "write.resolve=",
+            "write.load=",
+            "write.middleware=",
+            "write.check=",
+            "write.stage=",
+            "flock.hold.door=",
+        ] {
+            assert!(
+                line.contains(phase),
+                "slow op splice missing {phase}: {line}"
+            );
+        }
+
+        let duration_us = parse_slow_op_duration_us(line);
+        let stage_us = parse_slow_op_phase_us(line, "write.stage")
+            .unwrap_or_else(|| panic!("write.stage missing from {line}"));
+        let flock_us = parse_slow_op_phase_us(line, "flock.hold.door")
+            .unwrap_or_else(|| panic!("flock.hold.door missing from {line}"));
+        assert!(
+            stage_us >= 140_000,
+            "write.stage ({stage_us}us) must capture the 150ms stage_batch stall: {line}"
+        );
+        assert!(
+            stage_us <= duration_us,
+            "write.stage ({stage_us}us) must not exceed duration_us ({duration_us}us): {line}"
+        );
+        assert!(
+            flock_us + 100_000 < duration_us,
+            "flock.hold.door ({flock_us}us) must exclude pre-lock stage_batch stall (duration_us={duration_us}us): {line}"
+        );
+        server.shutdown();
+    }
+
+    /// A guarded `create` whose pre-lock staging (`stage_create_if_parent_exists`)
+    /// is slow logs its pre-lock steps (`write.resolve`, `write.middleware`,
+    /// `write.check`, `write.stage`) outside `flock.hold.door`.
+    #[test]
+    fn slow_op_create_logs_prelock_phases_including_stage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = write_ws(&tmp, &[("seed.md", "# Seed\n\nbody\n")]);
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.warm_or_build(&ws).unwrap();
+
+        slow_op_test::THRESHOLD.with(|t| t.set(Some(Duration::ZERO)));
+        slow_op_test::LINES.with(|l| l.borrow_mut().clear());
+        let mut armed = None;
+        let obj: Map<String, Value> = serde_json::from_value(json!({
+            "id": 2,
+            "op": "create",
+            "path": "born.md",
+            "actor": "stage-timing-test",
+            "body": "# Born\n\nhello\n",
+        }))
+        .unwrap();
+        let (resp, _) = fs::with_on_stage_file(
+            |_| std::thread::sleep(Duration::from_millis(150)),
+            || serve_wire(reg, Some(&ws), &mut armed, &obj, Rev::V3, None),
+        );
+        slow_op_test::THRESHOLD.with(|t| t.set(None));
+        let lines = slow_op_test::LINES.with(|l| l.borrow().clone());
+        assert!(resp.ok, "create succeeded: {resp:?}");
+        let line = lines
+            .iter()
+            .find(|l| l.contains("slow op create"))
+            .unwrap_or_else(|| panic!("expected slow op create line: {lines:?}"));
+        eprintln!("CREATE_SLOW_OP_LINE {line}");
+
+        for phase in [
+            "write.resolve=",
+            "write.middleware=",
+            "write.check=",
+            "write.stage=",
+            "flock.hold.door=",
+        ] {
+            assert!(
+                line.contains(phase),
+                "slow op create missing {phase}: {line}"
+            );
+        }
+
+        let duration_us = parse_slow_op_duration_us(line);
+        let stage_us = parse_slow_op_phase_us(line, "write.stage")
+            .unwrap_or_else(|| panic!("write.stage missing from {line}"));
+        let flock_us = parse_slow_op_phase_us(line, "flock.hold.door")
+            .unwrap_or_else(|| panic!("flock.hold.door missing from {line}"));
+        assert!(
+            stage_us >= 140_000,
+            "write.stage ({stage_us}us) must capture the 150ms pre-lock stage stall: {line}"
+        );
+        assert!(
+            stage_us <= duration_us,
+            "write.stage ({stage_us}us) must not exceed duration_us ({duration_us}us): {line}"
+        );
+        assert!(
+            flock_us + 100_000 < duration_us,
+            "flock.hold.door ({flock_us}us) must exclude pre-lock stage stall (duration_us={duration_us}us): {line}"
+        );
+        server.shutdown();
+    }
+
     /// A record-only splice tolerates a failed watcher without a sweep.
     /// A world guard needs a fresh observation even when the watcher fails.
     #[test]
@@ -10517,6 +10721,45 @@ mod read_during_batch_apply_tests {
         server.shutdown();
     }
 
+    /// Row 6 (`stop-releases-singleton-first P1`): if an in-use `SqlStore`
+    /// remains held past `drain_cold_builds` during a non-handover `stop()`,
+    /// `stop()` must keep the singleton flock held (`sql_stop_detached = true`)
+    /// rather than exposing a `DuckDB` lock conflict to a replacement daemon.
+    #[test]
+    fn non_handover_stop_keeps_singleton_when_sql_store_held_past_bound() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::for_cache_root(tmp.path().join("cache"));
+        cfg.socket_path = tmp.path().join("registry.sock");
+        cfg.state_path = tmp.path().join("state.json");
+        cfg.drain_cold_builds = Duration::from_millis(120);
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(&ws_dir).unwrap();
+
+        let mut server = RunningServer::start(cfg.clone()).unwrap();
+        server.registry.register(&ws);
+        let held = server.registry.sql_store(&ws).unwrap();
+
+        server.stop();
+        assert!(
+            server.sql_stop_detached,
+            "stop() must mark sql_stop_detached when a SqlStore stays held past bound"
+        );
+        let reg_dir = cfg.registry_dir().to_path_buf();
+        assert!(
+            cache::DrawerLock::try_acquire(&reg_dir).unwrap().is_none(),
+            "singleton flock must remain held while an in-use SqlStore is still open"
+        );
+
+        drop(held);
+        drop(server);
+        assert!(
+            cache::DrawerLock::try_acquire(&reg_dir).unwrap().is_some(),
+            "singleton flock releases once server drops"
+        );
+    }
+
     /// `spawn_sql_preopen` must retry on transient `sql_stores` lock contention
     /// (`WouldBlock`) while not shutting down, instead of permanently dropping
     /// the workspace on a single collision with `open_sql_workspaces()` or a
@@ -10594,6 +10837,106 @@ mod read_during_batch_apply_tests {
             "spawn_sql_preopen must exit promptly on shutdown even while sql_stores is held"
         );
         drop(held_lock);
+    }
+
+    /// PR #710 R1 P1 #1: `close_sql_stores_for_stop` must call
+    /// `prepare_close_without_checkpoint()` on dirty/`checkpoint_failed` stores
+    /// before dropping them so non-handover stop never runs an unbounded
+    /// implicit `DuckDB` shutdown checkpoint while holding the singleton flock,
+    /// and the committed WAL stays intact on disk for the next daemon.
+    #[test]
+    fn close_sql_stores_for_stop_skips_shutdown_checkpoint_on_dirty_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::for_cache_root(tmp.path().join("cache"));
+        cfg.socket_path = tmp.path().join("registry.sock");
+        cfg.state_path = tmp.path().join("state.json");
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(&ws_dir).unwrap();
+
+        let reg = crate::Registry::new(
+            crate::state::StateStore::new(cfg.state_path.clone()),
+            cfg.cache_root.clone(),
+            Vec::new(),
+        );
+        reg.register(&ws);
+        let db_file = cache::drawer_dir(&cfg.cache_root, &ws).join(view::store::SQL_CACHE_FILENAME);
+        let wal_file = PathBuf::from(format!("{}.wal", db_file.display()));
+
+        {
+            let store = reg.sql_store(&ws).unwrap();
+            let guard = store.lock().unwrap();
+            guard
+                .connection()
+                .execute_batch(
+                    "CREATE TABLE stop_dirty (v BIGINT); INSERT INTO stop_dirty VALUES (77);",
+                )
+                .unwrap();
+        }
+        let wal_before = std::fs::metadata(&wal_file)
+            .expect("WAL exists before stop close")
+            .len();
+        assert!(wal_before > 0, "WAL must be non-empty before stop close");
+
+        assert!(
+            reg.close_sql_stores_for_stop(Instant::now() + Duration::from_secs(5)),
+            "idle dirty store must close cleanly within deadline"
+        );
+        let wal_after = std::fs::metadata(&wal_file).ok().map(|m| m.len());
+        assert!(
+            wal_after.is_some_and(|len| len > 0),
+            "close_sql_stores_for_stop must skip shutdown checkpoint on dirty store (WAL intact), got wal_after={wal_after:?}"
+        );
+
+        let reopened = view::store::SqlStore::open_limited(&db_file, None).unwrap();
+        let val: i64 = reopened
+            .connection()
+            .query_row("SELECT v FROM stop_dirty", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, 77, "reopening must replay WAL and keep committed row");
+    }
+
+    /// PR #710 R1 P1 #2: when foreground reader drain times out in
+    /// `drain_and_close_sql_for_stop`, `stop()` must set `sql_stop_detached`
+    /// and return immediately without calling `close_sql_stores_for_stop`.
+    #[test]
+    fn non_handover_stop_skips_closing_sql_stores_after_reader_drain_timeout() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::for_cache_root(tmp.path().join("cache"));
+        cfg.socket_path = tmp.path().join("registry.sock");
+        cfg.state_path = tmp.path().join("state.json");
+        cfg.drain_cold_builds = Duration::from_millis(80);
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(&ws_dir).unwrap();
+
+        let mut server = RunningServer::start(cfg.clone()).unwrap();
+        server.registry.register(&ws);
+        // Open an idle SqlStore (drop our Arc so strong_count == 1).
+        drop(server.registry.sql_store(&ws).unwrap());
+        assert!(server.registry.open_sql_store(&ws).is_some());
+
+        // Hold an active foreground reader past `drain_cold_builds`.
+        let held_reader = server.succession.enter_held();
+        server.stop();
+        assert!(
+            server.sql_stop_detached,
+            "stop() must mark sql_stop_detached when reader drain times out"
+        );
+        assert!(
+            server.registry.open_sql_store(&ws).is_some(),
+            "drain_and_close_sql_for_stop must return immediately after reader drain timeout without closing idle sql_stores"
+        );
+
+        let reg_dir = cfg.registry_dir().to_path_buf();
+        assert!(
+            cache::DrawerLock::try_acquire(&reg_dir).unwrap().is_none(),
+            "singleton flock must remain held when sql_stop_detached is set"
+        );
+        drop(held_reader);
+        drop(server);
     }
 }
 
@@ -10897,5 +11240,176 @@ mod push_loop_floor_tests {
             !ring.is_detect_worker_running(),
             "detect worker slot must be clear after shutdown drains"
         );
+    }
+
+    /// Regression for PR #715 R1 P1 #1: an abandoned handover (`quiesce` raised,
+    /// successor disconnects before `adopted`, `resume_all` clears `quiesce`)
+    /// must NOT leave the detect worker's `fs::caller::watch` latched at
+    /// `Gone::Stopping` — a subsequent outside edit must still be detected and
+    /// delivered to the live subscriber.
+    #[test]
+    fn abandoned_handover_still_delivers_subsequent_outside_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let mut sub = Conn::open(&sock);
+        assert_eq!(
+            sub.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
+            json!(true)
+        );
+        assert_eq!(sub.call(&json!({"op": "sub"}))["ok"], json!(true));
+
+        // Probe warm and subscribed sets so our dying successor gets `grant: true`.
+        let told = Conn::open(&sock).call(&json!({"op": "handover", "warm": [], "primed": []}));
+        assert_eq!(told["grant"], json!(false), "{told}");
+        let warm = told["warm"].clone();
+        let primed: Vec<Value> = told["subscribed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["workspace"].clone())
+            .collect();
+        assert_eq!(primed.len(), 1, "expected 1 subscribed workspace: {told}");
+
+        // Park the floor pass inside `Registry::backstop` (before `backstop_movers`).
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered_tx, release_rx));
+        reg.ring(&ws).expire_detect_clocks_for_test();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("floor pass must enter Registry::backstop");
+
+        // Start a real handover from a successor that drops without sending `adopted`.
+        let sock_for_ho = sock.clone();
+        let handover = std::thread::spawn(move || {
+            let mut dying = Conn::open(&sock_for_ho);
+            let granted = dying.call(&json!({
+                "op": "handover",
+                "warm": warm,
+                "primed": primed,
+            }));
+            assert_eq!(granted["grant"], json!(true), "{granted}");
+            drop(dying);
+        });
+
+        // Wait until the handover has raised `quiesce`, then wait past
+        // `fs::caller::LOOK_EVERY` (50 ms) before releasing `backstop` so
+        // `backstop_movers`'s `caller::check()` polls `quiescing() == true`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.succession.quiescing() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            server.succession.quiescing(),
+            "handover must raise quiesce while backstop holds cycle_gate"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = release_tx.send(());
+
+        handover.join().unwrap();
+
+        // Wait for `resume_all` to clear `quiesce`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.succession.quiescing() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !server.succession.quiescing(),
+            "abandoned handover must clear quiesce via resume_all"
+        );
+        assert!(!server.handed_over(), "abandoned handover must not commit");
+
+        // Write an outside edit after `resume_all`; the live subscriber must be told.
+        std::fs::write(ws.join("after_abandon.md"), "# After\n\noutside edit\n").unwrap();
+        sub.set_read_timeout(Duration::from_secs(3));
+        let frame = sub.read_frame().unwrap_or_else(|e| {
+            panic!("outside edit after abandoned handover was not delivered: {e}")
+        });
+        assert!(frame["delta"].is_object(), "{frame}");
+        let paths: Vec<&str> = frame["delta"]["files"]
+            .as_array()
+            .expect("delta.files")
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"after_abandon.md"),
+            "expected after_abandon.md after resume_all: {frame}"
+        );
+
+        server.shutdown();
+    }
+
+    /// Regression for PR #715 R1 P1 #2: when the last subscriber disconnects
+    /// while `mrd-detect` is mid-floor-pass, the orphaned worker aborts cleanly
+    /// without advancing the ring or touching `.meridian/write.lock`.
+    #[test]
+    fn detect_worker_aborts_cleanly_when_last_subscriber_disconnects_mid_floor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let mut sub = Conn::open(&sock);
+        assert_eq!(
+            sub.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
+            json!(true)
+        );
+        assert_eq!(sub.call(&json!({"op": "sub"}))["ok"], json!(true));
+        let ring = reg.ring(&ws);
+        let seq_before = ring.seq();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered_tx, release_rx));
+        ring.expire_detect_clocks_for_test();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("floor pass must enter Registry::backstop");
+
+        // Disconnect the only subscriber and stage an external disk edit while
+        // the floor pass is parked.
+        drop(sub);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ring.has_subscribers() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!ring.has_subscribers());
+        std::fs::write(ws.join("orphan.md"), "# Orphan\n\nafter unsubscribe\n").unwrap();
+
+        // Wait past `fs::caller::LOOK_EVERY` (50 ms) and release the floor pass.
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ring.is_detect_worker_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !ring.is_detect_worker_running(),
+            "orphaned detect worker must exit promptly after last subscriber left"
+        );
+        assert_eq!(
+            ring.seq(),
+            seq_before,
+            "orphaned detect worker must not reconcile or advance ring after unsubscribe"
+        );
+
+        server.shutdown();
     }
 }

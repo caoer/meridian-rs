@@ -1161,6 +1161,17 @@ pub struct SpliceOutcome {
     pub candidate: Option<String>,
 }
 
+/// Run `f`, charged to the slow-op ledger as `name`, stopping the phase
+/// before returning on both success and failure so a slow refusal still
+/// accounts for its time without leaking into downstream error handlers.
+#[inline]
+fn timed_op<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+    let phase = timing::op::phase(name);
+    let out = f();
+    phase.stop();
+    out
+}
+
 /// The single `splice → commit` choke-point. Strict-decoded edits →
 /// §5.1-ordered validation → the commit seam ([`commit_batch`]: validate →
 /// `fs::apply_batch` → Delta emission) — one exchange, one reparse, one root
@@ -1230,7 +1241,9 @@ pub fn splice_until(
     let mut door = door_cache(root, supplied);
     door.deadline = deadline;
     door.check_deadline()?;
-    let armed_snapshot = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0);
+    let armed_snapshot = timed_op("write.resolve", || {
+        crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0)
+    });
 
     // C1 Option 1 (SA R2714, Units 5 & 6): every non-pin splice — with or
     // without armed middleware — runs load, validation, guards, middleware
@@ -1973,7 +1986,9 @@ fn splice_commit_only_lock(
         door.check_deadline()?;
         let mut armed_snapshot = match initial_law.take() {
             Some(law) => law,
-            None => crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0),
+            None => timed_op("write.resolve", || {
+                crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0)
+            }),
         };
 
         // Non-blocking fast-fail for a stale `if_root` on daemon doors
@@ -1981,209 +1996,228 @@ fn splice_commit_only_lock(
         // the tree flock).
         door.refuse_stale_root(guards)?;
 
-        let doc = load_doc(root, &args.path).map_err(with_guard_precedence)?;
-        preflight_receipt_anchor(root, args.receipt.as_ref()).map_err(with_guard_precedence)?;
+        let (
+            doc,
+            mut effective_edits,
+            mut born,
+            bypassed,
+            mut before_facts,
+            mut batch,
+            mut sealed,
+            mut after_doc,
+        ) = timed_op("write.load", || -> Result<_, Box<ErrorBody>> {
+            let doc = load_doc(root, &args.path)?;
+            preflight_receipt_anchor(root, args.receipt.as_ref())?;
 
-        let (mut effective_edits, mut born) = if args.plan_edits.is_empty() {
-            let n = args.edits.len();
-            (args.edits.clone(), vec![None; n])
-        } else {
-            let lowered =
-                crate::plan::lower(&doc, &args.plan_edits).map_err(with_guard_precedence)?;
-            (lowered.edits, lowered.born)
-        };
+            let (mut effective_edits, born) = if args.plan_edits.is_empty() {
+                let n = args.edits.len();
+                (args.edits.clone(), vec![None; n])
+            } else {
+                let lowered = crate::plan::lower(&doc, &args.plan_edits)?;
+                (lowered.edits, lowered.born)
+            };
 
-        let demands = crate::guard::coverage_gate(
-            args.origin,
-            args.force,
-            &doc,
-            &args.path,
-            &args.plan_edits,
-            &effective_edits,
-            &args.premises,
-            args.if_root.is_some(),
-            || in_hash_domain(root, &args.path),
-        )
+            let demands = crate::guard::coverage_gate(
+                args.origin,
+                args.force,
+                &doc,
+                &args.path,
+                &args.plan_edits,
+                &effective_edits,
+                &args.premises,
+                args.if_root.is_some(),
+                || in_hash_domain(root, &args.path),
+            )?;
+
+            // Pre-check any file-leaf premise targeting `args.path` directly
+            // against the bytes we just loaded — zero tree lock, zero memo lock,
+            // and catches stale file tokens before per-edit CAS.
+            preflight_target_file_premises(root, &args.premises, &args.path, doc.raw.as_bytes())?;
+
+            let bypassed =
+                crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)?;
+
+            let (model_edits, before_facts) =
+                model_edits_and_before_facts(&doc, &effective_edits, &args.path)?;
+
+            // `if_root` is checked explicitly against the commit-instant chain head
+            // under the lock below; prep validates targets/edits/node-revs alone.
+            let batch = model::SpliceRequest {
+                if_root: None,
+                edits: model_edits,
+                engine: None,
+            };
+
+            let sealed = match model::validate_batch(&doc, None, &batch, None) {
+                model::SpliceVerdict::Validated(b) => b,
+                refused => {
+                    return Err(verdict_to_wire(
+                        &refused,
+                        &effective_edits,
+                        &doc,
+                        &args.path,
+                    ));
+                }
+            };
+
+            let after_doc = build_after_doc(&sealed, &args.path);
+            Ok((
+                doc,
+                effective_edits,
+                born,
+                bypassed,
+                before_facts,
+                batch,
+                sealed,
+                after_doc,
+            ))
+        })
         .map_err(with_guard_precedence)?;
 
-        // Pre-check any file-leaf premise targeting `args.path` directly
-        // against the bytes we just loaded — zero tree lock, zero memo lock,
-        // and catches stale file tokens before per-edit CAS.
-        preflight_target_file_premises(root, &args.premises, &args.path, doc.raw.as_bytes())
-            .map_err(with_guard_precedence)?;
-
-        let bypassed =
-            crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)
-                .map_err(with_guard_precedence)?;
-
-        let (model_edits, mut before_facts) =
-            model_edits_and_before_facts(&doc, &effective_edits, &args.path)
-                .map_err(with_guard_precedence)?;
-
-        // `if_root` is checked explicitly against the commit-instant chain head
-        // under the lock below; prep validates targets/edits/node-revs alone.
-        let mut batch = model::SpliceRequest {
-            if_root: None,
-            edits: model_edits,
-            engine: None,
-        };
-
-        let mut sealed = match model::validate_batch(&doc, None, &batch, None) {
-            model::SpliceVerdict::Validated(b) => b,
-            refused => {
-                return Err(with_guard_precedence(verdict_to_wire(
-                    &refused,
-                    &effective_edits,
-                    &doc,
-                    &args.path,
-                )));
-            }
-        };
-
-        let mut after_doc = build_after_doc(&sealed, &args.path);
         let placeholder_root = Root(String::new());
 
         // C1 Unit 6: middleware runs OUTSIDE the tree flock against the
         // pre-lock snapshot (using the resident query store for `ctx.sql` when
         // available). Commit-lock re-validation below verifies that neither
         // `ctx.sql`'s chain head nor any read/emitted file moved.
-        let mw = run_door_middleware(
-            root,
-            &armed_snapshot.law,
-            &args.path,
-            args.actor.as_deref(),
-            args.force,
-            &args.fields,
-            &doc,
-            &placeholder_root,
-            &mut effective_edits,
-            &mut born,
-            &mut batch,
-            &mut sealed,
-            &mut after_doc,
-            &mut before_facts,
-            door,
-        )
+        let mw = timed_op("write.middleware", || {
+            run_door_middleware(
+                root,
+                &armed_snapshot.law,
+                &args.path,
+                args.actor.as_deref(),
+                args.force,
+                &args.fields,
+                &doc,
+                &placeholder_root,
+                &mut effective_edits,
+                &mut born,
+                &mut batch,
+                &mut sealed,
+                &mut after_doc,
+                &mut before_facts,
+                door,
+            )
+        })
         .map_err(with_guard_precedence)?;
 
-        strip_fp_candidate(
-            &doc,
-            &placeholder_root,
-            &args.path,
-            &before_facts,
-            &mut batch,
-            &mut sealed,
-            &mut after_doc,
-        )
-        .map_err(with_guard_precedence)?;
-
-        translate_stored_candidate(
-            &doc,
-            &placeholder_root,
-            &args.path,
-            &before_facts,
-            &mut batch,
-            &mut sealed,
-            &mut after_doc,
-        )
-        .map_err(with_guard_precedence)?;
-
-        lock_artifact_guard(&doc, after_doc.document(), None, &args.path)
-            .map_err(with_guard_precedence)?;
-        let self_set = self_set_rows(&mw.self_keys, after_doc.document());
-
-        let armed_edits = simulate_armed_edits(
-            after_doc.document(),
-            &effective_edits,
-            &before_facts,
-            &born,
-            &sealed,
-        )
-        .map_err(with_guard_precedence)?;
-
-        if let Some(refusal) = crate::check_write::verdict(
-            &doc,
-            after_doc.document(),
-            &conformance_target(root, &args.path),
-            args.actor.as_deref().unwrap_or_default(),
-            args.now.as_deref().unwrap_or_default(),
-        )
-        .refuse
-        {
-            return Err(with_guard_precedence(conformance_to_wire(
-                &refusal, &args.path,
-            )));
-        }
-
-        let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
-        let gate_pass = crate::gate::gate_write_with_law(
-            &armed_snapshot.law,
-            &doc,
-            after_doc.document(),
-            &batch.edits,
-            policy::ChangeOp::Splice,
-            args.actor.as_deref(),
-            args.force,
-            after_doc.document(),
-        )
-        .map_err(with_guard_precedence)?;
-        verdicts.extend(gate_pass.verdicts);
-        verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
-
-        // Validate secondary middleware members and gate secondary births
-        // OUTSIDE the tree flock — same single-form pipeline per member.
-        let mut mw_entries: Vec<SetEntryState> = Vec::new();
-        if !mw.members.is_empty() {
-            let member_args = SpliceSetArgs {
-                id: args.id,
-                files: mw.members.clone(),
-                origin: crate::guard::Origin::InProcess,
-                actor: args.actor.clone(),
-                now: args.now.clone(),
-                receipt: None,
-                if_root: None,
-                premises: Vec::new(),
-                dry: args.dry,
-                force: false,
-            };
-            for file in &member_args.files {
-                let member_snap =
-                    crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &file.path.0);
-                armed_snapshot.absorb_inputs(&member_snap);
-                #[cfg(test)]
-                run_before_validate_set_member();
-                let entry = validate_set_member(
-                    root,
-                    &member_args,
-                    file,
+        let (self_set, armed_edits, verdicts, mw_entries) =
+            timed_op("write.check", || -> Result<_, Box<ErrorBody>> {
+                strip_fp_candidate(
+                    &doc,
                     &placeholder_root,
-                    &[],
-                    &mut verdicts,
-                    None,
-                    Some(&member_snap.law),
+                    &args.path,
+                    &before_facts,
+                    &mut batch,
+                    &mut sealed,
+                    &mut after_doc,
+                )?;
+
+                translate_stored_candidate(
+                    &doc,
+                    &placeholder_root,
+                    &args.path,
+                    &before_facts,
+                    &mut batch,
+                    &mut sealed,
+                    &mut after_doc,
+                )?;
+
+                lock_artifact_guard(&doc, after_doc.document(), None, &args.path)?;
+                let self_set = self_set_rows(&mw.self_keys, after_doc.document());
+
+                let armed_edits = simulate_armed_edits(
+                    after_doc.document(),
+                    &effective_edits,
+                    &before_facts,
+                    &born,
+                    &sealed,
+                )?;
+
+                if let Some(refusal) = crate::check_write::verdict(
+                    &doc,
+                    after_doc.document(),
+                    &conformance_target(root, &args.path),
+                    args.actor.as_deref().unwrap_or_default(),
+                    args.now.as_deref().unwrap_or_default(),
                 )
-                .map_err(|e| with_guard_precedence(mw_member_refusal(&file.path, e)))?;
-                mw_entries.push(entry);
-            }
-        }
-        for (path, candidate) in &mw.births {
-            let birth_snap = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &path.0);
-            verdicts.extend(
-                crate::gate::gate_write_with_law(
-                    &birth_snap.law,
-                    &crate::gate::absent_doc(path),
-                    candidate.document(),
-                    &[],
-                    policy::ChangeOp::Create,
+                .refuse
+                {
+                    return Err(conformance_to_wire(&refusal, &args.path));
+                }
+
+                let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
+                let gate_pass = crate::gate::gate_write_with_law(
+                    &armed_snapshot.law,
+                    &doc,
+                    after_doc.document(),
+                    &batch.edits,
+                    policy::ChangeOp::Splice,
                     args.actor.as_deref(),
-                    false,
-                    candidate.document(),
-                )
-                .map_err(|e| with_guard_precedence(mw_member_refusal(path, e)))?
-                .verdicts,
-            );
-            armed_snapshot.absorb_inputs(&birth_snap);
-        }
+                    args.force,
+                    after_doc.document(),
+                )?;
+                verdicts.extend(gate_pass.verdicts);
+                verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
+
+                // Validate secondary middleware members and gate secondary births
+                // OUTSIDE the tree flock — same single-form pipeline per member.
+                let mut mw_entries: Vec<SetEntryState> = Vec::new();
+                if !mw.members.is_empty() {
+                    let member_args = SpliceSetArgs {
+                        id: args.id,
+                        files: mw.members.clone(),
+                        origin: crate::guard::Origin::InProcess,
+                        actor: args.actor.clone(),
+                        now: args.now.clone(),
+                        receipt: None,
+                        if_root: None,
+                        premises: Vec::new(),
+                        dry: args.dry,
+                        force: false,
+                    };
+                    for file in &member_args.files {
+                        let member_snap =
+                            crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &file.path.0);
+                        armed_snapshot.absorb_inputs(&member_snap);
+                        #[cfg(test)]
+                        run_before_validate_set_member();
+                        let entry = validate_set_member(
+                            root,
+                            &member_args,
+                            file,
+                            &placeholder_root,
+                            &[],
+                            &mut verdicts,
+                            None,
+                            Some(&member_snap.law),
+                        )
+                        .map_err(|e| mw_member_refusal(&file.path, e))?;
+                        mw_entries.push(entry);
+                    }
+                }
+                for (path, candidate) in &mw.births {
+                    let birth_snap = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &path.0);
+                    verdicts.extend(
+                        crate::gate::gate_write_with_law(
+                            &birth_snap.law,
+                            &crate::gate::absent_doc(path),
+                            candidate.document(),
+                            &[],
+                            policy::ChangeOp::Create,
+                            args.actor.as_deref(),
+                            false,
+                            candidate.document(),
+                        )
+                        .map_err(|e| mw_member_refusal(path, e))?
+                        .verdicts,
+                    );
+                    armed_snapshot.absorb_inputs(&birth_snap);
+                }
+
+                Ok((self_set, armed_edits, verdicts, mw_entries))
+            })
+            .map_err(with_guard_precedence)?;
 
         // Same §6.5 receipt-collision floor as `fs::apply_set`: a receipt
         // cannot land onto a middleware member or birth path.
@@ -2208,38 +2242,43 @@ fn splice_commit_only_lock(
         let (mut staged, staged_members, staged_births) = if args.dry {
             (None, Vec::new(), Vec::new())
         } else {
-            let staged_content = fs::stage_batch(
-                root,
-                FsPath::new(&args.path.0),
-                None,
-                &sealed,
-                doc.raw.as_bytes(),
-                &after_doc,
-            )
-            .map_err(|e| commit_io_to_wire(&e, &args.path))?;
-            let primary_guard = StagedCommitGuard::new(staged_content);
-
-            let mut members = Vec::with_capacity(mw_entries.len());
-            for entry in &mw_entries {
-                let staged_member = fs::stage_replace(
+            timed_op("write.stage", || -> Result<_, Box<ErrorBody>> {
+                let staged_content = fs::stage_batch(
                     root,
-                    FsPath::new(&entry.path.0),
-                    entry.doc.raw.as_bytes(),
-                    &entry.after_doc,
+                    FsPath::new(&args.path.0),
+                    None,
+                    &sealed,
+                    doc.raw.as_bytes(),
+                    &after_doc,
                 )
-                .map_err(|e| commit_io_to_wire(&e, &entry.path))?;
-                members.push(staged_member);
-            }
+                .map_err(|e| commit_io_to_wire(&e, &args.path))?;
+                let primary_guard = StagedCommitGuard::new(staged_content);
 
-            let mut births = Vec::with_capacity(mw.births.len());
-            for (birth_path, candidate) in &mw.births {
-                let staged_birth =
-                    fs::stage_create_if_parent_exists(root, FsPath::new(&birth_path.0), candidate)
-                        .map_err(|e| commit_io_to_wire(&e, birth_path))?;
-                births.push(staged_birth);
-            }
+                let mut members = Vec::with_capacity(mw_entries.len());
+                for entry in &mw_entries {
+                    let staged_member = fs::stage_replace(
+                        root,
+                        FsPath::new(&entry.path.0),
+                        entry.doc.raw.as_bytes(),
+                        &entry.after_doc,
+                    )
+                    .map_err(|e| commit_io_to_wire(&e, &entry.path))?;
+                    members.push(staged_member);
+                }
 
-            (Some(primary_guard), members, births)
+                let mut births = Vec::with_capacity(mw.births.len());
+                for (birth_path, candidate) in &mw.births {
+                    let staged_birth = fs::stage_create_if_parent_exists(
+                        root,
+                        FsPath::new(&birth_path.0),
+                        candidate,
+                    )
+                    .map_err(|e| commit_io_to_wire(&e, birth_path))?;
+                    births.push(staged_birth);
+                }
+
+                Ok((Some(primary_guard), members, births))
+            })?
         };
 
         #[cfg(test)]
@@ -3232,240 +3271,265 @@ fn splice_pin_commit_only_lock(
         door.check_deadline()?;
         let mut armed_snapshot = match initial_law.take() {
             Some(law) => law,
-            None => crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0),
+            None => timed_op("write.resolve", || {
+                crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0)
+            }),
         };
         door.refuse_stale_root(guards)?;
 
-        let mut doc = load_doc(root, &args.path).map_err(with_guard_precedence)?;
-        let disk_doc_bytes = doc.raw.as_bytes().to_vec();
-        preflight_receipt_anchor(root, args.receipt.as_ref()).map_err(with_guard_precedence)?;
+        let (
+            doc,
+            disk_doc_bytes,
+            mut pin,
+            mut pin_gate,
+            pin_retired,
+            pin_block,
+            mut effective_edits,
+            mut born,
+            bypassed,
+            mut before_facts,
+            mut batch,
+            mut sealed,
+            mut after_doc,
+        ) = timed_op("write.load", || -> Result<_, Box<ErrorBody>> {
+            let mut doc = load_doc(root, &args.path)?;
+            let disk_doc_bytes = doc.raw.as_bytes().to_vec();
+            preflight_receipt_anchor(root, args.receipt.as_ref())?;
 
-        if retiring.is_some() {
-            retire_guard(root, args).map_err(with_guard_precedence)?;
-        }
-        let mut pin = match minting {
-            Some(spec) => Some(
-                mint_pin_inner(
+            if retiring.is_some() {
+                retire_guard(root, args)?;
+            }
+            let mut pin = match minting {
+                Some(spec) => Some(mint_pin_inner(
                     root,
                     spec,
                     args.actor.as_deref(),
                     args.force,
                     BlobAsk::Asked(git_blob),
                     false,
-                )
-                .map_err(with_guard_precedence)?,
-            ),
-            None => None,
-        };
-        let mut pin_gate = pin
-            .as_mut()
-            .map(|p| std::mem::take(&mut p.gate))
-            .unwrap_or_default();
-        if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref())
-            && same_physical_file(&p.root, &p.target, root, &args.path)
-        {
-            doc = build_doc(&args.path, p.candidate.raw());
-        }
-        let mut pin_retired = None;
-        let (pin_engine, pin_block) = match (&pin, retiring) {
-            (Some(p), _) => {
-                let (edit, block) =
-                    lock_engine_edit(&doc, &args.path, p).map_err(with_guard_precedence)?;
-                (Some(edit), Some(block))
+                )?),
+                None => None,
+            };
+            let pin_gate = pin
+                .as_mut()
+                .map(|p| std::mem::take(&mut p.gate))
+                .unwrap_or_default();
+            if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref())
+                && same_physical_file(&p.root, &p.target, root, &args.path)
+            {
+                doc = build_doc(&args.path, p.candidate.raw());
             }
-            (None, Some(spec)) => {
-                let (edit, block, fact) = retire_engine_edit(root, &doc, &args.path, spec)
-                    .map_err(with_guard_precedence)?;
-                pin_retired = Some(Box::new(fact));
-                (Some(edit), Some(block))
-            }
-            (None, None) => (None, None),
-        };
+            let mut pin_retired = None;
+            let (pin_engine, pin_block) = match (&pin, retiring) {
+                (Some(p), _) => {
+                    let (edit, block) = lock_engine_edit(&doc, &args.path, p)?;
+                    (Some(edit), Some(block))
+                }
+                (None, Some(spec)) => {
+                    let (edit, block, fact) = retire_engine_edit(root, &doc, &args.path, spec)?;
+                    pin_retired = Some(Box::new(fact));
+                    (Some(edit), Some(block))
+                }
+                (None, None) => (None, None),
+            };
 
-        let (mut effective_edits, mut born) = if args.plan_edits.is_empty() {
-            let n = args.edits.len();
-            (args.edits.clone(), vec![None; n])
-        } else {
-            let lowered =
-                crate::plan::lower(&doc, &args.plan_edits).map_err(with_guard_precedence)?;
-            (lowered.edits, lowered.born)
-        };
-        let demands = crate::guard::coverage_gate(
-            args.origin,
-            args.force,
-            &doc,
-            &args.path,
-            &args.plan_edits,
-            &effective_edits,
-            &args.premises,
-            args.if_root.is_some(),
-            || in_hash_domain(root, &args.path),
-        )
+            let (mut effective_edits, born) = if args.plan_edits.is_empty() {
+                let n = args.edits.len();
+                (args.edits.clone(), vec![None; n])
+            } else {
+                let lowered = crate::plan::lower(&doc, &args.plan_edits)?;
+                (lowered.edits, lowered.born)
+            };
+            let demands = crate::guard::coverage_gate(
+                args.origin,
+                args.force,
+                &doc,
+                &args.path,
+                &args.plan_edits,
+                &effective_edits,
+                &args.premises,
+                args.if_root.is_some(),
+                || in_hash_domain(root, &args.path),
+            )?;
+            preflight_target_file_premises(root, &args.premises, &args.path, &disk_doc_bytes)?;
+            let bypassed =
+                crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)?;
+
+            let (model_edits, before_facts) =
+                model_edits_and_before_facts(&doc, &effective_edits, &args.path)?;
+            let batch = model::SpliceRequest {
+                if_root: None,
+                edits: model_edits,
+                engine: pin_engine,
+            };
+            let sealed = match model::validate_batch(&doc, None, &batch, None) {
+                model::SpliceVerdict::Validated(b) => b,
+                refused => {
+                    return Err(verdict_to_wire(
+                        &refused,
+                        &effective_edits,
+                        &doc,
+                        &args.path,
+                    ));
+                }
+            };
+            let after_doc = build_after_doc(&sealed, &args.path);
+            Ok((
+                doc,
+                disk_doc_bytes,
+                pin,
+                pin_gate,
+                pin_retired,
+                pin_block,
+                effective_edits,
+                born,
+                bypassed,
+                before_facts,
+                batch,
+                sealed,
+                after_doc,
+            ))
+        })
         .map_err(with_guard_precedence)?;
-        preflight_target_file_premises(root, &args.premises, &args.path, &disk_doc_bytes)
-            .map_err(with_guard_precedence)?;
-        let bypassed =
-            crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)
-                .map_err(with_guard_precedence)?;
-
-        let (model_edits, mut before_facts) =
-            model_edits_and_before_facts(&doc, &effective_edits, &args.path)
-                .map_err(with_guard_precedence)?;
-        let mut batch = model::SpliceRequest {
-            if_root: None,
-            edits: model_edits,
-            engine: pin_engine,
-        };
-        let mut sealed = match model::validate_batch(&doc, None, &batch, None) {
-            model::SpliceVerdict::Validated(b) => b,
-            refused => {
-                return Err(with_guard_precedence(verdict_to_wire(
-                    &refused,
-                    &effective_edits,
-                    &doc,
-                    &args.path,
-                )));
-            }
-        };
-        let mut after_doc = build_after_doc(&sealed, &args.path);
         let placeholder_root = Root(String::new());
 
-        let mw = run_door_middleware(
-            root,
-            &armed_snapshot.law,
-            &args.path,
-            args.actor.as_deref(),
-            args.force,
-            &args.fields,
-            &doc,
-            &placeholder_root,
-            &mut effective_edits,
-            &mut born,
-            &mut batch,
-            &mut sealed,
-            &mut after_doc,
-            &mut before_facts,
-            door,
-        )
+        let mw = timed_op("write.middleware", || {
+            run_door_middleware(
+                root,
+                &armed_snapshot.law,
+                &args.path,
+                args.actor.as_deref(),
+                args.force,
+                &args.fields,
+                &doc,
+                &placeholder_root,
+                &mut effective_edits,
+                &mut born,
+                &mut batch,
+                &mut sealed,
+                &mut after_doc,
+                &mut before_facts,
+                door,
+            )
+        })
         .map_err(with_guard_precedence)?;
 
-        strip_fp_candidate(
-            &doc,
-            &placeholder_root,
-            &args.path,
-            &before_facts,
-            &mut batch,
-            &mut sealed,
-            &mut after_doc,
-        )
-        .map_err(with_guard_precedence)?;
-        translate_stored_candidate(
-            &doc,
-            &placeholder_root,
-            &args.path,
-            &before_facts,
-            &mut batch,
-            &mut sealed,
-            &mut after_doc,
-        )
-        .map_err(with_guard_precedence)?;
-        lock_artifact_guard(&doc, after_doc.document(), pin_block.as_deref(), &args.path)
-            .map_err(with_guard_precedence)?;
-        let self_set = self_set_rows(&mw.self_keys, after_doc.document());
-        let armed_edits = simulate_armed_edits(
-            after_doc.document(),
-            &effective_edits,
-            &before_facts,
-            &born,
-            &sealed,
-        )
-        .map_err(with_guard_precedence)?;
-
-        if let Some(refusal) = crate::check_write::verdict(
-            &doc,
-            after_doc.document(),
-            &conformance_target(root, &args.path),
-            args.actor.as_deref().unwrap_or_default(),
-            args.now.as_deref().unwrap_or_default(),
-        )
-        .refuse
-        {
-            return Err(with_guard_precedence(conformance_to_wire(
-                &refusal, &args.path,
-            )));
-        }
-
-        let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
-        let gate_pass = crate::gate::gate_write_with_law(
-            &armed_snapshot.law,
-            &doc,
-            after_doc.document(),
-            &batch.edits,
-            policy::ChangeOp::Splice,
-            args.actor.as_deref(),
-            args.force,
-            after_doc.document(),
-        )
-        .map_err(with_guard_precedence)?;
-        verdicts.extend(gate_pass.verdicts);
-        verdicts.extend(std::mem::take(&mut pin_gate.verdicts));
-        verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
-
-        let mut mw_entries: Vec<SetEntryState> = Vec::new();
-        if !mw.members.is_empty() {
-            let member_args = SpliceSetArgs {
-                id: args.id,
-                files: mw.members.clone(),
-                origin: crate::guard::Origin::InProcess,
-                actor: args.actor.clone(),
-                now: args.now.clone(),
-                receipt: None,
-                if_root: None,
-                premises: Vec::new(),
-                dry: args.dry,
-                force: false,
-            };
-            for file in &member_args.files {
-                let member_snap =
-                    crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &file.path.0);
-                armed_snapshot.absorb_inputs(&member_snap);
-                let preloaded = pin
-                    .as_ref()
-                    .and_then(|m| m.promotion.as_ref())
-                    .filter(|p| same_physical_file(&p.root, &p.target, root, &file.path))
-                    .map(|p| p.candidate.raw().as_bytes().to_vec());
-                let entry = validate_set_member(
-                    root,
-                    &member_args,
-                    file,
+        let (self_set, armed_edits, verdicts, mw_entries) =
+            timed_op("write.check", || -> Result<_, Box<ErrorBody>> {
+                strip_fp_candidate(
+                    &doc,
                     &placeholder_root,
-                    &[],
-                    &mut verdicts,
-                    preloaded,
-                    Some(&member_snap.law),
+                    &args.path,
+                    &before_facts,
+                    &mut batch,
+                    &mut sealed,
+                    &mut after_doc,
+                )?;
+                translate_stored_candidate(
+                    &doc,
+                    &placeholder_root,
+                    &args.path,
+                    &before_facts,
+                    &mut batch,
+                    &mut sealed,
+                    &mut after_doc,
+                )?;
+                lock_artifact_guard(&doc, after_doc.document(), pin_block.as_deref(), &args.path)?;
+                let self_set = self_set_rows(&mw.self_keys, after_doc.document());
+                let armed_edits = simulate_armed_edits(
+                    after_doc.document(),
+                    &effective_edits,
+                    &before_facts,
+                    &born,
+                    &sealed,
+                )?;
+
+                if let Some(refusal) = crate::check_write::verdict(
+                    &doc,
+                    after_doc.document(),
+                    &conformance_target(root, &args.path),
+                    args.actor.as_deref().unwrap_or_default(),
+                    args.now.as_deref().unwrap_or_default(),
                 )
-                .map_err(|e| with_guard_precedence(mw_member_refusal(&file.path, e)))?;
-                mw_entries.push(entry);
-            }
-        }
-        for (path, candidate) in &mw.births {
-            let birth_snap = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &path.0);
-            verdicts.extend(
-                crate::gate::gate_write_with_law(
-                    &birth_snap.law,
-                    &crate::gate::absent_doc(path),
-                    candidate.document(),
-                    &[],
-                    policy::ChangeOp::Create,
+                .refuse
+                {
+                    return Err(conformance_to_wire(&refusal, &args.path));
+                }
+
+                let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
+                let gate_pass = crate::gate::gate_write_with_law(
+                    &armed_snapshot.law,
+                    &doc,
+                    after_doc.document(),
+                    &batch.edits,
+                    policy::ChangeOp::Splice,
                     args.actor.as_deref(),
-                    false,
-                    candidate.document(),
-                )
-                .map_err(|e| with_guard_precedence(mw_member_refusal(path, e)))?
-                .verdicts,
-            );
-            armed_snapshot.absorb_inputs(&birth_snap);
-        }
+                    args.force,
+                    after_doc.document(),
+                )?;
+                verdicts.extend(gate_pass.verdicts);
+                verdicts.extend(std::mem::take(&mut pin_gate.verdicts));
+                verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
+
+                let mut mw_entries: Vec<SetEntryState> = Vec::new();
+                if !mw.members.is_empty() {
+                    let member_args = SpliceSetArgs {
+                        id: args.id,
+                        files: mw.members.clone(),
+                        origin: crate::guard::Origin::InProcess,
+                        actor: args.actor.clone(),
+                        now: args.now.clone(),
+                        receipt: None,
+                        if_root: None,
+                        premises: Vec::new(),
+                        dry: args.dry,
+                        force: false,
+                    };
+                    for file in &member_args.files {
+                        let member_snap =
+                            crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &file.path.0);
+                        armed_snapshot.absorb_inputs(&member_snap);
+                        let preloaded = pin
+                            .as_ref()
+                            .and_then(|m| m.promotion.as_ref())
+                            .filter(|p| same_physical_file(&p.root, &p.target, root, &file.path))
+                            .map(|p| p.candidate.raw().as_bytes().to_vec());
+                        let entry = validate_set_member(
+                            root,
+                            &member_args,
+                            file,
+                            &placeholder_root,
+                            &[],
+                            &mut verdicts,
+                            preloaded,
+                            Some(&member_snap.law),
+                        )
+                        .map_err(|e| mw_member_refusal(&file.path, e))?;
+                        mw_entries.push(entry);
+                    }
+                }
+                for (path, candidate) in &mw.births {
+                    let birth_snap = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &path.0);
+                    verdicts.extend(
+                        crate::gate::gate_write_with_law(
+                            &birth_snap.law,
+                            &crate::gate::absent_doc(path),
+                            candidate.document(),
+                            &[],
+                            policy::ChangeOp::Create,
+                            args.actor.as_deref(),
+                            false,
+                            candidate.document(),
+                        )
+                        .map_err(|e| mw_member_refusal(path, e))?
+                        .verdicts,
+                    );
+                    armed_snapshot.absorb_inputs(&birth_snap);
+                }
+
+                Ok((self_set, armed_edits, verdicts, mw_entries))
+            })
+            .map_err(with_guard_precedence)?;
 
         #[cfg(test)]
         run_before_commit_lock();
@@ -5134,7 +5198,9 @@ pub fn create_until(
     // to `MAX_MW_RETRIES` outside the lock if they moved.
     for attempt in 0..=MAX_MW_RETRIES {
         door.check_deadline()?;
-        let armed_snapshot = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0);
+        let armed_snapshot = timed_op("write.resolve", || {
+            crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0)
+        });
 
         door.refuse_stale_root(guards)?;
 
@@ -5142,69 +5208,74 @@ pub fn create_until(
         // transforms land IN the born bytes — one receipt, no unstamped birth —
         // and `send` intents ride the reply. Every guard below judges the FINAL
         // candidate, so a middleware cannot smuggle bytes past them.
-        let birth_mw = run_birth_middleware(
-            root,
-            &armed_snapshot.law,
-            &args.path,
-            args.actor.as_deref(),
-            &args.fields,
-            base_after_doc.clone(),
-            &door,
-        )
+        let birth_mw = timed_op("write.middleware", || {
+            run_birth_middleware(
+                root,
+                &armed_snapshot.law,
+                &args.path,
+                args.actor.as_deref(),
+                &args.fields,
+                base_after_doc.clone(),
+                &door,
+            )
+        })
         .map_err(with_world_precedence)?;
         let after_doc = birth_mw.candidate;
 
-        // The artifact guard on the birth path: an agent-plane cross-root
-        // address still standing refuses instead of landing bytes no reader can
-        // follow. A birth has no pre-image, so `None`.
-        stored_form_guard_lazy(None, &after_doc, &args.path).map_err(with_world_precedence)?;
-        let file_rev_after = NodeRev(after_doc.document().root.node_rev.0.clone());
-        let self_set = self_set_rows(&birth_mw.self_keys, after_doc.document());
+        let (file_rev_after, self_set, verdicts) =
+            timed_op("write.check", || -> Result<_, Box<ErrorBody>> {
+                // The artifact guard on the birth path: an agent-plane cross-root
+                // address still standing refuses instead of landing bytes no reader can
+                // follow. A birth has no pre-image, so `None`.
+                stored_form_guard_lazy(None, &after_doc, &args.path)?;
+                let file_rev_after = NodeRev(after_doc.document().root.node_rev.0.clone());
+                let self_set = self_set_rows(&birth_mw.self_keys, after_doc.document());
 
-        // A token still standing in a claim-link position refuses instead of
-        // landing. A birth has no pre-image, so "introduced" and "present" are
-        // the same set here.
-        if !syntax::fp_removals(after_doc.raw()).is_empty() {
-            return Err(with_world_precedence(bad_request(format!(
-                "refused: an @fp claim token survived the document-grain strip in {} — the birth \
-                 was refused rather than landing a fingerprint claim the engine never minted",
-                args.path.0
-            ))));
-        }
+                // A token still standing in a claim-link position refuses instead of
+                // landing. A birth has no pre-image, so "introduced" and "present" are
+                // the same set here.
+                if !syntax::fp_removals(after_doc.raw()).is_empty() {
+                    return Err(bad_request(format!(
+                        "refused: an @fp claim token survived the document-grain strip in {} — the birth \
+                         was refused rather than landing a fingerprint claim the engine never minted",
+                        args.path.0
+                    )));
+                }
 
-        // The lock artifact guard at the birth door: a newborn page has no
-        // pre-image and this op mints no pin, so any `meridian-lock` bytes in
-        // the body are a claim nobody computed.
-        lock_artifact_guard(
-            &crate::gate::absent_doc(&args.path),
-            after_doc.document(),
-            None,
-            &args.path,
-        )
-        .map_err(with_world_precedence)?;
+                // The lock artifact guard at the birth door: a newborn page has no
+                // pre-image and this op mints no pin, so any `meridian-lock` bytes in
+                // the body are a claim nobody computed.
+                lock_artifact_guard(
+                    &crate::gate::absent_doc(&args.path),
+                    after_doc.document(),
+                    None,
+                    &args.path,
+                )?;
 
-        // Advisory §11.1 findings from any caller packs (never a decision).
-        let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
+                // Advisory §11.1 findings from any caller packs (never a decision).
+                let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
 
-        // The armed-plane gate over the birth's after-state — before=absent.
-        // Blocks an armed refusal before the file is born; a no-op on a
-        // never-armed workspace. Guarded create carries no `--force`: there is
-        // no forced-birth path, and the wire `create` op declares no `force`
-        // field.
-        verdicts.extend(
-            crate::gate::gate_write_with_law(
-                &armed_snapshot.law,
-                &crate::gate::absent_doc(&args.path),
-                after_doc.document(),
-                &[],
-                policy::ChangeOp::Create,
-                args.actor.as_deref(),
-                false,
-                after_doc.document(),
-            )
-            .map_err(with_world_precedence)?
-            .verdicts,
-        );
+                // The armed-plane gate over the birth's after-state — before=absent.
+                // Blocks an armed refusal before the file is born; a no-op on a
+                // never-armed workspace. Guarded create carries no `--force`: there is
+                // no forced-birth path, and the wire `create` op declares no `force`
+                // field.
+                verdicts.extend(
+                    crate::gate::gate_write_with_law(
+                        &armed_snapshot.law,
+                        &crate::gate::absent_doc(&args.path),
+                        after_doc.document(),
+                        &[],
+                        policy::ChangeOp::Create,
+                        args.actor.as_deref(),
+                        false,
+                        after_doc.document(),
+                    )?
+                    .verdicts,
+                );
+                Ok((file_rev_after, self_set, verdicts))
+            })
+            .map_err(with_world_precedence)?;
 
         // Stage + fsync outside the tree flock when the parent directory
         // already exists (never creating directories before the lock is held).
@@ -5212,8 +5283,10 @@ pub fn create_until(
         let staged = if args.dry {
             None
         } else {
-            fs::stage_create_if_parent_exists(root, fs_path, &after_doc)
-                .map_err(|e| io_to_wire(&e))?
+            timed_op("write.stage", || {
+                fs::stage_create_if_parent_exists(root, fs_path, &after_doc)
+                    .map_err(|e| io_to_wire(&e))
+            })?
         };
 
         #[cfg(test)]
