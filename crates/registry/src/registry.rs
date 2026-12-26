@@ -8083,6 +8083,142 @@ impl Registry {
         ok
     }
 
+    /// Bounded, non-rebaselining vouched probe for wide write guards under
+    /// `.meridian/write.lock` (PR #694 R1 P1/P2).
+    ///
+    /// Unlike [`Self::door_observation_probe`], this never runs
+    /// `ApplyMode::Full` (`Rung::Rebaseline`, unbounded `Pending::Paths`,
+    /// `removed_prefixes` expansion, or `LookTimedOut` apply) while holding
+    /// `.meridian/write.lock`:
+    /// - Standing unvouchable states (no ordered live feed, `detect_root_lost`,
+    ///   or §6.7 cookie holdoff) return `Ok(VouchWide::NotApplicable)` so the
+    ///   door does not pay a redundant second full-corpus floor sweep.
+    /// - Caller disconnect (`fs::caller::check()` / `ConnectionAborted`)
+    ///   propagates `Err` immediately so the door never drops the flock to
+    ///   retry a dead caller.
+    /// - `Pending::All`, `removed_prefixes`, or
+    ///   `paths.len() > MAX_VOUCH_DIRTY_PATHS` are requeued intact and return
+    ///   `Ok(VouchWide::Missed)` so the door releases `.meridian/write.lock`
+    ///   and refreshes outside it.
+    pub(crate) fn door_observation_vouched_bounded(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        budget: Duration,
+    ) -> io::Result<wire_serve::write::VouchWide> {
+        use wire_serve::write::VouchWide;
+
+        const MAX_VOUCH_DIRTY_PATHS: usize = 256;
+        fs::caller::check()?;
+        let started = Instant::now();
+        let left = || budget.saturating_sub(started.elapsed());
+        let Some(feed) = self.feed_of(workspace, cache) else {
+            return Ok(VouchWide::NotApplicable);
+        };
+        if !self.stream_ordered(Some(&feed)) || feed.detect_root_lost() || feed.in_cookie_holdoff()
+        {
+            return Ok(VouchWide::NotApplicable);
+        }
+        if !matches!(
+            feed.cookie_probe_outcome(workspace, left()),
+            feed::ProbeOutcome::Seen
+        ) {
+            fs::caller::check()?;
+            return Ok(VouchWide::Missed);
+        }
+        fs::caller::check()?;
+        let _apply_guard = match feed.lock_apply(Some(left())) {
+            Ok(guard) => guard,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => return Err(e),
+            Err(_) => return Ok(VouchWide::Missed),
+        };
+        if feed.has_unwatched_looked() {
+            return Ok(VouchWide::Missed);
+        }
+        let pending = feed.take();
+        let (mut memo, applied, cleanup) = match pending {
+            feed::Pending::Clean => match fs::lock_within(cache, Some(left())) {
+                Ok(memo) => (memo, None, feed::ApplyCleanup::default()),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => return Err(e),
+                Err(_) => return Ok(VouchWide::Missed),
+            },
+            feed::Pending::All(cause) => {
+                feed.requeue_pending(feed::Pending::All(cause));
+                return Ok(VouchWide::Missed);
+            }
+            feed::Pending::Paths(paths) => {
+                if paths.len() > MAX_VOUCH_DIRTY_PATHS {
+                    feed.requeue_pending(feed::Pending::Paths(paths));
+                    return Ok(VouchWide::Missed);
+                }
+                let root = fs::WorkspaceRoot(workspace.to_path_buf());
+                match apply_paths_unlocked_inner(
+                    workspace,
+                    &root,
+                    cache,
+                    None,
+                    &feed,
+                    paths,
+                    Vec::new(),
+                    feed::UnwatchedLooked::default(),
+                    false,
+                    true,
+                    &|| Some(left()),
+                    #[cfg(test)]
+                    None,
+                ) {
+                    Ok(res) => res,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => return Err(e),
+                    Err(_) => return Ok(VouchWide::Missed),
+                }
+            }
+            feed::Pending::Updates {
+                paths,
+                removed_prefixes,
+            } => {
+                if !removed_prefixes.is_empty() || paths.len() > MAX_VOUCH_DIRTY_PATHS {
+                    feed.requeue_pending(feed::Pending::Updates {
+                        paths,
+                        removed_prefixes,
+                    });
+                    return Ok(VouchWide::Missed);
+                }
+                let root = fs::WorkspaceRoot(workspace.to_path_buf());
+                match apply_paths_unlocked_inner(
+                    workspace,
+                    &root,
+                    cache,
+                    None,
+                    &feed,
+                    paths,
+                    removed_prefixes,
+                    feed::UnwatchedLooked::default(),
+                    false,
+                    true,
+                    &|| Some(left()),
+                    #[cfg(test)]
+                    None,
+                ) {
+                    Ok(res) => res,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => return Err(e),
+                    Err(_) => return Ok(VouchWide::Missed),
+                }
+            }
+        };
+        let collapse = applied.as_ref().is_some_and(feed::Applied::collapses_doubt);
+        let outcome = if feed.degraded_cause().is_none()
+            && !feed.detect_root_lost()
+            && vouch(Some(feed::CookieOutcome::Seen), collapse, &mut memo).is_ok()
+        {
+            VouchWide::Vouched
+        } else {
+            VouchWide::Missed
+        };
+        drop(memo);
+        drop(cleanup);
+        Ok(outcome)
+    }
+
     /// Restore this workspace's §6.5 checkpoint, adjudicating its journal
     /// cursor against the LIVE ring — read without creating one, because no
     /// ring is no journal and no cursor can anchor against a journal that

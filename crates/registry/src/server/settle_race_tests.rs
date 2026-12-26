@@ -774,10 +774,11 @@ fn a_wide_guard_vouch_probe_measures_healthy_and_miss_overhead() {
     let mut healthy_us = Vec::new();
     for _ in 0..10 {
         let t0 = Instant::now();
-        assert!(
+        assert_eq!(
             registry
-                .door_observation_vouched(&root.0, &cache, budget)
-                .is_some(),
+                .door_observation_vouched_bounded(&root.0, &cache, budget)
+                .expect("healthy bounded probe"),
+            wire_serve::write::VouchWide::Vouched,
             "healthy ordered feed must vouch"
         );
         healthy_us.push(t0.elapsed().as_micros());
@@ -787,10 +788,11 @@ fn a_wide_guard_vouch_probe_measures_healthy_and_miss_overhead() {
     let feed = registry.live_feed(&root.0).expect("live feed");
     let pause = feed.pause_event_delivery();
     let t_stalled = Instant::now();
-    assert!(
+    assert_eq!(
         registry
-            .door_observation_vouched(&root.0, &cache, budget)
-            .is_none(),
+            .door_observation_vouched_bounded(&root.0, &cache, budget)
+            .expect("stalled bounded probe"),
+        wire_serve::write::VouchWide::Missed,
         "stalled feed must miss within budget"
     );
     let stalled_ms = t_stalled.elapsed().as_millis();
@@ -801,10 +803,11 @@ fn a_wide_guard_vouch_probe_measures_healthy_and_miss_overhead() {
     std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
     std::fs::write(&cookies, "block").unwrap();
     let t_blocked = Instant::now();
-    assert!(
+    assert_eq!(
         registry
-            .door_observation_vouched(&root.0, &cache, budget)
-            .is_none(),
+            .door_observation_vouched_bounded(&root.0, &cache, budget)
+            .expect("blocked bounded probe"),
+        wire_serve::write::VouchWide::Missed,
         "blocked cookies dir must miss immediately"
     );
     let blocked_us = t_blocked.elapsed().as_micros();
@@ -816,5 +819,81 @@ fn a_wide_guard_vouch_probe_measures_healthy_and_miss_overhead() {
         healthy_us[healthy_us.len() - 1],
         stalled_ms,
         blocked_us,
+    );
+}
+
+/// PR #694 R1 P1: `DoorPlane::vouch_wide` runs under `.meridian/write.lock`, so
+/// it must NEVER invoke `ApplyMode::Full` / `Rung::Rebaseline` on a queued
+/// `Pending::All(InstanceChange)`. It must requeue `Pending::All` intact and
+/// return `VouchWide::Missed` so `acquire_and_vouch_with_sql` drops the flock
+/// and refreshes outside it.
+#[test]
+fn a_wide_guard_vouch_requeues_pending_all_without_rebaselining_under_flock() {
+    use wire_serve::write::{DoorFeed, VouchWide};
+
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+    let instance_id = cache.lock().unwrap().instance_id();
+
+    feed.rescan(crate::feed::RescanCause::InstanceChange);
+    let plane = crate::ring::DoorPlane::new(&registry, &root, &ring, &cache);
+    let outcome = plane
+        .vouch_wide()
+        .expect("vouch_wide must not error on Pending::All");
+    assert_eq!(
+        outcome,
+        VouchWide::Missed,
+        "Pending::All(InstanceChange) must return VouchWide::Missed, not vouch via rebaseline"
+    );
+    assert_eq!(
+        cache.lock().unwrap().instance_id(),
+        instance_id,
+        "Rung::Rebaseline must not have run under .meridian/write.lock"
+    );
+    assert!(
+        matches!(
+            feed.take(),
+            crate::feed::Pending::All(crate::feed::RescanCause::InstanceChange)
+        ),
+        "Pending::All(InstanceChange) must stay requeued for unlocked refresh"
+    );
+}
+
+/// PR #694 R1 P2: when an ordered live feed is already in standing cookie
+/// holdoff, `vouch_wide` must return `VouchWide::NotApplicable` rather than
+/// `Missed`, avoiding a redundant second full-corpus floor sweep on every
+/// wide-guard write during holdoff.
+#[test]
+fn a_wide_guard_vouch_returns_not_applicable_during_cookie_holdoff() {
+    use wire_serve::write::{DoorFeed, VouchWide};
+
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+    feed.trigger_cookie_holdoff_for_test();
+    assert!(
+        feed.in_cookie_holdoff(),
+        "test seam must put feed into standing cookie holdoff"
+    );
+
+    let plane = crate::ring::DoorPlane::new(&registry, &root, &ring, &cache);
+    let outcome = plane
+        .vouch_wide()
+        .expect("vouch_wide must not error during holdoff");
+    assert_eq!(
+        outcome,
+        VouchWide::NotApplicable,
+        "standing cookie holdoff must return NotApplicable instead of triggering a second floor sweep"
     );
 }
