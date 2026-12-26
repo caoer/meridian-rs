@@ -189,8 +189,10 @@ pub(crate) fn serve_line_with_peer(
         scope,
         guards,
     };
+    fs::WriteLock::clear_last_busy_holder();
     let result = serve(registry, ws, &request);
     let elapsed = started.elapsed();
+    let actor_ref = request.actor.as_deref().filter(|s| !s.is_empty());
     crate::server::log_slow_op_with_meta(
         "script",
         elapsed,
@@ -199,7 +201,7 @@ pub(crate) fn serve_line_with_peer(
         crate::server::SlowOpMeta {
             peer_pid,
             query_hash: None,
-            actor: request.actor.as_deref().filter(|s| !s.is_empty()),
+            actor: actor_ref,
         },
     );
     match result {
@@ -212,7 +214,30 @@ pub(crate) fn serve_line_with_peer(
             line.push('\n');
             line
         }
-        Err(error) => error_line(id, *error, rev),
+        Err(error) => {
+            let path = script_path_summary(&request.files);
+            crate::server::log_refused_write(
+                "script",
+                &path,
+                &error,
+                rev,
+                elapsed,
+                Some(ws),
+                crate::server::RefusedWriteMeta {
+                    peer_pid,
+                    actor: actor_ref,
+                },
+            );
+            error_line(id, *error, rev)
+        }
+    }
+}
+
+fn script_path_summary(files: &[String]) -> String {
+    match files {
+        [] => "<script>".to_owned(),
+        [only] => only.clone(),
+        [first, rest @ ..] => format!("{first}(+{})", rest.len()),
     }
 }
 
@@ -1105,6 +1130,7 @@ fn commit(
     };
     let plane = crate::ring::DoorPlane::published(registry, &ws_root, &ring, &cache);
     let observe = || plane.observe();
+    let commit_started = Instant::now();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let [path] = paths.as_slice() {
             let args = wire_serve::write::SpliceArgs {
@@ -1182,6 +1208,19 @@ fn commit(
             }
         }
         Err(error) => {
+            let path = script_path_summary(&paths);
+            crate::server::log_refused_write(
+                "script",
+                &path,
+                &error,
+                Rev::V3,
+                commit_started.elapsed(),
+                Some(ws),
+                crate::server::RefusedWriteMeta {
+                    peer_pid: None,
+                    actor: request.actor.as_deref().filter(|s| !s.is_empty()),
+                },
+            );
             let raw = v3_error_raw(&error);
             if matches!(error.code, ErrorCode::RootMismatch) {
                 CommitLeg::Conflict(raw)

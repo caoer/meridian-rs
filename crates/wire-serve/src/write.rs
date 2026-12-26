@@ -7700,12 +7700,21 @@ pub(crate) fn acquire_write_lock_within(
         .map_err(|e| {
             if e.kind() == ErrorKind::WouldBlock {
                 let mut w = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                let holder = match fs::WriteLock::holder(root) {
-                    Some((name, held)) => format!(
-                        " (held {:.1} s so far by this process's {name})",
+                let holder = match fs::WriteLock::peek_last_busy_holder() {
+                    Some(fs::BusyLockHolder::InProcess { holder, held }) => format!(
+                        " (held {:.1} s so far by this process's {holder})",
                         held.as_secs_f64()
                     ),
-                    None => " (holder unknown to this process)".to_owned(),
+                    Some(fs::BusyLockHolder::External) => {
+                        " (holder unknown to this process)".to_owned()
+                    }
+                    None => match fs::WriteLock::holder(root) {
+                        Some((name, held)) => format!(
+                            " (held {:.1} s so far by this process's {name})",
+                            held.as_secs_f64()
+                        ),
+                        None => " (holder unknown to this process)".to_owned(),
+                    },
                 };
                 w.message = Some(format!(
                     "another meridian writer holds .meridian/write.lock — transient; retry{holder}"

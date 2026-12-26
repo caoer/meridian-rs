@@ -7152,6 +7152,26 @@ pub struct WriteLock {
     hold: Option<timing::Phase>,
 }
 
+/// The write-flock holder observed when [`WriteLock::acquire_within`] returned
+/// [`io::ErrorKind::WouldBlock`] on the current thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyLockHolder {
+    /// Held by another thread inside this daemon process (`door`, `detect`,
+    /// `backstop`, `prime`, `handover`, `run`) for `held` so far.
+    InProcess {
+        holder: &'static str,
+        held: std::time::Duration,
+    },
+    /// Held by another process (no entry in `WRITE_LOCK_HOLDERS` at the
+    /// instant `flock(LOCK_NB)` returned `WouldBlock`).
+    External,
+}
+
+thread_local! {
+    static LAST_BUSY_LOCK_HOLDER: std::cell::Cell<Option<BusyLockHolder>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The write flock's holders inside this process, by workspace root: the name
 /// each took in [`WriteLock::timed`] and when it took it. A refused acquire
 /// reads it to say who kept it out ([`WriteLock::holder`]).
@@ -7225,6 +7245,7 @@ impl WriteLock {
         loop {
             // SAFETY: flock on a valid open fd; the fd outlives the call.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                LAST_BUSY_LOCK_HOLDER.with(|slot| slot.set(None));
                 return Ok(Self {
                     file,
                     root: root.clone(),
@@ -7234,10 +7255,36 @@ impl WriteLock {
             let e = io::Error::last_os_error();
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if e.kind() != io::ErrorKind::WouldBlock || left.is_zero() {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    let snapshot = match Self::holder(root) {
+                        Some((holder, held)) => BusyLockHolder::InProcess { holder, held },
+                        None => BusyLockHolder::External,
+                    };
+                    LAST_BUSY_LOCK_HOLDER.with(|slot| slot.set(Some(snapshot)));
+                }
                 return Err(e);
             }
             std::thread::sleep(LOCK_POLL.min(left));
         }
+    }
+
+    /// Clear any thread-local busy-lock snapshot left by an earlier op on this thread.
+    pub fn clear_last_busy_holder() {
+        LAST_BUSY_LOCK_HOLDER.with(|slot| slot.set(None));
+    }
+
+    /// Read the thread-local busy-lock snapshot captured on the latest `WouldBlock`
+    /// without clearing it.
+    #[must_use]
+    pub fn peek_last_busy_holder() -> Option<BusyLockHolder> {
+        LAST_BUSY_LOCK_HOLDER.with(std::cell::Cell::get)
+    }
+
+    /// Consume the thread-local busy-lock snapshot captured on the latest `WouldBlock`
+    /// on this thread.
+    #[must_use]
+    pub fn take_last_busy_holder() -> Option<BusyLockHolder> {
+        LAST_BUSY_LOCK_HOLDER.with(std::cell::Cell::take)
     }
 
     /// Time this hold under `name` (a `flock.hold.<holder>` phase,
