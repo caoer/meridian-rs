@@ -3807,6 +3807,61 @@ impl Registry {
             .collect()
     }
 
+    /// Bounded non-handover shutdown close of every open SQL cache before the
+    /// daemon releases its singleton flock (`stop-releases-singleton-first`).
+    ///
+    /// Cancels any in-flight opens, closes idle handles as they drain, and
+    /// returns `true` only once no open is in flight and every `SqlStore`
+    /// handle has been dropped (releasing every `DuckDB` OS file lock). Returns
+    /// `false` if any open or in-use handle remains past `deadline`, signaling
+    /// the caller to keep the singleton held until process exit.
+    pub(crate) fn close_sql_stores_for_stop(&self, deadline: Instant) -> bool {
+        loop {
+            let (done, dropped) = {
+                let mut stores = self
+                    .sql_stores
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let opening = self
+                    .sql_opening
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for flight in opening.values() {
+                    flight.cancelled.store(true, Ordering::Release);
+                }
+                let idle_keys: Vec<PathBuf> = stores
+                    .iter()
+                    .filter(|(_, handle)| Arc::strong_count(&handle.store) == 1)
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                let removed: Vec<SqlHandle> = idle_keys
+                    .into_iter()
+                    .filter_map(|key| stores.remove(&key))
+                    .collect();
+                let done = opening.is_empty() && stores.is_empty();
+                (done, removed)
+            };
+            // Skip DuckDB's unbounded implicit shutdown checkpoint on dirty or
+            // checkpoint-failed stores while the socket is unlinked and the
+            // singleton flock is still held; the committed WAL stays intact on
+            // disk for the next daemon to replay.
+            for handle in &dropped {
+                let mut store = handle.store.lock().unwrap_or_else(PoisonError::into_inner);
+                if !store.is_clean_for_close() || store.checkpoint_failed() {
+                    store.prepare_close_without_checkpoint();
+                }
+            }
+            drop(dropped);
+            if done {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Close every open sql cache, so another process can open the files.
     /// `false`, closing nothing, while a query, open, or compaction holds one.
     #[cfg(test)]

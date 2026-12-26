@@ -1579,6 +1579,12 @@ pub struct RunningServer {
     /// and any detached `DuckDB` file handles atomically without running C++
     /// atexit destructors under the live `DuckDB` thread.
     sql_preopen_detached: bool,
+    /// True when non-handover `stop()` timed out draining foreground SQL reads,
+    /// `sql_compact`, or closing `sql_stores`: like `sql_preopen_detached`,
+    /// `stop()` keeps the singleton flock held and `stop_process()` exits via
+    /// `_exit(0)` so the kernel releases both the singleton flock and any
+    /// still-open `DuckDB` locks atomically.
+    sql_stop_detached: bool,
     saver: Option<JoinHandle<()>>,
     registry: Arc<Registry>,
     socket_path: PathBuf,
@@ -1966,6 +1972,7 @@ impl RunningServer {
             prewarm: Some(prewarm),
             sql_preopen,
             sql_preopen_detached: false,
+            sql_stop_detached: false,
             saver: Some(saver),
             registry,
             socket_path: config.socket_path,
@@ -2044,7 +2051,7 @@ impl RunningServer {
         // is settled after the stop.
         self.stop();
         before_exit();
-        if !self.handed_over() && !self.sql_preopen_detached {
+        if !self.handed_over() && !self.sql_preopen_detached && !self.sql_stop_detached {
             return;
         }
         self.registry.abort_residency_store();
@@ -2070,8 +2077,41 @@ impl RunningServer {
         self.shutdown.store(true, Ordering::SeqCst);
         self.detect_workers.stop();
         self.stop_serving();
-        if !self.sql_preopen_detached {
+        if !self.handed_over() && !self.sql_preopen_detached {
+            self.drain_and_close_sql_for_stop();
+        }
+        if !self.sql_preopen_detached && !self.sql_stop_detached {
             self.succession.release_singleton();
+        }
+    }
+
+    /// Drain foreground SQL reads and `sql_compact`, then close all open
+    /// `sql_stores` BEFORE releasing the singleton flock on a non-handover
+    /// stop (`stop-releases-singleton-first`), so a replacement daemon never
+    /// acquires the singleton while this process still holds `DuckDB` file
+    /// locks. If any reader, compaction, or in-use handle remains past the
+    /// bound, marks `sql_stop_detached` so the singleton stays held until
+    /// process exit.
+    fn drain_and_close_sql_for_stop(&mut self) {
+        let _sql_read_drain = self.registry.begin_sql_read_drain();
+        let deadline = Instant::now() + self.drain_cold_builds;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let remaining_readers = self.succession.wait_reading_drained(rem);
+        while self.registry.sql_compaction().is_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if remaining_readers > 0 || self.registry.sql_compaction().is_running() {
+            self.sql_stop_detached = true;
+            timing::say!(
+                "registry: shutdown while sql reads ({remaining_readers}) or compaction remain active; keeping singleton until exit"
+            );
+            return;
+        }
+        if !self.registry.close_sql_stores_for_stop(deadline) {
+            self.sql_stop_detached = true;
+            timing::say!(
+                "registry: shutdown while sql stores remain active; keeping singleton until exit"
+            );
         }
     }
 
@@ -10528,6 +10568,45 @@ mod read_during_batch_apply_tests {
         server.shutdown();
     }
 
+    /// Row 6 (`stop-releases-singleton-first P1`): if an in-use `SqlStore`
+    /// remains held past `drain_cold_builds` during a non-handover `stop()`,
+    /// `stop()` must keep the singleton flock held (`sql_stop_detached = true`)
+    /// rather than exposing a `DuckDB` lock conflict to a replacement daemon.
+    #[test]
+    fn non_handover_stop_keeps_singleton_when_sql_store_held_past_bound() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::for_cache_root(tmp.path().join("cache"));
+        cfg.socket_path = tmp.path().join("registry.sock");
+        cfg.state_path = tmp.path().join("state.json");
+        cfg.drain_cold_builds = Duration::from_millis(120);
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(&ws_dir).unwrap();
+
+        let mut server = RunningServer::start(cfg.clone()).unwrap();
+        server.registry.register(&ws);
+        let held = server.registry.sql_store(&ws).unwrap();
+
+        server.stop();
+        assert!(
+            server.sql_stop_detached,
+            "stop() must mark sql_stop_detached when a SqlStore stays held past bound"
+        );
+        let reg_dir = cfg.registry_dir().to_path_buf();
+        assert!(
+            cache::DrawerLock::try_acquire(&reg_dir).unwrap().is_none(),
+            "singleton flock must remain held while an in-use SqlStore is still open"
+        );
+
+        drop(held);
+        drop(server);
+        assert!(
+            cache::DrawerLock::try_acquire(&reg_dir).unwrap().is_some(),
+            "singleton flock releases once server drops"
+        );
+    }
+
     /// `spawn_sql_preopen` must retry on transient `sql_stores` lock contention
     /// (`WouldBlock`) while not shutting down, instead of permanently dropping
     /// the workspace on a single collision with `open_sql_workspaces()` or a
@@ -10605,6 +10684,106 @@ mod read_during_batch_apply_tests {
             "spawn_sql_preopen must exit promptly on shutdown even while sql_stores is held"
         );
         drop(held_lock);
+    }
+
+    /// PR #710 R1 P1 #1: `close_sql_stores_for_stop` must call
+    /// `prepare_close_without_checkpoint()` on dirty/`checkpoint_failed` stores
+    /// before dropping them so non-handover stop never runs an unbounded
+    /// implicit `DuckDB` shutdown checkpoint while holding the singleton flock,
+    /// and the committed WAL stays intact on disk for the next daemon.
+    #[test]
+    fn close_sql_stores_for_stop_skips_shutdown_checkpoint_on_dirty_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::for_cache_root(tmp.path().join("cache"));
+        cfg.socket_path = tmp.path().join("registry.sock");
+        cfg.state_path = tmp.path().join("state.json");
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(&ws_dir).unwrap();
+
+        let reg = crate::Registry::new(
+            crate::state::StateStore::new(cfg.state_path.clone()),
+            cfg.cache_root.clone(),
+            Vec::new(),
+        );
+        reg.register(&ws);
+        let db_file = cache::drawer_dir(&cfg.cache_root, &ws).join(view::store::SQL_CACHE_FILENAME);
+        let wal_file = PathBuf::from(format!("{}.wal", db_file.display()));
+
+        {
+            let store = reg.sql_store(&ws).unwrap();
+            let guard = store.lock().unwrap();
+            guard
+                .connection()
+                .execute_batch(
+                    "CREATE TABLE stop_dirty (v BIGINT); INSERT INTO stop_dirty VALUES (77);",
+                )
+                .unwrap();
+        }
+        let wal_before = std::fs::metadata(&wal_file)
+            .expect("WAL exists before stop close")
+            .len();
+        assert!(wal_before > 0, "WAL must be non-empty before stop close");
+
+        assert!(
+            reg.close_sql_stores_for_stop(Instant::now() + Duration::from_secs(5)),
+            "idle dirty store must close cleanly within deadline"
+        );
+        let wal_after = std::fs::metadata(&wal_file).ok().map(|m| m.len());
+        assert!(
+            wal_after.is_some_and(|len| len > 0),
+            "close_sql_stores_for_stop must skip shutdown checkpoint on dirty store (WAL intact), got wal_after={wal_after:?}"
+        );
+
+        let reopened = view::store::SqlStore::open_limited(&db_file, None).unwrap();
+        let val: i64 = reopened
+            .connection()
+            .query_row("SELECT v FROM stop_dirty", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, 77, "reopening must replay WAL and keep committed row");
+    }
+
+    /// PR #710 R1 P1 #2: when foreground reader drain times out in
+    /// `drain_and_close_sql_for_stop`, `stop()` must set `sql_stop_detached`
+    /// and return immediately without calling `close_sql_stores_for_stop`.
+    #[test]
+    fn non_handover_stop_skips_closing_sql_stores_after_reader_drain_timeout() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = Config::for_cache_root(tmp.path().join("cache"));
+        cfg.socket_path = tmp.path().join("registry.sock");
+        cfg.state_path = tmp.path().join("state.json");
+        cfg.drain_cold_builds = Duration::from_millis(80);
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("a.md"), "# A\n").unwrap();
+        let ws = workspace::canonicalize(&ws_dir).unwrap();
+
+        let mut server = RunningServer::start(cfg.clone()).unwrap();
+        server.registry.register(&ws);
+        // Open an idle SqlStore (drop our Arc so strong_count == 1).
+        drop(server.registry.sql_store(&ws).unwrap());
+        assert!(server.registry.open_sql_store(&ws).is_some());
+
+        // Hold an active foreground reader past `drain_cold_builds`.
+        let held_reader = server.succession.enter_held();
+        server.stop();
+        assert!(
+            server.sql_stop_detached,
+            "stop() must mark sql_stop_detached when reader drain times out"
+        );
+        assert!(
+            server.registry.open_sql_store(&ws).is_some(),
+            "drain_and_close_sql_for_stop must return immediately after reader drain timeout without closing idle sql_stores"
+        );
+
+        let reg_dir = cfg.registry_dir().to_path_buf();
+        assert!(
+            cache::DrawerLock::try_acquire(&reg_dir).unwrap().is_none(),
+            "singleton flock must remain held when sql_stop_detached is set"
+        );
+        drop(held_reader);
+        drop(server);
     }
 }
 
