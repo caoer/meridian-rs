@@ -580,3 +580,486 @@ fn a_pin_keeps_an_edit_saved_after_it_loaded_the_page() {
         );
     }
 }
+
+#[cfg(test)]
+type PauseSlot = Arc<std::sync::Mutex<Option<crate::feed::EventDeliveryPause>>>;
+
+/// Review row 3 (`ring.rs`): a sibling edited after `DoorFeed::refresh` whose
+/// ordered-feed event has not been delivered yet is waited on via a bounded
+/// vouched probe under the write lock, so a wide guard (`if_root` or a folder
+/// premise) refuses `root_mismatch` instead of admitting on a stale root.
+#[test]
+fn a_wide_guard_waits_for_a_sibling_edit_whose_event_is_still_in_flight() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    for use_folder_guard in [false, true] {
+        let (_dir, root, registry) = setup();
+        std::fs::create_dir_all(root.0.join("sub")).unwrap();
+        std::fs::write(root.0.join("sub/sib.md"), "# Sib\n\ninitial\n").unwrap();
+        let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
+        if !registry.has_ordered_live_feed(&root.0) {
+            return;
+        }
+        let feed = registry.live_feed(&root.0).expect("live feed");
+        let mut request = edit("plan.md");
+        request["op"] = json!("splice");
+        request["force"] = json!(true);
+        if use_folder_guard {
+            let cache = registry.domain_cache(&root.0);
+            let fs::ScopeToken::Token(token) =
+                cache.lock().unwrap().scope_token(Path::new("sub")).unwrap()
+            else {
+                panic!("expected a folder token");
+            };
+            request["guards"] = json!([{"scope": "sub", "fingerprint": token.0}]);
+        } else {
+            request["if_root"] = json!(start.0);
+        }
+
+        let pause_slot: PauseSlot = Arc::new(std::sync::Mutex::new(None));
+        let target_cookie = Arc::new(AtomicU64::new(u64::MAX));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let edited = if use_folder_guard {
+            root.0.join("sub/sib.md")
+        } else {
+            root.0.join("notes.md")
+        };
+        let hook_pause = Arc::clone(&pause_slot);
+        let hook_feed = Arc::clone(&feed);
+        let hook_cookie = Arc::clone(&target_cookie);
+        after_refresh(move || {
+            let pause = hook_feed.pause_event_delivery();
+            *hook_pause.lock().unwrap() = Some(pause);
+            std::fs::write(&edited, "# Moved\n\nin-flight sibling edit\n").unwrap();
+            hook_cookie.store(hook_feed.cookie_written(), Ordering::Release);
+        });
+
+        let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+        let result = thread::scope(|scope| {
+            let rel_pause = Arc::clone(&pause_slot);
+            let rel_feed = Arc::clone(&feed);
+            let rel_cookie = Arc::clone(&target_cookie);
+            let rel_done = Arc::clone(&done);
+            let releaser = scope.spawn(move || {
+                loop {
+                    if rel_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let base = rel_cookie.load(Ordering::Acquire);
+                    if base != u64::MAX && rel_feed.cookie_written() > base {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                drop(rel_pause.lock().unwrap().take());
+            });
+            let out = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
+            done.store(true, Ordering::Release);
+            releaser.join().unwrap();
+            out
+        });
+
+        let refusal = result.expect_err("in-flight sibling edit must refute stale wide guard");
+        assert_eq!(
+            refusal.code,
+            ErrorCode::RootMismatch,
+            "folder={use_folder_guard}: {refusal:?}"
+        );
+        assert!(
+            std::fs::read_to_string(root.0.join("plan.md"))
+                .unwrap()
+                .contains("ship by August"),
+            "plan.md must stay untouched"
+        );
+    }
+}
+
+/// Review row 3 (`ring.rs`): when the bounded vouched probe under the write
+/// lock misses (here `.meridian/cookies` is blocked after `refresh`), the door
+/// drops the write lock and refreshes once more outside it, catching a sibling
+/// edit whose event is still held back.
+#[test]
+fn a_wide_guard_vouch_miss_drops_flock_and_refreshes_outside() {
+    let (_dir, root, registry) = setup();
+    let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let feed = registry.live_feed(&root.0).expect("live feed");
+    let mut request = edit("plan.md");
+    request["op"] = json!("splice");
+    request["force"] = json!(true);
+    request["if_root"] = json!(start.0);
+
+    let pause_slot: PauseSlot = Arc::new(std::sync::Mutex::new(None));
+    let hook_pause = Arc::clone(&pause_slot);
+    let hook_feed = Arc::clone(&feed);
+    let ws = root.0.clone();
+    after_refresh(move || {
+        // Hold watcher events until after dispatch so only the unlocked floor
+        // refresh on the vouch-miss retry can observe the sibling edit.
+        *hook_pause.lock().unwrap() = Some(hook_feed.pause_event_delivery());
+        let cookies = ws.join(".meridian/cookies");
+        let _ = std::fs::remove_dir_all(&cookies);
+        std::fs::create_dir_all(ws.join(".meridian")).unwrap();
+        std::fs::write(&cookies, "block cookie probe").unwrap();
+        std::fs::write(
+            ws.join("notes.md"),
+            "# Notes\n\nmissed-vouch sibling edit\n",
+        )
+        .unwrap();
+    });
+
+    let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+    let result = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
+    drop(pause_slot.lock().unwrap().take());
+
+    let refusal = result.expect_err("vouch-miss unlocked refresh must catch sibling edit");
+    assert_eq!(refusal.code, ErrorCode::RootMismatch, "{refusal:?}");
+    assert!(
+        std::fs::read_to_string(root.0.join("plan.md"))
+            .unwrap()
+            .contains("ship by August")
+    );
+}
+
+/// Review row 3 (`ring.rs`): a dead or persistently unvouchable feed does not
+/// brick a wide-guard write on a fresh root; after the bounded retry, the
+/// write is still admitted.
+#[test]
+fn a_wide_guard_on_dead_or_unvouchable_feed_still_commits_on_fresh_root() {
+    for dead_feed in [true, false] {
+        let (_dir, root, registry) = setup();
+        let (start, _) = registry.ring(&root.0).prime(&root, &registry).unwrap();
+        if dead_feed {
+            registry.fail_feed(&root.0);
+        } else {
+            let cookies = root.0.join(".meridian/cookies");
+            let _ = std::fs::remove_dir_all(&cookies);
+            std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+            std::fs::write(&cookies, "block cookie probe").unwrap();
+        }
+        let mut request = edit("plan.md");
+        request["op"] = json!("splice");
+        request["force"] = json!(true);
+        request["if_root"] = json!(start.0);
+        let op = wire_serve::decode::decode(request.as_object().unwrap(), Rev::V3).unwrap();
+        let result = dispatch_read(&registry, Some(&root.0), &mut None, Some(1), op, true, None);
+        assert!(
+            result.is_ok(),
+            "dead_feed={dead_feed}: fresh wide guard must stay admitted, got {result:?}"
+        );
+        assert!(
+            std::fs::read_to_string(root.0.join("plan.md"))
+                .unwrap()
+                .contains("ship by September")
+        );
+    }
+}
+
+/// Review row 3 (`ring.rs`): verify `door_observation_vouched` returns promptly
+/// on a healthy ordered feed and stays bounded on both blocked-cookie and
+/// stalled-feed misses, printing latencies under `--nocapture` for the card.
+#[test]
+fn a_wide_guard_vouch_probe_measures_healthy_and_miss_overhead() {
+    let (_dir, root, registry) = setup();
+    let _ = registry.ring(&root.0).prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let budget = Duration::from_millis(250);
+
+    let mut healthy_us = Vec::new();
+    for _ in 0..10 {
+        let t0 = Instant::now();
+        assert_eq!(
+            registry
+                .door_observation_vouched_bounded(&root.0, &cache, budget)
+                .expect("healthy bounded probe"),
+            wire_serve::write::VouchWide::Vouched,
+            "healthy ordered feed must vouch"
+        );
+        healthy_us.push(t0.elapsed().as_micros());
+    }
+    healthy_us.sort_unstable();
+
+    let feed = registry.live_feed(&root.0).expect("live feed");
+    let pause = feed.pause_event_delivery();
+    let t_stalled = Instant::now();
+    assert_eq!(
+        registry
+            .door_observation_vouched_bounded(&root.0, &cache, budget)
+            .expect("stalled bounded probe"),
+        wire_serve::write::VouchWide::Missed,
+        "stalled feed must miss within budget"
+    );
+    let stalled_ms = t_stalled.elapsed().as_millis();
+    drop(pause);
+
+    let cookies = root.0.join(".meridian/cookies");
+    let _ = std::fs::remove_dir_all(&cookies);
+    std::fs::create_dir_all(root.0.join(".meridian")).unwrap();
+    std::fs::write(&cookies, "block").unwrap();
+    let t_blocked = Instant::now();
+    assert_eq!(
+        registry
+            .door_observation_vouched_bounded(&root.0, &cache, budget)
+            .expect("blocked bounded probe"),
+        wire_serve::write::VouchWide::Missed,
+        "blocked cookies dir must miss immediately"
+    );
+    let blocked_us = t_blocked.elapsed().as_micros();
+
+    eprintln!(
+        "wide-guard vouch probe: healthy_us(n=10) min={} p50={} max={} | stalled_miss_ms={} | blocked_miss_us={}",
+        healthy_us[0],
+        healthy_us[healthy_us.len() / 2],
+        healthy_us[healthy_us.len() - 1],
+        stalled_ms,
+        blocked_us,
+    );
+}
+
+/// PR #694 R1 P1: `DoorPlane::vouch_wide` runs under `.meridian/write.lock`, so
+/// it must NEVER invoke `ApplyMode::Full` / `Rung::Rebaseline` on a queued
+/// `Pending::All(InstanceChange)`. It must requeue `Pending::All` intact and
+/// return `VouchWide::Missed` so `acquire_and_vouch_with_sql` drops the flock
+/// and refreshes outside it.
+#[test]
+fn a_wide_guard_vouch_requeues_pending_all_without_rebaselining_under_flock() {
+    use wire_serve::write::{DoorFeed, VouchWide};
+
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+    let instance_id = cache.lock().unwrap().instance_id();
+
+    // Queue `Pending::All(InstanceChange)` in the window AFTER `cookie_probe_outcome`
+    // returns `Seen` and BEFORE `feed.take()` runs, by holding `feed.lock_apply`
+    // across the probe until `cookie_seen()` advances.
+    let seen_before = feed.cookie_seen();
+    let apply_guard = feed.lock_apply(None).expect("acquire apply_gate");
+    let outcome = thread::scope(|s| {
+        let reg_ref = &registry;
+        let root_ref = &root;
+        let ring_ref = &ring;
+        let cache_ref = &cache;
+        let handle = s.spawn(move || {
+            let plane = crate::ring::DoorPlane::new(reg_ref, root_ref, ring_ref, cache_ref);
+            plane.vouch_wide()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while feed.cookie_seen() == seen_before && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            feed.cookie_seen() > seen_before,
+            "vouch_wide must observe ProbeOutcome::Seen"
+        );
+        feed.rescan(crate::feed::RescanCause::InstanceChange);
+        drop(apply_guard);
+        handle
+            .join()
+            .unwrap()
+            .expect("vouch_wide must not error on Pending::All")
+    });
+    assert_eq!(
+        outcome,
+        VouchWide::Missed,
+        "Pending::All(InstanceChange) must return VouchWide::Missed, not vouch via rebaseline"
+    );
+    assert_eq!(
+        cache.lock().unwrap().instance_id(),
+        instance_id,
+        "Rung::Rebaseline must not have run under .meridian/write.lock"
+    );
+    assert!(
+        matches!(
+            feed.take(),
+            crate::feed::Pending::All(crate::feed::RescanCause::InstanceChange)
+        ),
+        "Pending::All(InstanceChange) must stay requeued for unlocked refresh"
+    );
+}
+
+/// PR #694 R1 P2: when an ordered live feed is already in standing cookie
+/// holdoff, `vouch_wide` must return `VouchWide::NotApplicable` rather than
+/// `Missed`, avoiding a redundant second full-corpus floor sweep on every
+/// wide-guard write during holdoff.
+#[test]
+fn a_wide_guard_vouch_returns_not_applicable_during_cookie_holdoff() {
+    use wire_serve::write::{DoorFeed, VouchWide};
+
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+    feed.trigger_cookie_holdoff_for_test();
+    assert!(
+        feed.in_cookie_holdoff(),
+        "test seam must put feed into standing cookie holdoff"
+    );
+
+    let plane = crate::ring::DoorPlane::new(&registry, &root, &ring, &cache);
+    let outcome = plane
+        .vouch_wide()
+        .expect("vouch_wide must not error during holdoff");
+    assert_eq!(
+        outcome,
+        VouchWide::NotApplicable,
+        "standing cookie holdoff must return NotApplicable instead of triggering a second floor sweep"
+    );
+}
+
+/// PR #694 R2 P1: when an ordered live feed is degraded (`incomplete_watch_count() > 0`
+/// / `degraded_cause().is_some()`), `door_observation_vouched_bounded` (`DoorPlane::vouch_wide`)
+/// must return `VouchWide::NotApplicable` immediately without writing a cookie or
+/// running `look_at_unwatched` walks under `.meridian/write.lock`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_wide_guard_vouch_returns_not_applicable_when_feed_degraded_with_unwatched_dir() {
+    use wire_serve::write::{DoorFeed, VouchWide};
+
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+
+    // Force an unwatched directory populated with 500 markdown files so any
+    // accidental `cookie_probe_outcome` -> `look_at_unwatched` walk under
+    // `.meridian/write.lock` has measurable hold time.
+    feed.set_fail_adds_max_watches(true);
+    let late = root.0.join("late");
+    std::fs::create_dir(&late).unwrap();
+    for i in 0..500 {
+        std::fs::write(
+            late.join(format!("f{i:03}.md")),
+            format!("# F{i}\n\nbody\n"),
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while feed.incomplete_watch_count() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        feed.incomplete_watch_count() >= 1,
+        "test must establish at least one unwatched directory"
+    );
+    assert!(
+        feed.degraded_cause().is_some(),
+        "unwatched directory must report degraded_cause().is_some()"
+    );
+
+    let plane = crate::ring::DoorPlane::new(&registry, &root, &ring, &cache);
+    let cookies_before = feed.cookie_written();
+    let lock = fs::WriteLock::acquire(&root).expect("acquire write.lock");
+    let hold_started = Instant::now();
+    let outcome = plane
+        .vouch_wide()
+        .expect("vouch_wide must not error on degraded feed");
+    let hold_elapsed = hold_started.elapsed();
+    drop(lock);
+    let cookies_written = feed.cookie_written().saturating_sub(cookies_before);
+
+    eprintln!(
+        "wide-guard degraded vouch_wide (unwatched dir, 500 files): outcome={outcome:?} write_lock_hold_us={} cookies_written={cookies_written}",
+        hold_elapsed.as_micros(),
+    );
+    assert_eq!(
+        outcome,
+        VouchWide::NotApplicable,
+        "degraded feed (unwatched dir) must return NotApplicable at entry instead of running cookie_probe_outcome + look_at_unwatched under write.lock"
+    );
+    assert_eq!(
+        cookies_written, 0,
+        "degraded feed must not write a cookie or walk unwatched dirs under write.lock"
+    );
+}
+
+/// PR #694 R3 P1 #2: `enter_unlisted_bounded` must refuse an unwatched diff
+/// exceeding `max_dirty` (or `DIRTY_CAP`) under `sync.state` without collapsing
+/// `s.doubt`, noting a loss, or dropping `unwatched.looked`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn enter_unlisted_bounded_refuses_over_cap_without_collapsing_or_dropping_looked() {
+    let (_dir, root, registry) = setup();
+    let ring = registry.ring(&root.0);
+    let _ = ring.prime(&root, &registry).unwrap();
+    if !registry.has_ordered_live_feed(&root.0) {
+        return;
+    }
+    let cache = registry.domain_cache(&root.0);
+    let feed = registry.live_feed(&root.0).expect("live feed");
+
+    feed.set_fail_adds_max_watches(true);
+    let late = root.0.join("late");
+    std::fs::create_dir(&late).unwrap();
+    for i in 0..8 {
+        std::fs::write(
+            late.join(format!("u{i:02}.md")),
+            format!("# U{i}\n\nbody\n"),
+        )
+        .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while feed.incomplete_watch_count() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(feed.incomplete_watch_count() >= 1);
+    assert_eq!(
+        feed.cookie_barrier(&root.0, DOOR_COOKIE_TIMEOUT),
+        crate::feed::CookieOutcome::Seen
+    );
+    assert!(
+        feed.has_unwatched_looked(),
+        "cookie_barrier must queue unwatched.looked for late/"
+    );
+
+    let mut memo = cache.lock().unwrap();
+    let losses_before = memo.pending_losses();
+    let err = feed
+        .enter_unlisted_bounded(&mut memo, true, Some(4))
+        .expect_err("8 differing unwatched files must refuse against max_dirty=4");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(
+        memo.pending_losses(),
+        losses_before,
+        "refused enter_unlisted_bounded must not note_loss"
+    );
+    assert!(
+        !feed.in_doubt(),
+        "refused enter_unlisted_bounded must not collapse feed into doubt"
+    );
+    assert!(
+        feed.has_unwatched_looked(),
+        "refused enter_unlisted_bounded must restore unwatched.looked intact"
+    );
+    // Subsequent unbounded enter_unlisted still sees and enters all 8 files.
+    let looked = feed.enter_unlisted(&mut memo);
+    assert!(!looked.is_empty());
+    let pending = feed.take();
+    assert!(
+        matches!(
+            &pending,
+            crate::feed::Pending::Paths(paths) | crate::feed::Pending::Updates { paths, .. }
+                if paths.len() >= 8
+        ),
+        "expected >=8 paths after unbounded enter_unlisted, got {pending:?}"
+    );
+}

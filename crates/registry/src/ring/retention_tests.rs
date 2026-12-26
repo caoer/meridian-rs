@@ -434,12 +434,13 @@ fn a_commit_recorded_past_its_evidence_keeps_the_chain() {
         None,
         vec![own],
     );
+    let root_id = ring.test_root_id();
     ring.record(
         &root,
         evidence,
         Vec::new(),
         &BTreeMap::new(),
-        None,
+        root_id,
         &mut frame,
     );
     assert_eq!(ring.state().watch.root(), Some(&door_saw));

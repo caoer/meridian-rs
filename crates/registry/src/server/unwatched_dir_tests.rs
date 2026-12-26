@@ -2249,6 +2249,65 @@ fn r3_p0_noncollapsing_applies_unwatched_edit_and_preserves_looked_on_doubt() {
     b.server.shutdown();
 }
 
+/// `door_observation_probe`'s `ProbeOutcome::LookTimedOut` arm runs under
+/// `.meridian/write.lock` and must never execute `Rung::Rebaseline` on a queued
+/// `Pending::All(InstanceChange)`. It must requeue `Pending::All` intact and
+/// return `LookTimedOut` without bumping `memo.instance_id()`.
+#[test]
+fn door_observation_probe_look_timed_out_refuses_pending_all_rebaseline_and_requeues() {
+    let b = bench();
+    for i in 0..8 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    let cache = b.server.registry.domain_cache(&b.ws);
+    let instance_id = cache.lock().unwrap().instance_id();
+
+    // Park the unwatched look right after the cookie is sighted and BEFORE
+    // `look_at_unwatched` returns; queue `Pending::All(InstanceChange)` while
+    // parked and let the 500 ms probe budget expire so `cookie_probe_outcome`
+    // returns `ProbeOutcome::LookTimedOut` with `Pending::All(InstanceChange)`
+    // queued for `door_observation_probe`'s `LookTimedOut` arm.
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    b.feed.set_pause_before_read_dir(arrived_tx, release_rx);
+
+    let probe = std::thread::scope(|s| {
+        let reg_ref = &b.server.registry;
+        let ws_ref = &b.ws;
+        let cache_ref = &cache;
+        let handle = s.spawn(move || {
+            reg_ref.door_observation_probe(ws_ref, cache_ref, Duration::from_millis(500))
+        });
+        arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("unwatched look must park after cookie sighting");
+        b.feed.rescan(crate::feed::RescanCause::InstanceChange);
+        std::thread::sleep(Duration::from_millis(600));
+        let _ = release_tx.send(());
+        handle.join().unwrap()
+    });
+
+    assert!(
+        matches!(probe, crate::registry::VouchedProbe::LookTimedOut),
+        "expected LookTimedOut on slow unwatched look (got {probe:?})"
+    );
+    assert_eq!(
+        cache.lock().unwrap().instance_id(),
+        instance_id,
+        "LookTimedOut arm must not run Rung::Rebaseline under write.lock"
+    );
+    assert!(
+        matches!(
+            b.feed.take(),
+            crate::feed::Pending::All(crate::feed::RescanCause::InstanceChange)
+        ),
+        "Pending::All(InstanceChange) must stay requeued after LookTimedOut"
+    );
+
+    b.server.shutdown();
+}
+
 /// Round 11 Row 5 guard: when `apply_pending_and_lock_inner` runs
 /// `enter_unlisted` and drops `Mutex<DomainCache>` before `commit_paths_apply`,
 /// an in-flight floor sweep committing during that off-lock window must NOT
@@ -2312,6 +2371,129 @@ fn offlock_r11_row5_enter_unlisted_dropped_lock_does_not_hide_file_from_inflight
     assert_eq!(
         b.conn.docs(),
         json!([["a/one.md"], ["late/new.md"], ["late/x.md"]])
+    );
+    b.server.shutdown();
+}
+
+fn flock_hold_door_stats(ledger: &timing::op::Ledger) -> (u64, u32) {
+    for token in ledger.render().split_whitespace() {
+        if let Some(val) = token.strip_prefix("flock.hold.door=") {
+            return match val.split_once('x') {
+                Some((us, count)) => (
+                    us.parse::<u64>().unwrap_or(0),
+                    count.parse::<u32>().unwrap_or(0),
+                ),
+                None => (val.parse::<u64>().unwrap_or(0), 1),
+            };
+        }
+    }
+    (0, 0)
+}
+
+/// PR #714 R1 P1 #1 (`registry.rs:8978-8995`): when `feed.cookie_probe_outcome`
+/// hits `ProbeOutcome::LookTimedOut` while a concurrent reader/writer briefly
+/// holds `Mutex<DomainCache>`, `door_observation_probe` must NOT fold
+/// zero-budget `WouldBlock` contention into `VouchedProbe::Unproven`.
+#[test]
+fn remove_look_timeout_under_memo_contention_switches_off_vouching_after_one_stall() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut b = bench();
+    for i in 0..6 {
+        std::fs::create_dir(b.ws.join(format!("late/d{i}"))).unwrap();
+        write(&b.ws, &format!("late/d{i}/x.md"), &format!("# T\n\n{i}\n"));
+    }
+    write(&b.ws, "a/two.md", "# T\n\ntwo\n");
+    let read_ans = b.conn.call(&json!({"op": "read", "path": "a/two.md"}));
+    assert_eq!(read_ans["ok"], true, "{read_ans}");
+    let toc_rev = read_ans["body"]["file_rev"].as_str().unwrap().to_owned();
+    let (cache, _) = b.server.registry.published_memo(&b.ws).unwrap();
+
+    // 6 dirs * 80 ms = 480 ms > DETECT_CADENCE (250 ms) => LookTimedOut under write.lock.
+    b.feed.set_look_dir_delay(Some(Duration::from_millis(80)));
+    let args = wire_serve::write::RemoveArgs {
+        id: None,
+        path: wire::Path("a/two.md".to_owned()),
+        actor: None,
+        now: None,
+        if_root: None,
+        if_file_rev: Some(wire::NodeRev(toc_rev)),
+        dry: false,
+    };
+    let ledger = timing::op::begin();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut prev_hold_us = 0u64;
+    let mut holds_ms: Vec<(usize, u64)> = Vec::new();
+    let mut holder: Option<std::thread::JoinHandle<()>> = None;
+
+    let res = crate::remove_op::serve_inner_until(
+        &b.server.registry,
+        &b.ws,
+        &args,
+        Some(Instant::now() + Duration::from_secs(12)),
+        |attempt, _| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt > 0 {
+                let (cur_us, _) = flock_hold_door_stats(&ledger);
+                holds_ms.push((attempt - 1, cur_us.saturating_sub(prev_hold_us) / 1000));
+                prev_hold_us = cur_us;
+            }
+            if let Some(h) = holder.take() {
+                h.join().unwrap();
+            }
+            if attempt == 0 {
+                let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                b.feed.set_pause_before_read_dir(arrived_tx, release_rx);
+                let ws_root = fs::WorkspaceRoot(b.ws.clone());
+                let cache_clone = Arc::clone(&cache);
+                holder = Some(std::thread::spawn(move || {
+                    arrived_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("attempt 0 must enter look_at_unwatched under write.lock");
+                    // Hold `Mutex<DomainCache>` across the `LookTimedOut` return so
+                    // zero-budget lock attempts hit `WouldBlock`. Poll `WriteLock::holder`
+                    // (in-memory table; never calls `flock`) until attempt 0 releases
+                    // `write.lock` on `DriftRetry`.
+                    let _guard = cache_clone.lock().unwrap();
+                    let _ = release_tx.send(());
+                    let wait_until = Instant::now() + Duration::from_secs(3);
+                    while fs::WriteLock::holder(&ws_root).is_some() && Instant::now() < wait_until {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }));
+            }
+        },
+    );
+    if let Some(h) = holder.take() {
+        h.join().unwrap();
+    }
+    b.feed.set_look_dir_delay(None);
+
+    let total_attempts = attempts.load(Ordering::SeqCst);
+    let (total_micros, hold_count) = flock_hold_door_stats(&ledger);
+    if total_attempts > 0 {
+        holds_ms.push((
+            total_attempts - 1,
+            total_micros.saturating_sub(prev_hold_us) / 1000,
+        ));
+    }
+    let total_hold_ms = total_micros / 1000;
+    eprintln!(
+        "MEASURE remove_look_timeout_under_memo_contention: attempts={total_attempts} \
+         hold_count={hold_count} holds_ms={holds_ms:?} total_hold_ms={total_hold_ms}"
+    );
+    res.expect("remove should succeed once attempt 1 switches off vouching");
+    assert!(
+        total_attempts <= 2,
+        "LookTimedOut under Mutex<DomainCache> contention must set saw_look_timeout on attempt 0 \
+         so attempt 1 switches to off-lock refreshed() (got attempts={total_attempts}, \
+         hold_count={hold_count}, holds_ms={holds_ms:?}, total_hold_ms={total_hold_ms}ms)"
+    );
+    assert!(
+        hold_count <= 2,
+        "expected at most 2 write.lock holds (got hold_count={hold_count}, \
+         holds_ms={holds_ms:?}, total_hold_ms={total_hold_ms}ms)"
     );
     b.server.shutdown();
 }
