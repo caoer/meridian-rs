@@ -83,6 +83,13 @@ mod tests {
     }
 
     #[test]
+    fn only_ascii_blanks_surround_an_own_line_anchor() {
+        assert_eq!(own_line_anchor_id(" \t^a\r\n"), Some("a"));
+        assert_eq!(own_line_anchor_id("^a\u{a0}\n"), None);
+        assert_eq!(own_line_anchor_id("\u{3000}^a\n"), None);
+    }
+
+    #[test]
     fn echo_strip_drops_kept_ids_in_any_order_or_subset() {
         let ids = ["a", "b"];
         for (payload, want) in [
