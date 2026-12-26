@@ -361,7 +361,10 @@ collapses `pending` into committed `(post, (minted - pending.retired) ∪
 pending.minted)` and classifies the file as confirmed when
 `live == pending.post`, discards `pending` cleanly when `live == post`
 (confirmed) or `live == pending.pre` (admitted outside-edited file untouched
-across a pre-commit crash, kept as `edited` against committed `minted`), and
+across a pre-commit crash, kept as `edited` against committed `minted`), treats
+explicit JSON `null` for `pending`, `pending.pre`, or `pending.retired` as
+absent and fails closed on a malformed `pending` field rather than silently
+dropping the entry, and
 on any other outside edit (`live ∉ {pre, post, pending.pre, pending.post}`)
 discards `pending` when `((minted - pending.retired) ∪ pending.minted) ==
 minted` (full map equality) and otherwise fails closed with an I/O refusal

@@ -194,62 +194,55 @@ fn is_directory_io_error(e: &std::io::Error) -> bool {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParsedPending {
-    Absent,
-    Valid(PendingTransition),
-    Malformed,
-}
-
-fn parse_pending_transition(obj: &serde_json::Map<String, serde_json::Value>) -> ParsedPending {
-    let Some(val) = obj.get("pending") else {
-        return ParsedPending::Absent;
+fn parse_pending_transition(
+    journal_rel: &str,
+    path: &str,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<PendingTransition>, Box<ErrorBody>> {
+    let malformed = || {
+        io_refusal(format!(
+            "malformed `pending` transition in move recovery journal `{journal_rel}` for \
+             `{path}`. Fix or clear `{path}`'s `pending` field in `{journal_rel}` (do not \
+             delete the whole journal if sibling entries remain) before retrying."
+        ))
     };
-    let Some(p_obj) = val.as_object() else {
-        return ParsedPending::Malformed;
+    let val = match obj.get("pending") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(v) => v,
     };
+    let p_obj = val.as_object().ok_or_else(malformed)?;
     let pre = match p_obj.get("pre") {
-        None => None,
-        Some(v) => {
-            let Some(s) = v.as_str() else {
-                return ParsedPending::Malformed;
-            };
-            Some(s.to_owned())
-        }
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or_else(malformed)?.to_owned()),
     };
-    let (Some(post), Some(minted_map)) = (
-        p_obj.get("post").and_then(serde_json::Value::as_str),
-        p_obj.get("minted").and_then(serde_json::Value::as_object),
-    ) else {
-        return ParsedPending::Malformed;
-    };
+    let post = p_obj
+        .get("post")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(malformed)?
+        .to_owned();
+    let minted_map = p_obj
+        .get("minted")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(malformed)?;
     let mut minted = BTreeMap::new();
     for (k, v) in minted_map {
-        let Some(dest) = v.as_str() else {
-            return ParsedPending::Malformed;
-        };
-        minted.insert(k.clone(), dest.to_owned());
+        minted.insert(k.clone(), v.as_str().ok_or_else(malformed)?.to_owned());
     }
     let retired = match p_obj.get("retired") {
-        None => BTreeSet::new(),
-        Some(serde_json::Value::Array(arr)) => {
-            let Some(set) = arr
-                .iter()
-                .map(|item| item.as_str().map(str::to_owned))
-                .collect::<Option<BTreeSet<String>>>()
-            else {
-                return ParsedPending::Malformed;
-            };
-            set
-        }
-        Some(_) => return ParsedPending::Malformed,
+        None | Some(serde_json::Value::Null) => BTreeSet::new(),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<BTreeSet<String>>>()
+            .ok_or_else(malformed)?,
+        Some(_) => return Err(malformed()),
     };
-    ParsedPending::Valid(PendingTransition {
+    Ok(Some(PendingTransition {
         pre,
-        post: post.to_owned(),
+        post,
         minted,
         retired,
-    })
+    }))
 }
 
 /// Resolve `(post, minted, is_confirmed)` for a journal entry whose live bytes
@@ -370,11 +363,7 @@ fn read_move_journal(
             }
             Some(_) => continue,
         };
-        let pending = match parse_pending_transition(obj) {
-            ParsedPending::Absent => None,
-            ParsedPending::Valid(p) => Some(p),
-            ParsedPending::Malformed => continue,
-        };
+        let pending = parse_pending_transition(&rel, path, obj)?;
         let live = match fs::read_member_nofollow(&root.0, FsPath::new(path)) {
             Ok(Some(live)) => live,
             Ok(None) => continue,
@@ -6308,13 +6297,13 @@ mod tests {
         // Sub-case A1: `.canvas` text node with rooted wikilink alongside
         // sibling ambient link.
         let board_before = r#"{"nodes":[{"id":"1","type":"text","text":"[[wiki:drafts/notes/foo]]\n[[drafts/notes/bar]]","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
-        let board2_before = r#"{"nodes":[{"id":"1","type":"text","text":"[[drafts/notes/bar]]","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
+        let second_canvas = r#"{"nodes":[{"id":"1","type":"text","text":"[[drafts/notes/bar]]","x":0,"y":0,"width":100,"height":100}],"edges":[]}"#;
         let (_tmp_c, root_c) = corpus(&[
             ("drafts/notes/foo.md", "# Foo\n"),
             ("drafts/notes/bar.md", "# Bar\n"),
             ("x/notes/bar.md", "# Twin Bar\n"),
             ("b/a-board.canvas", board_before),
-            ("b/z-board.canvas", board2_before),
+            ("b/z-board.canvas", second_canvas),
         ]);
         let err_c = relocate_inner(&root_c, &move_args, &mut |step| {
             if step == Step::Landing {
@@ -6750,6 +6739,77 @@ mod tests {
             read(&root, "b/one.md"),
             "[[d/x/old]]\n# note\n",
             "untouched outside-edited resuming file must converge via pending.pre after crash"
+        );
+    }
+
+    /// PR #707 R5 P1 (`relocate.rs:204-219,:373-377`): operator edits setting
+    /// `"pending": null` (or `"pre": null` / `"retired": null`) must be treated
+    /// as absent while preserving committed `(post, minted)`, and a malformed
+    /// `"pending"` field must fail closed with `IoError` instead of silently
+    /// dropping the entry.
+    #[test]
+    fn pending_null_clears_transition_and_malformed_pending_fails_closed() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        let err1 = relocate_inner(&root, &args("a/p/old.md", "d/x/old.md"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err1.code, ErrorCode::IoError);
+        write(&root, "x/old.md", "# Intruder\n");
+
+        // Sub-case A: `"pre": null` and `"retired": null` parse as `None` / empty.
+        let null_fields = serde_json::json!({
+            "pending": {
+                "pre": null,
+                "post": "h2",
+                "minted": { "d/x/old": "d/x/old.md" },
+                "retired": null
+            }
+        });
+        let null_obj = null_fields.as_object().unwrap();
+        let parsed = parse_pending_transition("j.json", "b/one.md", null_obj)
+            .unwrap()
+            .expect("pending with null pre/retired parses as valid");
+        assert!(parsed.pre.is_none());
+        assert!(parsed.retired.is_empty());
+
+        // Sub-case B: malformed `"pending"` fails closed instead of silently
+        // stripping `b/one.md`'s committed `minted` entry.
+        let jpath = root.0.join(move_journal_rel("a/p/old.md", "d/x/old.md"));
+        let mut bad_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&jpath).unwrap()).unwrap();
+        bad_val["entries"]["b/one.md"]["pending"] = serde_json::json!("typo");
+        std::fs::write(&jpath, bad_val.to_string()).unwrap();
+
+        let err_bad = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap_err();
+        assert_eq!(err_bad.code, ErrorCode::IoError);
+        let bad_msg = err_bad.message.as_deref().unwrap_or("");
+        assert!(
+            bad_msg.contains("b/one.md") && bad_msg.contains(MOVE_JOURNAL_DIR),
+            "malformed pending must fail closed naming path and journal: {bad_msg}"
+        );
+        assert!(root.0.join("a/p/old.md").exists());
+
+        // Sub-case C: operator clears `"pending"` with `"pending": null`
+        // (e.g. `jq '.entries[p].pending = null'`) — committed `minted` stays
+        // intact and upgrades `[[x/old]]` -> `[[d/x/old]]`.
+        let mut null_val = bad_val;
+        null_val["entries"]["b/one.md"]["pending"] = serde_json::Value::Null;
+        std::fs::write(&jpath, null_val.to_string()).unwrap();
+
+        let retry = relocate(&root, &args("a/p/old.md", "d/x/old.md")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[d/x/old]]\n",
+            "pending: null must preserve committed minted and upgrade [[x/old]] -> [[d/x/old]]"
         );
     }
 }
