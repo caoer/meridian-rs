@@ -755,12 +755,12 @@ impl WorkspaceFeed {
     /// `unwatched.epoch` is never bumped, and `unwatched.looked` is restored
     /// intact.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn enter_unlisted_and_take_bounded(
+    pub(crate) fn enter_unlisted_and_take_bounded_with_barrier_gen(
         &self,
         memo: &mut fs::DomainCache,
         refuse_collapse: bool,
         max_dirty: Option<usize>,
-    ) -> std::io::Result<(UnwatchedLooked, super::Pending, Vec<PathBuf>)> {
+    ) -> std::io::Result<(UnwatchedLooked, super::Pending, Vec<PathBuf>, u64)> {
         let looked = {
             let mut s = self.lock_state();
             if refuse_collapse && s.doubt.is_some() {
@@ -774,8 +774,9 @@ impl WorkspaceFeed {
                 if s.helper {
                     let _ = std::fs::write(&self.take_mark, b"1");
                 }
+                let barrier_gen = s.barrier_dirty_gen;
                 let pending = s.take();
-                return Ok((UnwatchedLooked::default(), pending, Vec::new()));
+                return Ok((UnwatchedLooked::default(), pending, Vec::new(), barrier_gen));
             }
             if let Some(cap) = max_dirty {
                 if !s.removed_prefixes.is_empty() {
@@ -827,8 +828,9 @@ impl WorkspaceFeed {
             if s.helper {
                 let _ = std::fs::write(&self.take_mark, b"1");
             }
+            let barrier_gen = s.barrier_dirty_gen;
             let pending = s.take();
-            return Ok((UnwatchedLooked::default(), pending, Vec::new()));
+            return Ok((UnwatchedLooked::default(), pending, Vec::new(), barrier_gen));
         }
         let had_differ = !differ.is_empty();
         // Deduplicate `differ` (e.g. `meridian/domain.md` via both listing and
@@ -874,8 +876,9 @@ impl WorkspaceFeed {
             if s.helper {
                 let _ = std::fs::write(&self.take_mark, b"1");
             }
+            let barrier_gen = s.barrier_dirty_gen;
             let pending = s.take();
-            return Ok((UnwatchedLooked::default(), pending, Vec::new()));
+            return Ok((UnwatchedLooked::default(), pending, Vec::new(), barrier_gen));
         }
         if had_differ {
             s.unwatched.bump_epoch();
@@ -891,6 +894,7 @@ impl WorkspaceFeed {
         if s.helper && has_any {
             let _ = std::fs::write(&self.take_mark, b"1");
         }
+        let barrier_gen = s.barrier_dirty_gen;
         let watcher_paths: Vec<PathBuf> = std::mem::take(&mut s.dirty).into_iter().collect();
         let removed_prefixes: Vec<PathBuf> = std::mem::take(&mut s.removed_prefixes)
             .into_iter()
@@ -907,7 +911,7 @@ impl WorkspaceFeed {
                 removed_prefixes,
             }
         };
-        Ok((UnwatchedLooked(looked), pending, watcher_paths))
+        Ok((UnwatchedLooked(looked), pending, watcher_paths, barrier_gen))
     }
 
     /// Whether the workspace root itself is unwatched: the watch on it was
