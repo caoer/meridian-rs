@@ -2168,7 +2168,7 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `exclusion.flight.wait` | `Registry::exclusion_index_with_barrier` | waiting for another caller's in-flight exclusion fallback index walk or patch on the same workspace |
 | `exclusion.patch` | `Registry::exclusion_index_with_barrier` | incrementally updating the kept exclusion fallback index from the feed's dirty set and removed prefixes |
 | `exclusion.walk` | `fs::domain::build_fallback_index` | full-tree out-of-domain directory walk for `LinkTargetProbe`'s fallback index |
-| `sql.store.wait` | `registry::sql_op` | waiting for the workspace's `SqlStore` mutex (`SQL_STORE_WAIT`); recorded as `sql.store.wait.timeout` when the wait expires |
+| `sql.store.wait` | `registry::sql_op` | waiting for the workspace's `SqlStore` mutex (`SQL_STORE_WAIT`, one shared service horizon across `Superseded` retries of a call); recorded as `sql.store.wait.timeout` when the wait expires |
 | `sql.sync` | `registry::sql_op` | the `SqlStore` mutex hold: retired-cache recovery, `sync_catalog` append, and `begin_held_read_for`; recorded as `sql.sync.err` on failure |
 | `sql.query` | `registry::sql_op` | executing the caller's SQL statement on its held read connection outside the `SqlStore` mutex; recorded as `sql.query.err` on cache error |
 | `remove.referrers` | `registry::remove_op` | unlocked resident-index inbound-referrer scan (`LinkBloom` candidate filtering across wikilinks/embeds, keyed frontmatter wikilinks, and ambient `meridian-lock` pins) ahead of `.meridian/write.lock` |
