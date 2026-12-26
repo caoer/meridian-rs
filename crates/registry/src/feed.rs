@@ -2249,10 +2249,15 @@ impl WorkspaceFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let before = s.events;
+        let had_doubt = s.doubt.is_some();
         for path in paths {
-            s.insert(path);
+            if path == Path::new(fs::domain::CONFIG_FILE_NAME) {
+                s.collapse(RescanCause::DomainConfig);
+            } else {
+                s.insert(path);
+            }
         }
-        if s.events > before {
+        if s.events > before || (!had_doubt && s.doubt.is_some()) {
             s.age_invalidation_epoch = s.age_invalidation_epoch.wrapping_add(1);
         }
         self.sync.answer_parked(&s);

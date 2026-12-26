@@ -4786,6 +4786,10 @@ impl wire_serve::write::DoorFeed for DoorPlane<'_> {
         struct FeedDirtyHint(Arc<crate::feed::WorkspaceFeed>);
 
         impl wire_serve::write::BarrierDirtyHint for FeedDirtyHint {
+            // Runs under `.meridian/write.lock` + `Mutex<DomainCache>` in
+            // `close_hold_after_commit`: acquires ONLY `feed.sync.state`,
+            // strictly obeying `(optional write flock) -> apply_gate ->
+            // Mutex<DomainCache> -> sync.state` (never touching registry maps).
             fn note_dirty_under_memo(&self, paths: &[&std::path::Path]) {
                 self.0.note_dirty(paths.iter().copied());
             }
@@ -6350,7 +6354,10 @@ mod tests {
         );
         let _ = reg.domain_cache(&ws.0);
         assert_eq!(
-            cache.lock().unwrap().leaf_digest(Path::new("area/target.md")),
+            cache
+                .lock()
+                .unwrap()
+                .leaf_digest(Path::new("area/target.md")),
             Some(model::leaf_digest(outsider.as_bytes()))
         );
 
@@ -6369,7 +6376,8 @@ mod tests {
         let ws_r = ws.clone();
         let root_r = clobbered_root.clone();
         let scope_r = scope.clone();
-        let reader = std::thread::spawn(move || reg_r.vouched_quiet_under(&ws_r.0, &root_r, &scope_r));
+        let reader =
+            std::thread::spawn(move || reg_r.vouched_quiet_under(&ws_r.0, &root_r, &scope_r));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while feed.try_lock_apply().is_some() && Instant::now() < deadline {
@@ -6392,7 +6400,10 @@ mod tests {
             "parked reader that took Pending::Clean before note_dirty_under_memo must NOT vouch clobbered V_commit root"
         );
         assert_eq!(
-            cache.lock().unwrap().leaf_digest(Path::new("area/target.md")),
+            cache
+                .lock()
+                .unwrap()
+                .leaf_digest(Path::new("area/target.md")),
             Some(model::leaf_digest(outsider.as_bytes())),
             "parked reader must apply late dirty hint and restore outsider bytes from disk"
         );

@@ -505,7 +505,7 @@ fn handle_set_commit_event<'d>(
             state.barrier_hint = hint;
             let reacquired = fs::lock_memo(&door.cache);
             let after = reacquired.mutation_seqs();
-            if before.is_none_or(|b| b.1 != after.1) {
+            if before.is_none_or(|b| b.0 != after.0 || b.1 != after.1) {
                 state.barrier_note_loss = true;
             }
             *memo = Some(reacquired);

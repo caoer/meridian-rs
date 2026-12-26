@@ -2074,15 +2074,42 @@ fn apply_pending_and_lock_inner<'a>(
                     "workspace root replaced before empty-pending apply return",
                 ));
             }
+            // Re-check `feed.take()` UNDER `Mutex<DomainCache>`: a concurrent
+            // write door finishing a mid-commit durability barrier may have
+            // queued `BarrierDirtyHint::note_dirty_under_memo` while we were
+            // parked on `cache` (strict lock order
+            // `apply_gate -> Mutex<DomainCache> -> sync.state`).
+            let late = feed.take();
+            if late == feed::Pending::Clean {
+                if refuse_collapse && memo.pending_losses() > 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "refusing quiesced apply on memo with pending losses",
+                    ));
+                }
+                return Ok((memo, None, feed::ApplyCleanup::default()));
+            }
+            if refuse_collapse && let feed::Pending::All(cause) = late {
+                feed.requeue_pending(feed::Pending::All(cause));
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "refusing collapsing feed event ({}) under quiesce",
+                        cause.name()
+                    ),
+                ));
+            }
             if refuse_collapse && memo.pending_losses() > 0 {
+                feed.requeue_pending(late);
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "refusing quiesced apply on memo with pending losses",
                 ));
             }
-            return Ok((memo, None, feed::ApplyCleanup::default()));
+            (Some(memo), feed::UnwatchedLooked::default(), late)
+        } else {
+            (None, feed::UnwatchedLooked::default(), pending)
         }
-        (None, feed::UnwatchedLooked::default(), pending)
     };
     let was_pending_all = matches!(pending, feed::Pending::All(_));
     let root = fs::WorkspaceRoot(workspace.to_path_buf());
