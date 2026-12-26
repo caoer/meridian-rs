@@ -935,7 +935,7 @@ pub(crate) fn walk_extension(
     domain: &domain::Domain,
     ext: &str,
     kept: &Listings,
-) -> listing::Found {
+) -> io::Result<listing::Found> {
     let scan = listing::scan_tree(
         &kept.prior(),
         &root.0,
@@ -960,14 +960,14 @@ pub(crate) fn walk_extension(
             }
             (members, subdirs)
         },
-    );
+    )?;
     let mut rels: Vec<PathBuf> = scan.found.into_iter().flat_map(|(_, m)| m).collect();
     rels.sort();
-    listing::Found {
+    Ok(listing::Found {
         rels,
         complete: scan.err.is_none(),
         enumerated: scan.enumerated,
-    }
+    })
 }
 
 /// Whether [`walk_extension`] takes this entry of a directory it walks.
@@ -4038,7 +4038,7 @@ impl DomainCache {
         let scan = listing::scan_tree(&prior, root, posture, |rel, entries| {
             let (files, subdirs, offenders) = classify(entries, rel, domain, law);
             ((files, offenders), subdirs)
-        });
+        })?;
         if let Some(err) = scan.err {
             return Err(err);
         }
@@ -8517,6 +8517,8 @@ fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
 /// §12 hash domain both ignore it. This is the ENTIRE write path — nothing is
 /// ever written in place.
 fn stage_file(dst: &Path, bytes: &[u8]) -> io::Result<StagedFile> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    run_on_stage_file(dst);
     let tmp = temp_path_for(dst);
     if let Err(e) = write_fsync(&tmp, bytes) {
         let _ = fs::remove_file(&tmp); // hygiene: no orphan temp on a failed stage
@@ -9103,11 +9105,16 @@ pub fn honest_sync_path(path: &Path) -> io::Result<()> {
 type DirFsyncHook = Box<dyn FnMut(&Path)>;
 
 #[cfg(any(test, feature = "test-hooks"))]
+type StageFileHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(any(test, feature = "test-hooks"))]
 type BeforeRenameHook = Box<dyn FnMut(&Path)>;
 
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static ON_FSYNC_DIR: std::cell::RefCell<Option<DirFsyncHook>> =
+        const { std::cell::RefCell::new(None) };
+    static ON_STAGE_FILE: std::cell::RefCell<Option<StageFileHook>> =
         const { std::cell::RefCell::new(None) };
     static FORCE_CROSS_MOUNT_RECEIPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test hook run inside `rename_only` / `rename_new_only` right before the
@@ -9155,6 +9162,31 @@ pub fn with_on_fsync_dir<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce
     }
     let _reset = Reset;
     ON_FSYNC_DIR.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    body()
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn run_on_stage_file(dst: &Path) {
+    ON_STAGE_FILE.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook(dst);
+        }
+    });
+}
+
+/// Run `body` with `hook` invoked on each `stage_file` call (temp write +
+/// fsync) on this thread, clearing the slot even on panic. Available only
+/// under `test` or the opt-in `test-hooks` dev-dependency feature.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_on_stage_file<T>(hook: impl FnMut(&Path) + 'static, body: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ON_STAGE_FILE.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    ON_STAGE_FILE.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
     body()
 }
 
@@ -13954,7 +13986,8 @@ mod observe_moving_tests {
                 }
                 let dirs = entries.iter().filter(|e| e.is_dir);
                 ((), dirs.map(|e| rel.join(&e.name)).collect())
-            });
+            })
+            .unwrap();
             let strict = posture == listing::Posture::Strict;
             assert_eq!(scan.err.is_some(), strict);
             let listed = |dir| scan.dirs.iter().any(|(rel, _)| rel == Path::new(dir));

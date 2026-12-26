@@ -53,6 +53,10 @@ struct Held {
     /// A commit's overlay goes to the memo its opening observed; re-borrowing
     /// between the two would apply the feed's pending set there.
     cache: Option<Arc<Mutex<fs::DomainCache>>>,
+    /// Unix `(dev, ino)` captured during [`DeltaSink::opening`] and carried
+    /// into [`DeltaSink::committed`] so retiring the old root's cache from
+    /// `memo_root_ids` never erases the door's root identity.
+    door_root_id: Option<(u64, u64)>,
 }
 
 impl<'a> RingSink<'a> {
@@ -62,6 +66,7 @@ impl<'a> RingSink<'a> {
             held: Mutex::new(Held {
                 ring: registry.ring(ws),
                 cache: None,
+                door_root_id: None,
             }),
             pin: Mutex::new(None),
         }
@@ -80,6 +85,10 @@ impl<'a> RingSink<'a> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .door_root_id = None;
     }
 
     /// Resolve `(ring, memo)` as one published pair and fill a cold memo
@@ -244,7 +253,13 @@ impl DeltaSink for RingSink<'_> {
                 wire_serve::write::take_in_live(root, &mut memo, files.iter().copied())?
             };
             plane.overwriting(overwriting);
-            plane.observe()
+            let head = plane.observe()?;
+            let door_root_id = plane.captured_door_root_id();
+            self.held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .door_root_id = door_root_id;
+            Ok(head)
         })();
         if res.is_err() {
             self.unpin();
@@ -269,11 +284,12 @@ impl DeltaSink for RingSink<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let Held {
-            ring,
-            cache: Some(cache),
-        } = &self.held()
-        else {
+        let (ring, cache, door_root_id) = {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            let door_root_id = held.door_root_id.take();
+            (Arc::clone(&held.ring), held.cache.clone(), door_root_id)
+        };
+        let Some(cache) = cache else {
             // `opening` borrowed the memo before any byte landed; a commit
             // without it is an executor ordering defect, never minted around.
             timing::say!("registry: run delta mint: commit offered without an opening");
@@ -291,7 +307,8 @@ impl DeltaSink for RingSink<'_> {
             None => None,
         };
         let root_before = Root(facts.root_before.0.clone());
-        let plane = DoorPlane::new(self.registry, root, ring, cache);
+        let plane =
+            DoorPlane::new(self.registry, root, &ring, &cache).with_door_root_id(door_root_id);
         if ring.has_untold_or_debt() {
             let mut pre = vec![(facts.page, facts.before.raw.as_bytes())];
             if let (Some(rp), Some(before)) = (facts.receipt_path, facts.receipt_before) {
@@ -304,7 +321,7 @@ impl DeltaSink for RingSink<'_> {
             self.registry,
             root,
             &plane,
-            cache,
+            &cache,
             facts,
             receipt_after.as_ref(),
             &root_before,
