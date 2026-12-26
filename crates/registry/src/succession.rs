@@ -487,10 +487,10 @@ impl Succession {
         );
     }
 
-    /// One background pass's shared hold, or `None` while a handover holds
-    /// the work still (the pass is skipped, never queued).
+    /// One background pass's shared hold, or `None` while a handover is
+    /// preparing, draining, or committed (the pass is skipped, never queued).
     pub(crate) fn background_pass(&self) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
-        if self.quiescing() || self.handed() {
+        if self.granting.load(Ordering::SeqCst) || self.quiescing() || self.handed() {
             return None;
         }
         self.background.try_read().ok()
@@ -2358,5 +2358,32 @@ mod tests {
 
         run_case("holdoff-391k", "holdoff");
         run_case("failed-watcher-391k", "failed_watcher");
+    }
+
+    #[test]
+    fn background_pass_yields_while_granting_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
+        let singleton = DrawerLock::acquire(dir.path()).unwrap();
+        let succession = Succession::new(listener, singleton);
+
+        assert!(
+            succession.background_pass().is_some(),
+            "idle succession must admit background_pass"
+        );
+        succession.granting.store(true, Ordering::SeqCst);
+        assert!(
+            !succession.quiescing(),
+            "pre-quiesce preparation holds granting without raising quiesce"
+        );
+        assert!(
+            succession.background_pass().is_none(),
+            "background_pass must yield while granting is active so spawn_sql_preopen cannot starve acquire_background"
+        );
+        succession.granting.store(false, Ordering::SeqCst);
+        assert!(
+            succession.background_pass().is_some(),
+            "background_pass must resume once granting clears"
+        );
     }
 }
