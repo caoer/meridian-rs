@@ -6492,42 +6492,6 @@ impl Registry {
         stamps.stop();
     }
 
-    /// Take-and-apply the feed's pending set into `cache` serialized by
-    /// `feed.apply_gate` with all disk I/O off `Mutex<DomainCache>`, returning
-    /// the post-commit locked [`fs::MemoGuard`] plus any deferred
-    /// cleanup to drop after releasing the mutex.
-    ///
-    /// Strict lock order: `(optional write flock) -> feed.apply_gate -> Mutex<DomainCache> -> feed.state`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            clippy::unused_self,
-            reason = "test build reads self.pause_in_feed_apply"
-        )
-    )]
-    fn apply_pending_and_lock<'a>(
-        &self,
-        workspace: &Path,
-        cache: &'a Arc<Mutex<fs::DomainCache>>,
-        feed: &feed::WorkspaceFeed,
-        budget: Option<Duration>,
-    ) -> io::Result<(
-        fs::MemoGuard<'a, fs::DomainCache>,
-        Option<feed::Applied>,
-        feed::ApplyCleanup,
-    )> {
-        apply_pending_and_lock_inner(
-            workspace,
-            cache,
-            feed,
-            budget,
-            ApplyMode::Full,
-            None,
-            #[cfg(test)]
-            Some(&self.pause_in_feed_apply),
-        )
-    }
-
     fn mark_retired_cache_untrusted(
         cache: &Arc<Mutex<fs::DomainCache>>,
         left: &dyn Fn() -> Option<Duration>,
@@ -7061,24 +7025,28 @@ impl Registry {
                 }
                 rings.get(workspace).cloned()
             };
-            let locked = if let Some(feed) = &feed {
-                let applying = timing::op::phase("memo.apply");
-                let res = self.apply_pending_and_lock_checked(workspace, &cache, feed, None);
-                applying.stop();
-                res.map(|(memo, _, cleanup)| (memo, cleanup))
-            } else {
-                self.lock_published_memo(workspace, &cache, None)
-                    .map(|memo| (memo, feed::ApplyCleanup::default()))
+            let checked = {
+                let locked = if let Some(feed) = &feed {
+                    let applying = timing::op::phase("memo.apply");
+                    let res = self.apply_pending_and_lock_checked(workspace, &cache, feed, None);
+                    applying.stop();
+                    res.map(|(memo, _, cleanup)| (memo, cleanup))
+                } else {
+                    self.lock_published_memo(workspace, &cache, None)
+                        .map(|memo| (memo, feed::ApplyCleanup::default()))
+                };
+                locked.ok().map(|(mut memo, cleanup)| {
+                    Self::bind_memo_stamps(&mut memo, live_ring);
+                    let checked = memo.into_checked();
+                    drop(cleanup);
+                    checked
+                })
             };
-            if let Ok((mut memo, cleanup)) = locked {
-                Self::bind_memo_stamps(&mut memo, live_ring);
-                let checked = memo.into_checked();
-                drop(cleanup);
-                if self.is_published_prime_pair(workspace, ring, &cache)
-                    && checked.still_matches(workspace)
-                {
-                    return RingMemo::Live(cache);
-                }
+            if let Some(checked) = checked
+                && self.is_published_prime_pair(workspace, ring, &cache)
+                && checked.still_matches(workspace)
+            {
+                return RingMemo::Live(cache);
             }
             if !self.is_live_prime_ring(workspace, ring) {
                 return RingMemo::RingReplaced;
@@ -9007,19 +8975,16 @@ impl Registry {
                 if self.require_published_cache_root(workspace, cache).is_err() {
                     return VouchedProbe::Unproven;
                 }
-                let seeded = if let Ok((memo, _, cleanup)) = self.apply_pending_and_lock_checked(
-                    workspace,
-                    cache,
-                    &feed,
-                    Some(Duration::ZERO),
-                ) {
+                let seeded = if let Ok((mut memo, _, cleanup)) = self
+                    .apply_pending_and_lock_checked(workspace, cache, &feed, Some(Duration::ZERO))
+                {
                     let ok = memo.overlay_root().is_ok() && memo.overlay_scope().is_ok();
                     drop(memo);
                     drop(cleanup);
                     ok
                 } else {
                     self.lock_published_memo(workspace, cache, Some(Duration::ZERO))
-                        .is_ok_and(|memo| {
+                        .is_ok_and(|mut memo| {
                             memo.overlay_root().is_ok() && memo.overlay_scope().is_ok()
                         })
                 };
