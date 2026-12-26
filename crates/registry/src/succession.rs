@@ -520,6 +520,10 @@ enum Undrained {
     Background,
     /// A query holds a sql cache open.
     SqlCache,
+    /// A dirty or checkpoint-failed sql cache refused
+    /// `PRAGMA disable_checkpoint_on_shutdown`, so dropping it under `quiesce`
+    /// would run `DuckDB`'s unbounded implicit shutdown checkpoint.
+    SqlCacheNoCheckpointFailed,
     /// A sql cache rebuild is running: its swap would replace a file the
     /// successor owns.
     SqlRebuild,
@@ -536,6 +540,7 @@ impl Undrained {
             | Undrained::Requests(_)
             | Undrained::Background
             | Undrained::SqlCache
+            | Undrained::SqlCacheNoCheckpointFailed
             | Undrained::SqlRebuild
             | Undrained::SubscribeFlush => "busy",
         }
@@ -548,6 +553,9 @@ impl Undrained {
             Undrained::Requests(n) => Some(format!("{n} request(s) in flight")),
             Undrained::Background => Some("background work in a pass".to_owned()),
             Undrained::SqlCache => Some("a sql cache in use".to_owned()),
+            Undrained::SqlCacheNoCheckpointFailed => {
+                Some("a sql cache could not skip shutdown checkpoint".to_owned())
+            }
             Undrained::SqlRebuild => Some("a sql cache rebuild running".to_owned()),
             Undrained::SubscribeFlush => Some("flushing subscribed workspace changes".to_owned()),
         }
@@ -790,8 +798,13 @@ fn drain_quiesced<'a>(
         .saturating_duration_since(Instant::now())
         .min(Duration::from_millis(500));
     succession.wait_push_flushed(push_budget);
-    if let Err(crate::registry::SqlCloseRefused::InUse) = registry.close_clean_sql_stores() {
-        return Err(Undrained::SqlCache);
+    if let Err(why) = registry.close_clean_sql_stores() {
+        return Err(match why {
+            crate::registry::SqlCloseRefused::InUse => Undrained::SqlCache,
+            crate::registry::SqlCloseRefused::DisableCheckpointFailed => {
+                Undrained::SqlCacheNoCheckpointFailed
+            }
+        });
     }
     registry.flush();
     Ok(background)
@@ -1604,6 +1617,247 @@ mod tests {
     }
 
     #[test]
+    fn close_clean_sql_stores_refuses_when_disable_checkpoint_pragma_fails_on_locked_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+
+        let resp = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+            .expect("initial sql serve");
+        assert_sql_doc_count(&resp, 1, "initial");
+
+        let mut wal_os = cache::drawer_dir(tmp.path(), &canonical)
+            .join(view::store::SQL_CACHE_FILENAME)
+            .into_os_string();
+        wal_os.push(".wal");
+        let wal = PathBuf::from(wal_os);
+        let wal_before = std::fs::metadata(&wal)
+            .expect("WAL exists before lock_configuration")
+            .len();
+        assert!(wal_before > 0, "WAL must be non-empty before close");
+
+        // A user query runs `SET lock_configuration=true`, retiring the dirty
+        // store with `checkpoint_on_shutdown` locked to `true`.
+        {
+            let store = registry.open_sql_store(&canonical).expect("open sql store");
+            let guard = store.lock().unwrap();
+            let err = guard
+                .query("SET lock_configuration=true")
+                .expect_err("SET lock_configuration=true must retire the store");
+            assert!(
+                err.to_string().contains("lock_configuration"),
+                "unexpected error: {err}"
+            );
+            assert!(guard.is_retired(), "store must be retired");
+        }
+
+        let res = registry.close_clean_sql_stores();
+        let wal_after = std::fs::metadata(&wal).ok().map(|m| m.len());
+        let open_after = registry.open_sql_workspaces().len();
+        assert_eq!(
+            res,
+            Err(crate::registry::SqlCloseRefused::DisableCheckpointFailed),
+            "quiesced close_clean_sql_stores must refuse when PRAGMA disable_checkpoint_on_shutdown \
+             fails instead of dropping into DuckDB's implicit shutdown checkpoint \
+             (open_after={open_after}, wal_before={wal_before}, wal_after={wal_after:?})"
+        );
+        assert_eq!(
+            open_after, 1,
+            "refused quiesced close must keep store open instead of dropping under quiesce"
+        );
+        assert!(
+            wal_after.is_some_and(|n| n > 0),
+            "implicit shutdown checkpoint must not run under quiesce \
+             (wal_before={wal_before}, wal_after={wal_after:?})"
+        );
+
+        let drain_err = drain(
+            &succession,
+            &registry,
+            std::slice::from_ref(&canonical),
+            None,
+        )
+        .expect_err("drain_quiesced must refuse when disable_checkpoint_on_shutdown fails");
+        assert!(matches!(drain_err, Undrained::SqlCacheNoCheckpointFailed));
+        assert_eq!(drain_err.reason(), "busy");
+        assert_eq!(
+            drain_err.busy().as_deref(),
+            Some("a sql cache could not skip shutdown checkpoint")
+        );
+        assert_eq!(registry.open_sql_workspaces().len(), 1);
+
+        // Pre-quiesce preparation outside quiesce recovers the retired store,
+        // checkpoints it cleanly, and closes it so the next quiesced close succeeds.
+        assert!(registry.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(5)));
+        assert_eq!(registry.close_idle_clean_sql_stores_locked(), 1);
+        assert_eq!(registry.close_clean_sql_stores(), Ok(()));
+    }
+
+    #[test]
+    fn handover_grant_refuses_under_quiesce_when_config_locked_then_recovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        std::fs::write(ws.join("b.md"), "# B\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (succession, registry) = resident_in(tmp.path());
+        let registry = Arc::new(registry);
+
+        let _ = registry.warm_or_build(&canonical).unwrap();
+        assert_eq!(registry.open_sql_workspaces(), Vec::<PathBuf>::new());
+
+        // An in-flight request finishing during `quiesce` opens and dirties a
+        // fresh SQL cache, then runs `SET lock_configuration=true`.
+        let reading = succession.enter_held();
+        let succ_for_helper = Arc::clone(&succession);
+        let reg_for_helper = Arc::clone(&registry);
+        let ws_for_helper = canonical.clone();
+        let helper = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !succ_for_helper.quiescing() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(succ_for_helper.quiescing(), "grant must raise quiesce");
+            let resp = crate::sql_op::serve_warm(
+                &reg_for_helper,
+                &ws_for_helper,
+                "SELECT count(*) FROM doc",
+            )
+            .expect("in-flight sql serve during quiesce");
+            assert_sql_doc_count(&resp, 2, "in-flight sql");
+            let store = reg_for_helper
+                .open_sql_store(&ws_for_helper)
+                .expect("open sql store");
+            let _ = store.lock().unwrap().query("SET lock_configuration=true");
+            drop(store);
+            drop(reading);
+        });
+
+        let (resident, successor) = UnixStream::pair().unwrap();
+        let req = serde_json::json!({
+            "op": "handover",
+            "warm": [canonical.display().to_string()],
+        })
+        .to_string();
+        let first_reply = std::thread::scope(|scope| {
+            let read_reply = scope.spawn(|| {
+                let mut line = String::new();
+                BufReader::new(&successor).read_line(&mut line).unwrap();
+                line
+            });
+            let res = grant(&succession, &registry, &resident, &req, &|_| {}).unwrap();
+            assert!(
+                matches!(res, Granted::Refused),
+                "handover must refuse under quiesce when PRAGMA fails, got {res:?}"
+            );
+            read_reply.join().unwrap()
+        });
+        helper.join().unwrap();
+
+        assert!(first_reply.contains("\"grant\":false"), "{first_reply}");
+        assert!(first_reply.contains("\"reason\":\"busy\""), "{first_reply}");
+        assert!(
+            first_reply.contains("a sql cache could not skip shutdown checkpoint"),
+            "{first_reply}"
+        );
+        assert!(
+            !succession.quiescing(),
+            "quiesce must be released immediately on refusal"
+        );
+        assert_eq!(
+            registry.open_sql_workspaces().len(),
+            1,
+            "refused handover must leave the locked store open instead of dropping under quiesce"
+        );
+
+        let mut wal_os = cache::drawer_dir(tmp.path(), &canonical)
+            .join(view::store::SQL_CACHE_FILENAME)
+            .into_os_string();
+        wal_os.push(".wal");
+        let wal = PathBuf::from(wal_os);
+        assert!(
+            std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0),
+            "implicit shutdown checkpoint must not run under quiesce at {}",
+            wal.display()
+        );
+
+        // Retry succeeds: `prepare_unquiesced` recovers the retired locked
+        // store outside `quiesce`, then the handover commits cleanly.
+        let granted = run_grant_roundtrip(&succession, &registry, &canonical);
+        assert!(
+            matches!(granted, Granted::Handed),
+            "retry handover must commit after pre-quiesce recovery, got {granted:?}"
+        );
+
+        let successor_reg = Registry::new(
+            crate::state::StateStore::new(tmp.path().join("state-succ.json")),
+            tmp.path().to_path_buf(),
+            Vec::new(),
+        );
+        let after =
+            crate::sql_op::serve_warm(&successor_reg, &canonical, "SELECT count(*) FROM doc")
+                .expect("successor sql serve after recovery handover");
+        assert_sql_doc_count(&after, 2, "successor reopened");
+    }
+
+    #[test]
+    fn close_idle_clean_sql_stores_locked_skips_when_disable_checkpoint_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n").unwrap();
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        let (_succession, registry) = resident_in(tmp.path());
+
+        let resp = crate::sql_op::serve_warm(&registry, &canonical, "SELECT count(*) FROM doc")
+            .expect("initial sql serve");
+        assert_sql_doc_count(&resp, 1, "initial");
+
+        let mut wal_os = cache::drawer_dir(tmp.path(), &canonical)
+            .join(view::store::SQL_CACHE_FILENAME)
+            .into_os_string();
+        wal_os.push(".wal");
+        let wal = PathBuf::from(wal_os);
+
+        {
+            let store = registry.open_sql_store(&canonical).expect("open sql store");
+            let mut guard = store.lock().unwrap();
+            guard.mark_checkpoint_failed();
+            let _ = guard.query("SET lock_configuration=true");
+            assert!(guard.is_retired());
+            assert!(guard.checkpoint_failed());
+        }
+
+        assert_eq!(
+            registry.close_idle_clean_sql_stores_locked(),
+            0,
+            "idle close under sql_stores lock must skip a store whose PRAGMA fails"
+        );
+        assert_eq!(registry.open_sql_workspaces().len(), 1);
+        assert!(
+            std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0),
+            "idle close under sql_stores lock must not drop into an implicit shutdown checkpoint"
+        );
+        {
+            let store = registry.open_sql_store(&canonical).expect("open sql store");
+            assert!(
+                !store.lock().unwrap().checkpoint_failed(),
+                "failed PRAGMA must clear checkpoint_failed so pre-handover prep recovers the store"
+            );
+        }
+
+        // Pre-handover preparation outside the map lock recovers the retired
+        // store and closes it cleanly.
+        assert!(registry.checkpoint_dirty_sql_stores_unquiesced(Duration::from_secs(5)));
+        assert_eq!(registry.close_idle_clean_sql_stores_locked(), 1);
+        assert_eq!(registry.open_sql_workspaces(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
     fn checkpoint_unquiesced_drains_overlapping_sql_reads_without_livelock() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
@@ -1688,7 +1942,11 @@ mod tests {
         let store = seeder
             .open_sql_store(&canonical)
             .expect("open seeder store");
-        store.lock().unwrap().prepare_close_without_checkpoint();
+        store
+            .lock()
+            .unwrap()
+            .prepare_close_without_checkpoint()
+            .unwrap();
         drop(store);
         drop(seeder);
         let cache_file = cache::drawer_dir(root, &canonical).join(view::store::SQL_CACHE_FILENAME);

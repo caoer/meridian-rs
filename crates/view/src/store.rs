@@ -4607,7 +4607,7 @@ impl SqlStore {
     }
 
     fn retire_invalidated(&mut self, reason: &str) {
-        self.prepare_close_without_checkpoint();
+        let _ = self.prepare_close_without_checkpoint();
         InstancePolicy::retire(&self.policy, reason);
         self.snapshots
             .0
@@ -4690,6 +4690,13 @@ impl SqlStore {
         self.checkpoint_failed = true;
     }
 
+    /// Clear the `checkpoint_failed` marker (for example after
+    /// `PRAGMA disable_checkpoint_on_shutdown` refused on a locked store, so a
+    /// later pre-handover pass does not skip recovery or checkpointing).
+    pub fn clear_checkpoint_failed(&mut self) {
+        self.checkpoint_failed = false;
+    }
+
     /// Whether an explicit pre-handover [`SqlStore::checkpoint`] failed on this
     /// store and handover close should drop it without checkpointing.
     #[must_use]
@@ -4700,18 +4707,26 @@ impl SqlStore {
     /// Disable `DuckDB`'s implicit shutdown checkpoint immediately before
     /// dropping a dirty or checkpoint-failed store, leaving the intact WAL on
     /// disk for the next opener to replay.
-    pub fn prepare_close_without_checkpoint(&mut self) {
+    ///
+    /// # Errors
+    /// Returns the `DuckDB` error (and logs it unconditionally, including for
+    /// retired stores such as one locked by `SET lock_configuration=true`) when
+    /// `PRAGMA disable_checkpoint_on_shutdown` fails so callers do not drop the
+    /// store into an unbounded implicit shutdown checkpoint under a critical
+    /// section.
+    pub fn prepare_close_without_checkpoint(&mut self) -> Result<(), ViewError> {
         if let Err(err) = self
             .conn
             .execute_batch("PRAGMA disable_checkpoint_on_shutdown")
-            && !self.is_retired()
         {
             timing::say!(
-                "sql-cache: PRAGMA disable_checkpoint_on_shutdown failed on {} ({err}); \
-                 drop will fall back to implicit checkpoint",
-                self.file.display()
+                "sql-cache: PRAGMA disable_checkpoint_on_shutdown failed on {} (retired={}): {err}",
+                self.file.display(),
+                self.is_retired(),
             );
+            return Err(err.into());
         }
+        Ok(())
     }
 
     /// Current size in bytes of the companion `.wal` file on disk (0 if absent).
@@ -9329,7 +9344,7 @@ mod escalation_tests {
             let mut seed = SqlStore::open_limited(&file, Some(64 << 20)).unwrap();
             seed.sync(&docs, &corpus, None, None, "b3b:g1", None)
                 .unwrap();
-            seed.prepare_close_without_checkpoint();
+            seed.prepare_close_without_checkpoint().unwrap();
         }
         assert!(
             wal_nonempty(&file),
@@ -9409,7 +9424,7 @@ mod escalation_tests {
             seed.conn
                 .execute_batch("UPDATE hist.body_text_rg SET gen = 0")
                 .unwrap();
-            seed.prepare_close_without_checkpoint();
+            seed.prepare_close_without_checkpoint().unwrap();
         }
         assert!(
             wal_nonempty(&file),
@@ -9725,7 +9740,7 @@ mod column_miss_tests {
                 .unwrap();
             seed.sync(&docs, &corpus, None, None, "b3b:g1", None)
                 .unwrap();
-            seed.prepare_close_without_checkpoint();
+            seed.prepare_close_without_checkpoint().unwrap();
         }
         assert!(wal_nonempty(&file), "seed must leave multi-MiB WAL on disk");
 
@@ -9828,7 +9843,7 @@ mod column_miss_tests {
                 .unwrap();
             seed.sync(&docs, &corpus, None, None, "b3b:g2", None)
                 .unwrap();
-            seed.prepare_close_without_checkpoint();
+            seed.prepare_close_without_checkpoint().unwrap();
         }
         assert!(wal_nonempty(&file), "seed must leave multi-MiB WAL on disk");
 
@@ -9934,7 +9949,7 @@ mod column_miss_tests {
                 .unwrap();
             seed.sync(&docs, &corpus, None, None, "b3b:g2", None)
                 .unwrap();
-            seed.prepare_close_without_checkpoint();
+            seed.prepare_close_without_checkpoint().unwrap();
         }
         assert!(wal_nonempty(&file), "seed must leave multi-MiB WAL on disk");
 
@@ -9965,6 +9980,33 @@ mod column_miss_tests {
                 "unretired store must NEVER silently recreate empty and answer 0 rows"
             );
         }
+    }
+
+    #[test]
+    fn prepare_close_without_checkpoint_returns_err_when_configuration_locked() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let mut store = open_settled(&file).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
+        assert!(wal_nonempty(&file), "synced store must have non-empty WAL");
+
+        let lock_err = store
+            .query("SET lock_configuration=true")
+            .expect_err("SET lock_configuration=true must retire the store");
+        assert!(
+            lock_err.to_string().contains("lock_configuration"),
+            "unexpected lock error: {lock_err}"
+        );
+        assert!(store.is_retired(), "store must be retired");
+
+        let pragma_err = store
+            .prepare_close_without_checkpoint()
+            .expect_err("PRAGMA disable_checkpoint_on_shutdown must surface its error when locked");
+        let msg = pragma_err.to_string();
+        assert!(
+            msg.contains("checkpoint_on_shutdown") || msg.contains("locked"),
+            "unexpected PRAGMA error: {msg}"
+        );
     }
 }
 
