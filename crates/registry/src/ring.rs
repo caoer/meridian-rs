@@ -1921,7 +1921,7 @@ impl WorkspaceRing {
         if pause() {
             return Ok(false);
         }
-        self.cycle(ws_root, registry, floor_due)
+        self.cycle(ws_root, registry, floor_due, &pause)
     }
 
     /// Establish baseline and return the settled `(root, tip seq)` — at
@@ -1963,7 +1963,7 @@ impl WorkspaceRing {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let was_unprimed = self.state().watch.root().is_none();
-        self.cycle(ws_root, registry, false)?;
+        self.cycle(ws_root, registry, false, &|| false)?;
         let state = self.state();
         // No root: the priming cycle lost the flock for the whole budget, so
         // no baseline exists, and none is invented.
@@ -2010,12 +2010,20 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
         force_floor: bool,
+        pause: &impl Fn() -> bool,
     ) -> Result<bool, Box<ErrorBody>> {
         let (was_unprimed, rescopes) = {
             let state = self.state();
             (state.watch.root().is_none(), state.watch.rescopes())
         };
-        let result = self.cycle_inner(ws_root, registry, force_floor, was_unprimed, rescopes);
+        let result = self.cycle_inner(
+            ws_root,
+            registry,
+            force_floor,
+            was_unprimed,
+            rescopes,
+            pause,
+        );
         if !was_unprimed && result.is_err() {
             self.state().last_detect = Some(Instant::now());
         }
@@ -2030,6 +2038,7 @@ impl WorkspaceRing {
         force_floor: bool,
         was_unprimed: bool,
         rescopes: u64,
+        pause: &impl Fn() -> bool,
     ) -> Result<bool, Box<ErrorBody>> {
         let floor_started = Instant::now();
         // First what the write doors numbered: it needs no observation.
@@ -2085,15 +2094,24 @@ impl WorkspaceRing {
                 registry
                     .backstop(&ws_root.0, &cache)
                     .map_err(|e| io_error_body(&e))?;
+                if !was_unprimed && pause() {
+                    return Ok(told);
+                }
                 // Row A: drain open places between the unlocked backstop and
                 // door_observation passes so subscribers do not wait through both.
                 if !was_unprimed {
                     told |= self.drain_counted(ws_root, None, false, Some(&mut waited));
                 }
             }
+            if !was_unprimed && pause() {
+                return Ok(told);
+            }
             registry
                 .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                 .map_err(|e| io_error_body(&e))?;
+            if !was_unprimed && pause() {
+                return Ok(told);
+            }
             if !was_unprimed {
                 told |= self.drain_counted(ws_root, None, false, Some(&mut waited));
             }
@@ -2178,6 +2196,7 @@ impl WorkspaceRing {
                     force_floor,
                     floor_started,
                     work,
+                    pause,
                 )? {
                     Locked::Done { told, .. } => return Ok(told),
                     Locked::StalePair
@@ -2203,6 +2222,9 @@ impl WorkspaceRing {
         // once more; the second time what the memo holds is numbered as it is,
         // so edits that keep coming delay a frame by one round, not for good.
         for last in [false, true] {
+            if pause() {
+                return Ok(told);
+            }
             if last {
                 if force_floor {
                     registry
@@ -2241,8 +2263,19 @@ impl WorkspaceRing {
             };
             #[cfg(test)]
             park(&self.pause_after_stage);
+            if pause() {
+                return Ok(told);
+            }
             let work = Work::Tell { staged, last };
-            match self.cycle_locked(ws_root, registry, &cache, force_floor, floor_started, work)? {
+            match self.cycle_locked(
+                ws_root,
+                registry,
+                &cache,
+                force_floor,
+                floor_started,
+                work,
+                pause,
+            )? {
                 Locked::Done { told: now, left } => {
                     told |= now;
                     told |= self.drain_counted(ws_root, left, false, Some(&mut waited));
@@ -2704,7 +2737,7 @@ impl WorkspaceRing {
     /// - A frame staged from a root the watch left, or to one the memo left, is
     ///   not published: a door may have numbered the same change ahead of its
     ///   commit, and [`Self::drain`] then puts the staged frame in that place.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn cycle_locked(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -2713,6 +2746,7 @@ impl WorkspaceRing {
         force_floor: bool,
         floor_started: Instant,
         work: Work,
+        pause: &impl Fn() -> bool,
     ) -> Result<Locked, Box<ErrorBody>> {
         let priming = matches!(work, Work::Prime(_));
         let full = force_floor || priming;
@@ -2723,15 +2757,6 @@ impl WorkspaceRing {
         } else {
             "flock.hold.detect"
         };
-        let acquired = if priming {
-            // Priming waits for the flock: the slow-op ledger's `flock.wait`.
-            let wait = timing::op::phase("flock.wait");
-            let acquired = fs::WriteLock::acquire_within(ws_root, self.prime_budget);
-            wait.stop();
-            acquired
-        } else {
-            fs::WriteLock::acquire(ws_root)
-        };
         // What an unpublished cycle leaves: the staged frame, for the writer
         // that numbers the same change.
         let unpublished = |work: Work| Locked::Done {
@@ -2740,6 +2765,18 @@ impl WorkspaceRing {
                 Work::Tell { staged, .. } => staged,
                 Work::Prime(_) => None,
             },
+        };
+        if !priming && pause() {
+            return Ok(unpublished(work));
+        }
+        let acquired = if priming {
+            // Priming waits for the flock: the slow-op ledger's `flock.wait`.
+            let wait = timing::op::phase("flock.wait");
+            let acquired = fs::WriteLock::acquire_within(ws_root, self.prime_budget);
+            wait.stop();
+            acquired
+        } else {
+            fs::WriteLock::acquire(ws_root)
         };
         let Ok(write_lock) = acquired.map(|lock| lock.timed(holder)) else {
             // A write is in flight; its change keeps. A full cycle that lost

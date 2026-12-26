@@ -2539,12 +2539,6 @@ fn ensure_detect_worker(
                 ring: Arc::clone(&worker_ring),
                 workers: Arc::clone(&worker_pool),
             };
-            let stopping = Arc::clone(&worker_shutdown);
-            let quiescing = Arc::clone(&worker_succession);
-            let _watch = fs::caller::watch(move || {
-                (stopping.load(Ordering::SeqCst) || quiescing.quiescing())
-                    .then_some(fs::caller::Gone::Stopping)
-            });
             loop {
                 if worker_shutdown.load(Ordering::SeqCst)
                     || worker_succession.handed()
@@ -2552,17 +2546,34 @@ fn ensure_detect_worker(
                 {
                     break;
                 }
-                if !worker_succession.quiescing()
-                    && let Err(e) = worker_ring.detect_unless(&worker_ws, &worker_reg, || {
-                        worker_shutdown.load(Ordering::SeqCst) || worker_succession.quiescing()
-                    })
-                    && !worker_shutdown.load(Ordering::SeqCst)
-                    && !worker_succession.quiescing()
-                {
-                    timing::say!(
-                        "registry: watch reconcile ({}): {e:?}",
-                        worker_ws.0.display()
-                    );
+                if !worker_succession.quiescing() {
+                    // Per-pass `caller::watch` so an abandoned handover's
+                    // `quiescing()` never latches `Gone::Stopping` across
+                    // `resume_all` (PR #715 R1 P1 #1), and disconnecting the
+                    // last subscriber aborts an in-flight floor pass promptly
+                    // without acquiring `.meridian/write.lock` (P1 #2).
+                    let stopping = Arc::clone(&worker_shutdown);
+                    let quiescing = Arc::clone(&worker_succession);
+                    let ring_watch = Arc::clone(&worker_ring);
+                    let _watch = fs::caller::watch(move || {
+                        (stopping.load(Ordering::SeqCst)
+                            || quiescing.quiescing()
+                            || !ring_watch.has_subscribers())
+                        .then_some(fs::caller::Gone::Stopping)
+                    });
+                    if let Err(e) = worker_ring.detect_unless(&worker_ws, &worker_reg, || {
+                        worker_shutdown.load(Ordering::SeqCst)
+                            || worker_succession.quiescing()
+                            || !worker_ring.has_subscribers()
+                    }) && !worker_shutdown.load(Ordering::SeqCst)
+                        && !worker_succession.quiescing()
+                        && worker_ring.has_subscribers()
+                    {
+                        timing::say!(
+                            "registry: watch reconcile ({}): {e:?}",
+                            worker_ws.0.display()
+                        );
+                    }
                 }
                 if worker_shutdown.load(Ordering::SeqCst)
                     || worker_succession.handed()
@@ -10975,6 +10986,70 @@ mod push_loop_floor_tests {
         assert!(
             paths.contains(&"after_abandon.md"),
             "expected after_abandon.md after resume_all: {frame}"
+        );
+
+        server.shutdown();
+    }
+
+    /// Regression for PR #715 R1 P1 #2: when the last subscriber disconnects
+    /// while `mrd-detect` is mid-floor-pass, the orphaned worker aborts cleanly
+    /// without advancing the ring or touching `.meridian/write.lock`.
+    #[test]
+    fn detect_worker_aborts_cleanly_when_last_subscriber_disconnects_mid_floor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let mut sub = Conn::open(&sock);
+        assert_eq!(
+            sub.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
+            json!(true)
+        );
+        assert_eq!(sub.call(&json!({"op": "sub"}))["ok"], json!(true));
+        let ring = reg.ring(&ws);
+        let seq_before = ring.seq();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered_tx, release_rx));
+        ring.expire_detect_clocks_for_test();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("floor pass must enter Registry::backstop");
+
+        // Disconnect the only subscriber and stage an external disk edit while
+        // the floor pass is parked.
+        drop(sub);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ring.has_subscribers() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!ring.has_subscribers());
+        std::fs::write(ws.join("orphan.md"), "# Orphan\n\nafter unsubscribe\n").unwrap();
+
+        // Wait past `fs::caller::LOOK_EVERY` (50 ms) and release the floor pass.
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ring.is_detect_worker_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !ring.is_detect_worker_running(),
+            "orphaned detect worker must exit promptly after last subscriber left"
+        );
+        assert_eq!(
+            ring.seq(),
+            seq_before,
+            "orphaned detect worker must not reconcile or advance ring after unsubscribe"
         );
 
         server.shutdown();
