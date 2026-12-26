@@ -8550,6 +8550,21 @@ impl Registry {
         let Ok(checked) = self.require_published_cache_root(workspace, &cache) else {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         };
+        // Snapshot the ring (dropping `self.rings` before taking `ring.state`)
+        // and require a primed ring's `root_id` to match `checked` so a
+        // normal `R1 -> R2` warm never answers `Vouched` while the ring still
+        // holds `I1` (which would skip unquiesced prep and fail `flush_detect`).
+        let ring = self
+            .rings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(workspace)
+            .cloned();
+        if let Some(ring) = ring.as_ref()
+            && !ring.root_id_matches(&checked)
+        {
+            return feed::VouchProbe::NeedsUnquiescedFloor;
+        }
         // Coordinate with unlocked `feed::apply` in strict lock order
         // (`apply_gate -> Mutex<DomainCache> -> sync.state`) so a mid-rebaseline
         // or mid-collapse apply that already called `feed.take()` cannot make
@@ -8577,12 +8592,15 @@ impl Registry {
             return feed::VouchProbe::NeedsUnquiescedFloor;
         }
         let probed = feed.probe_vouch_status(workspace, rem().max(Duration::from_millis(1)));
-        if probed != feed::VouchProbe::NeedsUnquiescedFloor
-            && self
-                .require_published_cache_root(workspace, &cache)
-                .is_err()
-        {
-            return feed::VouchProbe::NeedsUnquiescedFloor;
+        if probed != feed::VouchProbe::NeedsUnquiescedFloor {
+            let Ok(post_checked) = self.require_published_cache_root(workspace, &cache) else {
+                return feed::VouchProbe::NeedsUnquiescedFloor;
+            };
+            if let Some(ring) = ring.as_ref()
+                && !ring.root_id_matches(&post_checked)
+            {
+                return feed::VouchProbe::NeedsUnquiescedFloor;
+            }
         }
         probed
     }
