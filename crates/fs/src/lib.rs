@@ -1730,6 +1730,10 @@ pub struct DomainCache {
     instance_id: u64,
     next_sweep_start_seq: u64,
     committed_sweep_start_seq: u64,
+    /// Cross-thread [`ObservationOrder`] of the latest full observation (or
+    /// unpatched rebaseline) committed on this memo, used to decide whether an
+    /// unlocked floor sweep may yield across an `instance_id` change.
+    committed_sweep_order: ObservationOrder,
     observe_seq: u64,
     membership_seq: u64,
     /// `membership_seq` at the last full observation. Behind it, a commit has
@@ -2282,6 +2286,7 @@ impl Default for DomainCache {
             instance_id: NEXT_DOMAIN_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             next_sweep_start_seq: 0,
             committed_sweep_start_seq: 0,
+            committed_sweep_order: ObservationOrder::default(),
             observe_seq: 0,
             membership_seq: 0,
             observed_membership_seq: 0,
@@ -2352,6 +2357,7 @@ impl DomainCache {
             instance_id: _,
             next_sweep_start_seq: _,
             committed_sweep_start_seq: _,
+            committed_sweep_order: _,
             observe_seq: _,
             membership_seq: _,
             observed_membership_seq: _,
@@ -2871,15 +2877,20 @@ impl DomainCache {
         // Yield only when a full observation that STARTED strictly after this
         // sweep started has already committed (guaranteeing strictly fresher
         // disk truth and `acked_losses >= out.losses_at_start`), or a fresh
-        // re-baselined instance replaced this memo after we released the lock.
+        // re-baselined instance whose observation started strictly after this
+        // sweep started and absorbed at least `out.losses_at_start` replaced
+        // this memo after we released the lock.
         // Not when a commit's config moved the membership since: the memo can
         // then lack files its rules admit.
         if (self.instance_id == out.instance_id
             && self.membership_seq == out.membership_seq
             && self.committed_sweep_start_seq > out.sweep_start_seq
+            && self.acked_losses >= out.losses_at_start
             || self.instance_id != out.instance_id
                 && self.membership_seq == self.observed_membership_seq
-                && !self.restored_unobserved)
+                && !self.restored_unobserved
+                && self.committed_sweep_order > out.started_order
+                && self.acked_losses >= out.losses_at_start)
             && self.scope_seen.is_some()
         {
             let cleanup = SweepCleanup {
@@ -2945,6 +2956,7 @@ impl DomainCache {
         }
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(out.sweep_start_seq);
+        self.committed_sweep_order = self.committed_sweep_order.max(out.started_order);
         self.observe_seq += 1;
         self.observed_membership_seq = self.membership_seq;
         self.mut_seq += 1;
@@ -3438,6 +3450,7 @@ impl DomainCache {
         self.sweeps += 1;
         self.next_sweep_start_seq += 1;
         let sweep_start_seq = self.next_sweep_start_seq;
+        let started_order = ObservationOrder::now();
         let losses_at_start = self.feed.losses();
         let trust = self.trust_context(root);
         let (mut rels, mut offenders, fresh_dirs, listings) =
@@ -3562,6 +3575,7 @@ impl DomainCache {
         // word (§6.5).
         self.restored_unobserved = false;
         self.committed_sweep_start_seq = self.committed_sweep_start_seq.max(sweep_start_seq);
+        self.committed_sweep_order = self.committed_sweep_order.max(started_order);
         self.observe_seq += 1;
         self.observed_membership_seq = self.membership_seq;
         self.mut_seq += 1;
@@ -4341,6 +4355,50 @@ impl DomainCache {
                 left: false,
             };
             journal.moved.insert(rel.to_path_buf(), leaf);
+        }
+    }
+
+    /// Cross-thread [`ObservationOrder`] of the latest full observation
+    /// committed on this memo.
+    #[must_use]
+    pub const fn committed_sweep_order(&self) -> ObservationOrder {
+        self.committed_sweep_order
+    }
+
+    /// Adopt instance-spanning state from `old` right before replacing
+    /// `*old = self` on `Rung::Rebaseline`:
+    /// - overlay journal ([`Self::adopt_overlay_journal`]),
+    /// - shared `served_mirror` handle (immediately publishing `self`'s folded
+    ///   root so `Registry::served_mirrors` / `mirrored_head` stays live),
+    /// - `committed_sweep_order` bounded by `rebaseline_started` (and cleared
+    ///   when concurrent write-door overlays were preserved onto `self` for
+    ///   re-verification) so an older or overlay-patched rebaseline never
+    ///   causes a newer in-flight floor sweep to yield.
+    pub fn adopt_from_rebaseline(
+        &mut self,
+        old: &mut DomainCache,
+        rebaseline_started: ObservationOrder,
+        preserved_concurrent: bool,
+    ) {
+        self.adopt_overlay_journal(old);
+        self.served_mirror = Arc::clone(&old.served_mirror);
+        if let Some((_, root)) = &self.served {
+            *self
+                .served_mirror
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Some(root.clone());
+        } else if self.scope_seen.is_some() {
+            let _ = self.overlay_root();
+        } else {
+            *self
+                .served_mirror
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        if preserved_concurrent {
+            self.committed_sweep_order = ObservationOrder::default();
+        } else {
+            self.committed_sweep_order = self.committed_sweep_order.min(rebaseline_started);
         }
     }
 

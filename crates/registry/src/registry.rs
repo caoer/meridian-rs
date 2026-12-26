@@ -1941,7 +1941,7 @@ fn apply_rebaseline_unlocked_inner<'a>(
     let commit_wait = left().map(|rem| rem.max(DOOR_SWEEP_COMMIT_MIN_BUDGET));
     let mut memo = fs::lock_within(cache, commit_wait)?;
     rollback.pending = None;
-    let (outcome, cleanup) = match rebuilt {
+    let (outcome, requeue_dirty, cleanup) = match rebuilt {
         Ok(fresh) => feed::commit_rebaseline(&mut memo, prep.snap, fresh, cause),
         Err(e) => {
             feed::abort_rebaseline(&mut memo, prep.snap);
@@ -1951,9 +1951,14 @@ fn apply_rebaseline_unlocked_inner<'a>(
                  currency stays untrusted until a full observation lands",
                 root.0.display()
             );
-            (feed::Applied::Sweep(cause), feed::ApplyCleanup::default())
+            (
+                feed::Applied::Sweep(cause),
+                Vec::new(),
+                feed::ApplyCleanup::default(),
+            )
         }
     };
+    feed.requeue_dirty(requeue_dirty);
     record_apply_outcome(workspace, feed, &outcome, was_pending_all);
     Ok((memo, Some(outcome), cleanup))
 }
@@ -18071,6 +18076,7 @@ mod engine_tests {
     /// discard the newer sweep's reads / `losses_at_start`, serve a stale root,
     /// or admit a guarded `splice` on stale `if_root`.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn offlock_r11_row1_rebaseline_before_sweep_does_not_discard_newer_sweep() {
         // Phase A: read floor sweep + acked_losses.
         let (phase_a_root, r_v1_a, r_v2_a, a_fold, v2_digest, pending_losses_after) = {
@@ -18289,18 +18295,17 @@ mod engine_tests {
 
         // Hold Mutex<DomainCache> so named_read_head_root falls back to
         // Registry::mirrored_head (same fallback occurs when served_cached is None).
-        let _hold = cache.lock().unwrap();
+        let hold = cache.lock().unwrap();
         let mirror_now = reg.mirrored_head(&canonical);
-        let fast = reg.resolve_named_read_fast_path(
-            &canonical,
-            Path::new("a.md"),
-            NamedReadPins::Skip,
-        );
-        drop(_hold);
+        let fast =
+            reg.resolve_named_read_fast_path(&canonical, Path::new("a.md"), NamedReadPins::Skip);
+        drop(hold);
 
         let (engine_fp, head_root) = match fast {
-            NamedReadFastPath::Engine { engine, head_root } => (engine.at_fingerprint.0.clone(), head_root.0),
-            NamedReadFastPath::Disk { engine, head_root } => (engine.at_fingerprint.0.clone(), head_root.0),
+            NamedReadFastPath::Engine { engine, head_root }
+            | NamedReadFastPath::Disk { engine, head_root } => {
+                (engine.at_fingerprint.0.clone(), head_root.0)
+            }
             NamedReadFastPath::FullPass => panic!("expected warm fast path"),
         };
         eprintln!(
