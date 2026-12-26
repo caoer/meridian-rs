@@ -317,7 +317,12 @@ fn maybe_mirror_legacy_runtime_voice(config: &Config) {
     let opened = persistent
         .parent()
         .map_or(Ok(()), prepare_voice_dir)
-        .and_then(|()| OpenOptions::new().create(true).append(true).open(&persistent));
+        .and_then(|()| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&persistent)
+        });
     match opened {
         Ok(file) => timing::set_say_mirror(file),
         Err(error) => timing::say!(

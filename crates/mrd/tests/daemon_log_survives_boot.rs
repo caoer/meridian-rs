@@ -261,7 +261,9 @@ fn auto_spawned_daemon_log_survives_emptying_runtime_dir() {
     // No duplicate mirroring when stderr already IS the persistent log.
     let pid1_banners = after
         .lines()
-        .filter(|line| line.starts_with("meridian registry daemon listening on ") && line.contains(&needle1))
+        .filter(|line| {
+            line.starts_with("meridian registry daemon listening on ") && line.contains(&needle1)
+        })
         .count();
     assert_eq!(
         pid1_banners, 1,
