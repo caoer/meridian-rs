@@ -17383,6 +17383,123 @@ mod engine_tests {
         assert_eq!(final_root.0, b2_root);
     }
 
+    /// Round 11 Row 4 (P1): off-lock `feed::apply` reads pre-sweep bytes (v2),
+    /// then disk moves to v3 and a newer floor sweep starts (same `mut_seq`)
+    /// and reads v3; when `commit_paths_apply` runs first, it must NOT stamp
+    /// pre-sweep v2 into `recent_overlays` and cause `try_commit_root_sweep_deferred`
+    /// to skip the sweep's fresher v3 or admit a guarded `splice` on stale `if_root = r_v2`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn offlock_r11_row4_offlock_feed_apply_does_not_skip_newer_floor_sweep() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Arc::new(registry_in(home.path()));
+        let ws = write_ws(
+            home.path(),
+            &[("a.md", &plan_page("v1")), ("y.md", &plan_page("still"))],
+        );
+        let canonical = workspace::canonicalize(&ws).unwrap();
+        reg.warm_or_build(&canonical).unwrap();
+        let (_, vouched0) = reg
+            .currency_refresh(&canonical, Duration::from_secs(10))
+            .unwrap();
+        assert!(vouched0);
+        let cache = reg.domain_cache(&canonical);
+        let feed = reg.live_feed(&canonical).expect("live feed");
+        let fs_root = ::fs::WorkspaceRoot(canonical.clone());
+
+        // Step 1: foreign edit writes v2; mark dirty; park feed::apply after off-lock read of v2.
+        let v2 = plan_page("v2");
+        fs::write(canonical.join("a.md"), &v2).unwrap();
+        let r_v2 = ::fs::domain_snapshot(&fs_root).unwrap().1;
+        feed.note_dirty([Path::new("a.md")]);
+
+        let (apply_arrived_tx, apply_arrived_rx) = std::sync::mpsc::channel();
+        let (apply_release_tx, apply_release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_feed_apply.lock().unwrap() =
+            Some((canonical.clone(), apply_arrived_tx, apply_release_rx));
+        let r_a = Arc::clone(&reg);
+        let c_a = canonical.clone();
+        let apply_thread =
+            std::thread::spawn(move || r_a.currency_refresh(&c_a, Duration::from_secs(10)));
+        apply_arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("feed::apply parked after reading v2 off-lock");
+
+        // Step 2: disk advances to v3; newer floor sweep starts (same mut_seq) and reads v3.
+        let v3 = plan_page("v3");
+        let v3_digest = model::leaf_digest(v3.as_bytes());
+        fs::write(canonical.join("a.md"), &v3).unwrap();
+        let r_v3 = ::fs::domain_snapshot(&fs_root).unwrap().1;
+        assert_ne!(r_v2, r_v3);
+
+        let (sw_arrived_tx, sw_arrived_rx) = std::sync::mpsc::channel();
+        let (sw_release_tx, sw_release_rx) = std::sync::mpsc::channel();
+        *reg.pause_in_floor_sweep.lock().unwrap() =
+            Some((canonical.clone(), sw_arrived_tx, sw_release_rx));
+        let r_b = Arc::clone(&reg);
+        let fs_b = fs_root.clone();
+        let c_b = Arc::clone(&cache);
+        let sweep_thread = std::thread::spawn(move || {
+            r_b.run_unlocked_floor_sweep_until(&fs_b, &c_b, None, |m| {
+                (m.fold_at(Path::new("a.md")), m.guard_currency())
+            })
+        });
+        sw_arrived_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("newer floor sweep parked after reading v3 off-lock");
+
+        // Step 3: older feed::apply resumes first; retry must re-read v3 rather than
+        // stamping pre-sweep v2 into recent_overlays.
+        let _ = apply_release_tx.send(());
+        let _ = apply_thread.join().unwrap().unwrap();
+
+        // Step 4: newer floor sweep commits.
+        let _ = sw_release_tx.send(());
+        let (sweep_root, (a_fold, currency), _) = sweep_thread.join().unwrap().unwrap();
+
+        // Step 5: guarded splice carrying stale if_root = r_v2 must refuse RootMismatch.
+        let observe = || Ok(sweep_root.clone());
+        let mut stale_args = splice_args("y.md", "still", "admitted_on_stale_v2");
+        stale_args.if_root = Some(wire::Root(r_v2.0.clone()));
+        let splice_err = wire_serve::write::splice(
+            &fs_root,
+            None,
+            &stale_args,
+            &[],
+            Some(wire_serve::write::ResidentDoor {
+                cache: &cache,
+                observe: &observe,
+                sql_world: None,
+                feed: None,
+            }),
+        );
+
+        eprintln!(
+            "ROW4: sweep_root={} r_v2={} r_v3={} a_fold_is_v3={} currency={:?} splice_ok={}",
+            sweep_root.0,
+            r_v2.0,
+            r_v3.0,
+            a_fold == Ok(::fs::resident::ScopeFold::Value(v3_digest)),
+            currency,
+            splice_err.is_ok()
+        );
+        assert_eq!(
+            sweep_root, r_v3,
+            "newer floor sweep must commit v3, not skip it due to older off-lock feed::apply's v2"
+        );
+        assert_eq!(
+            a_fold,
+            Ok(::fs::resident::ScopeFold::Value(v3_digest)),
+            "memo leaf must hold v3, not stale v2"
+        );
+        assert_eq!(
+            splice_err
+                .expect_err("guarded splice with stale if_root = r_v2 must refuse")
+                .code,
+            wire::ErrorCode::RootMismatch
+        );
+    }
+
     /// Unlocked `Rung::Rebaseline` runs `fresh.root(root)` with `Mutex<DomainCache>`
     /// free and preserves any concurrent write-door leaf overlay on swap.
     #[test]

@@ -1557,6 +1557,7 @@ impl LeafSnapshot {
 #[derive(Debug)]
 pub struct UnlockedApplySnap {
     instance_id: u64,
+    next_sweep_start_seq: u64,
     observe_seq: u64,
     membership_seq: u64,
     mut_seq: u64,
@@ -2731,6 +2732,7 @@ impl DomainCache {
         self.active_sweeps.fetch_add(1, Ordering::AcqRel);
         UnlockedApplySnap {
             instance_id: self.instance_id,
+            next_sweep_start_seq: self.next_sweep_start_seq,
             observe_seq: self.observe_seq,
             membership_seq: self.membership_seq,
             mut_seq: self.mut_seq,
@@ -2743,9 +2745,27 @@ impl DomainCache {
     /// Inspect what mutated on this memo since `snap` was captured and release
     /// the unlocked-apply guard under `Mutex<DomainCache>`.
     pub fn finish_unlocked_apply(&mut self, snap: UnlockedApplySnap) -> UnlockedApplyDiff {
+        self.finish_unlocked_apply_inner(snap, false)
+    }
+
+    /// Inspect what mutated on this memo since `snap` was captured for an
+    /// off-lock `Pending::Paths` / `Pending::Updates` apply, also invalidating
+    /// if a newer unlocked floor sweep started (`next_sweep_start_seq` moved)
+    /// while this apply was off-lock so pre-sweep reads never land in
+    /// `recent_overlays` ahead of that newer sweep.
+    pub fn finish_unlocked_paths_apply(&mut self, snap: UnlockedApplySnap) -> UnlockedApplyDiff {
+        self.finish_unlocked_apply_inner(snap, true)
+    }
+
+    fn finish_unlocked_apply_inner(
+        &mut self,
+        snap: UnlockedApplySnap,
+        invalidate_on_newer_sweep: bool,
+    ) -> UnlockedApplyDiff {
         if self.instance_id != snap.instance_id
             || self.observe_seq != snap.observe_seq
             || self.membership_seq != snap.membership_seq
+            || (invalidate_on_newer_sweep && self.next_sweep_start_seq != snap.next_sweep_start_seq)
         {
             let membership_changed = self.membership_seq != snap.membership_seq;
             self.release_sweep_guard(snap.guard);
