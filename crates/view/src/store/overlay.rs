@@ -582,18 +582,64 @@ impl SqlRead {
         mounts: Option<&addr::MountSet>,
         exclusion: Option<ExclusionProbe<'_>>,
     ) -> Result<SqlOverlay, ViewError> {
+        self.open_overlay_with_moved(
+            pending,
+            index,
+            corpus,
+            mounts,
+            exclusion,
+            &BTreeSet::new(),
+            None,
+        )
+    }
+
+    /// Like [`Self::open_overlay`], and when `moved_names` is non-empty also
+    /// shadows and reprojects unchanged pages whose links, frontmatter links,
+    /// or pins name any key in `moved_names` (e.g. when a pending edit to
+    /// `meridian/domain.md` toggles `secondary:` prefixes).
+    ///
+    /// # Errors
+    /// Propagates any `DuckDB` error, retired-policy refusal, or failure to
+    /// read a moved page through `document`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_overlay_with_moved(
+        &self,
+        pending: &BTreeMap<String, Arc<model::Document>>,
+        index: &model::CorpusIndex,
+        corpus: &dyn model::catalog::NameCorpus,
+        mounts: Option<&addr::MountSet>,
+        exclusion: Option<ExclusionProbe<'_>>,
+        moved_names: &BTreeSet<String>,
+        document: Option<&PageReader<'_>>,
+    ) -> Result<SqlOverlay, ViewError> {
         let conn = self.overlay_connection()?;
+
+        conn.execute_batch(OVERLAY_TABLES_SQL)?;
+        shadow_paths(&conn, pending.keys())?;
+        conn.execute_batch(&overlay_views_sql(self.pinned_gen, None))?;
+
+        let moved = if moved_names.is_empty() || document.is_none() {
+            BTreeSet::new()
+        } else {
+            let moved = pages_naming(&conn, moved_names)?;
+            shadow_paths(&conn, moved.iter())?;
+            moved
+        };
 
         let mut rows = Rows::default();
         for (path, doc) in pending {
             collect_doc(path, doc, index, &mut rows, corpus, mounts);
         }
+        if let Some(read_doc) = document {
+            for path in &moved {
+                read_doc(path, &mut |doc| {
+                    collect_doc(path, doc, index, &mut rows, corpus, mounts);
+                })?;
+            }
+        }
         fill_exclusions(&mut rows, exclusion);
 
-        conn.execute_batch(OVERLAY_TABLES_SQL)?;
-        shadow_paths(&conn, pending.keys())?;
         load_overlay_rows(&conn, &rows)?;
-        conn.execute_batch(&overlay_views_sql(self.pinned_gen, None))?;
         self.overlay_over(conn)
     }
 

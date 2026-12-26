@@ -4424,14 +4424,69 @@ pub fn parse_secondary_prefixes_yaml(yaml: &str) -> Vec<String> {
     {
         return normalize_secondary_prefixes([one]);
     }
-    let value = fm_flow_join(&lines, at, scalar::text(remainder));
+    let value = fm_flow_join_uncommented(&lines, at, &scalar::text(remainder));
     if !value.trim().is_empty() {
         return parse_secondary_value(&value);
     }
-    if let Some(flow) = fm_flow_below(&lines, at) {
+    if let Some(flow) = fm_flow_below_uncommented(&lines, at) {
         return parse_secondary_value(&flow);
     }
     normalize_secondary_prefixes(fm_block_items(&lines, at))
+}
+
+/// Join a multiline flow sequence for `secondary:`, stripping unquoted `#`
+/// comments per line before joining and accepting either an indented or
+/// column-0 closing `]`.
+fn fm_flow_join_uncommented(lines: &[&str], at: usize, initial: &str) -> String {
+    let mut value = strip_unquoted_comment(initial).trim().to_string();
+    if value.starts_with('[') && !has_unquoted_byte(&value, b']') {
+        for line in &lines[at + 1..] {
+            let uncommented = strip_unquoted_comment(line).trim();
+            if uncommented.is_empty() {
+                continue;
+            }
+            if !line.starts_with([' ', '\t']) && !uncommented.starts_with(']') {
+                break;
+            }
+            value.push(' ');
+            value.push_str(uncommented);
+            if has_unquoted_byte(uncommented, b']') {
+                break;
+            }
+        }
+    }
+    value
+}
+
+/// A flow sequence opening on the first content line below `secondary:`,
+/// joined with per-line comment stripping.
+fn fm_flow_below_uncommented(lines: &[&str], at: usize) -> Option<String> {
+    let (index, line) = lines
+        .iter()
+        .enumerate()
+        .skip(at + 1)
+        .find(|(_, l)| !l.trim().is_empty() && !l.trim().starts_with('#'))?;
+    if !line.starts_with([' ', '\t']) || !line.trim().starts_with('[') {
+        return None;
+    }
+    Some(fm_flow_join_uncommented(lines, index, line))
+}
+
+/// Whether `line` contains `needle` outside single or double quotes.
+fn has_unquoted_byte(line: &str, needle: u8) -> bool {
+    let mut quote = 0u8;
+    for &c in line.as_bytes() {
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == needle {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parse a `secondary:` value string (bare scalar or flow list `[a/, b/]`) into
@@ -4439,11 +4494,18 @@ pub fn parse_secondary_prefixes_yaml(yaml: &str) -> Vec<String> {
 /// SQL `frontmatter.value`.
 #[must_use]
 pub fn parse_secondary_value(value: &str) -> Vec<String> {
-    let trimmed = strip_unquoted_comment(value).trim();
-    let inner = trimmed
+    let trimmed = value.trim();
+    // Prefer a flow list whose closing `]` precedes any trailing `#` comment
+    // (`["a/", "b/"] # note [x]`). When an unquoted `#` appears inside `[...]`
+    // (block items joined by `fm_value` as `["past/"  # note, "archive/"]`),
+    // strip the outer `[...]` first so per-item comments do not truncate the
+    // remaining items.
+    let uncommented = strip_unquoted_comment(trimmed).trim();
+    let inner = uncommented
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
+        .or_else(|| trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+        .unwrap_or(uncommented);
     let mut quote = None;
     let items = inner.split(|c: char| {
         match quote {
@@ -4494,7 +4556,9 @@ fn strip_unquoted_comment(line: &str) -> &str {
 /// `1`: the exact-directory sibling pick (#283) — a candidate merely beneath
 /// the source's directory, or under a directory sharing its prefix bytes, is no
 /// longer a sibling (card `mrd-sql-cache-key`).
-pub const RESOLVE_REV: u32 = 1;
+/// `2`: declared `secondary:` prefixes in `meridian/domain.md` yield to primary
+/// copies in stage-1 candidate resolution (U27, PR #756).
+pub const RESOLVE_REV: u32 = 2;
 
 /// Source-relative shortest-unambiguous pick over stage-1 candidates: prefer a
 /// candidate in exactly the source's directory (a sibling — never a candidate
@@ -6913,6 +6977,39 @@ mod node_layout_tests {
         idx.remove(crate::DOMAIN_CONFIG_PATH, &domain_doc);
         assert_eq!(idx.secondary_prefixes(), [] as [String; 0]);
         assert_eq!(idx.linkpath_candidates("id1").len(), 2);
+    }
+
+    #[test]
+    fn secondary_prefixes_handle_inline_comments_in_value_and_multiline_flow() {
+        // Block-list items joined by `fm_value` into `[item1 # comment, item2]`.
+        assert_eq!(
+            crate::parse_secondary_value("[\"past/\"  # older copy, \"archive/\"]"),
+            vec!["archive/", "past/"]
+        );
+        // Trailing comment after flow list close bracket.
+        assert_eq!(
+            crate::parse_secondary_value("[\"archive/old/\", 'past/'] # trailing [note]"),
+            vec!["archive/old/", "past/"]
+        );
+        // Multiline flow list with inline comments and column-0 closing bracket.
+        let multiline_col0 = "version: 2\nsecondary: [\n  \"past/\", # older copy\n  # full-line comment\n  \"archive/\"\n]\n";
+        assert_eq!(
+            crate::parse_secondary_prefixes_yaml(multiline_col0),
+            vec!["archive/", "past/"]
+        );
+        // Multiline flow list with indented closing bracket.
+        let multiline_indented =
+            "version: 2\nsecondary: [\n  \"past/\", # older copy\n  \"archive/\" # second\n  ]\n";
+        assert_eq!(
+            crate::parse_secondary_prefixes_yaml(multiline_indented),
+            vec!["archive/", "past/"]
+        );
+        // Flow list opening on the line below the key, with inline comments.
+        let flow_below = "version: 2\nsecondary:\n  [ # open\n    \"past/\", # older copy\n    \"archive/\"\n  ]\n";
+        assert_eq!(
+            crate::parse_secondary_prefixes_yaml(flow_below),
+            vec!["archive/", "past/"]
+        );
     }
     /// Every node of every resident tree carries this layout, so a variant that
     /// grows past 32 payload bytes moves the residency ledger's per-node cost.

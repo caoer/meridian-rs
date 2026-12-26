@@ -219,3 +219,103 @@ fn daemon_honors_secondary_prefix_across_links_pins_walk_and_sql() {
     drop(conn);
     drop(server);
 }
+
+#[test]
+fn sql_worktree_invalidates_when_worktree_newly_adds_domain_md_with_secondary() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let wt = tmp.path().join("wt");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&wt).unwrap();
+
+    let active_body = "---\ntype: agent\nstatus: In Progress\n---\n# Card\n\nLive bytes. ^n1\n";
+    let older_body = "---\ntype: agent\nstatus: Done\n---\n# Card\n\nOlder bytes. ^n1\n";
+    let active_doc = model::build(active_body.to_owned(), syntax::parse(active_body));
+    let target = model::resolve(&active_doc, &model::Ref::anchor("n1".to_owned()).unwrap())
+        .expect("anchor resolves");
+    let active_fp = model::fingerprint::fingerprint_span(
+        &active_doc,
+        &target.span,
+        model::fingerprint::removals_slice(&active_doc),
+    )
+    .expect("non-empty span")
+    .into_string();
+
+    let mut lock_file = lock::Lock::new();
+    lock_file.upsert_pin(lock::PinEntry::new(
+        "a1b2c3d4",
+        "0123456789abcdef0123456789abcdef01234567",
+        lock::Selector::Path(vec!["^n1".to_owned()]),
+        &active_fp,
+    ));
+    let sibling_body = format!(
+        "---\ntype: memo\n---\n# Sibling\n\nSee [[a1b2c3d4]].\n\n{}\n",
+        lock::render(&lock_file)
+    );
+    let task_body = "---\ntype: task\nowner: \"[[a1b2c3d4]]\"\n---\n# T1\n\nRef [[a1b2c3d4]].\n";
+
+    // Both `ws` and `wt` hold the duplicate pages, while `ws` has NO
+    // `meridian/domain.md` at all.
+    for root in [&ws, &wt] {
+        write(root, "live/a1b2c3d4/a1b2c3d4.md", active_body);
+        write(root, "past/a1/a1b2c3d4/a1b2c3d4.md", older_body);
+        write(root, "past/a1/a1b2c3d4/note.md", &sibling_body);
+        write(root, "tasks/t1.md", task_body);
+    }
+    // `wt` newly introduces `meridian/domain.md` declaring `secondary: ["past/"]`.
+    write(
+        &wt,
+        "meridian/domain.md",
+        "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+    );
+
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let mut conn = Conn::open(server.socket_path());
+    let hello = conn.hello_v3(&ws);
+    assert!(hello["ok"].as_bool().unwrap(), "hello: {hello}");
+
+    // Warm base workspace `ws` without `meridian/domain.md`.
+    let base_sql = conn.call(&json!({
+        "op": "sql",
+        "query": "SELECT dest_path, candidates::VARCHAR FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'"
+    }));
+    assert!(base_sql["ok"].as_bool().unwrap(), "base sql: {base_sql}");
+    assert_eq!(
+        base_sql["body"]["rows"][0][0],
+        "past/a1/a1b2c3d4/a1b2c3d4.md"
+    );
+    assert!(!base_sql["body"]["rows"][0][1].is_null());
+
+    // Query `sql_worktree` on `wt`: unchanged pages must be reprojected under
+    // the new `secondary: ["past/"]` rule across link, frontmatter_link, lock,
+    // and backlink.
+    let wt_res = conn.call(&json!({
+        "op": "sql_worktree",
+        "worktree": wt.to_str().unwrap(),
+        "queries": [
+            "SELECT dest_path, candidates::VARCHAR FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'",
+            "SELECT dest_path, candidates::VARCHAR FROM frontmatter_link WHERE src_path='tasks/t1.md'",
+            "SELECT dest_path FROM lock WHERE src_path='past/a1/a1b2c3d4/note.md'",
+            "SELECT path FROM backlink WHERE src_path='past/a1/a1b2c3d4/note.md'"
+        ]
+    }));
+    assert!(wt_res["ok"].as_bool().unwrap(), "sql_worktree: {wt_res}");
+    let answers = wt_res["body"]["answers"].as_array().unwrap();
+    assert_eq!(answers[0]["rows"][0][0], "live/a1b2c3d4/a1b2c3d4.md");
+    assert!(
+        answers[0]["rows"][0][1].is_null(),
+        "link candidates must be NULL: {}",
+        answers[0]
+    );
+    assert_eq!(answers[1]["rows"][0][0], "live/a1b2c3d4/a1b2c3d4.md");
+    assert!(
+        answers[1]["rows"][0][1].is_null(),
+        "frontmatter_link candidates must be NULL: {}",
+        answers[1]
+    );
+    assert_eq!(answers[2]["rows"][0][0], "live/a1b2c3d4/a1b2c3d4.md");
+    assert_eq!(answers[3]["rows"][0][0], "live/a1b2c3d4/a1b2c3d4.md");
+
+    drop(conn);
+    drop(server);
+}

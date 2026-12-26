@@ -1093,14 +1093,10 @@ impl Difference {
             .into_iter()
             .filter(|(path, _)| out.changed.contains(path))
             .collect();
+        let base_secondary = engine.index.secondary_prefixes();
         let live_secondary = reading.domain.secondary_prefixes();
-        if out.index.secondary_prefixes() != live_secondary {
-            let old_set: BTreeSet<&str> = out
-                .index
-                .secondary_prefixes()
-                .iter()
-                .map(String::as_str)
-                .collect();
+        if base_secondary != live_secondary {
+            let old_set: BTreeSet<&str> = base_secondary.iter().map(String::as_str).collect();
             let new_set: BTreeSet<&str> = live_secondary.iter().map(String::as_str).collect();
             let toggled: Vec<&str> = old_set.symmetric_difference(&new_set).copied().collect();
             for (path, _) in engine.revisions() {
@@ -1111,6 +1107,8 @@ impl Difference {
                     }
                 }
             }
+        }
+        if out.index.secondary_prefixes() != live_secondary {
             out.index.set_secondary_prefixes(live_secondary);
         }
         Ok(out)
