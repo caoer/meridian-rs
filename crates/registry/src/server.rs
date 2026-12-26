@@ -1338,6 +1338,7 @@ fn adopt_subscribed_baselines(
                     }
                     if Instant::now() >= deadline
                         || e.message.as_deref().is_some_and(|m| m.contains("stopping"))
+                        || e.cause.as_deref().is_some_and(|c| c.contains("stopping"))
                     {
                         return AdoptDecision::Busy(format!(
                             "subscribed baseline sync exceeded adopt budget for {}: {e:?}",

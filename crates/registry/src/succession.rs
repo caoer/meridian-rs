@@ -1134,6 +1134,7 @@ fn abort_handover(stream: &UnixStream, fds: Vec<OwnedFd>) {
 /// `stop` was raised before the commit (`Interrupted`), the resident does not
 /// speak `handover`, or descriptors were lost in transit: this process must
 /// not serve, and the resident serves on.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn ask(
     socket: &Path,
     warm: &[PathBuf],
@@ -1229,12 +1230,11 @@ pub(crate) fn ask(
     }
 
     let adopted = (&stream).write_all(b"{\"adopted\":true}\n");
-    let mut word = Vec::new();
+    let mut word = bytes[line_end + 1..].to_vec();
     let _ = (&stream).read_to_end(&mut word);
-    let trailing = String::from_utf8_lossy(&bytes[line_end + 1..]);
     let reply = String::from_utf8_lossy(&word);
-    let aborted = trailing.contains("\"aborted\"") || reply.contains("\"aborted\"");
-    let released = trailing.contains("\"released\"") || reply.contains("\"released\"");
+    let aborted = reply.contains("\"aborted\"");
+    let released = reply.contains("\"released\"");
     if adopted.is_err() || aborted || !released {
         drop(fds);
         return Ok(after_loss(socket));
