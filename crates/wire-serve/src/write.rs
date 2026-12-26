@@ -238,31 +238,6 @@ struct WriteCacheHandle<'a> {
     /// Multi-premise file verification completed off `.meridian/write.lock`
     /// during [`Self::refresh`].
     preverified: std::cell::RefCell<Option<PreverifiedPremises>>,
-    /// Armed while a pin+mw splice enters [`Self::hold`] with `mw.used_sql`:
-    /// `MustMatch(expected)` compares `memo.overlay_root()` inside the hold
-    /// against `expected` (`MustMatch(None)` still mismatches any live head).
-    sql_head_check: std::cell::RefCell<SqlHeadExpectation>,
-    /// Set by [`Self::hold_inner`] when `sql_head_check` mismatched inside the
-    /// hold, separating a retryable SQL-head drift from a hard refusal.
-    sql_head_drifted: Cell<bool>,
-}
-
-/// Scoped SQL-head check carried by [`WriteCacheHandle`] while a pin+mw splice
-/// enters [`WriteCacheHandle::hold`].
-enum SqlHeadExpectation {
-    Inactive,
-    MustMatch(Option<Root>),
-}
-
-/// Clears [`WriteCacheHandle::sql_head_check`] on drop so a scoped SQL-head
-/// check cannot leak across retries or calls.
-struct SqlHeadCheckGuard<'d, 'a>(&'d WriteCacheHandle<'a>);
-
-impl Drop for SqlHeadCheckGuard<'_, '_> {
-    fn drop(&mut self) {
-        *self.0.sql_head_check.borrow_mut() = SqlHeadExpectation::Inactive;
-        self.0.sql_head_drifted.set(false);
-    }
 }
 
 /// One covered target's bytes and leaf digest read under the memo lock so
@@ -276,7 +251,7 @@ struct LiveLeaf {
 /// The memo guard and raw target bytes captured by [`WriteCacheHandle::hold_capturing`].
 type HeldTargets<'a> = (fs::MemoGuard<'a, fs::DomainCache>, HashMap<String, Vec<u8>>);
 
-impl<'a> WriteCacheHandle<'a> {
+impl WriteCacheHandle<'_> {
     fn check_deadline(&self) -> Result<(), Box<ErrorBody>> {
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
             let mut error = ErrorBody::new(ErrorCode::WorkspaceBusy);
@@ -285,16 +260,6 @@ impl<'a> WriteCacheHandle<'a> {
             return Err(Box::new(error));
         }
         Ok(())
-    }
-
-    fn arm_sql_head_check<'d>(&'d self, expected: Option<Root>) -> SqlHeadCheckGuard<'d, 'a> {
-        self.sql_head_drifted.set(false);
-        *self.sql_head_check.borrow_mut() = SqlHeadExpectation::MustMatch(expected);
-        SqlHeadCheckGuard(self)
-    }
-
-    fn take_sql_head_drifted(&self) -> bool {
-        self.sql_head_drifted.replace(false)
     }
 
     /// [`DoorFeed::refresh`] alone (without file pre-verification).
@@ -523,17 +488,6 @@ impl<'a> WriteCacheHandle<'a> {
                 vouched_now,
             )?;
         }
-        if let SqlHeadExpectation::MustMatch(expected_sql_head) = &*self.sql_head_check.borrow() {
-            let live_head = Root(
-                memo.overlay_root()
-                    .map_err(|e| io_refusal(e.to_string()))?
-                    .0,
-            );
-            if expected_sql_head.as_ref() != Some(&live_head) {
-                self.sql_head_drifted.set(true);
-                return Err(Box::new(ErrorBody::new(ErrorCode::WriteConflict)));
-            }
-        }
         Ok(memo)
     }
 }
@@ -693,8 +647,6 @@ fn door_cache<'a>(
             feed: door.feed,
             wide: Cell::new(door.feed.is_none()),
             preverified: std::cell::RefCell::new(None),
-            sql_head_check: std::cell::RefCell::new(SqlHeadExpectation::Inactive),
-            sql_head_drifted: Cell::new(false),
         },
         None => WriteCacheHandle {
             deadline: None,
@@ -704,8 +656,6 @@ fn door_cache<'a>(
             feed: None,
             wide: Cell::new(true),
             preverified: std::cell::RefCell::new(None),
-            sql_head_check: std::cell::RefCell::new(SqlHeadExpectation::Inactive),
-            sql_head_drifted: Cell::new(false),
         },
     }
 }
@@ -1330,675 +1280,937 @@ pub fn splice_until(
     if args.pin.is_none() {
         return splice_commit_only_lock(root, seq, args, rulesets, &door, armed_snapshot);
     }
-    if !middleware_rows_of(&armed_snapshot.law, &args.path.0).is_empty() {
-        return splice_pin_commit_only_lock(
-            root,
-            seq,
-            args,
-            rulesets,
-            &door,
-            armed_snapshot,
-            git_blob.as_ref(),
-        );
-    }
 
+    // Unified commit-only-lock pinned `splice` (with or without armed
+    // middleware): runs load, pin mint/retire, validation, middleware, checks,
+    // gates, and primary + secondary + standalone-promotion temp-file staging
+    // + fsync OUTSIDE `.meridian/write.lock`. The flock covers the commit
+    // instant only: settle head, re-check guards / live bytes / pin target
+    // bytes / armed-law snapshot / middleware snapshot (bounded retry on
+    // drift), stage optional receipt or missing-parent birth, atomic rename
+    // (leading promotion with G3 barrier, primary, members, births, receipt
+    // last), overlay + fold `root_after`, flush deferred parent-dir fsyncs
+    // (`write.dir_sync`), allocate `seq`, and publish Delta.
+    preflight_guard_grammar(args.if_root.as_ref(), &args.premises)?;
     let guards = Guards {
         if_root: args.if_root.as_ref(),
         premises: &args.premises,
     };
-    #[cfg(test)]
-    run_before_commit_lock();
-    let flock = door.acquire_and_vouch(root, guards)?;
-    // Round 3 row 6: re-verify the pre-flock armed-law snapshot under
-    // `.meridian/write.lock` so a rule armed (or pinned page edited) between
-    // entry resolution and flock still judges this pin splice. If middleware
-    // was armed meanwhile, drop the flock and route through the pin+mw path.
-    let armed_law = if armed_snapshot.matches_disk(root) {
-        armed_snapshot.law
-    } else {
-        let fresh = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0);
-        if !middleware_rows_of(&fresh.law, &args.path.0).is_empty() {
-            drop(flock);
-            return splice_pin_commit_only_lock(
-                root,
-                seq,
-                args,
-                rulesets,
-                &door,
-                fresh,
-                git_blob.as_ref(),
-            );
-        }
-        fresh.law
-    };
-
-    let mut doc = load_doc(root, &args.path)?;
-    let receipt = args.receipt.as_ref().map(|addr| &addr.path);
-    let pinned = minting.and_then(|spec| {
+    let retiring = args.pin.as_ref().filter(|spec| spec.retire == Some(true));
+    let pinned_target = minting.and_then(|spec| {
         resolve_pin_target(root, &spec.target)
             .ok()
             .filter(|target| target.mount.is_none())
             .map(|target| target.rel)
     });
-    let own = || {
-        std::iter::once(&args.path)
-            .chain(receipt)
-            .chain(pinned.as_ref())
-    };
-    let mut root_before = settled_root(root, seq, &door, own())?;
-
-    // §5.1 order: the world guard first — so a stale plan refuses before any
-    // per-target resolution can answer for it. The guards are judged again in
-    // the hold this splice's writes run in.
-    world_guard(args.if_root.as_ref(), &root_before)?;
-    let own_targets: Vec<&Path> = own().collect();
-    if args.if_root.is_some() {
-        drop(door.hold(
-            root,
-            Guards {
-                premises: &[],
-                ..guards
-            },
-            &own_targets,
-        )?);
-    }
-
-    // §6.6 pre-flight: the requested receipt anchor is resolved against the
-    // receipt file BEFORE any byte moves, so a collision refuses the batch
-    // whole instead of being detected after the commit that minted it.
-    preflight_receipt_anchor(root, args.receipt.as_ref())?;
-
-    // The pin prologue, ordered gate → fingerprint + blob → anchor promotion.
-    // It runs inside the flock this splice already holds, so the receipt's
-    // rev-recheck reads the same pre-image the batch will validate against,
-    // and the promotion needs no second flock.
-    // A retire (§ A.3 retire law) drops a stored row and mints nothing, so it
-    // never enters the mint prologue: no target load, no proof, no promotion.
-    let retiring = args.pin.as_ref().filter(|spec| spec.retire == Some(true));
-    if retiring.is_some() {
-        retire_guard(root, args)?;
-    }
-    let mut pin = match minting {
-        Some(spec) => Some(mint_pin(
-            root,
-            spec,
-            args.actor.as_deref(),
-            args.force,
-            BlobAsk::Asked(git_blob.as_ref()),
-        )?),
-        None => None,
-    };
-    // The promotion's own gate ran at mint time — it must refuse before any
-    // byte is written, on the dry path too. Its advisory findings and forced
-    // skips ride this response, merged below with the batch's own.
-    let mut pin_gate = pin
-        .as_mut()
-        .map(|p| std::mem::take(&mut p.gate))
-        .unwrap_or_default();
-    // The promotion rides the commit seam below after the last rung that can
-    // refuse, so any refusal leaves every file and the resident memo unchanged.
-    //
-    // Nothing has moved on disk yet, so `root_before` and the pinning page's
-    // pre-image both still stand — except when the promotion's target IS the
-    // pinning page (compose this batch against the promoted bytes) or IS the
-    // receipt file (re-check the §6.6 receipt anchor against the promoted doc
-    // so an anchor equal to the newly minted slug refuses before commit).
-    if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref()) {
-        if same_physical_file(&p.root, &p.target, root, &args.path) {
-            doc = build_doc(&args.path, p.candidate.raw());
+    let receipt_path = args.receipt.as_ref().map(|addr| &addr.path);
+    let precedence_targets: Vec<&Path> = std::iter::once(&args.path)
+        .chain(receipt_path)
+        .chain(pinned_target.as_ref())
+        .collect();
+    let with_guard_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
+        if err.code.recovery() == wire::Recovery::Retry {
+            return err;
         }
-        if let Some(addr) = args.receipt.as_ref()
-            && same_physical_file(&p.root, &p.target, root, &addr.path)
-        {
-            preflight_receipt_anchor_doc(addr, p.candidate.document())?;
+        if let Err(wider) = check_guards_precedence(root, seq, &door, guards, &precedence_targets) {
+            return wider;
         }
-    }
-    // The lock block is composed against the post-promotion pinning page and
-    // rides the batch as the one engine-minted span edit (`model::EngineEdit`):
-    // a fenced block is unaddressable by the §2.1 ref grammar, and the engine
-    // is its sole writer (#8 §3). Riding here puts content+lock in one
-    // `commit_batch` — a second flocked `lock_write` call would self-refuse
-    // `workspace_busy` (the flock is non-reentrant per open-file-description).
-    // `pin_block` is the canonical block this call minted — the one byte form
-    // the artifact guard below admits as a lock change.
-    let mut pin_retired = None;
-    let (pin_engine, pin_block) = match (&pin, retiring) {
-        (Some(p), _) => {
-            let (edit, block) = lock_engine_edit(&doc, &args.path, p)?;
-            (Some(edit), Some(block))
-        }
-        (None, Some(spec)) => {
-            let (edit, block, fact) = retire_engine_edit(root, &doc, &args.path, spec)?;
-            pin_retired = Some(Box::new(fact));
-            (Some(edit), Some(block))
-        }
-        (None, None) => (None, None),
+        err
     };
+    let mut initial_law = Some(armed_snapshot);
 
-    // The plan-lowering intake — plan_edits become native edits here, under the
-    // flock, against the just-loaded pre-batch doc; the path below runs
-    // unchanged on the lowered batch. Payloads ride through verbatim: the `@fp`
-    // strip runs once, at document grain, over the candidate
-    // ([`strip_fp_candidate`] below). `born` rides index-aligned with the
-    // lowered edits: `Some(title)` exactly on `create` rows, whose armed fact
-    // names the BORN section (§ A.3 create door); the native face has no
-    // birth shape, so its annotations are all `None`.
-    let (mut effective_edits, mut born) = if args.plan_edits.is_empty() {
-        let n = args.edits.len();
-        (args.edits.clone(), vec![None; n])
-    } else {
-        let lowered = crate::plan::lower(&doc, &args.plan_edits)?;
-        (lowered.edits, lowered.born)
-    };
+    for attempt in 0..=MAX_MW_RETRIES {
+        door.check_deadline()?;
+        let mut armed_snapshot = match initial_law.take() {
+            Some(law) => law,
+            None => timed_op("write.resolve", || {
+                crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0)
+            }),
+        };
+        door.refuse_stale_root(guards)?;
 
-    // Fingerprint-or-force, mounted here and nowhere else — post-lowering is
-    // the one point both write faces reach, so native `edits` cannot walk
-    // around it. Per-edit, so an empty batch (`mrd pin`) has nothing to demand.
-    // The §5.1 amended order, phase by phase: §5.5 coverage at admission
-    // (phase 1) → every supplied premise, widest-first (§5.4; the root
-    // premise sugar `if_root` was honored at door entry, byte-identical v2)
-    // → the per-row validity rung (phase 2), with per-edit `if_node_rev`
-    // following in the model validate below. A supplied premise is checked
-    // under `force` too — force bypasses requiredness, never a claim the
-    // caller made (the world guard's own precedent). See `crate::guard`.
-    let demands = crate::guard::coverage_gate(
-        args.origin,
-        args.force,
-        &doc,
-        &args.path,
-        &args.plan_edits,
-        &effective_edits,
-        &args.premises,
-        args.if_root.is_some(),
-        || in_hash_domain(root, &args.path),
-    )?;
-    if !args.premises.is_empty() {
-        drop(door.hold(root, guards, &[&args.path])?);
-    }
-    let bypassed =
-        crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)?;
+        let (
+            disk_doc,
+            doc,
+            mut pin,
+            mut pin_gate,
+            pin_retired,
+            pin_block,
+            mut effective_edits,
+            mut born,
+            bypassed,
+            mut before_facts,
+            mut batch,
+            mut sealed,
+            mut after_doc,
+        ) = timed_op("write.load", || -> Result<_, Box<ErrorBody>> {
+            let disk_doc = load_doc(root, &args.path)?;
+            let mut doc = disk_doc.clone();
+            preflight_receipt_anchor(root, args.receipt.as_ref())?;
 
-    let (model_edits, mut before_facts) =
-        model_edits_and_before_facts(&doc, &effective_edits, &args.path)?;
-    let mut batch = model::SpliceRequest {
-        // The client's world guard is judged in the hold, against the root it
-        // actually pinned. The batch re-guards on this call's own
-        // `root_before`, and an unguarded request stays unguarded.
-        if_root: args
-            .if_root
-            .as_ref()
-            .map(|_| model::MerkleRoot(root_before.0.clone())),
-        edits: model_edits,
-        engine: pin_engine,
-    };
+            if retiring.is_some() {
+                retire_guard(root, args)?;
+            }
+            let mut pin = match minting {
+                Some(spec) => Some(mint_pin_inner(
+                    root,
+                    spec,
+                    args.actor.as_deref(),
+                    args.force,
+                    BlobAsk::Asked(git_blob.as_ref()),
+                    false,
+                )?),
+                None => None,
+            };
+            let pin_gate = pin
+                .as_mut()
+                .map(|p| std::mem::take(&mut p.gate))
+                .unwrap_or_default();
+            if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref()) {
+                if same_physical_file(&p.root, &p.target, root, &args.path) {
+                    doc = build_doc(&args.path, p.candidate.raw());
+                }
+                if let Some(addr) = args.receipt.as_ref()
+                    && same_physical_file(&p.root, &p.target, root, &addr.path)
+                {
+                    preflight_receipt_anchor_doc(addr, p.candidate.document())?;
+                }
+            }
+            let mut pin_retired = None;
+            let (pin_engine, pin_block) = match (&pin, retiring) {
+                (Some(p), _) => {
+                    let (edit, block) = lock_engine_edit(&doc, &args.path, p)?;
+                    (Some(edit), Some(block))
+                }
+                (None, Some(spec)) => {
+                    let (edit, block, fact) = retire_engine_edit(root, &doc, &args.path, spec)?;
+                    pin_retired = Some(Box::new(fact));
+                    (Some(edit), Some(block))
+                }
+                (None, None) => (None, None),
+            };
 
-    // Validate + simulate the after state in memory: armed AFTER facts come
-    // from a real parse of the simulated bytes, never arithmetic-shifted.
-    let sealed = match model::validate_batch(
-        &doc,
-        Some(&model::MerkleRoot(root_before.0.clone())),
-        &batch,
-        None,
-    ) {
-        model::SpliceVerdict::Validated(b) => b,
-        refused => {
-            return Err(verdict_to_wire(
-                &refused,
-                &effective_edits,
+            let (mut effective_edits, born) = if args.plan_edits.is_empty() {
+                let n = args.edits.len();
+                (args.edits.clone(), vec![None; n])
+            } else {
+                let lowered = crate::plan::lower(&doc, &args.plan_edits)?;
+                (lowered.edits, lowered.born)
+            };
+            let demands = crate::guard::coverage_gate(
+                args.origin,
+                args.force,
                 &doc,
+                &args.path,
+                &args.plan_edits,
+                &effective_edits,
+                &args.premises,
+                args.if_root.is_some(),
+                || in_hash_domain(root, &args.path),
+            )?;
+            preflight_target_file_premises(
+                root,
+                &args.premises,
+                &args.path,
+                disk_doc.raw.as_bytes(),
+            )?;
+            let bypassed =
+                crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)?;
+
+            let (model_edits, before_facts) =
+                model_edits_and_before_facts(&doc, &effective_edits, &args.path)?;
+            let batch = model::SpliceRequest {
+                if_root: None,
+                edits: model_edits,
+                engine: pin_engine,
+            };
+            let sealed = match model::validate_batch(&doc, None, &batch, None) {
+                model::SpliceVerdict::Validated(b) => b,
+                refused => {
+                    return Err(verdict_to_wire(
+                        &refused,
+                        &effective_edits,
+                        &doc,
+                        &args.path,
+                    ));
+                }
+            };
+            let after_doc = build_after_doc(&sealed, &args.path);
+            Ok((
+                disk_doc,
+                doc,
+                pin,
+                pin_gate,
+                pin_retired,
+                pin_block,
+                effective_edits,
+                born,
+                bypassed,
+                before_facts,
+                batch,
+                sealed,
+                after_doc,
+            ))
+        })
+        .map_err(with_guard_precedence)?;
+        let placeholder_root = Root(String::new());
+
+        let mw = timed_op("write.middleware", || {
+            run_door_middleware(
+                root,
+                &armed_snapshot.law,
+                &args.path,
+                args.actor.as_deref(),
+                args.force,
+                &args.fields,
+                &doc,
+                &placeholder_root,
+                &mut effective_edits,
+                &mut born,
+                &mut batch,
+                &mut sealed,
+                &mut after_doc,
+                &mut before_facts,
+                &door,
+            )
+        })
+        .map_err(with_guard_precedence)?;
+
+        let (self_set, armed_edits, verdicts, mw_entries) =
+            timed_op("write.check", || -> Result<_, Box<ErrorBody>> {
+                strip_fp_candidate(
+                    &doc,
+                    &placeholder_root,
+                    &args.path,
+                    &before_facts,
+                    &mut batch,
+                    &mut sealed,
+                    &mut after_doc,
+                )?;
+                translate_stored_candidate(
+                    &doc,
+                    &placeholder_root,
+                    &args.path,
+                    &before_facts,
+                    &mut batch,
+                    &mut sealed,
+                    &mut after_doc,
+                )?;
+                lock_artifact_guard(&doc, after_doc.document(), pin_block.as_deref(), &args.path)?;
+                let self_set = self_set_rows(&mw.self_keys, after_doc.document());
+                let armed_edits = simulate_armed_edits(
+                    after_doc.document(),
+                    &effective_edits,
+                    &before_facts,
+                    &born,
+                    &sealed,
+                )?;
+
+                if let Some(refusal) = crate::check_write::verdict(
+                    &doc,
+                    after_doc.document(),
+                    &conformance_target(root, &args.path),
+                    args.actor.as_deref().unwrap_or_default(),
+                    args.now.as_deref().unwrap_or_default(),
+                )
+                .refuse
+                {
+                    return Err(conformance_to_wire(&refusal, &args.path));
+                }
+
+                let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
+                let gate_pass = crate::gate::gate_write_with_law(
+                    &armed_snapshot.law,
+                    &doc,
+                    after_doc.document(),
+                    &batch.edits,
+                    policy::ChangeOp::Splice,
+                    args.actor.as_deref(),
+                    args.force,
+                    after_doc.document(),
+                )?;
+                verdicts.extend(gate_pass.verdicts);
+                verdicts.extend(std::mem::take(&mut pin_gate.verdicts));
+                verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
+
+                let mut mw_entries: Vec<SetEntryState> = Vec::new();
+                if !mw.members.is_empty() {
+                    let member_args = SpliceSetArgs {
+                        id: args.id,
+                        files: mw.members.clone(),
+                        origin: crate::guard::Origin::InProcess,
+                        actor: args.actor.clone(),
+                        now: args.now.clone(),
+                        receipt: None,
+                        if_root: None,
+                        premises: Vec::new(),
+                        dry: args.dry,
+                        force: false,
+                    };
+                    for file in &member_args.files {
+                        let member_snap =
+                            crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &file.path.0);
+                        armed_snapshot.absorb_inputs(&member_snap);
+                        let preloaded = pin
+                            .as_ref()
+                            .and_then(|m| m.promotion.as_ref())
+                            .filter(|p| same_physical_file(&p.root, &p.target, root, &file.path))
+                            .map(|p| p.candidate.raw().as_bytes().to_vec());
+                        let entry = validate_set_member(
+                            root,
+                            &member_args,
+                            file,
+                            &placeholder_root,
+                            &[],
+                            &mut verdicts,
+                            preloaded,
+                            Some(&member_snap.law),
+                        )
+                        .map_err(|e| mw_member_refusal(&file.path, e))?;
+                        mw_entries.push(entry);
+                    }
+                }
+                for (path, candidate) in &mw.births {
+                    let birth_snap = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &path.0);
+                    verdicts.extend(
+                        crate::gate::gate_write_with_law(
+                            &birth_snap.law,
+                            &crate::gate::absent_doc(path),
+                            candidate.document(),
+                            &[],
+                            policy::ChangeOp::Create,
+                            args.actor.as_deref(),
+                            false,
+                            candidate.document(),
+                        )
+                        .map_err(|e| mw_member_refusal(path, e))?
+                        .verdicts,
+                    );
+                    armed_snapshot.absorb_inputs(&birth_snap);
+                }
+
+                Ok((self_set, armed_edits, verdicts, mw_entries))
+            })
+            .map_err(with_guard_precedence)?;
+
+        // Same §6.5 receipt-collision floor as `fs::apply_set`: a receipt
+        // cannot land onto a middleware member or birth path.
+        if let Some(addr) = &args.receipt
+            && (mw_entries.iter().any(|e| e.path == addr.path)
+                || mw.births.iter().any(|(p, _)| *p == addr.path))
+        {
+            return Err(commit_io_to_wire(
+                &std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "receipt_path equals a set content path: the receipt rename would clobber \
+                     (§6.5)",
+                ),
                 &args.path,
             ));
         }
-    };
 
-    // Build the post-batch document state once, shared by the armed AFTER facts
-    // and the verdicts, on both the dry and real paths (§4.4 one-reparse law) —
-    // the real commit writes exactly these bytes, so evaluating this simulated
-    // doc is evaluating the committed doc.
-    let mut after_doc = build_after_doc(&sealed, &args.path);
-
-    // The middleware door (armed-plane Part A2, § A.2.1): one eval per armed
-    // in-scope middleware page, id ascending, over the pending set — after
-    // CAS/validation, before bytes land. Self transforms join THIS batch and
-    // re-run everything below (strip, translation, guards, I4, the check
-    // gate), so a middleware cannot smuggle bytes past an armed check;
-    // cross-file transforms and births become sealed-set members; sends
-    // become response intents the host realizes.
-    // One armed-law resolution per write: reused from entry above so the
-    // middleware leg and the check gate below both judge this snapshot.
-    let mut sealed = sealed;
-    let mw = run_door_middleware(
-        root,
-        &armed_law,
-        &args.path,
-        args.actor.as_deref(),
-        args.force,
-        &args.fields,
-        &doc,
-        &root_before,
-        &mut effective_edits,
-        &mut born,
-        &mut batch,
-        &mut sealed,
-        &mut after_doc,
-        &mut before_facts,
-        &door,
-    )?;
-
-    // The pages the rules edit or birth are known only after middleware runs.
-    // Take any unabsorbed outside edit on them into the memo and settle the
-    // ring before any promotion or commit lands. Re-check guards against the
-    // moved head (refusing `root_mismatch` / `fingerprint_mismatch` if covered),
-    // refuse `workspace_busy` only if middleware queried `ctx.sql` against the
-    // superseded head, and otherwise advance `root_before` so an unrelated file
-    // or a plain pin's side-page edit is told in order without a false refusal.
-    if !mw.members.is_empty() || !mw.births.is_empty() {
-        let all_targets: Vec<&Path> = own()
-            .chain(mw.members.iter().map(|file| &file.path))
-            .chain(mw.births.iter().map(|(path, _)| path))
-            .collect();
-        let settled = settled_root(root, seq, &door, all_targets.iter().copied())?;
-        if settled != root_before {
-            world_guard(args.if_root.as_ref(), &settled)?;
-            if !guards.is_empty() {
-                drop(door.hold(root, guards, &all_targets)?);
-            }
-            if mw.used_sql && mw.sql_head.as_ref() != Some(&settled) {
-                let mut moved = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                moved.message = Some(
-                    "the workspace moved while this write's rules ran ctx.sql; the change is \
-                     taken in and nothing was committed — retry"
-                        .to_owned(),
-                );
-                return Err(Box::new(moved));
-            }
-            root_before = settled;
-        }
-    }
-
-    // The `@fp` strip runs over the candidate. It rewrites the batch's payloads
-    // (so `commit_batch`'s re-validation lands the same bytes judged here) and
-    // leaves a document-grain assertion behind it: any token still standing in
-    // a claim-link position refuses loud instead of landing silently.
-    strip_fp_candidate(
-        &doc,
-        &root_before,
-        &args.path,
-        &before_facts,
-        &mut batch,
-        &mut sealed,
-        &mut after_doc,
-    )?;
-
-    // U12 — the stored-form translation, at the candidate (D9). Ordered after
-    // the `@fp` strip: the strip has already removed every decoration this
-    // write introduces, so an address reaching the stored plane with one still
-    // attached is refused there rather than carried into a URI here. Like the
-    // strip it rewrites payloads, re-validates and re-builds.
-    translate_stored_candidate(
-        &doc,
-        &root_before,
-        &args.path,
-        &before_facts,
-        &mut batch,
-        &mut sealed,
-        &mut after_doc,
-    )?;
-
-    // Guard the artifact, not the verb: the `meridian-lock` bytes the read-mint
-    // gate protects are ordinary page text every put shape can reach. This rung
-    // refuses any lock-byte change that is not exactly the block THIS call
-    // minted, so an actor with no receipt cannot write a pin through native
-    // `edits`, a lowered `plan_edits` batch, or any put shape added later.
-    // Ordered before the ladder, the advisory verdicts, and the dry
-    // short-circuit, so a rehearsal refuses exactly where the real write does.
-    lock_artifact_guard(&doc, after_doc.document(), pin_block.as_deref(), &args.path)?;
-    let self_set = self_set_rows(&mw.self_keys, after_doc.document());
-
-    let armed_edits = simulate_armed_edits(
-        after_doc.document(),
-        &effective_edits,
-        &before_facts,
-        &born,
-        &sealed,
-    )?;
-
-    // The I4 def-conformance verdict that AUTHORIZES bytes: inside the flock,
-    // over the `after_doc` this splice is about to write, against the `doc` the
-    // flock loaded — so a foreign writer cannot land between a host's
-    // `check_write` pre-flight and its apply. Ordered before the armed gate and
-    // before the dry short-circuit. Repairs/`forced` stay the standalone op's
-    // channel; this run only gates, it never mutates the sealed batch.
-    if let Some(refusal) = crate::check_write::verdict(
-        &doc,
-        after_doc.document(),
-        &conformance_target(root, &args.path),
-        args.actor.as_deref().unwrap_or_default(),
-        args.now.as_deref().unwrap_or_default(),
-    )
-    .refuse
-    {
-        return Err(conformance_to_wire(&refusal, &args.path));
-    }
-
-    // Advisory §11.1 verdicts from caller packs — they do not gate; only the
-    // armed law below does.
-    let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
-
-    // The armed-plane gate: after CAS, before bytes land, on both writer paths.
-    // Reads the workspace's own armed law (never caller packs) and refuses here
-    // before the dry short-circuit; never-armed is a no-op. `args.force`
-    // escapes a binding-break / block refusal (rendered as a `forced:`-marked
-    // verdict); the index-integrity floor never escapes.
-    let gate_pass = crate::gate::gate_write_with_law(
-        &armed_law,
-        &doc,
-        after_doc.document(),
-        &batch.edits,
-        policy::ChangeOp::Splice,
-        args.actor.as_deref(),
-        args.force,
-        after_doc.document(),
-    )?;
-    verdicts.extend(gate_pass.verdicts);
-    verdicts.extend(std::mem::take(&mut pin_gate.verdicts));
-    // A forced write names the planes it wrote past on the rendered surface.
-    // Empty for every unforced write.
-    verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
-
-    // Middleware members run the SAME single-form pipeline at their own paths
-    // (validate → strip → translate → guards → I4 → check gate), and births
-    // gate as births — any fault refuses the whole request with nothing
-    // landed (validate-all-then-apply, § A.2.1).
-    let mut mw_entries: Vec<SetEntryState> = Vec::new();
-    if !mw.members.is_empty() {
-        let member_args = SpliceSetArgs {
-            id: args.id,
-            files: mw.members.clone(),
-            origin: crate::guard::Origin::InProcess,
-            actor: args.actor.clone(),
-            now: args.now.clone(),
-            receipt: None,
-            if_root: None,
-            premises: Vec::new(),
-            dry: args.dry,
-            force: false,
+        let self_promo = pin
+            .as_ref()
+            .and_then(|m| m.promotion.as_ref())
+            .is_some_and(|p| same_physical_file(&p.root, &p.target, root, &args.path));
+        let entry_promo_idx = if self_promo {
+            None
+        } else {
+            pin.as_ref()
+                .and_then(|m| m.promotion.as_ref())
+                .and_then(|p| {
+                    mw_entries
+                        .iter()
+                        .position(|e| same_physical_file(&p.root, &p.target, root, &e.path))
+                })
         };
-        for file in &member_args.files {
-            // When a rule edits the page an anchor promotion also lands in,
-            // plan the rule's batch on top of the post-promotion bytes now
-            // (before dry short-circuit and before any byte touches disk), so
-            // any refusal lands nothing and disk commits both in one rename.
-            let preloaded = pin
+        let receipt_promo = !self_promo
+            && entry_promo_idx.is_none()
+            && args.receipt.as_ref().is_some_and(|addr| {
+                pin.as_ref()
+                    .and_then(|m| m.promotion.as_ref())
+                    .is_some_and(|p| same_physical_file(&p.root, &p.target, root, &addr.path))
+            });
+        let promo_standalone = !self_promo && entry_promo_idx.is_none() && !receipt_promo;
+
+        // Stage + fsync primary target, standalone anchor promotion, secondary
+        // middleware members, and existing-parent births OUTSIDE `.meridian/write.lock`.
+        // RAII guards (`StagedCommitGuard`, `StagedReplace`, `StagedCreate`)
+        // clean up every `.tmp` on any refusal or retry.
+        let (mut staged, staged_promo, staged_members, staged_births) = if args.dry {
+            (None, None, Vec::new(), Vec::new())
+        } else {
+            timed_op("write.stage", || -> Result<_, Box<ErrorBody>> {
+                let staged_content = if let Some(p) = pin
+                    .as_ref()
+                    .and_then(|m| m.promotion.as_ref())
+                    .filter(|_| self_promo)
+                {
+                    fs::stage_replace(
+                        root,
+                        FsPath::new(&args.path.0),
+                        p.before.raw.as_bytes(),
+                        &after_doc,
+                    )
+                    .map_err(|e| commit_io_to_wire(&e, &args.path))?
+                    .into_commit()
+                    .map_err(|e| commit_io_to_wire(&e, &args.path))?
+                } else {
+                    fs::stage_batch(
+                        root,
+                        FsPath::new(&args.path.0),
+                        None,
+                        &sealed,
+                        doc.raw.as_bytes(),
+                        &after_doc,
+                    )
+                    .map_err(|e| commit_io_to_wire(&e, &args.path))?
+                };
+                let primary_guard = StagedCommitGuard::new(staged_content);
+
+                let staged_promo = if promo_standalone
+                    && let Some(p) = pin.as_ref().and_then(|m| m.promotion.as_ref())
+                {
+                    Some(
+                        fs::stage_replace(
+                            &p.root,
+                            FsPath::new(&p.target.0),
+                            p.before.raw.as_bytes(),
+                            &p.candidate,
+                        )
+                        .map_err(|e| commit_io_to_wire_in_root(&p.root, &e, &p.target))?,
+                    )
+                } else {
+                    None
+                };
+
+                let mut members = Vec::with_capacity(mw_entries.len());
+                for (idx, entry) in mw_entries.iter().enumerate() {
+                    let expected = pin
+                        .as_ref()
+                        .and_then(|m| m.promotion.as_ref())
+                        .filter(|_| entry_promo_idx == Some(idx))
+                        .map_or(entry.doc.raw.as_bytes(), |p| p.before.raw.as_bytes());
+                    let staged_member = fs::stage_replace(
+                        root,
+                        FsPath::new(&entry.path.0),
+                        expected,
+                        &entry.after_doc,
+                    )
+                    .map_err(|e| commit_io_to_wire(&e, &entry.path))?;
+                    members.push(staged_member);
+                }
+
+                let mut births = Vec::with_capacity(mw.births.len());
+                for (birth_path, candidate) in &mw.births {
+                    let staged_birth = fs::stage_create_if_parent_exists(
+                        root,
+                        FsPath::new(&birth_path.0),
+                        candidate,
+                    )
+                    .map_err(|e| commit_io_to_wire(&e, birth_path))?;
+                    births.push(staged_birth);
+                }
+
+                Ok((Some(primary_guard), staged_promo, members, births))
+            })?
+        };
+
+        #[cfg(test)]
+        run_before_commit_lock();
+
+        door.check_deadline()?;
+        // ── Commit instant (tree flock held only from here to return/retry) ──
+        let flock = door.acquire_and_vouch_with_sql(root, guards, mw.used_sql)?;
+        door.check_deadline()?;
+
+        let promo_target_in_root: Option<Path> = pin
+            .as_ref()
+            .and_then(|m| m.promotion.as_ref())
+            .filter(|p| promotion_under(root, p))
+            .and_then(|p| promotion_frame_path(root, p))
+            .map(Path);
+        let mut targets: Vec<&Path> = Vec::with_capacity(
+            1 + mw_entries.len()
+                + mw.births.len()
+                + usize::from(args.receipt.is_some())
+                + usize::from(promo_target_in_root.is_some())
+                + usize::from(pinned_target.is_some()),
+        );
+        targets.push(&args.path);
+        for entry in &mw_entries {
+            targets.push(&entry.path);
+        }
+        for (birth_path, _) in &mw.births {
+            targets.push(birth_path);
+        }
+        if let Some(addr) = &args.receipt {
+            targets.push(&addr.path);
+        }
+        if let Some(promo_path) = &promo_target_in_root {
+            targets.push(promo_path);
+        }
+        if let Some(pinned_path) = &pinned_target
+            && promo_target_in_root.as_ref() != Some(pinned_path)
+        {
+            targets.push(pinned_path);
+        }
+
+        let root_before = settled_root(root, seq, &door, targets.iter().copied())?;
+        world_guard(args.if_root.as_ref(), &root_before)?;
+
+        // Cross-root pin: honor wider guards before taking the target root's
+        // non-blocking flock, then acquire `target_flock` BEFORE `door.hold`
+        // (never while holding `Mutex<DomainCache>`).
+        if pin.as_ref().is_some_and(|m| m.target_mount.is_some()) {
+            if !guards.is_empty() {
+                drop(door.hold(root, guards, &targets)?);
+            }
+            if let Some(minted) = pin.as_mut()
+                && let Some(name) = minted.target_mount.as_ref()
+            {
+                minted.target_flock =
+                    Some(acquire_write_lock(&minted.target_root).map_err(|mut e| {
+                        if e.code == ErrorCode::WorkspaceBusy {
+                            e.message = Some(format!(
+                                "another meridian writer holds the target root {name}'s \
+                                     .meridian/write.lock — transient; retry"
+                            ));
+                        }
+                        e
+                    })?);
+            }
+        }
+
+        // The receipt line carries commit-instant `root_before`, so it is
+        // staged here, before `door.hold` (off `Mutex<DomainCache>`), and any
+        // error waits below until guards and drift checks have answered.
+        let receipt_state = match (&args.receipt, staged.as_mut()) {
+            (Some(addr), Some(guard)) => (|| -> Result<_, Box<ErrorBody>> {
+                preflight_receipt_anchor(root, Some(addr))?;
+                let promo_len = pin
+                    .as_ref()
+                    .and_then(|m| m.promotion.as_ref())
+                    .filter(|p| same_physical_file(&p.root, &p.target, root, &addr.path))
+                    .map(|p| p.candidate.raw().len());
+                let (rp, append) = receipt_input_with_len(
+                    root,
+                    args,
+                    &effective_edits,
+                    &root_before,
+                    &armed_edits,
+                    &born,
+                    addr,
+                    promo_len,
+                )?;
+                if let Some(p) = pin
+                    .as_ref()
+                    .and_then(|m| m.promotion.as_ref())
+                    .filter(|_| receipt_promo)
+                {
+                    let composed = compose_receipt(Some(p.candidate.document()), &append);
+                    #[cfg(test)]
+                    run_before_stage_receipt();
+                    if let Some(commit) = guard.as_mut() {
+                        timed_op("write.stage.in_lock", || {
+                            commit.attach_receipt_replace(
+                                root,
+                                FsPath::new(&rp),
+                                p.before.raw.as_bytes(),
+                                composed.as_bytes(),
+                            )
+                        })
+                        .map_err(|e| commit_io_to_wire_in_root(root, &e, &args.path))?;
+                    }
+                    Ok(Some((rp, composed, Some(p.before.clone()))))
+                } else {
+                    let before_receipt = load_optional(root, &rp).map_err(|e| match e {
+                        CommitError::Io(io) => commit_io_to_wire_in_root(root, &io, &args.path),
+                        CommitError::Env(err) => err,
+                        CommitError::Refused(v) => {
+                            verdict_to_wire(&v, &effective_edits, &doc, &args.path)
+                        }
+                    })?;
+                    if before_receipt.is_none() {
+                        crate::relocate::prune_stale_move_journals(root);
+                    }
+                    let expected_receipt = before_receipt
+                        .as_ref()
+                        .map_or(&[][..], |d| d.raw.as_bytes());
+                    #[cfg(test)]
+                    run_before_stage_receipt();
+                    if let Some(commit) = guard.as_mut() {
+                        timed_op("write.stage.in_lock", || {
+                            commit.attach_receipt_expected(
+                                root,
+                                FsPath::new(&rp),
+                                &append,
+                                expected_receipt,
+                            )
+                        })
+                        .map_err(|e| commit_io_to_wire_in_root(root, &e, &args.path))?;
+                    }
+                    let composed = compose_receipt(before_receipt.as_ref(), &append);
+                    Ok(Some((rp, composed, before_receipt)))
+                }
+            })(),
+            _ => Ok(None),
+        };
+
+        if !args.dry && !mw.births.is_empty() {
+            crate::relocate::prune_stale_move_journals(root);
+        }
+
+        // Declare before `memo` so even on an early error after rename, `memo`
+        // drops first (releasing `Mutex<DomainCache>`) and `pending_syncs`
+        // flushes parent dirs after it, still under `flock`.
+        let pending_syncs;
+        let mut memo = door.hold(root, guards, &targets)?;
+
+        let live_bytes = read_live_bytes(root, &args.path)?;
+        if live_bytes.as_deref() != Some(disk_doc.raw.as_bytes()) {
+            return Err(commit_io_to_wire(
+                &fs::write_conflict(FsPath::new(&args.path.0)),
+                &args.path,
+            ));
+        }
+
+        let mut target_drift = false;
+        if let Some(minted) = pin.as_ref() {
+            let live_target = read_live_bytes(&minted.target_root, &minted.target_rel)?;
+            if live_target.as_deref() != Some(minted.target_raw.as_slice()) {
+                target_drift = true;
+            }
+        }
+        if target_drift {
+            drop(memo);
+            drop(pin);
+            drop(flock);
+            drop(staged);
+            drop(staged_promo);
+            drop(staged_members);
+            drop(staged_births);
+            if attempt < MAX_MW_RETRIES {
+                continue;
+            }
+            return Err(commit_io_to_wire(
+                &fs::write_conflict(FsPath::new(&args.path.0)),
+                &args.path,
+            ));
+        }
+
+        let mut drift: Option<RetryDrift> = None;
+        if !armed_snapshot.matches_disk(root)
+            || pin
                 .as_ref()
                 .and_then(|m| m.promotion.as_ref())
-                .filter(|p| same_physical_file(&p.root, &p.target, root, &file.path))
-                .map(|p| p.candidate.raw().as_bytes().to_vec());
-            let entry = validate_set_member(
-                root,
-                &member_args,
-                file,
-                &root_before,
-                &[],
-                &mut verdicts,
-                preloaded,
-                None,
-            )
-            .map_err(|e| mw_member_refusal(&file.path, e))?;
-            mw_entries.push(entry);
+                .is_some_and(|p| !p.armed_snapshot.matches_disk(&p.root))
+        {
+            drift = Some(RetryDrift::ArmedLaw);
         }
-    }
-    for (path, candidate) in &mw.births {
-        verdicts.extend(
-            crate::gate::gate_write(
-                root,
-                &crate::gate::absent_doc(path),
-                candidate.document(),
-                &[],
-                policy::ChangeOp::Create,
-                args.actor.as_deref(),
-                false,
-                candidate.document(),
-            )
-            .map_err(|e| mw_member_refusal(path, e))?
-            .verdicts,
-        );
-    }
+        if drift.is_none() && mw.used_sql {
+            let live_head = Root(
+                memo.overlay_root()
+                    .map_err(|e| io_refusal(e.to_string()))?
+                    .0,
+            );
+            if mw.sql_head.as_ref() != Some(&live_head) {
+                drift = Some(RetryDrift::SqlHead(args.path.clone()));
+            }
+        }
+        if drift.is_none() {
+            for (rel, expected) in &mw.read_files {
+                if rel == &args.path.0 {
+                    continue;
+                }
+                let p = Path(rel.clone());
+                let live = read_live_bytes(root, &p)?;
+                if &live != expected {
+                    drift = Some(RetryDrift::Auxiliary(p));
+                    break;
+                }
+            }
+        }
+        if drift.is_none() {
+            for (idx, entry) in mw_entries.iter().enumerate() {
+                let live = read_live_bytes(root, &entry.path)?;
+                let expected = pin
+                    .as_ref()
+                    .and_then(|m| m.promotion.as_ref())
+                    .filter(|_| entry_promo_idx == Some(idx))
+                    .map_or(entry.doc.raw.as_bytes(), |p| p.before.raw.as_bytes());
+                if live.as_deref() != Some(expected) {
+                    drift = Some(RetryDrift::Auxiliary(entry.path.clone()));
+                    break;
+                }
+            }
+        }
+        if drift.is_none() {
+            for (birth_path, _) in &mw.births {
+                if std::fs::symlink_metadata(root.0.join(&birth_path.0)).is_ok() {
+                    if attempt < MAX_MW_RETRIES {
+                        drift = Some(RetryDrift::Auxiliary(birth_path.clone()));
+                        break;
+                    }
+                    let actual = occupant_rev(root, birth_path)?.unwrap_or_else(absent_rev);
+                    return Err(mw_member_refusal(
+                        birth_path,
+                        cas_mismatch(&absent_rev(), &actual),
+                    ));
+                }
+            }
+        }
+        if let Some(conflict) = drift {
+            drop(memo);
+            drop(pin);
+            drop(flock);
+            drop(staged);
+            drop(staged_promo);
+            drop(staged_members);
+            drop(staged_births);
+            if attempt < MAX_MW_RETRIES {
+                continue;
+            }
+            return Err(mw_retry_exhausted_refusal(&conflict));
+        }
 
-    // Dry short-circuit (§4.4 batch law): everything except disk — no receipt,
-    // no root advance, no Delta, no mkdir.
-    if args.dry {
-        let candidate = after_doc.document().raw.as_str().to_owned();
+        if args.dry {
+            let candidate = after_doc.document().raw.as_str().to_owned();
+            return Ok(SpliceOutcome {
+                candidate: Some(candidate),
+                body: ResponseBody::Splice {
+                    armed: Armed {
+                        path: args.path.clone(),
+                        file_rev_after: None,
+                        edits: armed_edits,
+                        effects: Vec::new(),
+                        intents: None,
+                        set: None,
+                        self_set,
+                    },
+                    receipt: None,
+                    root_before,
+                    root_after: None,
+                    seq: None,
+                    dry: Some(true),
+                    verdicts,
+                    pin: pin.map(|p| Box::new(p.fact)),
+                    pin_retired,
+                },
+                committed: None,
+            });
+        }
+
+        let receipt_state = receipt_state?;
+        let Some(mut guard) = staged.take() else {
+            return Err(io_refusal(
+                "non-dry pin splice missing staged commit".to_owned(),
+            ));
+        };
+        let pending_promotion = pin.as_mut().and_then(|m| m.promotion.take());
+        let promo_error_root = pending_promotion
+            .as_ref()
+            .map(|p| (p.root.clone(), p.target.clone()));
+        let map_commit_io = |err: std::io::Error| -> Box<ErrorBody> {
+            if fs::is_write_conflict(&err)
+                && let Some((promo_root, promo_target)) = &promo_error_root
+                && promo_root.0 != root.0
+                && fs::write_conflict_path(&err)
+                    .is_some_and(|p| p == promo_root.0.join(&promo_target.0))
+            {
+                return commit_io_to_wire_in_root(promo_root, &err, promo_target);
+            }
+            commit_io_to_wire_in_root(root, &err, &args.path)
+        };
+
+        let mut births = Vec::with_capacity(staged_births.len());
+        for (staged_birth, (path, candidate)) in staged_births.into_iter().zip(&mw.births) {
+            births.push(match staged_birth {
+                Some(staged_birth) => staged_birth,
+                None => timed_op("write.stage.in_lock", || {
+                    fs::stage_create(root, FsPath::new(&path.0), candidate)
+                })
+                .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
+            });
+        }
+
+        let promo_path_for_pre = if promo_standalone
+            && let Some(p) = &pending_promotion
+            && promotion_under(root, p)
+        {
+            promotion_frame_path(root, p)
+        } else {
+            None
+        };
+        crate::seq::pre_commit(seq, &flock, || {
+            let mut list = Vec::new();
+            if let (Some(path), Some(p)) = (promo_path_for_pre.as_deref(), &pending_promotion) {
+                list.push((path, p.before.raw.as_bytes()));
+            }
+            list.push((args.path.0.as_str(), disk_doc.raw.as_bytes()));
+            for (idx, entry) in mw_entries.iter().enumerate() {
+                let effective_before = pending_promotion
+                    .as_ref()
+                    .filter(|_| entry_promo_idx == Some(idx))
+                    .map_or(entry.doc.raw.as_bytes(), |p| p.before.raw.as_bytes());
+                list.push((entry.path.0.as_str(), effective_before));
+            }
+            if let Some((rp, _, Some(before))) = &receipt_state {
+                list.push((rp.as_str(), before.raw.as_bytes()));
+            }
+            list
+        });
+
+        let leading: Vec<fs::StagedReplace> = staged_promo.into_iter().collect();
+        let Some(staged_commit) = guard.take() else {
+            return Err(io_refusal(
+                "non-dry pin splice missing staged commit".to_owned(),
+            ));
+        };
+        let mut memo = Some(memo);
+        let mut commit_state = SetCommitState::default();
+        pending_syncs = match staged_commit.commit_with_leading_defer_dir_sync_with_hook(
+            leading,
+            staged_members,
+            births,
+            |event| {
+                handle_set_commit_event(&mut memo, &door, &mut commit_state, event);
+            },
+        ) {
+            Ok(syncs) => syncs,
+            Err(e) => {
+                drop(memo);
+                if commit_state.memo_dropped {
+                    reconcile_memo_after_rollback(&door.cache, &targets);
+                }
+                return Err(map_commit_io(e));
+            }
+        };
+        let Some(mut memo) = memo else {
+            return Err(io_refusal("memo missing after dir-sync barrier".to_owned()));
+        };
+
+        let mut promotion_row: Option<CommitPromotion> = None;
+        let mut promo_written: Option<(String, &str)> = None;
+        if promo_standalone
+            && let Some(p) = &pending_promotion
+            && promotion_under(root, p)
+            && let Some(path) = promotion_frame_path(root, p)
+        {
+            overlay_reserved(&mut memo, &[(&path, p.candidate.raw())])?;
+            promo_written = Some((path.clone(), p.candidate.raw()));
+            let advanced = memo.chain_root().map_err(|e| io_refusal(e.to_string()))?;
+            if advanced.0 != root_before.0 {
+                promotion_row = Some(CommitPromotion {
+                    path,
+                    after: p.candidate.document().clone(),
+                    before: p.before.clone(),
+                });
+            }
+        }
+
+        let mut written = vec![(args.path.0.as_str(), after_doc.raw())];
+        written.extend(
+            mw_entries
+                .iter()
+                .map(|entry| (entry.path.0.as_str(), entry.after_doc.raw())),
+        );
+        written.extend(
+            mw.births
+                .iter()
+                .map(|(path, candidate)| (path.0.as_str(), candidate.raw())),
+        );
+        if let Some((rp, composed, _)) = &receipt_state {
+            written.push((rp.as_str(), composed.as_str()));
+        }
+        overlay_reserved(&mut memo, &written)?;
+        if let Some((path, raw)) = &promo_written {
+            written.push((path.as_str(), raw));
+        }
+        let (root_after, publish) =
+            close_hold_after_commit(memo, &door, seq, &written, &commit_state)?;
+        pending_syncs.flush();
+
+        let mut files: Vec<DeltaFile> = Vec::new();
+        if let Some(fd) = model::delta::file_delta(Some(&disk_doc), Some(after_doc.document())) {
+            files.push(wire_map::project_file_delta(&args.path.0, &fd));
+        }
+        for (idx, entry) in mw_entries.iter().enumerate() {
+            let effective_before = pending_promotion
+                .as_ref()
+                .filter(|_| entry_promo_idx == Some(idx))
+                .map_or(&entry.doc, |p| &p.before);
+            if let Some(fd) =
+                model::delta::file_delta(Some(effective_before), Some(entry.after_doc.document()))
+            {
+                files.push(wire_map::project_file_delta(&entry.path.0, &fd));
+            }
+        }
+        for (birth_path, candidate) in &mw.births {
+            if let Some(fd) = model::delta::file_delta(None, Some(candidate.document())) {
+                files.push(wire_map::project_file_delta(&birth_path.0, &fd));
+            }
+        }
+        if let Some((rp, composed, before_receipt)) = receipt_state {
+            let after_receipt = build_doc(&Path(rp.clone()), &composed);
+            if let Some(fd) =
+                model::delta::file_delta(before_receipt.as_ref(), Some(&after_receipt))
+            {
+                files.push(wire_map::project_file_delta(&rp, &fd));
+            }
+        }
+        if let Some(p) = &promotion_row
+            && p.path != args.path.0
+            && !mw_entries.iter().any(|e| e.path.0 == p.path)
+            && !mw.births.iter().any(|(bp, _)| bp.0 == p.path)
+            && args
+                .receipt
+                .as_ref()
+                .is_none_or(|addr| addr.path.0 != p.path)
+            && let Some(fd) = model::delta::file_delta(Some(&p.before), Some(&p.after))
+        {
+            files.push(wire_map::project_file_delta(&p.path, &fd));
+        }
+
+        let seq_num = crate::seq::allocate(seq, &flock, &root_before, &root_after, &files);
+        let frame = assemble_delta(
+            seq_num,
+            root_before,
+            root_after,
+            args.actor.clone(),
+            args.now.clone(),
+            files,
+        );
+
+        let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
+        crate::seq::publish(publish, &flock, &frame);
+
         return Ok(SpliceOutcome {
-            candidate: Some(candidate),
             body: ResponseBody::Splice {
                 armed: Armed {
                     path: args.path.clone(),
-                    // Dry writes nothing, so there is no post-write file rev
-                    // (mirrors `root_after: None` at file grain).
-                    file_rev_after: None,
+                    file_rev_after: Some(NodeRev(after_doc.document().root.node_rev.0.clone())),
                     edits: armed_edits,
                     effects: Vec::new(),
-                    // § A.2.1: intents/set ride non-dry successes only.
-                    intents: None,
-                    set: None,
+                    set: Some(armed_set_members(&mw, &frame.delta)),
+                    intents: Some(mw.intents),
                     self_set,
                 },
-                receipt: None,
-                root_before,
-                root_after: None,
-                seq: None,
-                dry: Some(true),
+                receipt: receipt_fact,
+                root_before: frame.delta.root_before.clone(),
+                root_after: Some(frame.delta.root_after.clone()),
+                seq: Some(frame.delta.seq),
+                dry: None,
                 verdicts,
-                // A dry pin reports the plan it rehearsed: `promoted` reads as
-                // what a real run would do.
                 pin: pin.map(|p| Box::new(p.fact)),
                 pin_retired,
             },
-            committed: None,
+            committed: Some(frame),
+            candidate: None,
         });
     }
 
-    // The promotion rides the same commit seam as the pinning page, middleware
-    // members/births, and receipt: every file is staged off the memo hold,
-    // verified together before any rename, rolled back together on failure,
-    // and overlaid into the memo only after the commit succeeds. A refused pin
-    // leaves disk and memo unchanged with no orphan `.tmp` files.
-    //
-    // The write is rev-neutral — norm-v2 removes the marker line whole, so the
-    // target's fingerprint cannot move and no other page pinning that target
-    // reddens. That is what permits promoting into a possibly-unowned target at
-    // all (D14), and it is asserted in `s2fix_promotion`.
-    let pending_promotion = pin.as_mut().and_then(|m| m.promotion.take());
-    let promo_error_root = pending_promotion
-        .as_ref()
-        .map(|p| (p.root.clone(), p.target.clone()));
-    let promo_target_in_root: Option<Path> = pending_promotion
-        .as_ref()
-        .filter(|p| promotion_under(root, p))
-        .and_then(|p| promotion_frame_path(root, p))
-        .map(Path);
-
-    // Real commit: render the receipt line (§6.1), fold the append, honor the
-    // parent-dir obligation, then drive the commit seam. When the promotion
-    // itself targets the receipt file, measure the post-promotion length in
-    // memory so nothing lands on disk before the commit seam.
-    let receipt_input = match &args.receipt {
-        Some(addr) => {
-            let promo_len = pending_promotion
-                .as_ref()
-                .filter(|p| same_physical_file(&p.root, &p.target, root, &addr.path))
-                .map(|p| p.candidate.raw().len());
-            Some(receipt_input_with_len(
-                root,
-                args,
-                &effective_edits,
-                &root_before,
-                &armed_edits,
-                &born,
-                addr,
-                promo_len,
-            )?)
-        }
-        None => None,
-    };
-
-    let mut targets: Vec<&Path> = Vec::with_capacity(
-        1 + mw_entries.len()
-            + mw.births.len()
-            + usize::from(args.receipt.is_some())
-            + usize::from(promo_target_in_root.is_some()),
-    );
-    targets.push(&args.path);
-    for entry in &mw_entries {
-        targets.push(&entry.path);
-    }
-    for (birth_path, _) in &mw.births {
-        targets.push(birth_path);
-    }
-    if let Some(addr) = &args.receipt {
-        targets.push(&addr.path);
-    }
-    if let Some(promo_path) = &promo_target_in_root {
-        targets.push(promo_path);
-    }
-
-    let map_commit_io = |err: std::io::Error| -> Box<ErrorBody> {
-        if fs::is_write_conflict(&err)
-            && let Some((promo_root, promo_target)) = &promo_error_root
-            && promo_root.0 != root.0
-            && fs::write_conflict_path(&err)
-                .is_some_and(|p| p == promo_root.0.join(&promo_target.0))
-        {
-            return commit_io_to_wire_in_root(promo_root, &err, promo_target);
-        }
-        commit_io_to_wire_in_root(root, &err, &args.path)
-    };
-
-    // The commit: the plain single-file batch when middleware compiled no
-    // members, or ONE sealed set carrying the caller's batch, every
-    // middleware member, every birth, any promotion, and the receipt
-    // (§ A.2.1 — one root advance, one Delta of every file, receipt last).
-    let admission = Admission {
-        door: &door,
-        guards,
-        targets,
-    };
-    let (frame, publish) = if mw_entries.is_empty() && mw.births.is_empty() {
-        commit_batch(
-            seq,
-            // The workspace rides the flock, so root/flock cannot disagree.
-            &flock,
-            &CommitRequest {
-                content_path: args.path.0.clone(),
-                planned_on: Arc::clone(&doc.raw),
-                batch,
-                receipt: receipt_input,
-                actor: args.actor.clone(),
-                now: args.now.clone(),
-                promotion: None,
-            },
-            &root_before,
-            admission,
-            pending_promotion.as_ref(),
-        )
-        .map_err(|e| match e {
-            CommitError::Refused(v) => verdict_to_wire(&v, &effective_edits, &doc, &args.path),
-            CommitError::Env(err) => err,
-            CommitError::Io(err) => map_commit_io(err),
-        })?
-    } else {
-        let mut entries: Vec<CommitSetEntry> = Vec::with_capacity(1 + mw_entries.len());
-        entries.push(CommitSetEntry::Edit {
-            content_path: args.path.0.clone(),
-            planned: Box::new(doc.clone()),
-            batch,
-        });
-        entries.extend(mw_entries.iter().map(|e| CommitSetEntry::Edit {
-            content_path: e.path.0.clone(),
-            planned: Box::new(e.doc.clone()),
-            batch: e.batch.clone(),
-        }));
-        entries.extend(mw.births.iter().map(|(p, c)| CommitSetEntry::Birth {
-            content_path: p.0.clone(),
-            body: c.raw().to_string(),
-        }));
-        commit_set(
-            seq,
-            &flock,
-            &CommitSetRequest {
-                entries,
-                receipt: receipt_input,
-                actor: args.actor.clone(),
-                now: args.now.clone(),
-                promotion: None,
-            },
-            &root_before,
-            admission,
-            pending_promotion.as_ref(),
-        )
-        .map_err(|e| match e {
-            CommitSetError::Refused { index, verdict } => {
-                // Entry 0 is the caller's own batch; later indexes are the
-                // middleware members, in member order (births never validate
-                // here — their occupancy check is the fs verify wall).
-                if index == 0 {
-                    verdict_to_wire(&verdict, &effective_edits, &doc, &args.path)
-                } else if let Some(entry) = mw_entries.get(index - 1) {
-                    mw_member_refusal(
-                        &entry.path,
-                        verdict_to_wire(&verdict, &entry.effective_edits, &entry.doc, &entry.path),
-                    )
-                } else {
-                    bad_request(format!("set commit refused at entry {index}: {verdict:?}"))
-                }
-            }
-            CommitSetError::Env(err) => err,
-            CommitSetError::Io(err) => map_commit_io(err),
-        })?
-    };
-
-    // The receipt FACT from the true post-state (host-block-leaf grain).
-    let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
-
-    // The frame lands on the sink's ring HERE, under the flock — after the
-    // last fallible step, so a post-commit failure leaves the change to the
-    // detector (external, degraded but honest) instead of telling a frame the
-    // caller never received. Closes the detector double-emission window.
-    crate::seq::publish(publish, &flock, &frame);
-
-    Ok(SpliceOutcome {
-        body: ResponseBody::Splice {
-            armed: Armed {
-                path: args.path.clone(),
-                // The post-write whole-file rev, read from the same simulated
-                // after-doc as the armed edits: the real commit writes exactly
-                // these bytes, so this equals the committed file's rev and a
-                // subsequent `toc`'s `file_rev`. Latency only; correctness
-                // stays `root_after`.
-                file_rev_after: Some(NodeRev(after_doc.document().root.node_rev.0.clone())),
-                edits: armed_edits,
-                // The put-path HOOK feed is retired (§ A.2.1): no reaction
-                // envelopes ride a write response. What this write armed on
-                // the middleware plane rides `intents` — never who gets
-                // notified, never that anything was delivered.
-                effects: Vec::new(),
-                set: Some(armed_set_members(&mw, &frame.delta)),
-                intents: Some(mw.intents),
-                self_set,
-            },
-            receipt: receipt_fact,
-            root_before: frame.delta.root_before.clone(),
-            root_after: Some(frame.delta.root_after.clone()),
-            seq: Some(frame.delta.seq),
-            dry: None,
-            verdicts,
-            pin: pin.map(|p| Box::new(p.fact)),
-            pin_retired,
-        },
-        committed: Some(frame),
-        candidate: None,
-    })
+    unreachable!("bounded retry loop returns on final attempt")
 }
 
 /// Commit-only-lock single-record `splice` (C1 Option 1, SA R2714, Units 5 & 6):
@@ -2403,11 +2615,13 @@ fn splice_commit_only_lock(
                     .map_or(&[][..], |d| d.raw.as_bytes());
                 #[cfg(test)]
                 run_before_stage_receipt();
-                guard
-                    .as_mut()
-                    .expect("staged commit present")
-                    .attach_receipt_expected(root, FsPath::new(&rp), &append, expected_receipt)
-                    .map_err(|e| commit_io_to_wire_in_root(root, &e, &args.path))?;
+                timed_op("write.stage.in_lock", || {
+                    guard
+                        .as_mut()
+                        .expect("staged commit present")
+                        .attach_receipt_expected(root, FsPath::new(&rp), &append, expected_receipt)
+                })
+                .map_err(|e| commit_io_to_wire_in_root(root, &e, &args.path))?;
                 Ok(Some((rp, append, before_receipt)))
             })(),
             _ => Ok(None),
@@ -2548,8 +2762,10 @@ fn splice_commit_only_lock(
         for (staged_birth, (path, candidate)) in staged_births.into_iter().zip(&mw.births) {
             births.push(match staged_birth {
                 Some(staged_birth) => staged_birth,
-                None => fs::stage_create(root, FsPath::new(&path.0), candidate)
-                    .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
+                None => timed_op("write.stage.in_lock", || {
+                    fs::stage_create(root, FsPath::new(&path.0), candidate)
+                })
+                .map_err(|e| commit_io_to_wire_in_root(root, &e, path))?,
             });
         }
         crate::seq::pre_commit(seq, &flock, || {
@@ -3292,673 +3508,6 @@ fn run_birth_middleware(
         sql_head: world.sql_head(),
         read_files: world.read_files(),
     })
-}
-
-/// One-file `splice` carrying a pin WITH armed middleware rows: evaluates
-/// pin preparation, guards, middleware (including `ctx.sql`), and
-/// secondary member/birth validation OUTSIDE `.meridian/write.lock`, then
-/// acquires the commit lock only to re-verify live target/pinning bytes,
-/// `ctx.sql` snapshot head, and `ctx.read`/member/birth state before
-/// promoting and committing inside the single bounded memo hold.
-#[allow(clippy::too_many_lines)]
-fn splice_pin_commit_only_lock(
-    root: &fs::WorkspaceRoot,
-    seq: Option<&dyn crate::seq::SeqSink>,
-    args: &SpliceArgs,
-    rulesets: &[policy::CompiledRuleset],
-    door: &WriteCacheHandle<'_>,
-    initial_armed_law: crate::armed_disk::ArmedLawSnapshot,
-    git_blob: Option<&PinBlob>,
-) -> Result<SpliceOutcome, Box<ErrorBody>> {
-    preflight_guard_grammar(args.if_root.as_ref(), &args.premises)?;
-    let guards = Guards {
-        if_root: args.if_root.as_ref(),
-        premises: &args.premises,
-    };
-    let minting = args.pin.as_ref().filter(|spec| spec.retire != Some(true));
-    let retiring = args.pin.as_ref().filter(|spec| spec.retire == Some(true));
-    let pinned_target = minting.and_then(|spec| {
-        resolve_pin_target(root, &spec.target)
-            .ok()
-            .filter(|target| target.mount.is_none())
-            .map(|target| target.rel)
-    });
-    let receipt_path = args.receipt.as_ref().map(|addr| &addr.path);
-    let precedence_targets: Vec<&Path> = std::iter::once(&args.path)
-        .chain(receipt_path)
-        .chain(pinned_target.as_ref())
-        .collect();
-    let with_guard_precedence = |err: Box<ErrorBody>| -> Box<ErrorBody> {
-        if err.code.recovery() == wire::Recovery::Retry {
-            return err;
-        }
-        if let Err(wider) = check_guards_precedence(root, seq, door, guards, &precedence_targets) {
-            return wider;
-        }
-        err
-    };
-    let mut initial_law = Some(initial_armed_law);
-
-    for attempt in 0..=MAX_MW_RETRIES {
-        door.check_deadline()?;
-        let mut armed_snapshot = match initial_law.take() {
-            Some(law) => law,
-            None => timed_op("write.resolve", || {
-                crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &args.path.0)
-            }),
-        };
-        door.refuse_stale_root(guards)?;
-
-        let (
-            doc,
-            disk_doc_bytes,
-            mut pin,
-            mut pin_gate,
-            pin_retired,
-            pin_block,
-            mut effective_edits,
-            mut born,
-            bypassed,
-            mut before_facts,
-            mut batch,
-            mut sealed,
-            mut after_doc,
-        ) = timed_op("write.load", || -> Result<_, Box<ErrorBody>> {
-            let mut doc = load_doc(root, &args.path)?;
-            let disk_doc_bytes = doc.raw.as_bytes().to_vec();
-            preflight_receipt_anchor(root, args.receipt.as_ref())?;
-
-            if retiring.is_some() {
-                retire_guard(root, args)?;
-            }
-            let mut pin = match minting {
-                Some(spec) => Some(mint_pin_inner(
-                    root,
-                    spec,
-                    args.actor.as_deref(),
-                    args.force,
-                    BlobAsk::Asked(git_blob),
-                    false,
-                )?),
-                None => None,
-            };
-            let pin_gate = pin
-                .as_mut()
-                .map(|p| std::mem::take(&mut p.gate))
-                .unwrap_or_default();
-            if let Some(p) = pin.as_ref().and_then(|p| p.promotion.as_ref())
-                && same_physical_file(&p.root, &p.target, root, &args.path)
-            {
-                doc = build_doc(&args.path, p.candidate.raw());
-            }
-            let mut pin_retired = None;
-            let (pin_engine, pin_block) = match (&pin, retiring) {
-                (Some(p), _) => {
-                    let (edit, block) = lock_engine_edit(&doc, &args.path, p)?;
-                    (Some(edit), Some(block))
-                }
-                (None, Some(spec)) => {
-                    let (edit, block, fact) = retire_engine_edit(root, &doc, &args.path, spec)?;
-                    pin_retired = Some(Box::new(fact));
-                    (Some(edit), Some(block))
-                }
-                (None, None) => (None, None),
-            };
-
-            let (mut effective_edits, born) = if args.plan_edits.is_empty() {
-                let n = args.edits.len();
-                (args.edits.clone(), vec![None; n])
-            } else {
-                let lowered = crate::plan::lower(&doc, &args.plan_edits)?;
-                (lowered.edits, lowered.born)
-            };
-            let demands = crate::guard::coverage_gate(
-                args.origin,
-                args.force,
-                &doc,
-                &args.path,
-                &args.plan_edits,
-                &effective_edits,
-                &args.premises,
-                args.if_root.is_some(),
-                || in_hash_domain(root, &args.path),
-            )?;
-            preflight_target_file_premises(root, &args.premises, &args.path, &disk_doc_bytes)?;
-            let bypassed =
-                crate::guard::validity_gate(args.force, &args.path, demands, &mut effective_edits)?;
-
-            let (model_edits, before_facts) =
-                model_edits_and_before_facts(&doc, &effective_edits, &args.path)?;
-            let batch = model::SpliceRequest {
-                if_root: None,
-                edits: model_edits,
-                engine: pin_engine,
-            };
-            let sealed = match model::validate_batch(&doc, None, &batch, None) {
-                model::SpliceVerdict::Validated(b) => b,
-                refused => {
-                    return Err(verdict_to_wire(
-                        &refused,
-                        &effective_edits,
-                        &doc,
-                        &args.path,
-                    ));
-                }
-            };
-            let after_doc = build_after_doc(&sealed, &args.path);
-            Ok((
-                doc,
-                disk_doc_bytes,
-                pin,
-                pin_gate,
-                pin_retired,
-                pin_block,
-                effective_edits,
-                born,
-                bypassed,
-                before_facts,
-                batch,
-                sealed,
-                after_doc,
-            ))
-        })
-        .map_err(with_guard_precedence)?;
-        let placeholder_root = Root(String::new());
-
-        let mw = timed_op("write.middleware", || {
-            run_door_middleware(
-                root,
-                &armed_snapshot.law,
-                &args.path,
-                args.actor.as_deref(),
-                args.force,
-                &args.fields,
-                &doc,
-                &placeholder_root,
-                &mut effective_edits,
-                &mut born,
-                &mut batch,
-                &mut sealed,
-                &mut after_doc,
-                &mut before_facts,
-                door,
-            )
-        })
-        .map_err(with_guard_precedence)?;
-
-        let (self_set, armed_edits, verdicts, mw_entries) =
-            timed_op("write.check", || -> Result<_, Box<ErrorBody>> {
-                strip_fp_candidate(
-                    &doc,
-                    &placeholder_root,
-                    &args.path,
-                    &before_facts,
-                    &mut batch,
-                    &mut sealed,
-                    &mut after_doc,
-                )?;
-                translate_stored_candidate(
-                    &doc,
-                    &placeholder_root,
-                    &args.path,
-                    &before_facts,
-                    &mut batch,
-                    &mut sealed,
-                    &mut after_doc,
-                )?;
-                lock_artifact_guard(&doc, after_doc.document(), pin_block.as_deref(), &args.path)?;
-                let self_set = self_set_rows(&mw.self_keys, after_doc.document());
-                let armed_edits = simulate_armed_edits(
-                    after_doc.document(),
-                    &effective_edits,
-                    &before_facts,
-                    &born,
-                    &sealed,
-                )?;
-
-                if let Some(refusal) = crate::check_write::verdict(
-                    &doc,
-                    after_doc.document(),
-                    &conformance_target(root, &args.path),
-                    args.actor.as_deref().unwrap_or_default(),
-                    args.now.as_deref().unwrap_or_default(),
-                )
-                .refuse
-                {
-                    return Err(conformance_to_wire(&refusal, &args.path));
-                }
-
-                let mut verdicts = evaluate_verdicts(rulesets, after_doc.document());
-                let gate_pass = crate::gate::gate_write_with_law(
-                    &armed_snapshot.law,
-                    &doc,
-                    after_doc.document(),
-                    &batch.edits,
-                    policy::ChangeOp::Splice,
-                    args.actor.as_deref(),
-                    args.force,
-                    after_doc.document(),
-                )?;
-                verdicts.extend(gate_pass.verdicts);
-                verdicts.extend(std::mem::take(&mut pin_gate.verdicts));
-                verdicts.extend(crate::guard::bypass_verdicts(&bypassed, &doc, &args.path));
-
-                let mut mw_entries: Vec<SetEntryState> = Vec::new();
-                if !mw.members.is_empty() {
-                    let member_args = SpliceSetArgs {
-                        id: args.id,
-                        files: mw.members.clone(),
-                        origin: crate::guard::Origin::InProcess,
-                        actor: args.actor.clone(),
-                        now: args.now.clone(),
-                        receipt: None,
-                        if_root: None,
-                        premises: Vec::new(),
-                        dry: args.dry,
-                        force: false,
-                    };
-                    for file in &member_args.files {
-                        let member_snap =
-                            crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &file.path.0);
-                        armed_snapshot.absorb_inputs(&member_snap);
-                        let preloaded = pin
-                            .as_ref()
-                            .and_then(|m| m.promotion.as_ref())
-                            .filter(|p| same_physical_file(&p.root, &p.target, root, &file.path))
-                            .map(|p| p.candidate.raw().as_bytes().to_vec());
-                        let entry = validate_set_member(
-                            root,
-                            &member_args,
-                            file,
-                            &placeholder_root,
-                            &[],
-                            &mut verdicts,
-                            preloaded,
-                            Some(&member_snap.law),
-                        )
-                        .map_err(|e| mw_member_refusal(&file.path, e))?;
-                        mw_entries.push(entry);
-                    }
-                }
-                for (path, candidate) in &mw.births {
-                    let birth_snap = crate::armed_disk::ArmedLawSnapshot::resolve_at(root, &path.0);
-                    verdicts.extend(
-                        crate::gate::gate_write_with_law(
-                            &birth_snap.law,
-                            &crate::gate::absent_doc(path),
-                            candidate.document(),
-                            &[],
-                            policy::ChangeOp::Create,
-                            args.actor.as_deref(),
-                            false,
-                            candidate.document(),
-                        )
-                        .map_err(|e| mw_member_refusal(path, e))?
-                        .verdicts,
-                    );
-                    armed_snapshot.absorb_inputs(&birth_snap);
-                }
-
-                Ok((self_set, armed_edits, verdicts, mw_entries))
-            })
-            .map_err(with_guard_precedence)?;
-
-        #[cfg(test)]
-        run_before_commit_lock();
-
-        door.check_deadline()?;
-        // ── Commit instant (tree flock held only from here to return/retry) ──
-        let flock = door.acquire_and_vouch_with_sql(root, guards, mw.used_sql)?;
-        door.check_deadline()?;
-
-        let promo_target_in_root: Option<Path> = pin
-            .as_ref()
-            .and_then(|m| m.promotion.as_ref())
-            .filter(|p| promotion_under(root, p))
-            .and_then(|p| promotion_frame_path(root, p))
-            .map(Path);
-        let mut targets: Vec<&Path> = Vec::with_capacity(
-            1 + mw_entries.len()
-                + mw.births.len()
-                + usize::from(args.receipt.is_some())
-                + usize::from(promo_target_in_root.is_some())
-                + usize::from(pinned_target.is_some()),
-        );
-        targets.push(&args.path);
-        for entry in &mw_entries {
-            targets.push(&entry.path);
-        }
-        for (birth_path, _) in &mw.births {
-            targets.push(birth_path);
-        }
-        if let Some(addr) = &args.receipt {
-            targets.push(&addr.path);
-        }
-        if let Some(promo_path) = &promo_target_in_root {
-            targets.push(promo_path);
-        }
-        if let Some(pinned_path) = &pinned_target
-            && promo_target_in_root.as_ref() != Some(pinned_path)
-        {
-            targets.push(pinned_path);
-        }
-
-        let root_before = settled_root(root, seq, door, targets.iter().copied())?;
-        world_guard(args.if_root.as_ref(), &root_before)?;
-        if !guards.is_empty() {
-            drop(door.hold(root, guards, &targets)?);
-        }
-        let live_bytes = read_live_bytes(root, &args.path)?;
-        if live_bytes.as_deref() != Some(disk_doc_bytes.as_slice()) {
-            return Err(commit_io_to_wire(
-                &fs::write_conflict(FsPath::new(&args.path.0)),
-                &args.path,
-            ));
-        }
-
-        let mut target_drift = false;
-        if let Some(minted) = pin.as_mut() {
-            if let Some(name) = minted.target_mount.as_ref() {
-                minted.target_flock =
-                    Some(acquire_write_lock(&minted.target_root).map_err(|mut e| {
-                        if e.code == ErrorCode::WorkspaceBusy {
-                            e.message = Some(format!(
-                                "another meridian writer holds the target root {name}'s \
-                                     .meridian/write.lock — transient; retry"
-                            ));
-                        }
-                        e
-                    })?);
-            }
-            let live_target = read_live_bytes(&minted.target_root, &minted.target_rel)?;
-            if live_target.as_deref() != Some(minted.target_raw.as_slice()) {
-                target_drift = true;
-            }
-        }
-        if target_drift {
-            drop(pin);
-            drop(flock);
-            if attempt < MAX_MW_RETRIES {
-                continue;
-            }
-            return Err(commit_io_to_wire(
-                &fs::write_conflict(FsPath::new(&args.path.0)),
-                &args.path,
-            ));
-        }
-
-        let mut drift: Option<RetryDrift> = None;
-        if !armed_snapshot.matches_disk(root)
-            || pin
-                .as_ref()
-                .and_then(|m| m.promotion.as_ref())
-                .is_some_and(|p| !p.armed_snapshot.matches_disk(&p.root))
-        {
-            drift = Some(RetryDrift::ArmedLaw);
-        }
-        if drift.is_none() && mw.used_sql && mw.sql_head.as_ref() != Some(&root_before) {
-            drift = Some(RetryDrift::SqlHead(args.path.clone()));
-        }
-        if drift.is_none() {
-            for (rel, expected) in &mw.read_files {
-                if rel == &args.path.0 {
-                    continue;
-                }
-                let p = Path(rel.clone());
-                let live = read_live_bytes(root, &p)?;
-                if &live != expected {
-                    drift = Some(RetryDrift::Auxiliary(p));
-                    break;
-                }
-            }
-        }
-        if drift.is_none() {
-            for entry in &mw_entries {
-                let live = read_live_bytes(root, &entry.path)?;
-                let expected = pin
-                    .as_ref()
-                    .and_then(|m| m.promotion.as_ref())
-                    .filter(|p| same_physical_file(&p.root, &p.target, root, &entry.path))
-                    .map_or(entry.doc.raw.as_bytes(), |p| p.before.raw.as_bytes());
-                if live.as_deref() != Some(expected) {
-                    drift = Some(RetryDrift::Auxiliary(entry.path.clone()));
-                    break;
-                }
-            }
-        }
-        if drift.is_none() {
-            for (birth_path, _) in &mw.births {
-                if std::fs::symlink_metadata(root.0.join(&birth_path.0)).is_ok() {
-                    if attempt < MAX_MW_RETRIES {
-                        drift = Some(RetryDrift::Auxiliary(birth_path.clone()));
-                        break;
-                    }
-                    let actual = occupant_rev(root, birth_path)?.unwrap_or_else(absent_rev);
-                    return Err(mw_member_refusal(
-                        birth_path,
-                        cas_mismatch(&absent_rev(), &actual),
-                    ));
-                }
-            }
-        }
-        if let Some(conflict) = drift {
-            drop(pin);
-            drop(flock);
-            if attempt < MAX_MW_RETRIES {
-                continue;
-            }
-            return Err(mw_retry_exhausted_refusal(&conflict));
-        }
-
-        let sql_guard = mw
-            .used_sql
-            .then(|| door.arm_sql_head_check(mw.sql_head.clone()));
-
-        if args.dry {
-            if mw.used_sql {
-                match door.hold(root, guards, &targets) {
-                    Ok(memo) => drop(memo),
-                    Err(_) if door.take_sql_head_drifted() => {
-                        drop(sql_guard);
-                        drop(pin);
-                        drop(flock);
-                        if attempt < MAX_MW_RETRIES {
-                            continue;
-                        }
-                        return Err(mw_retry_exhausted_refusal(&RetryDrift::SqlHead(
-                            args.path.clone(),
-                        )));
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            let candidate = after_doc.document().raw.as_str().to_owned();
-            return Ok(SpliceOutcome {
-                candidate: Some(candidate),
-                body: ResponseBody::Splice {
-                    armed: Armed {
-                        path: args.path.clone(),
-                        file_rev_after: None,
-                        edits: armed_edits,
-                        effects: Vec::new(),
-                        intents: None,
-                        set: None,
-                        self_set,
-                    },
-                    receipt: None,
-                    root_before,
-                    root_after: None,
-                    seq: None,
-                    dry: Some(true),
-                    verdicts,
-                    pin: pin.map(|p| Box::new(p.fact)),
-                    pin_retired,
-                },
-                committed: None,
-            });
-        }
-
-        let pending_promotion = pin.as_mut().and_then(|m| m.promotion.take());
-        let promo_error_root = pending_promotion
-            .as_ref()
-            .map(|p| (p.root.clone(), p.target.clone()));
-
-        let receipt_input = match &args.receipt {
-            Some(addr) => {
-                let promo_len = pending_promotion
-                    .as_ref()
-                    .filter(|p| same_physical_file(&p.root, &p.target, root, &addr.path))
-                    .map(|p| p.candidate.raw().len());
-                Some(receipt_input_with_len(
-                    root,
-                    args,
-                    &effective_edits,
-                    &root_before,
-                    &armed_edits,
-                    &born,
-                    addr,
-                    promo_len,
-                )?)
-            }
-            None => None,
-        };
-
-        let map_commit_io = |err: std::io::Error| -> Box<ErrorBody> {
-            if fs::is_write_conflict(&err)
-                && let Some((promo_root, promo_target)) = &promo_error_root
-                && promo_root.0 != root.0
-                && fs::write_conflict_path(&err)
-                    .is_some_and(|p| p == promo_root.0.join(&promo_target.0))
-            {
-                return commit_io_to_wire_in_root(promo_root, &err, promo_target);
-            }
-            commit_io_to_wire_in_root(root, &err, &args.path)
-        };
-
-        let admission = Admission {
-            door,
-            guards,
-            targets,
-        };
-        let commit_res = if mw_entries.is_empty() && mw.births.is_empty() {
-            commit_batch(
-                seq,
-                &flock,
-                &CommitRequest {
-                    content_path: args.path.0.clone(),
-                    planned_on: Arc::clone(&doc.raw),
-                    batch,
-                    receipt: receipt_input,
-                    actor: args.actor.clone(),
-                    now: args.now.clone(),
-                    promotion: None,
-                },
-                &root_before,
-                admission,
-                pending_promotion.as_ref(),
-            )
-            .map_err(|e| match e {
-                CommitError::Refused(v) => verdict_to_wire(&v, &effective_edits, &doc, &args.path),
-                CommitError::Env(err) => err,
-                CommitError::Io(err) => map_commit_io(err),
-            })
-        } else {
-            let mut entries: Vec<CommitSetEntry> = Vec::with_capacity(1 + mw_entries.len());
-            entries.push(CommitSetEntry::Edit {
-                content_path: args.path.0.clone(),
-                planned: Box::new(doc.clone()),
-                batch,
-            });
-            entries.extend(mw_entries.iter().map(|e| CommitSetEntry::Edit {
-                content_path: e.path.0.clone(),
-                planned: Box::new(e.doc.clone()),
-                batch: e.batch.clone(),
-            }));
-            entries.extend(mw.births.iter().map(|(p, c)| CommitSetEntry::Birth {
-                content_path: p.0.clone(),
-                body: c.raw().to_string(),
-            }));
-            commit_set(
-                seq,
-                &flock,
-                &CommitSetRequest {
-                    entries,
-                    receipt: receipt_input,
-                    actor: args.actor.clone(),
-                    now: args.now.clone(),
-                    promotion: None,
-                },
-                &root_before,
-                admission,
-                pending_promotion.as_ref(),
-            )
-            .map_err(|e| match e {
-                CommitSetError::Refused { index, verdict } => {
-                    if index == 0 {
-                        verdict_to_wire(&verdict, &effective_edits, &doc, &args.path)
-                    } else if let Some(entry) = mw_entries.get(index - 1) {
-                        mw_member_refusal(
-                            &entry.path,
-                            verdict_to_wire(
-                                &verdict,
-                                &entry.effective_edits,
-                                &entry.doc,
-                                &entry.path,
-                            ),
-                        )
-                    } else {
-                        bad_request(format!("set commit refused at entry {index}: {verdict:?}"))
-                    }
-                }
-                CommitSetError::Env(err) => err,
-                CommitSetError::Io(err) => map_commit_io(err),
-            })
-        };
-        let (frame, publish) = match commit_res {
-            Ok(ok) => ok,
-            Err(_) if door.take_sql_head_drifted() => {
-                drop(sql_guard);
-                drop(pin);
-                drop(flock);
-                if attempt < MAX_MW_RETRIES {
-                    continue;
-                }
-                return Err(mw_retry_exhausted_refusal(&RetryDrift::SqlHead(
-                    args.path.clone(),
-                )));
-            }
-            Err(err) => return Err(err),
-        };
-
-        let receipt_fact = resolve_receipt_fact(root, args.receipt.as_ref())?;
-        crate::seq::publish(publish, &flock, &frame);
-
-        return Ok(SpliceOutcome {
-            body: ResponseBody::Splice {
-                armed: Armed {
-                    path: args.path.clone(),
-                    file_rev_after: Some(NodeRev(after_doc.document().root.node_rev.0.clone())),
-                    edits: armed_edits,
-                    effects: Vec::new(),
-                    set: Some(armed_set_members(&mw, &frame.delta)),
-                    intents: Some(mw.intents),
-                    self_set,
-                },
-                receipt: receipt_fact,
-                root_before: frame.delta.root_before.clone(),
-                root_after: Some(frame.delta.root_after.clone()),
-                seq: Some(frame.delta.seq),
-                dry: None,
-                verdicts,
-                pin: pin.map(|p| Box::new(p.fact)),
-                pin_retired,
-            },
-            committed: Some(frame),
-            candidate: None,
-        });
-    }
-
-    unreachable!("bounded retry loop returns on final attempt")
 }
 
 // ---------------------------------------------------------------------------
@@ -11402,6 +10951,7 @@ pub enum CommitError {
 
 /// Load the page a batch is about to land on, if it is still the text the
 /// batch was planned on.
+#[allow(dead_code)] // exercised by unit tests and pinned as commit_batch's helper
 fn load_planned(
     root: &fs::WorkspaceRoot,
     path: &str,
@@ -11432,7 +10982,7 @@ fn load_planned(
 /// [`CommitError`] — validation refusal, environment failure, or I/O; in
 /// every error case nothing was emitted (a Delta exists only for a batch that
 /// actually committed).
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, dead_code)] // direct commit seam tested in guard_hold_tests and pinned in u12_door_enumeration
 fn commit_batch<'s>(
     seq: Option<&'s dyn crate::seq::SeqSink>,
     flock: &fs::WriteLock,
