@@ -2093,8 +2093,8 @@ none of the three sites above.
 #### The slow-op line
 
 An op that spends longer than `SLOW_OP_LOG` (5 s) in dispatch prints one line
-on the engine's stderr, the daemon log beside its socket, **whatever
-`MRD_TIMING` says**:
+on the engine's stderr, the daemon log (`<cache-root>/registry/daemon.log`),
+**whatever `MRD_TIMING` says**:
 
 ```text
 registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws phases_us[cookie.wait=2001234 memo.wait=8000310x2 currency.floor.cookie_unproven=10012000 run.world=10013000 run.row=280000] — …
