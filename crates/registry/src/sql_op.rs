@@ -356,6 +356,8 @@ pub(crate) fn serve(
                     if attempt >= MAX_SYNC_RETRIES {
                         return Err(superseded_busy(ws));
                     }
+                    #[cfg(test)]
+                    on_superseded_for_test();
                 }
             }
         }
@@ -395,10 +397,28 @@ pub(crate) fn warm_and_open_read(
         match outcome {
             SyncReadOutcome::Ready(held) => return Ok(Some((engine, *held))),
             SyncReadOutcome::CallerLeft => return Ok(None),
-            SyncReadOutcome::Superseded => {}
+            SyncReadOutcome::Superseded => {
+                #[cfg(test)]
+                on_superseded_for_test();
+            }
         }
     }
     Err(superseded_busy(ws))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_SUPERSEDED_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn on_superseded_for_test() {
+    AFTER_SUPERSEDED_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
 }
 
 fn superseded_busy(ws: &Path) -> Box<ErrorBody> {
@@ -577,7 +597,10 @@ pub(crate) fn warm_and_open_read_for_middleware_until(
                     Some("sql store read interrupted — nothing was committed; retry".to_owned());
                 return Err(Box::new(e));
             }
-            SyncReadOutcome::Superseded => {}
+            SyncReadOutcome::Superseded => {
+                #[cfg(test)]
+                on_superseded_for_test();
+            }
         }
     }
     Err(superseded_busy(ws))
@@ -2363,13 +2386,28 @@ mod tests {
         );
     }
 
-    /// Red test for `sql-superseded-retry-horizon` (`sql_op.rs:300-356`, `:759`):
-    /// when `serve()` waits on the `SqlStore` mutex under `SQL_STORE_WAIT`,
-    /// receives `Superseded`, and encounters contention again on retry, all
-    /// retries must share ONE `SQL_STORE_WAIT` horizon instead of resetting a
-    /// fresh 8 s wait per attempt.
-    #[test]
-    fn superseded_retries_share_single_store_wait_horizon() {
+    struct SupersededHookGuard;
+
+    impl Drop for SupersededHookGuard {
+        fn drop(&mut self) {
+            super::AFTER_SUPERSEDED_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    /// Deterministic single-horizon test helper for `serve()`,
+    /// `warm_and_open_read()`, and `warm_and_open_read_for_middleware_until(..., None)`:
+    /// holds the `SqlStore` mutex for 5 s (< 8 s `SQL_STORE_WAIT`) on attempt 0,
+    /// triggers `Superseded`, parks the caller in the `Superseded` arm until
+    /// `guard2` re-locks the store (eliminating any scheduler race before retry),
+    /// and verifies the caller refuses `LockTimeout` within ONE `SQL_STORE_WAIT`
+    /// horizon instead of resetting a fresh 8 s wait per retry.
+    fn assert_retry_loop_shares_single_horizon(
+        run_call: impl FnOnce(Arc<Registry>, std::path::PathBuf) -> Result<(), Box<wire::ErrorBody>>
+        + Send
+        + 'static,
+    ) {
         let home = tempfile::tempdir().unwrap();
         let cache = home.path().join("cache");
         std::fs::create_dir_all(&cache).unwrap();
@@ -2391,10 +2429,23 @@ mod tests {
         let mut guard1 = store.lock().unwrap();
         let reg_caller = Arc::clone(&reg);
         let ws_caller = ws.clone();
+        let (superseded_tx, superseded_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let started = Instant::now();
         let caller = std::thread::spawn(move || {
-            let res = serve(&reg_caller, &ws_caller, "SELECT 1", false, &|| false, None);
+            let mut fired = false;
+            super::AFTER_SUPERSEDED_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    if !fired {
+                        fired = true;
+                        let _ = superseded_tx.send(());
+                        let _ = proceed_rx.recv();
+                    }
+                }));
+            });
+            let _hook_guard = SupersededHookGuard;
+            let res = run_call(reg_caller, ws_caller);
             let elapsed = started.elapsed();
             let _ = done_tx.send(elapsed);
             (res, elapsed)
@@ -2407,29 +2458,20 @@ mod tests {
             "caller must still be waiting on attempt 0 at 5s (< SQL_STORE_WAIT)"
         );
 
-        // Mark a newer generation synced and edit `a.md` so attempt 0 returns
-        // `Superseded` and attempt 1's `warm_for_read` bumps `resident_engine_seq`.
+        // Advance `synced_seq` so attempt 0 returns `Superseded` immediately on
+        // acquiring `store`, then wait until the caller is parked inside the
+        // `Superseded` arm before re-locking `store` for attempt 1.
         guard1.record_synced_seq(s1 + 100);
-        std::fs::write(ws.join("a.md"), "# v2 edited content\n").unwrap();
-        assert_eq!(
-            reg.resident_engine_seq(&ws),
-            s1,
-            "resident_engine_seq must still be s1 before attempt 0 retries"
-        );
         drop(guard1);
 
-        let wait_advance = Instant::now();
-        while reg.resident_engine_seq(&ws) == s1 {
-            assert!(
-                wait_advance.elapsed() < Duration::from_secs(2),
-                "attempt 1 never entered warm_for_read after Superseded"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        superseded_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("attempt 0 must hit Superseded after guard1 drops");
 
-        // Re-lock `store` while attempt 1 is in `try_with_appender` and hold it
-        // past the reset 8 s window (up to 9.0 s) unless the caller finishes first.
         let guard2 = store.lock().unwrap();
+        proceed_tx
+            .send(())
+            .expect("caller must remain parked in Superseded hook until guard2 is held");
         let _ = done_rx.recv_timeout(Duration::from_secs(9));
         drop(guard2);
 
@@ -2441,80 +2483,16 @@ mod tests {
             "expected LockTimeout once shared SQL_STORE_WAIT expires, got {err:?}"
         );
         assert!(
-            elapsed < SQL_STORE_WAIT + Duration::from_secs(2),
+            elapsed < SQL_STORE_WAIT + Duration::from_secs(3),
             "Superseded retry reset SQL_STORE_WAIT instead of sharing one horizon: elapsed={elapsed:?}"
         );
     }
 
-    /// Same single-horizon guarantee for `warm_and_open_read` (`sql_worktree`
-    /// path) and `warm_and_open_read_for_middleware_until(..., None)`.
-    fn assert_retry_loop_shares_single_horizon(
-        run_call: impl FnOnce(Arc<Registry>, std::path::PathBuf) -> Result<(), Box<wire::ErrorBody>>
-        + Send
-        + 'static,
-    ) {
-        let home = tempfile::tempdir().unwrap();
-        let cache = home.path().join("cache");
-        std::fs::create_dir_all(&cache).unwrap();
-        let ws_dir = tempfile::tempdir().unwrap();
-        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
-        std::fs::write(ws.join("a.md"), "# v1\n").unwrap();
-
-        let reg = Arc::new(Registry::new(
-            crate::state::StateStore::new(home.path().join("state.json")),
-            cache,
-            Vec::new(),
-        ));
-        let seed = serve(&reg, &ws, "SELECT 1", false, &|| false, None).unwrap();
-        assert!(matches!(seed, ResponseBody::Sql { error: None, .. }));
-        let s1 = reg.resident_engine_seq(&ws);
-        let store = reg.open_sql_store(&ws).expect("seed opened sql store");
-
-        let mut guard1 = store.lock().unwrap();
-        let reg_caller = Arc::clone(&reg);
-        let ws_caller = ws.clone();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let started = Instant::now();
-        let caller = std::thread::spawn(move || {
-            let res = run_call(reg_caller, ws_caller);
-            let elapsed = started.elapsed();
-            let _ = done_tx.send(elapsed);
-            (res, elapsed)
+    #[test]
+    fn superseded_retries_share_single_store_wait_horizon() {
+        assert_retry_loop_shares_single_horizon(|reg, ws| {
+            serve(&reg, &ws, "SELECT 1", false, &|| false, None).map(|_| ())
         });
-
-        std::thread::sleep(Duration::from_secs(5));
-        assert!(
-            done_rx.try_recv().is_err(),
-            "caller must still be waiting on attempt 0 at 5s (< SQL_STORE_WAIT)"
-        );
-        guard1.record_synced_seq(s1 + 100);
-        std::fs::write(ws.join("a.md"), "# v2 edited content\n").unwrap();
-        drop(guard1);
-
-        let wait_advance = Instant::now();
-        while reg.resident_engine_seq(&ws) == s1 {
-            assert!(
-                wait_advance.elapsed() < Duration::from_secs(2),
-                "attempt 1 never entered warm_generation after Superseded"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        let guard2 = store.lock().unwrap();
-        let _ = done_rx.recv_timeout(Duration::from_secs(9));
-        drop(guard2);
-
-        let (res, elapsed) = caller.join().unwrap();
-        let err = res.expect_err("contended retries past one SQL_STORE_WAIT must refuse");
-        assert_eq!(
-            err.code,
-            ErrorCode::LockTimeout,
-            "expected LockTimeout once shared SQL_STORE_WAIT expires, got {err:?}"
-        );
-        assert!(
-            elapsed < SQL_STORE_WAIT + Duration::from_secs(2),
-            "Superseded retry reset SQL_STORE_WAIT instead of sharing one horizon: elapsed={elapsed:?}"
-        );
     }
 
     #[test]

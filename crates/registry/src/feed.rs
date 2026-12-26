@@ -4210,11 +4210,14 @@ fn expand_prefixes_off_lock(
 /// Outcome of committing an [`OffLockPathsResult`] under `Mutex<DomainCache>`.
 pub(crate) enum CommitPathsOutcome {
     /// Commit completed (or escalated to a sweep). Any `requeue_dirty` paths
-    /// were concurrently overlaid by a write door and must be re-queued into
-    /// the feed before releasing `apply_gate`.
+    /// were concurrently overlaid by a write door and must be retried or
+    /// re-queued into the feed (along with any `requeue_prefixes` whose
+    /// directory observation was not applied whole) before releasing
+    /// `apply_gate`.
     Done {
         applied: Applied,
         requeue_dirty: Vec<PathBuf>,
+        requeue_prefixes: Vec<PathBuf>,
     },
     /// A concurrent floor sweep, membership change, memo swap, or overlay
     /// tracker overflow invalidated the prepare baseline; retry unlocked.
@@ -4269,6 +4272,7 @@ pub(crate) fn commit_paths_apply(
         return CommitPathsOutcome::Done {
             applied: Applied::Members(0),
             requeue_dirty: Vec::new(),
+            requeue_prefixes: Vec::new(),
         };
     }
 
@@ -4277,6 +4281,7 @@ pub(crate) fn commit_paths_apply(
         return CommitPathsOutcome::Done {
             applied: Applied::Sweep(cause),
             requeue_dirty: Vec::new(),
+            requeue_prefixes: Vec::new(),
         };
     }
 
@@ -4315,8 +4320,10 @@ pub(crate) fn commit_paths_apply(
         &mut applied,
         &mut requeue_dirty,
     );
+    collect_prefix_requeues(skip.as_ref(), &out.original_prefixes, &mut requeue_dirty);
+
     if !complete {
-        return done_paths_outcome(applied, requeue_dirty);
+        return done_paths_outcome(cache, applied, requeue_dirty, out.original_prefixes);
     }
 
     if out.unreadable_path.is_some() {
@@ -4325,18 +4332,23 @@ pub(crate) fn commit_paths_apply(
             .note_loss(RescanCause::UnreadableMember.name());
         return CommitPathsOutcome::Done {
             applied: Applied::Sweep(RescanCause::UnreadableMember),
+            requeue_prefixes: if requeue_dirty.is_empty() {
+                Vec::new()
+            } else {
+                out.original_prefixes
+            },
             requeue_dirty,
         };
     }
 
     // Any skipped path leaves the overlay unverified against disk: do not note
     // `original_prefixes` and never return `Applied::Members`, so no caller
-    // vouches this pass as having brought the root current.
+    // vouches this pass as having brought the root current. Carry
+    // `original_prefixes` back as `requeue_prefixes` so they are retried or
+    // re-queued (never dropped), and when a floor sweep is in flight note a
+    // loss so that sweep cannot commit deleted unseen files as `Trusted`.
     if !requeue_dirty.is_empty() {
-        return CommitPathsOutcome::Done {
-            applied: Applied::Requeued(applied),
-            requeue_dirty,
-        };
+        return done_paths_outcome(cache, applied, requeue_dirty, out.original_prefixes);
     }
 
     // Only a take applied whole speaks for a directory: on every return above,
@@ -4348,21 +4360,53 @@ pub(crate) fn commit_paths_apply(
         }
     }
 
-    CommitPathsOutcome::Done {
-        applied: Applied::Members(applied),
-        requeue_dirty,
+    done_paths_outcome(cache, applied, requeue_dirty, Vec::new())
+}
+
+/// Intersect concurrent write-door overlays against `original_prefixes`: a
+/// newly born leaf overlaid under a removed prefix was absent from
+/// `leaves_snapshot` at prepare time (so absent from `direct_removes` and
+/// `reads`); re-queueing it prevents this pass from vouching a ghost or noting
+/// the prefix window prematurely.
+fn collect_prefix_requeues(
+    skip: Option<&BTreeSet<PathBuf>>,
+    original_prefixes: &[PathBuf],
+    requeue_dirty: &mut Vec<PathBuf>,
+) {
+    let Some(skip_paths) = skip else {
+        return;
+    };
+    if original_prefixes.is_empty() {
+        return;
+    }
+    let already: BTreeSet<PathBuf> = requeue_dirty.iter().cloned().collect();
+    for p in skip_paths {
+        if !already.contains(p) && original_prefixes.iter().any(|pfx| p.starts_with(pfx)) {
+            requeue_dirty.push(p.clone());
+        }
     }
 }
 
-fn done_paths_outcome(applied: u64, requeue_dirty: Vec<PathBuf>) -> CommitPathsOutcome {
-    let outcome = if requeue_dirty.is_empty() {
-        Applied::Members(applied)
-    } else {
-        Applied::Requeued(applied)
-    };
+fn done_paths_outcome(
+    cache: &fs::DomainCache,
+    applied: u64,
+    requeue_dirty: Vec<PathBuf>,
+    original_prefixes: Vec<PathBuf>,
+) -> CommitPathsOutcome {
+    if requeue_dirty.is_empty() {
+        return CommitPathsOutcome::Done {
+            applied: Applied::Members(applied),
+            requeue_dirty,
+            requeue_prefixes: Vec::new(),
+        };
+    }
+    if !original_prefixes.is_empty() && cache.sweep_in_flight() {
+        cache.feed_gen().note_loss("requeue-removed-prefix");
+    }
     CommitPathsOutcome::Done {
-        applied: outcome,
+        applied: Applied::Requeued(applied),
         requeue_dirty,
+        requeue_prefixes: original_prefixes,
     }
 }
 
@@ -4452,6 +4496,7 @@ fn verify_commit_config(
                 return Some(CommitPathsOutcome::Done {
                     applied: Applied::Sweep(RescanCause::DomainConfig),
                     requeue_dirty: Vec::new(),
+                    requeue_prefixes: Vec::new(),
                 });
             }
             cache.note_concurrent_membership();
@@ -4473,6 +4518,7 @@ fn verify_commit_config(
             Some(CommitPathsOutcome::Done {
                 applied: Applied::Sweep(RescanCause::DomainConfig),
                 requeue_dirty: Vec::new(),
+                requeue_prefixes: Vec::new(),
             })
         }
     }
@@ -9052,6 +9098,7 @@ mod tests {
             CommitPathsOutcome::Done {
                 applied,
                 requeue_dirty,
+                ..
             } => panic!(
                 "expected Retry so trailing b.md is not dropped when skipped unreadable a.md broke read loop, got Done {{ applied: {applied:?}, requeue_dirty: {requeue_dirty:?} }}"
             ),
@@ -9128,6 +9175,7 @@ mod tests {
             CommitPathsOutcome::Done {
                 applied,
                 requeue_dirty,
+                ..
             } => panic!(
                 "expected Retry when floor sweep started mid-apply, got Done {{ applied: {applied:?}, requeue_dirty: {requeue_dirty:?} }}"
             ),
