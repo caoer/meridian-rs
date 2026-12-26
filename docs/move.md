@@ -354,9 +354,11 @@ under `.meridian/move-journal/` (written via temp file + `fsync` + atomic
 non-blocking without following symlinks and propagating non-absence I/O errors
 on the journal file, aborting before any write if the journal cannot be
 persisted); during this pre-commit write, superseded (`retired`) minted keys
-from a prior interrupted run stay in the journal alongside the newly planned
-keys so a crash before a file commits still recognizes its on-disk link on
-retry, and retired keys are pruned only for entries confirmed committed (and
+and prior confirmed `post` digests (`prior_posts`) from an earlier interrupted
+run stay in the journal alongside the newly planned keys and `post` digest so a
+crash before a file commits still classifies its untouched bytes as confirmed
+and recognizes its on-disk link on retry, and both retired keys and prior
+confirmed `post` digests are pruned only for entries confirmed committed (and
 not rolled back) when updating the journal after a partial failure.
 Disambiguation-only rewrites commit ahead of rewrites that mint
 links to moved pages. Recovery never depends on OLD's POSIX inode, so atomic

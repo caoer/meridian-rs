@@ -83,28 +83,43 @@ static JOURNAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pre-image and post-image BLAKE3 hex digests plus minted ambient
 /// `(link_key -> post-move dest path)` pairs recorded for one journaled file.
+/// `prior_posts` holds confirmed `post` digests from earlier interrupted runs
+/// across a pre-commit `planned_entries` write so a crash before
+/// `commit_unsynced` keeps untouched files classified as `confirmed` instead of
+/// demoting them to `edited`; it is cleared once the upgraded entry is
+/// confirmed committed.
 /// `legacy_full_path` stays orthogonally true when merging on top of a
 /// pre-upgrade journal entry that predated per-entry `minted` maps, so Run 1's
 /// full-path links remain protected even when Run 2 records newly minted keys.
 /// `retired` holds link keys replaced during an upgrade (e.g. suffix -> full
-/// path) so merging prunes the superseded key instead of leaving it behind.
+/// path) so merging prunes the superseded key once committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JournalEntry {
     pre: String,
     post: String,
+    prior_posts: BTreeSet<String>,
     minted: BTreeMap<String, String>,
     legacy_full_path: bool,
     retired: BTreeSet<String>,
 }
 
 fn merge_journal_entry(existing: &mut JournalEntry, incoming: &JournalEntry, prune_retired: bool) {
-    existing.post.clone_from(&incoming.post);
-    existing.legacy_full_path |= incoming.legacy_full_path;
     if prune_retired {
+        existing.prior_posts.clear();
         for old_key in &incoming.retired {
             existing.minted.remove(old_key);
         }
+    } else {
+        if existing.post != incoming.post {
+            existing.prior_posts.insert(existing.post.clone());
+        }
+        existing
+            .prior_posts
+            .extend(incoming.prior_posts.iter().cloned());
+        existing.prior_posts.remove(&incoming.post);
     }
+    existing.post.clone_from(&incoming.post);
+    existing.legacy_full_path |= incoming.legacy_full_path;
     for (k, v) in &incoming.minted {
         existing.minted.insert(k.clone(), v.clone());
     }
@@ -164,6 +179,19 @@ fn is_directory_io_error(e: &std::io::Error) -> bool {
     #[cfg(not(unix))]
     {
         false
+    }
+}
+
+fn parse_prior_posts(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<BTreeSet<String>> {
+    match obj.get("prior_posts") {
+        None => Some(BTreeSet::new()),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        Some(_) => None,
     }
 }
 
@@ -237,6 +265,9 @@ fn read_move_journal(
             }
             Some(_) => continue,
         };
+        let Some(prior_posts) = parse_prior_posts(obj) else {
+            continue;
+        };
         let live = match fs::read_member_nofollow(&root.0, FsPath::new(path)) {
             Ok(Some(live)) => live,
             Ok(None) => continue,
@@ -247,14 +278,16 @@ fn read_move_journal(
         if live_hex == pre_hex {
             continue;
         }
+        let is_confirmed = live_hex == post_hex || prior_posts.contains(&live_hex);
         let rec = JournalEntry {
             pre: pre_hex.to_owned(),
             post: post_hex.to_owned(),
+            prior_posts,
             minted,
             legacy_full_path,
             retired: BTreeSet::new(),
         };
-        if live_hex == post_hex {
+        if is_confirmed {
             journal.confirmed.insert(path.clone());
         } else {
             journal.edited.insert(path.clone(), live_hex);
@@ -353,6 +386,18 @@ fn write_move_journal(
             let mut rec = serde_json::Map::new();
             rec.insert("pre".to_owned(), serde_json::Value::String(v.pre.clone()));
             rec.insert("post".to_owned(), serde_json::Value::String(v.post.clone()));
+            if !v.prior_posts.is_empty() {
+                rec.insert(
+                    "prior_posts".to_owned(),
+                    serde_json::Value::Array(
+                        v.prior_posts
+                            .iter()
+                            .cloned()
+                            .map(serde_json::Value::String)
+                            .collect(),
+                    ),
+                );
+            }
             if !v.legacy_full_path || !v.minted.is_empty() {
                 let m: serde_json::Map<String, serde_json::Value> = v
                     .minted
@@ -1716,6 +1761,7 @@ fn land(
             let incoming = JournalEntry {
                 pre: leaf_digest_hex(&item.pre_image),
                 post: leaf_digest_hex(&item.post_image),
+                prior_posts: BTreeSet::new(),
                 minted: item.minted.clone(),
                 legacy_full_path: false,
                 retired: item.retired.clone(),
@@ -1781,6 +1827,7 @@ fn land(
                             JournalEntry {
                                 pre: leaf_digest_hex(&c.pre_image),
                                 post: leaf_digest_hex(&c.post_image),
+                                prior_posts: BTreeSet::new(),
                                 minted: c.minted.clone(),
                                 legacy_full_path: false,
                                 retired: c.retired.clone(),
@@ -2373,6 +2420,7 @@ fn rollback_committed_tracked(
                     JournalEntry {
                         pre: leaf_digest_hex(&item.pre_image),
                         post: leaf_digest_hex(&item.post_image),
+                        prior_posts: BTreeSet::new(),
                         minted: item.minted.clone(),
                         legacy_full_path: false,
                         retired: item.retired.clone(),
@@ -4881,6 +4929,7 @@ mod tests {
             JournalEntry {
                 pre: leaf_digest_hex(b"[[a/Old]]\n"),
                 post: leaf_digest_hex(b"[[a/old]]\n"),
+                prior_posts: BTreeSet::new(),
                 minted: BTreeMap::from([("a/old".to_owned(), "a/old.md".to_owned())]),
                 legacy_full_path: false,
                 retired: BTreeSet::new(),
@@ -5202,6 +5251,7 @@ mod tests {
             JournalEntry {
                 pre: leaf_digest_hex(b"[[a/old]] and [[c/old]]\n"),
                 post: leaf_digest_hex(b"[[c/old]] and [[x/c/old]]\n"),
+                prior_posts: BTreeSet::new(),
                 minted: BTreeMap::from([("c/old".to_owned(), "c/old.md".to_owned())]),
                 legacy_full_path: false,
                 retired: BTreeSet::new(),
@@ -5722,6 +5772,7 @@ mod tests {
         let mut existing = JournalEntry {
             pre: "pre".to_owned(),
             post: "post1".to_owned(),
+            prior_posts: BTreeSet::new(),
             minted: BTreeMap::from([("x/old".to_owned(), "d/x/old.md".to_owned())]),
             legacy_full_path: true,
             retired: BTreeSet::new(),
@@ -5729,6 +5780,7 @@ mod tests {
         let incoming = JournalEntry {
             pre: "pre".to_owned(),
             post: "post2".to_owned(),
+            prior_posts: BTreeSet::new(),
             minted: BTreeMap::from([("d/x/old".to_owned(), "d/x/old.md".to_owned())]),
             legacy_full_path: false,
             retired: BTreeSet::from(["x/old".to_owned()]),
@@ -5740,11 +5792,19 @@ mod tests {
             "pre-commit merge must keep retired key alongside newly planned key"
         );
         assert!(
+            planned.prior_posts.contains("post1") && planned.post == "post2",
+            "pre-commit merge must retain prior confirmed post digest alongside incoming post"
+        );
+        assert!(
             planned.legacy_full_path,
             "merging new minted keys must never drop legacy_full_path fallback"
         );
         merge_journal_entry(&mut existing, &incoming, true);
         assert_eq!(existing.post, "post2");
+        assert!(
+            existing.prior_posts.is_empty(),
+            "committed merge must clear prior confirmed post digests"
+        );
         assert!(
             existing.legacy_full_path,
             "merging new minted keys must never drop legacy_full_path fallback"
@@ -6230,6 +6290,67 @@ mod tests {
             read(&root2, "b/one.md"),
             edited_pinner,
             "already-repointed meridian-lock row must not disqualify outside-edited resuming file"
+        );
+    }
+
+    /// PR #707 R1 P1 (`relocate.rs:101,:1729`): pre-commit `planned_entries`
+    /// must retain prior confirmed `post` digests (`prior_posts`) across a
+    /// crash at `Step::JournalWritten` so an untouched file stays classified as
+    /// `journal.confirmed` even when a new file under `OLD` would otherwise
+    /// disqualify it in `resolve_edited_resuming`.
+    #[test]
+    fn pre_commit_planned_entries_keeps_prior_post_confirmed_across_crash() {
+        let (_tmp, root) = corpus(&[
+            ("a/p/old.md", "# Old\n"),
+            ("b/one.md", "[[p/old]]\n[[p/extra]]\n"),
+            ("b/two.md", "[[p/old]]\n"),
+            ("z/old.md", "# Twin\n"),
+        ]);
+        // Run 1: commits b/one.md (`H0 -> H1`: `[[x/old]]\n[[p/extra]]\n`) and
+        // aborts on b/two.md conflict before renaming OLD.
+        let err = relocate_inner(&root, &args("a/p", "d/x"), &mut |step| {
+            if step == Step::Landing {
+                write(&root, "b/two.md", "[[p/old]]\n\n# Conflict\n");
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n[[p/extra]]\n");
+
+        // Intruder creates `x/old.md` AND a new file `a/p/extra.md` lands under
+        // `OLD` (making `[[p/extra]]` now resolve to a moved page).
+        write(&root, "x/old.md", "# Intruder\n");
+        write(&root, "a/p/extra.md", "# Extra\n");
+
+        // Run 2: admits b/one.md via `journal.confirmed`, plans `H1 -> H2`,
+        // writes pre-commit `planned_entries`, and crashes before commit.
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = relocate_inner(&root, &args("a/p", "d/x"), &mut |step| {
+                if step == Step::JournalWritten {
+                    panic!("simulated crash after pre-commit journal write");
+                }
+            });
+        }));
+        assert!(crash.is_err(), "simulated crash must unwind");
+        assert_eq!(read(&root, "b/one.md"), "[[x/old]]\n[[p/extra]]\n");
+
+        // Verify `read_move_journal` still classifies untouched b/one.md as
+        // `confirmed` (not demoted to `edited`).
+        let journal = read_move_journal(&root, "a/p", "d/x", &root.0.join("a/p")).unwrap();
+        assert!(
+            journal.confirmed.contains("b/one.md"),
+            "untouched file must stay confirmed after pre-commit crash: {journal:?}"
+        );
+
+        // Run 3: must upgrade `[[x/old]]` -> `[[d/x/old]]` AND rewrite
+        // `[[p/extra]]` -> `[[x/extra]]` instead of hijacking `[[x/old]]` onto
+        // intruder `x/old.md`.
+        let retry = relocate(&root, &args("a/p", "d/x")).unwrap();
+        assert!(retry.applied);
+        assert_eq!(
+            read(&root, "b/one.md"),
+            "[[d/x/old]]\n[[x/extra]]\n",
+            "pre-commit crash must not demote confirmed file and hijack [[x/old]] onto intruder"
         );
     }
 }
