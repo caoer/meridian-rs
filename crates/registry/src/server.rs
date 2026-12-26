@@ -10459,7 +10459,7 @@ mod read_during_batch_apply_tests {
     /// PR #710 R1 P1 #1: `close_sql_stores_for_stop` must call
     /// `prepare_close_without_checkpoint()` on dirty/`checkpoint_failed` stores
     /// before dropping them so non-handover stop never runs an unbounded
-    /// implicit DuckDB shutdown checkpoint while holding the singleton flock,
+    /// implicit `DuckDB` shutdown checkpoint while holding the singleton flock,
     /// and the committed WAL stays intact on disk for the next daemon.
     #[test]
     fn close_sql_stores_for_stop_skips_shutdown_checkpoint_on_dirty_store() {
