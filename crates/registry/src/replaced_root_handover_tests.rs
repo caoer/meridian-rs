@@ -750,3 +750,186 @@ fn handover_replaced_root_r2_p1_1_vouched_quiet_never_returns_true_after_root_re
         "replaced FeedSlot::Failed cache must be retired"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PR #696 R3 P1 #1 red-first gates (`cache_within` detached / retired fallbacks)
+// ---------------------------------------------------------------------------
+
+/// R3 P1 #1a: when `cache_within(apply_feed=true)` loses published membership
+/// between `resolve_memo_and_ring` and `require_published_cache_root` due to
+/// concurrent eviction (while a file on disk is dirty), it must NOT return the
+/// unapplied `Trusted` cache with `applied == None` — `vouched_quiet` must
+/// return `false`, and `patched_cache` must mark the detached cache untrusted
+/// and report a collapsing `Applied::Sweep`.
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r3_p1_1a_concurrent_eviction_never_vouches_dirty_detached_cache() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+
+    // Part 1: `vouched_quiet` must return false when `cache0` is detached by a
+    // concurrent eviction while `a.md` is modified on disk.
+    let ws = workspace(&reg, home.path(), "r3-p1-1a-vq-evict");
+    let (root_v0, _) = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    assert!(
+        reg.vouched_quiet(&ws, &root_v0),
+        "precondition: workspace starts vouched quiet at root_v0"
+    );
+
+    let (arrived, mut release) = arm(&reg.pause_after_resolve_memo, &ws);
+    let vouched = std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let root_ref = &root_v0;
+        let handle = s.spawn(move || reg_ref.vouched_quiet(ws_ref, root_ref));
+        arrived
+            .recv_timeout(ANSWERS_WITHIN)
+            .expect("cache_within parked after resolve_memo_and_ring");
+
+        std::fs::write(ws.join("a.md"), "# A mutated while detached\n").unwrap();
+        // Simulate concurrent budget eviction detaching `cache0` from
+        // `domain_caches` / `memo_root_ids` while keeping the live feed.
+        reg.domain_caches.lock().unwrap().remove(&ws);
+        reg.memo_root_ids.lock().unwrap().remove(&ws);
+
+        release.now();
+        handle.join().unwrap()
+    });
+    assert!(
+        !vouched,
+        "vouched_quiet must NEVER return true for a dirty detached cache"
+    );
+
+    // Part 2: `patched_cache` on a concurrently evicted cache must mark it
+    // untrusted and return a collapsing `Applied::Sweep` (never `None`).
+    let ws2 = workspace(&reg, home.path(), "r3-p1-1a-pc-evict");
+    let _ = reg.currency_refresh(&ws2, DOOR_COOKIE_TIMEOUT).unwrap();
+    let (arrived2, mut release2) = arm(&reg.pause_after_resolve_memo, &ws2);
+    let (returned, applied) = std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws2;
+        let handle = s.spawn(move || reg_ref.patched_cache(ws_ref));
+        arrived2
+            .recv_timeout(ANSWERS_WITHIN)
+            .expect("cache_within parked after resolve_memo_and_ring");
+
+        std::fs::write(ws2.join("a.md"), "# A mutated while detached 2\n").unwrap();
+        reg.domain_caches.lock().unwrap().remove(&ws2);
+        reg.memo_root_ids.lock().unwrap().remove(&ws2);
+
+        release2.now();
+        handle.join().unwrap()
+    });
+    assert!(
+        applied.as_ref().is_some_and(feed::Applied::collapses_doubt),
+        "patched_cache on detached unapplied cache must return collapsing Applied::Sweep, got {applied:?}"
+    );
+    assert!(
+        returned.lock().unwrap().pending_losses() > 0,
+        "detached unapplied cache must be marked untrusted (pending_losses > 0)"
+    );
+}
+
+/// R3 P1 #1b: when a rival thread already retired a `FeedSlot::Failed`
+/// replaced-root cache between `resolve_memo_and_ring` and
+/// `require_published_cache_root`, `retire_if_root_invalid` returns `false`;
+/// `cache_within(apply_feed=true)` must STILL mark the detached `R1` cache
+/// untrusted and return a collapsing `Applied::Sweep` rather than `Ok((cache, None))`.
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r3_p1_1b_rival_failed_retire_never_returns_trusted_unapplied_cache() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "r3-p1-1b-rival-failed");
+    reg.fail_next_watcher_start(&ws, "injected watch limit");
+    let _ = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    let (cache_r1, feed_r1) = reg.published_memo(&ws).unwrap();
+    assert!(feed_r1.is_none(), "precondition: FeedSlot::Failed");
+    assert!(
+        matches!(
+            cache_r1.lock().unwrap().guard_currency(),
+            fs::stable::GuardCurrency::Trusted
+        ),
+        "precondition: cache_r1 starts Trusted"
+    );
+
+    let (arrived, mut release) = arm(&reg.pause_after_resolve_memo, &ws);
+    let (returned, applied) = std::thread::scope(|s| {
+        let reg_ref = &reg;
+        let ws_ref = &ws;
+        let handle = s.spawn(move || reg_ref.patched_cache(ws_ref));
+        arrived
+            .recv_timeout(ANSWERS_WITHIN)
+            .expect("cache_within parked after resolve_memo_and_ring");
+
+        let old_id = feed::dir_identity(&ws).unwrap();
+        let moved = home.path().join("r3-p1-1b-rival-failed-old");
+        std::fs::rename(&ws, &moved).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
+        std::fs::write(ws.join("a.md"), "# A replaced\n").unwrap();
+
+        // Rival thread retires the `FeedSlot::Failed` R1 cache first.
+        assert!(
+            reg.retire_if_published_root_invalid(&ws),
+            "rival retire must remove stale FeedSlot::Failed cache"
+        );
+        assert!(reg.published_memo(&ws).is_none());
+
+        release.now();
+        handle.join().unwrap()
+    });
+
+    assert!(
+        Arc::ptr_eq(&returned, &cache_r1),
+        "test exercised the rival-retired R1 cache handle"
+    );
+    assert!(
+        applied.as_ref().is_some_and(feed::Applied::collapses_doubt),
+        "rival-retired FeedSlot::Failed cache must report collapsing Applied::Sweep, got {applied:?}"
+    );
+    assert!(
+        returned.lock().unwrap().pending_losses() > 0,
+        "rival-retired FeedSlot::Failed cache must be marked untrusted (pending_losses > 0)"
+    );
+}
+
+/// R3 P1 #1c: `mark_retired_cache_untrusted` must propagate lock errors (such
+/// as `WouldBlock` when a bounded borrow's budget expires while `cache` is
+/// held) instead of silently swallowing the error and returning a still-`Trusted`
+/// retired cache.
+#[cfg(unix)]
+#[test]
+fn handover_replaced_root_r3_p1_1c_mark_retired_cache_untrusted_propagates_lock_timeout() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry_in(home.path());
+    let ws = workspace(&reg, home.path(), "r3-p1-1c-lock-err");
+    reg.fail_next_watcher_start(&ws, "injected watch limit");
+    let _ = reg.currency_refresh(&ws, DOOR_COOKIE_TIMEOUT).unwrap();
+    let (cache_r1, _) = reg.published_memo(&ws).unwrap();
+    assert!(
+        matches!(
+            cache_r1.lock().unwrap().guard_currency(),
+            fs::stable::GuardCurrency::Trusted
+        ),
+        "precondition: cache_r1 starts Trusted"
+    );
+
+    let old_id = feed::dir_identity(&ws).unwrap();
+    let moved = home.path().join("r3-p1-1c-lock-err-old");
+    std::fs::rename(&ws, &moved).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    assert_ne!(feed::dir_identity(&ws).unwrap(), old_id);
+    std::fs::write(ws.join("a.md"), "# A replaced\n").unwrap();
+
+    // Hold `cache_r1` mutex past the bounded borrow budget so locking inside
+    // `mark_retired_cache_untrusted` times out with `WouldBlock`.
+    let guard = cache_r1.lock().unwrap();
+    let err = reg
+        .domain_cache_within(&ws, Duration::from_millis(50))
+        .expect_err(
+            "bounded borrow must propagate WouldBlock when retired cache cannot be locked to mark untrusted",
+        );
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err:?}");
+    drop(guard);
+}

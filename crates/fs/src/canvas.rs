@@ -50,7 +50,7 @@ pub fn canvas_files_from(
 ) -> io::Result<DomainFiles> {
     read_all(
         root,
-        crate::walk_extension(root, domain, "canvas", kept).rels,
+        crate::walk_extension(root, domain, "canvas", kept)?.rels,
     )
 }
 
@@ -69,6 +69,7 @@ pub fn canvas_files_at(root: &WorkspaceRoot, cache: &DomainCache) -> io::Result<
 fn read_all(root: &WorkspaceRoot, rels: Vec<PathBuf>) -> io::Result<DomainFiles> {
     let mut out = DomainFiles::with_capacity(rels.len());
     for rel in rels {
+        crate::caller::check()?;
         let Some(path) = rel.to_str() else { continue };
         match crate::read_member_nofollow(&root.0, &rel) {
             Ok(Some(bytes)) => out.push((path.to_owned(), bytes)),

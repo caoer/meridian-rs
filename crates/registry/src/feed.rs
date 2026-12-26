@@ -2183,6 +2183,10 @@ impl WorkspaceFeed {
 
     /// Wait (bounded) until a sighting vouches `serial` ([`Self::barrier`]),
     /// or a loss since the barrier read `losses` says none may come.
+    ///
+    /// Polls `fs::caller::check()` on watched threads so a departed caller or
+    /// cancelled post-warm pre-warm exits promptly as `Unproven` without
+    /// collapsing `CookieTimeout` or starting holdoff.
     fn await_sighting(
         &self,
         serial: u64,
@@ -2190,42 +2194,47 @@ impl WorkspaceFeed {
         deadline: Instant,
         collapse_on_timeout: bool,
     ) -> BarrierAttempt {
-        let mut s = self
+        let s = self
             .sync
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if s.doubt.is_some() {
-                return BarrierAttempt::Unproven;
+        let (mut s, waited) = fs::caller::wait_timeout_while(&self.sync.cookie, s, deadline, |s| {
+            if s.doubt.is_some() || s.losses != losses || s.cookie_seen >= serial {
+                return false;
             }
             #[cfg(unix)]
             if self.sync.root_lost.load(Ordering::Acquire) {
-                return BarrierAttempt::Unproven;
+                return false;
             }
-            // Another caller took the doubt before this barrier got the lock.
-            if s.losses != losses {
-                return BarrierAttempt::Unproven;
-            }
-            if s.cookie_seen >= serial {
-                // The stream is live — a standing holdoff was transient.
-                s.cookie_timeout_at = None;
-                return BarrierAttempt::Seen;
-            }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            true
+        });
+        if s.doubt.is_some() {
+            return BarrierAttempt::Unproven;
+        }
+        #[cfg(unix)]
+        if self.sync.root_lost.load(Ordering::Acquire) {
+            return BarrierAttempt::Unproven;
+        }
+        // Another caller took the doubt before this barrier got the lock.
+        if s.losses != losses {
+            return BarrierAttempt::Unproven;
+        }
+        if s.cookie_seen >= serial {
+            // The stream is live — a standing holdoff was transient.
+            s.cookie_timeout_at = None;
+            return BarrierAttempt::Seen;
+        }
+        match waited {
+            Ok(false) => {
                 if collapse_on_timeout {
                     s.collapse(RescanCause::CookieTimeout);
                     s.cookie_timeout_at = Some(Instant::now());
                     self.sync.answer_parked(&s);
                 }
-                return BarrierAttempt::TimedOut;
-            };
-            s = self
-                .sync
-                .cookie
-                .wait_timeout(s, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+                BarrierAttempt::TimedOut
+            }
+            Err(_) | Ok(true) => BarrierAttempt::Unproven,
         }
     }
 
@@ -9390,5 +9399,44 @@ mod tests {
         }
         feed.sync.root_lost.store(true, Ordering::Release);
         assert_eq!(feed.vouch_state(), VouchProbe::NeedsUnquiescedFloor);
+    }
+
+    #[test]
+    fn await_sighting_exits_promptly_on_caller_cancel_without_collapsing_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let feed = WorkspaceFeed::start(&ws, fs::stable::FeedGen::default()).unwrap();
+        let losses = feed.sync.state.lock().unwrap().losses;
+
+        let started = Instant::now();
+        let _watch = fs::caller::watch_every(Duration::from_millis(5), move || {
+            (started.elapsed() >= Duration::from_millis(20)).then_some(fs::caller::Gone::Stopping)
+        });
+        let outcome = feed.await_sighting(
+            u64::MAX,
+            losses,
+            Instant::now() + Duration::from_secs(2),
+            true,
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(outcome, BarrierAttempt::Unproven),
+            "cancelled await_sighting must return Unproven (not TimedOut); got {outcome:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancelled await_sighting must exit promptly, took {elapsed:?}"
+        );
+        let s = feed.sync.state.lock().unwrap();
+        assert!(
+            s.doubt.is_none(),
+            "caller cancellation must never collapse feed doubt"
+        );
+        assert!(
+            s.cookie_timeout_at.is_none(),
+            "caller cancellation must never start cookie timeout holdoff"
+        );
     }
 }

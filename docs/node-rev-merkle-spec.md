@@ -612,8 +612,42 @@ engine-side.
   distinguishing still-published replaced caches from evicted private handles),
   and handover `drain_checked`/`publish_staged_checked`/`reconcile_seen_checked`
   (checking `require_published_prime_root` before every drain including
-  `flush_drain_only` and verifying `CheckedRoot::still_matches` inside
-  `state_to_push` before mutating ring/watch).
+  `flush_drain_only` and verifying `CheckedRoot::still_matches` and
+  `CheckedRoot::matches_ring_root` against the ring's primed Unix `(dev, ino)`
+  `RingState::root_id` inside `state_to_push` before mutating ring/watch, so a
+  concurrent warm on a replacement root `R2` can never pair an `R1` ring and
+  its `holes`/`debt` with `CheckedRoot(R2)` or drain `R1` debt off `R2`'s disk).
+  On an already-replaced root (`R1 -> R2`), two-phase transition separates
+  abandoning dead `R1` state from adopting `R2`: (1) abandoning unrecoverable
+  `R1` open holes (`RootRing::skip_unread` so subscribers see an
+  `OutsideHistory` resync gap) and `watch.debt` (`WatchState::clear_all_debt`,
+  preserving `debt ⊆ behind` and retiring handles off-lock) runs ONLY while
+  holding `.meridian/write.lock` AND `ring.state` (`state_to_push`), keeping
+  `state.root_id` at `Some(I1)` until `state.watch` itself settles or reconciles
+  onto `R2` so `probe_subscribed_vouch` (which checks `ring.root_id_matches(&checked)`
+  against the primed ring) never answers `Vouched` while `watch` still holds `R1`;
+  (2) `state.root_id = Some(I2)` commits ONLY inside the same `state_to_push` /
+  `state` critical section that advances or verifies `state.watch` onto an `R2`
+  observation across `WorkspaceRing::settle`, `cycle_locked(Work::Tell)`,
+  `prepare_unvouchable_unquiesced`, and `sync_baseline_silent` (and priming in
+  `prime_beside`, `cycle_locked(Work::Prime)`, and `reconcile_seen` stamps
+  `state.root_id` strictly from a `CheckedRoot` minted by `lock_published_memo`,
+  never falling back to live-disk `dir_identity`). Steady-state `drain_inner`
+  enforces `RingState::root_id` against live disk even when `checked == None`
+  (`drain_counted`/`drain`), never draining `R1` holes or debt off `R2`'s disk.
+  Across Unix flocks on distinct directory inodes (`L1` on `R1.old` vs `L2` on
+  `R2`), `RootRing::advance` drops frames with `seq <= evicted` or
+  `seq <= entries.back().seq()`, `RootRing::trim` keeps `evicted` monotone, and
+  `WorkspaceRing::record` checks both seq monotonicity and the door's captured
+  `root_id` against `state.root_id` so a late `R1` door neither corrupts
+  `RootRing` nor rewinds `WatchState` back onto `R1`. `cache_within(apply_feed=true)` never returns an unapplied `Trusted`
+  detached cache with `applied == None` (whether from concurrent eviction or
+  unregister, a rival `FeedSlot::Failed` retirement, or mid-apply detachment):
+  it locks the cache (propagating lock timeouts or caller-gone errors rather
+  than swallowing them in `mark_retired_cache_untrusted`), marks it untrusted,
+  unbinds stale stamps, and reports `Some(Applied::Sweep(MissedEvent))`, while
+  `vouched_quiet` / `vouched_quiet_within` / `vouched_quiet_under` re-verify
+  `CheckedRoot` under `Mutex<DomainCache>` before answering quiet.
 - **The currency barrier (the cookie).** A guard-grade currency question writes
   its own sentinel, `.meridian/cookies/<token>-<serial>`, and waits for it to
   return through the ordered event stream. `Seen` — ordered delivery of all
