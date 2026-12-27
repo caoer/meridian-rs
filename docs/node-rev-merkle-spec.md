@@ -1295,9 +1295,15 @@ arrival order (snapshots still pin under the store mutex, and queued reads
 honor retirement, `caller_left`, and swap/handover drain). Whether a statement
 reads `hist.body_text` is decided from `DuckDB`'s own `EXPLAIN (FORMAT JSON)`
 plan (expanding `main.body`, user views, CTEs, macros, and `query`/`query_table`
-table functions — never by matching query text), failing closed (gated) when a
-statement cannot be planned (multi-statement calls, `PRAGMA`/`SET`/`CALL`,
-syntax errors, or unreadable plans). Metadata-only statements whose plan does
+table functions — never by matching query text to bypass the gate), using a
+narrow prefilter that only plans single statements beginning (after leading
+whitespace/comments) with `SELECT`, `WITH`, `FROM`, or `VALUES`, containing no
+internal `;`, and containing no `PIVOT` (whose binder executes during
+`EXPLAIN`); everything else (`SET`, `RESET`, `PRAGMA`, `CALL`, `CHECKPOINT`,
+`DESCRIBE`, `EXPLAIN`, DDL, multi-statement calls, syntax errors, empty `[]`
+plans, or unreadable plans) fails closed (gated) without planning. The scratch
+planning connection is registered with the instance policy and watched so
+`retire()`, `caller_left`, and drain interrupt slow planning. Metadata-only statements whose plan does
 not scan `hist.body_text` (`doc`, `frontmatter`, `record`, `section`, `link`,
 `tag`, `task`, etc.) bypass the concurrency-1 cap and run concurrently without
 waiting behind an in-flight `body_text` scan, while `ReadDrainGuard`
