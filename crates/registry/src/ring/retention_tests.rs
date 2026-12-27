@@ -111,7 +111,7 @@ fn a_retired_version_unwind_cannot_disable_future_detection() {
     {
         let mut state = ring.state();
         state.last_detect = None;
-        state.last_floor = None;
+        state.next_floor_at = None;
     }
     backing.1.store(true, Ordering::SeqCst);
     assert!(
@@ -125,7 +125,7 @@ fn a_retired_version_unwind_cannot_disable_future_detection() {
     {
         let mut state = ring.state();
         state.last_detect = None;
-        state.last_floor = None;
+        state.next_floor_at = None;
     }
     assert!(ring.detect(&root, &registry).unwrap());
     let frames = ring.frames_after(0);

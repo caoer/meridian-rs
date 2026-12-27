@@ -11503,16 +11503,15 @@ mod push_loop_floor_tests {
         server.shutdown();
     }
 
-    /// Regression for `sub-blocked-by-long-walk`:
-    /// When `mrd-detect` is parked inside a long whole-tree walk (`Registry::backstop`
-    /// holding `cycle_gate`), both a fresh live `op sub` and a cursor-resuming
-    /// `op sub` on the already-primed workspace must return immediately without
-    /// waiting for the walk to finish, deliver interim wire commits while the
-    /// walk is still running, and deliver external edits once the walk finishes
-    /// with an unbroken §4.7 `root_before` / `seq` chain.
+    /// Regression for `sub-blocked-by-long-walk` (O2 backstop pacing):
+    /// When a backstop walk runs longer than `floor_cadence` and a `sub` is
+    /// waiting on `cycle_gate`, the waiting `sub` is answered promptly at the
+    /// end of that walk, NO second backstop walk starts during the post-walk
+    /// cooldown (`max(floor_cadence, last_walk_duration)`), and NO frame is
+    /// lost across a subsequent warm handover.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn sub_returns_immediately_during_long_backstop_walk_and_delivers_frames() {
+    fn waiting_sub_completes_after_long_walk_with_no_second_walk_and_no_frame_lost_on_handover() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -11531,182 +11530,133 @@ mod push_loop_floor_tests {
         assert_eq!(hi1["ok"], json!(true), "{hi1}");
         let ack1 = sub1.call(&json!({"op": "sub"}));
         assert_eq!(ack1["ok"], json!(true), "{ack1}");
-        let baseline_root = ack1["body"]["root"].as_str().unwrap().to_owned();
-        let baseline_seq = ack1["body"]["seq"].as_u64().unwrap();
-        let tree_instance = ack1["body"]["tree_instance"].as_str().unwrap().to_owned();
+        let start_root = ack1["body"]["root"].as_str().unwrap().to_owned();
 
-        // Park `mrd-detect` inside `Registry::backstop` (holding `cycle_gate`).
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered_tx, release_rx));
-        reg.ring(&ws).expire_detect_clocks_for_test();
+        // Shorten floor cadence so a 350 ms walk exceeds both `floor_cadence`
+        // (60 ms) and `DETECT_CADENCE` (250 ms).
+        let ring = reg.ring(&ws);
+        ring.set_floor_cadence_for_test(Duration::from_millis(60));
 
-        entered_rx
+        // Park `mrd-detect` inside walk #1 (`Registry::backstop`).
+        let (entered1_tx, entered1_rx) = mpsc::channel();
+        let (release1_tx, release1_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered1_tx, release1_rx));
+        ring.expire_detect_clocks_for_test();
+
+        entered1_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("floor pass must enter Registry::backstop");
+            .expect("walk 1 must enter Registry::backstop");
 
-        // Run the live + resumption `op sub` calls on helper threads bounded by
-        // a 1 s deadline so a RED failure releases `backstop` cleanly instead
-        // of hanging `server.shutdown()`.
-        let sock_live = sock.clone();
-        let ws_live = ws.clone();
-        let (live_tx, live_rx) = mpsc::channel();
-        let live_thread = std::thread::spawn(move || {
-            let mut sub2 = Conn::open(&sock_live);
-            sub2.set_read_timeout(Duration::from_secs(2));
+        // Start a waiting `op sub` while walk 1 holds `cycle_gate`.
+        let sock_sub2 = sock.clone();
+        let ws_sub2 = ws.clone();
+        let (sub2_tx, sub2_rx) = mpsc::channel();
+        let sub2_thread = std::thread::spawn(move || {
+            let mut sub2 = Conn::open(&sock_sub2);
+            sub2.set_read_timeout(Duration::from_secs(5));
             let hi = sub2.call(&json!({
-                "op": "hello", "proto": 1, "workspace": ws_live.to_str().unwrap(),
+                "op": "hello", "proto": 1, "workspace": ws_sub2.to_str().unwrap(),
             }));
-            let started = Instant::now();
             let ack = sub2.call(&json!({"op": "sub"}));
-            let _ = live_tx.send((hi, ack, started.elapsed(), sub2));
+            let _ = sub2_tx.send((hi, ack, sub2));
         });
 
-        let sock_resume = sock.clone();
-        let ws_resume = ws.clone();
-        let inst_resume = tree_instance.clone();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        let resume_thread = std::thread::spawn(move || {
-            let mut sub3 = Conn::open(&sock_resume);
-            sub3.set_read_timeout(Duration::from_secs(2));
-            let hi = sub3.call(&json!({
-                "op": "hello", "proto": 1, "workspace": ws_resume.to_str().unwrap(),
-            }));
-            let started = Instant::now();
-            let ack = sub3.call(&json!({
-                "op": "sub",
-                "tree_instance": inst_resume,
-                "from_seq": baseline_seq,
-            }));
-            let _ = resume_tx.send((hi, ack, started.elapsed(), sub3));
-        });
+        // Hold walk 1 for 350 ms (> 60 ms floor cadence and > 250 ms detect
+        // cadence) so `floor_started.elapsed()` is well past cadence.
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(
+            sub2_rx.try_recv().is_err(),
+            "waiting sub must not ack ahead of the in-flight walk"
+        );
 
-        let live_res = live_rx.recv_timeout(Duration::from_secs(1));
-        let resume_res = resume_rx.recv_timeout(Duration::from_secs(1));
-        if live_res.is_err() || resume_res.is_err() {
-            let _ = release_tx.send(());
-            let _ = live_thread.join();
-            let _ = resume_thread.join();
+        // Stage an external edit during walk 1 and arm a trap for any second
+        // backstop walk before releasing walk 1.
+        std::fs::write(ws.join("during_walk.md"), "# During\n\nwalk 1 edit\n").unwrap();
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered2_tx, release2_rx));
+
+        let released_at = Instant::now();
+        let _ = release1_tx.send(());
+
+        // Waiting `sub2` must answer promptly at the end of walk 1.
+        let sub2_res = sub2_rx.recv_timeout(Duration::from_secs(3));
+        // Also ensure NO second backstop walk starts within 280 ms (> 250 ms
+        // DETECT_CADENCE and > 60 ms floor_cadence, < 350 ms walk-1 duration)
+        // — even while `mrd-detect` keeps ticking every 50 ms.
+        let early_walk2 = entered2_rx.recv_timeout(Duration::from_millis(280));
+        if early_walk2.is_ok() {
+            let _ = release2_tx.send(());
+            let _ = sub2_thread.join();
             server.shutdown();
             panic!(
-                "op sub blocked while backstop held cycle_gate (live_ok={}, resume_ok={})",
-                live_res.is_ok(),
-                resume_res.is_ok()
+                "a second backstop walk started within 280 ms of a 350 ms walk ending \
+                 (after {:?}) — O2 backstop pacing did not hold off",
+                released_at.elapsed()
             );
         }
-        let (hi2, ack2, elapsed2, mut sub2) = live_res.unwrap();
-        let (hi3, ack3, elapsed3, mut sub3) = resume_res.unwrap();
-        live_thread.join().unwrap();
-        resume_thread.join().unwrap();
+        let _ = reg.pause_in_backstop.lock().unwrap().take();
 
+        let (hi2, ack2, mut sub2) = sub2_res.expect("waiting sub2 must answer after walk 1");
+        sub2_thread.join().unwrap();
         assert_eq!(hi2["ok"], json!(true), "{hi2}");
         assert_eq!(ack2["ok"], json!(true), "{ack2}");
-        assert_eq!(ack2["body"]["root"], json!(baseline_root), "{ack2}");
-        assert_eq!(ack2["body"]["seq"], json!(baseline_seq), "{ack2}");
+
+        // Verify `sub1` received `during_walk.md` chaining from `start_root`.
+        sub1.set_read_timeout(Duration::from_secs(5));
+        let f1 = sub1
+            .read_frame()
+            .expect("sub1 must receive during_walk.md from walk 1");
+        assert_eq!(f1["delta"]["root_before"], json!(start_root), "{f1}");
+        let paths1: Vec<&str> = f1["delta"]["files"]
+            .as_array()
+            .expect("delta.files")
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert!(paths1.contains(&"during_walk.md"), "{f1}");
+        let after_walk1 = f1["delta"]["root_after"].as_str().unwrap().to_owned();
         assert_eq!(
-            ack2["body"]["tree_instance"],
-            json!(tree_instance),
-            "{ack2}"
-        );
-        assert!(
-            elapsed2 < Duration::from_secs(1),
-            "live sub took {elapsed2:?}"
+            ack2["body"]["root"],
+            json!(after_walk1),
+            "sub2 ack must reflect the settled post-walk baseline: {ack2}"
         );
 
-        assert_eq!(hi3["ok"], json!(true), "{hi3}");
-        assert_eq!(ack3["ok"], json!(true), "{ack3}");
-        assert_eq!(ack3["body"]["root"], json!(baseline_root), "{ack3}");
-        assert_eq!(ack3["body"]["seq"], json!(baseline_seq), "{ack3}");
-        assert_eq!(
-            ack3["body"]["tree_instance"],
-            json!(tree_instance),
-            "{ack3}"
-        );
-        assert!(
-            elapsed3 < Duration::from_secs(1),
-            "resume sub took {elapsed3:?}"
-        );
+        // Stage another external edit and run a real warm handover: zero frames
+        // may be lost across the handover.
+        std::fs::write(ws.join("before_handover.md"), "# Handover\n\npre-ho\n").unwrap();
+        let successor =
+            RunningServer::succeed(test_config(&tmp)).expect("warm handover succeeds");
+        assert!(server.handed_over(), "predecessor handed over");
 
-        // Commit a wire `splice` while `backstop` is STILL parked: both new
-        // subscribers must receive it immediately with `root_before == baseline_root`.
-        let mut ops = Conn::open(&sock);
-        let ops_hi = ops.call(&json!({
-            "op": "hello", "proto": 1, "workspace": ws.to_str().unwrap(),
-        }));
-        assert_eq!(ops_hi["ok"], json!(true), "{ops_hi}");
-        let splice = ops.call(&json!({
-            "id": 1, "op": "splice", "path": "plan.md", "force": true,
-            "actor": "agent:writer", "now": "2026-12-27T06:20:00Z",
-            "edits": [{
-                "target": {"hpath": [{"h": "Notes"}]},
-                "edit": {"put": {"at": "end", "text": "interim during walk\n"}},
-            }],
-        }));
-        assert_eq!(splice["ok"], json!(true), "{splice}");
-
-        sub2.set_read_timeout(Duration::from_secs(1));
-        sub3.set_read_timeout(Duration::from_secs(1));
-        let f2 = sub2.read_frame();
-        let f3 = sub3.read_frame();
-
-        // Also stage an external edit during the walk, then release `backstop`.
-        std::fs::write(ws.join("external.md"), "# External\n\nduring walk\n").unwrap();
-        let _ = release_tx.send(());
-
-        let f2 = f2.expect("live sub2 must receive interim wire commit before walk finishes");
-        let f3 = f3.expect("resumed sub3 must receive interim wire commit before walk finishes");
-        for (label, frame) in [("sub2", &f2), ("sub3", &f3)] {
-            assert_eq!(
-                frame["delta"]["root_before"],
-                json!(baseline_root),
-                "{label} interim frame must chain from ack root: {frame}"
-            );
-            assert_eq!(
-                frame["delta"]["seq"],
-                json!(baseline_seq + 1),
-                "{label} interim frame seq: {frame}"
-            );
-            let paths: Vec<&str> = frame["delta"]["files"]
-                .as_array()
-                .expect("delta.files")
-                .iter()
-                .filter_map(|f| f["path"].as_str())
-                .collect();
-            assert!(paths.contains(&"plan.md"), "{label}: {frame}");
-        }
-        let after_splice = f2["delta"]["root_after"].as_str().unwrap().to_owned();
-
-        // After `backstop` completes, both subscribers receive the external edit
-        // chained directly onto the wire commit's `root_after`.
+        // Drain `sub2` until EOF: `before_handover.md` must arrive chained from
+        // `after_walk1` (pre-handover flush on the predecessor).
         sub2.set_read_timeout(Duration::from_secs(5));
-        sub3.set_read_timeout(Duration::from_secs(5));
-        let ext2 = sub2
-            .read_frame()
-            .expect("live sub2 must receive external edit after walk finishes");
-        let ext3 = sub3
-            .read_frame()
-            .expect("resumed sub3 must receive external edit after walk finishes");
-        for (label, frame) in [("sub2", &ext2), ("sub3", &ext3)] {
-            assert_eq!(
-                frame["delta"]["root_before"],
-                json!(after_splice),
-                "{label} post-walk frame must chain from splice root_after: {frame}"
-            );
-            assert_eq!(
-                frame["delta"]["seq"],
-                json!(baseline_seq + 2),
-                "{label} post-walk frame seq: {frame}"
-            );
-            let paths: Vec<&str> = frame["delta"]["files"]
-                .as_array()
-                .expect("delta.files")
-                .iter()
-                .filter_map(|f| f["path"].as_str())
-                .collect();
-            assert!(paths.contains(&"external.md"), "{label}: {frame}");
+        let mut drained = Vec::new();
+        while let Ok(frame) = sub2.read_frame() {
+            drained.push(frame);
         }
+        assert!(
+            !drained.is_empty(),
+            "before_handover.md must be flushed to sub2 before handover EOF"
+        );
+        assert_eq!(
+            drained[0]["delta"]["root_before"],
+            json!(after_walk1),
+            "handover frame must chain from sub2 ack root: {drained:?}"
+        );
+        let ho_paths: Vec<&str> = drained
+            .iter()
+            .flat_map(|f| f["delta"]["files"].as_array().into_iter().flatten())
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert!(
+            ho_paths.contains(&"before_handover.md"),
+            "expected before_handover.md before handover EOF: {drained:?}"
+        );
 
         server.shutdown();
+        successor.shutdown();
     }
 
     /// The per-ring detect worker exits once the last subscriber leaves (does

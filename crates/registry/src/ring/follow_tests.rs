@@ -803,7 +803,7 @@ fn a_scope_that_moved_alone_moves_the_baseline() {
             {
                 let mut state = world.ring.state();
                 state.last_detect = None;
-                state.last_floor = Some(Instant::now());
+                state.next_floor_at = Some(Instant::now() + DETECT_FLOOR_CADENCE);
             }
             world.ring.detect(&world.root, &world.registry).unwrap();
         }),
