@@ -189,7 +189,13 @@ then a proof, and the write door, the priming cycle and the backstop cycle
 ask the barrier as they do on inotify. The named-document check of
 `merkle §6.7` does not run. A sentinel written before the source changed
 vouches nothing on the helper source, and each change of source collapses
-the barrier that was waiting across it.
+the barrier that was waiting across it. If writing the 8-byte serial fails
+or writes short, the engine shuts down and clears the helper stream
+immediately so a partial write cannot desynchronize 8-byte framing; the
+subscription ends and the feed returns to FSEvents (§5) until a later retry
+reconnects cleanly. A fence record whose payload is not 8 bytes, or whose
+serial is `0` or above the feed's highest issued barrier serial, is refused
+without advancing `cookie_seen` and ends the subscription.
 
 **What a write is, here.** The kernel raises a content event when the writer
 closes the file, and not before: a process that writes and holds the

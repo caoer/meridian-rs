@@ -345,10 +345,6 @@ pub(crate) struct WorkspaceFeed {
     /// ([`unwatched`]).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     unwatched: unwatched::Looks,
-    /// Serials this feed's cookie writes have minted ([`Self::cookie_barrier`]).
-    /// The next write carries `fetch_add + 1`; sightings max into
-    /// [`FeedState::cookie_seen`].
-    cookie_serial: AtomicU64,
     /// [`FeedStats::unproven`].
     unproven: AtomicU64,
     /// This feed's sentinel-name token ([`cookie_token`]): a sentinel whose
@@ -423,6 +419,10 @@ impl Drop for RearmGuard<'_> {
 struct FeedSync {
     state: Mutex<FeedState>,
     cookie: Condvar,
+    /// Serials this feed's cookie barriers have minted ([`WorkspaceFeed::cookie_barrier`]).
+    /// The next barrier carries `fetch_add(1, Release) + 1`; helper fence
+    /// sightings read this with `Acquire` and refuse any serial above it.
+    cookie_serial: AtomicU64,
     /// Flipped `true` when the watcher sees [`COOKIE_DIR`] itself removed or
     /// moved (`DELETE_SELF` / `MOVE_SELF`), so the next barrier re-arms even
     /// if the filesystem reuses `(st_dev, st_ino)`. Never set on a timeout: a
@@ -1316,6 +1316,7 @@ impl WorkspaceFeed {
                 ..FeedState::default()
             }),
             cookie: Condvar::new(),
+            cookie_serial: AtomicU64::new(0),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             cookie_watch_lost: AtomicBool::new(false),
             #[cfg(unix)]
@@ -1396,7 +1397,6 @@ impl WorkspaceFeed {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             unwatched: unwatched::Looks::default(),
             sync,
-            cookie_serial: AtomicU64::new(0),
             unproven: AtomicU64::new(0),
             cookie_token: token,
             helper: std::sync::OnceLock::new(),
@@ -1439,6 +1439,15 @@ impl WorkspaceFeed {
     pub(crate) fn set_helper_retry_after(&self, wait: Duration) {
         if let Some(link) = self.helper.get() {
             link.set_retry_after(wait);
+        }
+    }
+
+    /// Test seam: force the next `HelperLink::ask` to write only `n` bytes
+    /// (`1..=7`) and fail as a partial write.
+    #[cfg(test)]
+    pub(crate) fn inject_next_helper_ask_partial_bytes(&self, n: usize) {
+        if let Some(link) = self.helper.get() {
+            link.inject_next_ask_partial_bytes(n);
         }
     }
 
@@ -1661,7 +1670,7 @@ impl WorkspaceFeed {
             .sighting_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(SightingGate {
-            after: self.cookie_serial.load(Ordering::Relaxed),
+            after: self.sync.cookie_serial.load(Ordering::Acquire),
             announce,
             resume: resumed,
         });
@@ -2072,7 +2081,7 @@ impl WorkspaceFeed {
         let (attempt_budget, look_budget) = budgets;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = look_budget;
-        let serial = self.cookie_serial.fetch_add(1, Ordering::Relaxed) + 1;
+        let serial = self.sync.cookie_serial.fetch_add(1, Ordering::Release) + 1;
         // On the helper source the barrier is the helper's fence, and no
         // sentinel is written (`docs/fsevents-helper.md` §4). A source that
         // changes under the wait is a collapse, which answers `Unproven`.

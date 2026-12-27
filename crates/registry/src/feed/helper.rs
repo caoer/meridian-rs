@@ -22,6 +22,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -63,6 +64,10 @@ pub(super) struct HelperLink {
     stream: Mutex<Option<UnixStream>>,
     gate: Mutex<Gate>,
     wake: Condvar,
+    /// Test seam: when non-zero (`1..=7`), the next [`Self::ask`] writes only
+    /// that many bytes of the 8-byte serial and returns `WouldBlock`.
+    #[cfg(test)]
+    inject_partial_ask_bytes: std::sync::atomic::AtomicUsize,
 }
 
 /// The link thread's park.
@@ -97,6 +102,8 @@ impl HelperLink {
                 retry_after: RETRY_AFTER,
             }),
             wake: Condvar::new(),
+            #[cfg(test)]
+            inject_partial_ask_bytes: std::sync::atomic::AtomicUsize::new(0),
         });
         let theirs = Arc::clone(&link);
         let (settled, first_attempt) = std::sync::mpsc::channel();
@@ -111,12 +118,40 @@ impl HelperLink {
     /// Ask the helper for a fence that answers barrier `serial` (§3): the
     /// record that arrives once every event raised before now is ahead of it
     /// in this feed's stream. `false` when no subscription is open or the
-    /// request could not be written whole.
+    /// request could not be written whole; any failed or partial write shuts
+    /// down and clears the stream so the 8-byte framing cannot desync.
     pub(super) fn ask(&self, serial: u64) -> bool {
-        let stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
-        stream
-            .as_ref()
-            .is_some_and(|mut stream| stream.write_all(&serial.to_le_bytes()).is_ok())
+        let mut guard = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mut stream) = guard.as_ref() else {
+            return false;
+        };
+        let bytes = serial.to_le_bytes();
+        #[cfg(test)]
+        let partial = self.inject_partial_ask_bytes.swap(0, Ordering::AcqRel);
+        #[cfg(not(test))]
+        let partial = 0usize;
+        let wrote = if (1..bytes.len()).contains(&partial) {
+            let _ = stream.write_all(&bytes[..partial]);
+            false
+        } else {
+            stream.write_all(&bytes).is_ok()
+        };
+        if wrote {
+            return true;
+        }
+        // Any failed or partial write may have desynchronized the 8-byte
+        // serial framing on SOCK_STREAM. Shut down and drop the clone so the
+        // reader exits `subscription()` -> `leave_helper()` and reconnects on
+        // a fresh stream.
+        if let Some(stream) = guard.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_next_ask_partial_bytes(&self, n: usize) {
+        self.inject_partial_ask_bytes.store(n, Ordering::Release);
     }
 
     /// A write door found the feed on its stream: wake the link for another
@@ -241,8 +276,8 @@ impl HelperLink {
             };
             decoder.push(&buf[..n]);
             while let Some(record) = decoder.next_record() {
-                if !admit_record(sync, workspace, sentinel_prefix, &record) {
-                    return Some("a directory the kernel reports no events under");
+                if let Err(reason) = admit_record(sync, workspace, sentinel_prefix, &record) {
+                    return Some(reason);
                 }
             }
         }
@@ -284,46 +319,61 @@ fn trusted(socket: &Path) -> bool {
     std::fs::metadata(socket).is_ok_and(|meta| meta.uid() == 0 || meta.uid() == me)
 }
 
-/// Admit one helper record. `false` ends the subscription: the record shows
-/// a directory the kernel reports no events under.
+/// Admit one helper record. `Err(reason)` ends the subscription (for an
+/// ignored directory, or a malformed / out-of-range fence serial).
 fn admit_record(
     sync: &FeedSync,
     workspace: &Path,
     sentinel_prefix: &str,
     record: &wire::Record,
-) -> bool {
+) -> Result<(), &'static str> {
     if record.kind == fse::DROPPED {
         let mut s = sync.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.collapse_from(RescanCause::Overflow, "the fsevents helper");
         drop(s);
         sync.cookie.notify_all();
-        return true;
+        return Ok(());
     }
     if record.kind == fse::FENCE {
         // Every event raised before the request for this serial is admitted
         // above, or a loss record collapsed the set: the barrier's proof.
-        if let Ok(serial) = <[u8; 8]>::try_from(record.path.as_slice()) {
-            let mut s = sync.state.lock().unwrap_or_else(PoisonError::into_inner);
-            s.cookie_seen = s.cookie_seen.max(u64::from_le_bytes(serial));
-            drop(s);
-            sync.cookie.notify_all();
+        let Ok(bytes) = <[u8; 8]>::try_from(record.path.as_slice()) else {
+            timing::say!(
+                "feed: {} received malformed fence payload ({} bytes) from helper; dropping subscription",
+                workspace.display(),
+                record.path.len()
+            );
+            return Err("a malformed fence record from the helper");
+        };
+        let serial = u64::from_le_bytes(bytes);
+        let issued = sync.cookie_serial.load(Ordering::Acquire);
+        if serial == 0 || serial > issued {
+            timing::say!(
+                "feed: {} refused fence serial {serial} above issued {issued}; dropping subscription",
+                workspace.display(),
+            );
+            return Err("a fence serial above any issued barrier");
         }
-        return true;
+        let mut s = sync.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.cookie_seen = s.cookie_seen.max(serial);
+        drop(s);
+        sync.cookie.notify_all();
+        return Ok(());
     }
     let rel = Path::new(std::ffi::OsStr::from_bytes(&record.path));
     if rel.as_os_str().is_empty() {
-        return true;
+        return Ok(());
     }
     let hideable = hideable_prefix(rel);
     if hideable && rel.components().any(|c| c.as_os_str() == IGNORED_DIR) {
-        return false;
+        return Err("a directory the kernel reports no events under");
     }
     let abs = workspace.join(rel);
     let whole_directory = hideable
         && matches!(record.kind, fse::RENAME | fse::CLONE)
         && (record.node == wire::Node::Dir || abs.is_dir());
     if whole_directory && !matches!(holds_ignored_dir(&abs, Some(WHOLE_DIR_CAP)), Some(false)) {
-        return false;
+        return Err("a directory the kernel reports no events under");
     }
     let kind = event_kind(record, &abs);
     let hints = EventHints {
@@ -338,7 +388,7 @@ fn admit_record(
     if doubt {
         sync.cookie.notify_all();
     }
-    true
+    Ok(())
 }
 
 /// The watcher event kind a helper record stands for, so both sources reach
@@ -411,6 +461,8 @@ pub(crate) mod fake {
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -424,6 +476,7 @@ pub(crate) mod fake {
         pub(crate) socket: PathBuf,
         queue: mpsc::Sender<Vec<u8>>,
         hang_up: mpsc::Sender<()>,
+        drop_fences: Arc<AtomicBool>,
     }
 
     impl FakeHelper {
@@ -432,6 +485,8 @@ pub(crate) mod fake {
             let listener = UnixListener::bind(&socket).unwrap();
             let (queue, queued) = mpsc::channel::<Vec<u8>>();
             let (hang_up, ended) = mpsc::channel::<()>();
+            let drop_fences = Arc::new(AtomicBool::new(false));
+            let drop_fences_bg = Arc::clone(&drop_fences);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { return };
@@ -457,8 +512,10 @@ pub(crate) mod fake {
                         let mut out: Vec<u8> = queued.try_iter().flatten().collect();
                         let (serials, _) = asked.as_chunks::<8>();
                         let whole = serials.len() * 8;
-                        for serial in serials {
-                            wire::encode(fse::FENCE, wire::Node::Unknown, serial, &mut out);
+                        if !drop_fences_bg.load(Ordering::Relaxed) {
+                            for serial in serials {
+                                wire::encode(fse::FENCE, wire::Node::Unknown, serial, &mut out);
+                            }
                         }
                         asked.drain(..whole);
                         if !out.is_empty() && stream.write_all(&out).is_err() {
@@ -471,7 +528,14 @@ pub(crate) mod fake {
                 socket,
                 queue,
                 hang_up,
+                drop_fences,
             }
+        }
+
+        /// Simulate a wedged helper: keep the subscription socket open
+        /// (`on_helper() == true`), but silently drop incoming fence requests.
+        pub(crate) fn set_drop_fences(&self, drop: bool) {
+            self.drop_fences.store(drop, Ordering::Relaxed);
         }
 
         /// End the open subscription; the next one is accepted.
@@ -483,6 +547,18 @@ pub(crate) mod fake {
         pub(crate) fn send(&self, kind: u8, node: wire::Node, rel: &str) {
             let mut out = Vec::new();
             wire::encode(kind, node, rel.as_bytes(), &mut out);
+            self.queue.send(out).unwrap();
+        }
+
+        /// Queue a raw `fse::FENCE` record carrying `serial` (8-byte LE).
+        pub(crate) fn send_fence(&self, serial: u64) {
+            let mut out = Vec::new();
+            wire::encode(
+                fse::FENCE,
+                wire::Node::Unknown,
+                &serial.to_le_bytes(),
+                &mut out,
+            );
             self.queue.send(out).unwrap();
         }
     }
@@ -617,5 +693,101 @@ mod tests {
         until("the moved-in directory to end the subscription", || {
             !feed.on_helper()
         });
+    }
+
+    /// A 3-byte partial write in `HelperLink::ask` must shut down and clear
+    /// the stream immediately (leaving the helper and collapsing to a floor
+    /// pass) so subsequent barriers cannot desync 8-byte serial framing.
+    #[test]
+    fn a_partial_3_byte_ask_write_tears_down_stream_and_never_desyncs_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let helper = FakeHelper::start(dir.path());
+        let feed = feed_on_helper(&root, &helper);
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+
+        assert_eq!(feed.cookie_barrier(&root, WAIT), CookieOutcome::Seen);
+        let seen_before = feed.sync.state.lock().unwrap().cookie_seen;
+        assert_eq!(seen_before, 1);
+
+        // Inject a 3-byte partial write on the next ask: 3 bytes of serial 2
+        // land on the wire, then write_all fails.
+        feed.inject_next_helper_ask_partial_bytes(3);
+        assert_eq!(feed.cookie_barrier(&root, WAIT), CookieOutcome::Unproven);
+
+        // The failed/partial write must tear down the subscription promptly.
+        until("partial ask write to drop helper subscription", || {
+            !feed.on_helper()
+        });
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+        assert_eq!(
+            feed.sync.state.lock().unwrap().cookie_seen,
+            seen_before,
+            "partial ask write must not advance cookie_seen"
+        );
+
+        // Reconnect on a fresh stream, wedge the helper, and verify barriers
+        // do not false-vouch (no desynced huge serial leaked into cookie_seen).
+        feed.set_helper_retry_after(Duration::ZERO);
+        until("retry to reconnect on a clean stream", || {
+            feed.retry_helper();
+            feed.on_helper()
+        });
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+        helper.set_drop_fences(true);
+        assert_eq!(
+            feed.cookie_barrier(&root, Duration::from_millis(50)),
+            CookieOutcome::Unproven,
+            "reconnected wedged helper must not false-vouch after prior partial write"
+        );
+        helper.set_drop_fences(false);
+        feed.sync.state.lock().unwrap().cookie_timeout_at = None;
+        assert_eq!(feed.take(), Pending::All(RescanCause::CookieTimeout));
+        assert_eq!(feed.cookie_barrier(&root, WAIT), CookieOutcome::Seen);
+    }
+
+    /// A `FENCE` record carrying a serial above the feed's highest issued
+    /// `cookie_serial` (a serial from the future, e.g. from framing desync)
+    /// must be refused without advancing `cookie_seen` and end the
+    /// subscription.
+    #[test]
+    fn a_future_fence_serial_is_refused_without_advancing_cookie_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let helper = FakeHelper::start(dir.path());
+        let feed = feed_on_helper(&root, &helper);
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+
+        assert_eq!(feed.cookie_barrier(&root, WAIT), CookieOutcome::Seen);
+        let seen_before = feed.sync.state.lock().unwrap().cookie_seen;
+        assert_eq!(seen_before, 1);
+
+        // Inject a fence serial from the future (far above issued serial 1).
+        helper.send_fence(u64::from(u32::MAX));
+        until("future fence serial to drop helper subscription", || {
+            !feed.on_helper()
+        });
+        assert_eq!(
+            feed.sync.state.lock().unwrap().cookie_seen,
+            seen_before,
+            "future fence serial must never advance cookie_seen"
+        );
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+
+        // Reconnect and confirm a wedged helper does not false-vouch.
+        feed.set_helper_retry_after(Duration::ZERO);
+        until("retry to reconnect after future fence refusal", || {
+            feed.retry_helper();
+            feed.on_helper()
+        });
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+        helper.set_drop_fences(true);
+        assert_eq!(
+            feed.cookie_barrier(&root, Duration::from_millis(50)),
+            CookieOutcome::Unproven,
+            "future fence must not permanently vouch subsequent barriers"
+        );
     }
 }
