@@ -2125,6 +2125,7 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `rings.wait` | `Registry::patched_cache_within` | waiting for the registry's workspace-rings map mutex during a memo borrow |
 | `memo.stamps` | `Registry::patched_cache_within` | binding or unbinding the memo's §6.3 stamp plane against the workspace ring epoch |
 | `ring.state.wait` | `WorkspaceRing::state` | waiting for a workspace ring's state mutex (held across watcher reconcile and delta classification) |
+| `ring.cycle_gate.wait` | `WorkspaceRing::lock_cycle_gate`, `WorkspaceRing::acquire_flush_gate` | waiting for a workspace ring's cycle single-flight mutex (`cycle_gate`, held across initial priming, detection cycles, and handover flushes) |
 | `cookie.wait` | `feed::WorkspaceFeed` barrier | the §6.4 cookie barrier: the wait for the watcher to deliver the sentinel event, at most `DOOR_COOKIE_TIMEOUT` (2 s) on the read plane |
 | `feed.unwatched` | `feed::WorkspaceFeed` barrier | the look at the directories no kernel watch covers, after the cookie came back (merkle-spec §6.4, the unwatched subtree): one listing per directory and one `stat` per file under them, or the wait for an in-flight look, both bounded by the barrier's deadline. Absent while every directory is watched |
 | `currency.floor.wait` | `Registry::currency_floor_pass` | waiting for a coalesced currency-floor sweep wave instead of launching a redundant stat sweep |

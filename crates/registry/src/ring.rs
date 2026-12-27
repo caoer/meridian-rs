@@ -108,7 +108,10 @@ pub struct WorkspaceRing {
     /// flight means this cadence's work is already being done, so the caller
     /// skips instead of starting a duplicate (the incident shape: N
     /// subscriber threads × one full-tree re-digest each, continuously).
-    /// `prime` blocks on it — a subscribe must observe a baseline, not skip.
+    /// `prime` try-locks it first: if another cycle (e.g. a long whole-tree
+    /// backstop walk) holds it and the ring is already primed, `prime` answers
+    /// immediately from `state` without waiting; only an unprimed `prime`
+    /// blocks on `cycle_gate` so the initial baseline is established once.
     /// The SHARED registry memo is the one currency instrument on the watch
     /// plane too (§6.7).
     cycle_gate: Mutex<()>,
@@ -858,6 +861,17 @@ impl WorkspaceRing {
         self.state().watch.root().cloned()
     }
 
+    fn lock_cycle_gate(&self) -> MutexGuard<'_, ()> {
+        // The wait is the slow-op ledger's `ring.cycle_gate.wait` phase.
+        let wait = timing::op::phase("ring.cycle_gate.wait");
+        let guard = self
+            .cycle_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        wait.stop();
+        guard
+    }
+
     #[cfg(test)]
     pub(crate) fn lock_cycle_gate_for_test(&self) -> MutexGuard<'_, ()> {
         self.cycle_gate
@@ -866,12 +880,20 @@ impl WorkspaceRing {
     }
 
     fn acquire_flush_gate(&self, deadline: Instant) -> Result<MutexGuard<'_, ()>, Box<ErrorBody>> {
+        let wait = timing::op::phase("ring.cycle_gate.wait");
         loop {
             match self.cycle_gate.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Ok(guard) => {
+                    wait.stop();
+                    return Ok(guard);
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    wait.stop();
+                    return Ok(e.into_inner());
+                }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
+                        wait.stop();
                         let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
                         busy.message = Some(
                             "watch detect cycle stayed in flight past pre-handover flush deadline"
@@ -1589,10 +1611,7 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
     ) -> Result<UnquiescedPrep, Box<ErrorBody>> {
-        let _flight = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _flight = self.lock_cycle_gate();
         if self.state().watch.root().is_none() {
             return Ok(UnquiescedPrep::Unprimed);
         }
@@ -2195,10 +2214,7 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
     ) -> Result<Root, Box<ErrorBody>> {
-        let _flight = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _flight = self.lock_cycle_gate();
         if let Some(root) = self.state().watch.root().cloned() {
             return Ok(root);
         }
@@ -2285,10 +2301,7 @@ impl WorkspaceRing {
         expected: Option<&Root>,
         budget: Duration,
     ) -> Result<SyncOutcome, Box<ErrorBody>> {
-        let _flight = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _flight = self.lock_cycle_gate();
         if let Some(exp) = expected
             && self.state().watch.root() == Some(exp)
         {
@@ -2639,12 +2652,39 @@ impl WorkspaceRing {
         self.cycle_unless(ws_root, registry, floor_due, &pause)
     }
 
+    /// Current settled `(root, seq)` anchor of an already-primed ring, read
+    /// atomically under ONE `ring.state` lock: `(root_before, seq - 1)` ahead
+    /// of the first open hole, else `(watch.root, ring.seq)`. Returns `None`
+    /// while the ring is still unprimed.
+    fn primed_anchor(&self) -> Option<(Root, u64)> {
+        let state = self.state();
+        let watch_root = state.watch.root()?;
+        let (root, seq) = state
+            .ring
+            .first_open()
+            .map_or((watch_root, state.ring.seq()), |(seq, root)| {
+                (root, seq - 1)
+            });
+        Some((root.clone(), seq))
+    }
+
     /// Establish baseline and return the settled `(root, tip seq)` — at
     /// subscribe time, before the ack is written.
     ///
     /// First reconcile of an unprimed `WatchState` emits nothing (adopts world
     /// as baseline). Ack-then-prime would swallow edits between; the §4.7 ack
     /// root must be that baseline so the first frame's `root_before` matches.
+    ///
+    /// Once the ring is already primed and another cycle (such as a long
+    /// whole-tree backstop walk in `mrd-detect`) holds `cycle_gate`, its
+    /// settled `(root, seq)` pair is already anchored under the flock and is
+    /// returned immediately under `ring.state` without waiting for the walk.
+    /// When `cycle_gate` is free, `prime` still runs the non-floor vouched
+    /// cycle (`force_floor = false`, never a whole-tree walk) so an idle
+    /// post-handover successor ring catches Window B edits before returning.
+    /// Any interim wire commits or external edits discovered by the in-flight
+    /// or subsequent detection pass deliver as push frames starting after
+    /// `seq`.
     ///
     /// The pair is read under ONE state lock: the tip seq belongs to the same
     /// instant as the baseline root, so a live `sub` anchored at the acked
@@ -2670,33 +2710,41 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
     ) -> Result<(Root, u64), Box<ErrorBody>> {
-        // Blocking, not try: a subscribe must observe a baseline. Bounded by
-        // one in-flight cycle; before single-flight it would have run its own
-        // concurrent fold instead.
-        let _flight = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _flight = match self.cycle_gate.try_lock() {
+            Ok(flight) => flight,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Another cycle (e.g. a long whole-tree backstop walk) holds
+                // `cycle_gate`. If this ring is already primed, answer at once
+                // from its settled `(root, seq)` anchor rather than blocking
+                // `op sub` behind the walk.
+                if let Some(pair) = self.primed_anchor() {
+                    return Ok(pair);
+                }
+                // Blocking, not try: an unprimed subscribe must observe a
+                // baseline. Bounded by one in-flight cycle; before
+                // single-flight it would have run its own concurrent fold
+                // instead.
+                let flight = self.lock_cycle_gate();
+                if let Some(pair) = self.primed_anchor() {
+                    return Ok(pair);
+                }
+                flight
+            }
+        };
         let was_unprimed = self.state().watch.root().is_none();
         self.cycle(ws_root, registry, false)?;
-        let state = self.state();
         // No root: the priming cycle lost the flock for the whole budget, so
         // no baseline exists, and none is invented.
-        let pair = state
-            .ring
-            .first_open()
-            .map(|(seq, root)| (root, seq - 1))
-            .or_else(|| Some((state.watch.root()?, state.ring.seq())))
-            .map(|(root, seq)| (root.clone(), seq))
-            .ok_or_else(|| {
-                let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                busy.message = Some(format!(
-                    "a writer held .meridian/write.lock past this subscribe's {:?} priming \
+        let pair = self.primed_anchor().ok_or_else(|| {
+            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            busy.message = Some(format!(
+                "a writer held .meridian/write.lock past this subscribe's {:?} priming \
                  budget — no baseline was observed and nothing was acked; transient, retry",
-                    self.prime_budget
-                ));
-                Box::new(busy)
-            })?;
+                self.prime_budget
+            ));
+            Box::new(busy)
+        })?;
         if was_unprimed {
             // An initially unprimed subscribe establishes the epoch's first
             // baseline at `seq`; frames numbered before it predate any
@@ -6454,6 +6502,98 @@ mod tests {
         assert!(
             wait_us >= 15_000,
             "ring.state.wait={wait_us} us did not capture the 30 ms hold: {rendered}"
+        );
+    }
+
+    /// Any served op that blocks on `cycle_gate` (e.g. an unprimed `sub`
+    /// waiting on another cycle) charges `ring.cycle_gate.wait` onto its
+    /// slow-op ledger so long waits never render as near-0 phases.
+    #[test]
+    fn ring_cycle_gate_wait_is_charged_to_the_slow_op_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n")]);
+        let reg = registry_in(tmp.path());
+        let ring = Arc::new(WorkspaceRing::new(&ws));
+
+        let (held_tx, held_rx) = mpsc::channel();
+        let holder_ring = Arc::clone(&ring);
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_ring.lock_cycle_gate_for_test();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        });
+        held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let ledger = timing::op::begin();
+        let _ = ring.prime(&ws, &reg).unwrap();
+        let rendered = ledger.render();
+        holder.join().unwrap();
+
+        let wait_us: u64 = rendered
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("ring.cycle_gate.wait="))
+            .and_then(|v| v.split('x').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("expected ring.cycle_gate.wait in ledger: {rendered}"));
+        assert!(
+            wait_us >= 15_000,
+            "ring.cycle_gate.wait={wait_us} us did not capture the 30 ms hold: {rendered}"
+        );
+    }
+
+    /// Once a workspace ring is already primed, `prime()` must answer
+    /// immediately with the ring's current settled `(root, seq)` pair (or
+    /// `(root_before, seq - 1)` ahead of the first open hole) without blocking
+    /// on `cycle_gate` while a long detection walk holds it.
+    #[test]
+    fn prime_on_already_primed_ring_returns_immediately_while_cycle_gate_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n\nv1\n")]);
+        let reg = Arc::new(registry_in(tmp.path()));
+        let ring = Arc::new(WorkspaceRing::new(&ws));
+        let (baseline, seq0) = ring.prime(&ws, &reg).unwrap();
+
+        // Hold `cycle_gate` as an in-flight `mrd-detect` whole-tree walk does.
+        let gate = ring.lock_cycle_gate_for_test();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let ring_bg = Arc::clone(&ring);
+        let reg_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let handle = std::thread::spawn(move || {
+            let pair = ring_bg.prime(&ws_bg, &reg_bg).unwrap();
+            let _ = done_tx.send(pair);
+        });
+
+        let got = done_rx.recv_timeout(Duration::from_secs(1));
+        drop(gate);
+        handle.join().unwrap();
+        assert_eq!(
+            got.expect("already-primed ring.prime() must not block on cycle_gate"),
+            (baseline.clone(), seq0)
+        );
+
+        // With an open hole on the ring and `cycle_gate` held, `prime()` must
+        // still return immediately anchored ahead of the open hole (`seq - 1`,
+        // `root_before`) so the hole and every subsequent frame deliver cleanly.
+        let next_root = Root("b3a:after-hole".to_owned());
+        let hole_seq = ring.state().ring.reserve(baseline.clone(), next_root);
+        let gate = ring.lock_cycle_gate_for_test();
+        let (hole_tx, hole_rx) = mpsc::channel();
+        let ring_bg = Arc::clone(&ring);
+        let reg_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let handle = std::thread::spawn(move || {
+            let pair = ring_bg.prime(&ws_bg, &reg_bg).unwrap();
+            let _ = hole_tx.send(pair);
+        });
+        let got_hole = hole_rx.recv_timeout(Duration::from_secs(1));
+        drop(gate);
+        handle.join().unwrap();
+        assert_eq!(
+            got_hole
+                .expect("already-primed ring.prime() with open hole must not block on cycle_gate"),
+            (baseline, hole_seq - 1)
         );
     }
 
