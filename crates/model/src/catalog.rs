@@ -33,14 +33,6 @@ pub trait DocumentCatalog: Debug {
     fn revision(&self, path: &str) -> Option<&NodeRev>;
     /// The complete name/alias index, independent of body residency.
     fn index(&self) -> &CorpusIndex;
-    /// Declared normalized `secondary:` prefixes for this generation.
-    ///
-    /// Read before the no-op check in `SqlStore::sync_catalog_at`; catalogs
-    /// that build [`CorpusIndex`] lazily override this so an unchanged sync
-    /// does not construct the name index.
-    fn secondary_prefixes(&self) -> Cow<'_, [String]> {
-        Cow::Borrowed(self.index().secondary_prefixes())
-    }
     /// Every mount root the members' wikilink and embed targets address: the
     /// union of each member's [`link_roots`], a descriptor fact fixed when
     /// that member was parsed. Answering pins no body, so a cold or
@@ -337,7 +329,6 @@ pub fn ambient_link_bloom(doc: &Document) -> LinkBloom {
 pub struct EagerCatalog<'a> {
     docs: Cow<'a, Docs>,
     index: OnceLock<CorpusIndex>,
-    secondary_prefixes: Option<Vec<String>>,
 }
 impl<'a> EagerCatalog<'a> {
     #[must_use]
@@ -345,17 +336,7 @@ impl<'a> EagerCatalog<'a> {
         Self {
             docs: Cow::Borrowed(docs),
             index: OnceLock::new(),
-            secondary_prefixes: None,
         }
-    }
-    /// Attach explicit normalized `secondary:` prefixes from the workspace
-    /// domain (required when `meridian/domain.md` is self-ignored or legacy
-    /// `mdfs_config.yaml` is in use). An explicit empty slice overrides any
-    /// `meridian/domain.md` entry in `docs`.
-    #[must_use]
-    pub fn with_secondary_prefixes(mut self, prefixes: &[String]) -> Self {
-        self.secondary_prefixes = Some(crate::normalize_secondary_prefixes(prefixes));
-        self
     }
     /// The documents this catalog serves.
     #[must_use]
@@ -370,7 +351,6 @@ impl EagerCatalog<'static> {
         Self {
             docs: Cow::Owned(docs),
             index: OnceLock::new(),
-            secondary_prefixes: None,
         }
     }
 }
@@ -404,23 +384,8 @@ impl DocumentCatalog for EagerCatalog<'_> {
             for (path, doc) in self.docs() {
                 index.insert(path, doc);
             }
-            if let Some(prefixes) = &self.secondary_prefixes {
-                index.set_secondary_prefixes(prefixes);
-            }
             index
         })
-    }
-    fn secondary_prefixes(&self) -> Cow<'_, [String]> {
-        if let Some(prefixes) = &self.secondary_prefixes {
-            return Cow::Borrowed(prefixes.as_slice());
-        }
-        if let Some(index) = self.index.get() {
-            return Cow::Borrowed(index.secondary_prefixes());
-        }
-        match self.docs.get(crate::DOMAIN_CONFIG_PATH) {
-            Some(doc) => Cow::Owned(crate::secondary_prefixes_from_doc(doc)),
-            None => Cow::Borrowed(&[]),
-        }
     }
     fn link_roots(&self) -> BTreeSet<MountName> {
         self.docs.values().flat_map(|doc| link_roots(doc)).collect()
@@ -436,9 +401,8 @@ pub trait NameCorpus: Debug {
     fn contains(&self, root: Option<&MountName>, path: &str) -> bool;
     fn root_index(&self, root: &MountName) -> Option<&CorpusIndex>;
     /// The content fingerprint of mounted root `root`, when known. Two
-    /// generations of `root` with the same fingerprint and identical
-    /// `root_index(root).secondary_prefixes()` have identical membership and
-    /// name-resolution outcomes.
+    /// generations of `root` with the same fingerprint have identical
+    /// membership and name indexes.
     fn root_fingerprint(&self, _root: &MountName) -> Option<&str> {
         None
     }

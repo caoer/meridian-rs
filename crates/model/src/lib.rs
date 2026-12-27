@@ -2826,14 +2826,11 @@ impl Candidates {
 ///
 /// Houses the vault name/alias index the walk plane's stage 1 needs
 /// (`getFirstLinkpathDest` parity, contract §4.5): file basename → paths and
-/// frontmatter alias → paths, both lowercased (stage 1 is case-insensitive),
-/// plus optional normalized secondary-place prefixes declared in
-/// [`DOMAIN_CONFIG_PATH`] whose candidates yield to any candidate outside them.
+/// frontmatter alias → paths, both lowercased (stage 1 is case-insensitive).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CorpusIndex {
     by_basename: NameTable,
     by_alias: NameTable,
-    secondary_prefixes: Option<Arc<Vec<String>>>,
 }
 
 impl CorpusIndex {
@@ -2841,119 +2838,6 @@ impl CorpusIndex {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Declared secondary-place prefixes (each normalized with a trailing `/`,
-    /// sorted and deduplicated). Candidates under any prefix here yield to a
-    /// candidate outside all of them during stage-1 link/ref resolution.
-    #[must_use]
-    pub fn secondary_prefixes(&self) -> &[String] {
-        self.secondary_prefixes
-            .as_deref()
-            .map_or(&[], Vec::as_slice)
-    }
-
-    /// Set the secondary-place prefixes for this index.
-    pub fn set_secondary_prefixes(&mut self, prefixes: &[String]) {
-        let normalized = normalize_secondary_prefixes(prefixes);
-        if normalized.is_empty() {
-            self.secondary_prefixes = None;
-        } else if self.secondary_prefixes() != normalized.as_slice() {
-            self.secondary_prefixes = Some(Arc::new(normalized));
-        }
-    }
-
-    /// Return this index with the given secondary-place prefixes applied.
-    #[must_use]
-    pub fn with_secondary_prefixes<I, S>(mut self, prefixes: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let normalized = normalize_secondary_prefixes(prefixes);
-        self.secondary_prefixes = (!normalized.is_empty()).then(|| Arc::new(normalized));
-        self
-    }
-
-    fn is_secondary(&self, path: &str) -> bool {
-        self.secondary_prefixes
-            .as_deref()
-            .is_some_and(|prefixes| prefixes.iter().any(|p| path.starts_with(p.as_str())))
-    }
-
-    fn apply_secondary_yield<'a>(&self, raw: Cow<'a, [String]>) -> Cow<'a, [String]> {
-        if raw.len() <= 1 || self.secondary_prefixes.is_none() {
-            return raw;
-        }
-        if !raw.iter().any(|p| self.is_secondary(p)) {
-            return raw;
-        }
-        if !raw.iter().any(|p| !self.is_secondary(p)) {
-            return raw;
-        }
-        Cow::Owned(
-            raw.iter()
-                .filter(|p| !self.is_secondary(p))
-                .cloned()
-                .collect(),
-        )
-    }
-
-    /// Lowercased name and alias keys whose stage-1 candidate set changes when
-    /// `secondary:` moves from `old_secondary` to `new_secondary`.
-    ///
-    /// Only buckets with at least two candidates (`Candidates::Many`) whose
-    /// surviving subset under `apply_secondary_yield` differs between
-    /// `old_secondary` and `new_secondary` are emitted; single-candidate and
-    /// homogeneous buckets are skipped so toggling `secondary:` on a large
-    /// archive reprojects only colliding targets.
-    #[must_use]
-    pub fn secondary_toggle_affected_keys(
-        &self,
-        old_secondary: &[String],
-        new_secondary: &[String],
-    ) -> std::collections::BTreeSet<String> {
-        let mut out = std::collections::BTreeSet::new();
-        if old_secondary == new_secondary {
-            return out;
-        }
-        let is_sec =
-            |path: &str, prefixes: &[String]| prefixes.iter().any(|p| path.starts_with(p.as_str()));
-        let mut check_table = |table: &NameTable| {
-            for (key, candidates) in table {
-                let Candidates::Many(paths) = candidates else {
-                    continue;
-                };
-                if paths.len() <= 1 {
-                    continue;
-                }
-                let old_any_sec = paths.iter().any(|p| is_sec(p, old_secondary));
-                let old_mixed = old_any_sec && paths.iter().any(|p| !is_sec(p, old_secondary));
-                let new_any_sec = paths.iter().any(|p| is_sec(p, new_secondary));
-                let new_mixed = new_any_sec && paths.iter().any(|p| !is_sec(p, new_secondary));
-                if !old_mixed && !new_mixed {
-                    continue;
-                }
-                let changed = paths.iter().any(|p| {
-                    let old_drop = old_mixed && is_sec(p, old_secondary);
-                    let new_drop = new_mixed && is_sec(p, new_secondary);
-                    old_drop != new_drop
-                });
-                if changed {
-                    out.insert(key.clone());
-                }
-            }
-        };
-        check_table(&self.by_basename);
-        check_table(&self.by_alias);
-        out
-    }
-
-    fn secondary_isolated_heap_bytes(&self) -> usize {
-        self.secondary_prefixes.as_ref().map_or(0, |prefixes| {
-            allocation::arc_bytes::<Vec<String>>()
-                .saturating_add(allocation::strings_bytes(prefixes, prefixes.capacity()))
-        })
     }
 
     /// Heap owned by this index in isolation.
@@ -2965,7 +2849,6 @@ impl CorpusIndex {
                 self.by_alias
                     .heap_bytes_isolated(String::capacity, Candidates::isolated_heap_bytes),
             )
-            .saturating_add(self.secondary_isolated_heap_bytes())
     }
 
     /// Heap that this index adds beyond `prior` indexes (merkle-spec §6.4),
@@ -2981,18 +2864,6 @@ impl CorpusIndex {
         }
         let prior_basenames: Vec<&NameTable> = prior.iter().map(|idx| &idx.by_basename).collect();
         let prior_aliases: Vec<&NameTable> = prior.iter().map(|idx| &idx.by_alias).collect();
-        let secondary_delta = match &self.secondary_prefixes {
-            Some(prefixes)
-                if !prior.iter().any(|p| {
-                    p.secondary_prefixes
-                        .as_ref()
-                        .is_some_and(|other| Arc::ptr_eq(prefixes, other))
-                }) =>
-            {
-                self.secondary_isolated_heap_bytes()
-            }
-            _ => 0,
-        };
         self.by_basename
             .heap_bytes_delta(
                 &prior_basenames,
@@ -3006,18 +2877,13 @@ impl CorpusIndex {
                 Candidates::isolated_heap_bytes,
                 Candidates::shares_heap_with,
             ))
-            .saturating_add(secondary_delta)
     }
 
     /// Heap that this index adds to the generations already counted.
     pub fn shared_heap_bytes(&self, seen: &mut allocation::Seen) -> usize {
-        let secondary = match &self.secondary_prefixes {
-            Some(prefixes) if seen.first(prefixes) => self.secondary_isolated_heap_bytes(),
-            _ => 0,
-        };
         [&self.by_basename, &self.by_alias]
             .into_iter()
-            .fold(secondary, |sum, map| {
+            .fold(0usize, |sum, map| {
                 sum.saturating_add(map.heap_bytes(seen, String::capacity, Candidates::heap_bytes))
             })
     }
@@ -3044,7 +2910,6 @@ impl CorpusIndex {
         Self {
             by_basename: build_name_table(by_basename),
             by_alias: build_name_table(by_alias),
-            secondary_prefixes: None,
         }
     }
 
@@ -3055,9 +2920,6 @@ impl CorpusIndex {
         for alias in doc_aliases(doc) {
             add_to(&mut self.by_alias, alias, path, push_unique);
         }
-        if path == DOMAIN_CONFIG_PATH {
-            self.set_secondary_prefixes(&secondary_prefixes_from_doc(doc));
-        }
     }
 
     /// Index one document at the position a from-scratch build gives it: a
@@ -3067,9 +2929,6 @@ impl CorpusIndex {
     /// (merkle-spec §6.8), so the patched index equals the from-scratch one.
     pub fn insert_ordered(&mut self, path: &str, doc: &Document) {
         self.insert_ordered_aliases(path, &doc_aliases(doc));
-        if path == DOMAIN_CONFIG_PATH {
-            self.set_secondary_prefixes(&secondary_prefixes_from_doc(doc));
-        }
     }
 
     /// [`Self::insert_ordered`] from already-extracted aliases
@@ -3107,9 +2966,6 @@ impl CorpusIndex {
     /// from-scratch build over the remaining documents would never mint it.
     pub fn remove(&mut self, path: &str, doc: &Document) {
         self.remove_aliases(path, &doc_aliases(doc));
-        if path == DOMAIN_CONFIG_PATH {
-            self.secondary_prefixes = None;
-        }
     }
 
     /// [`remove`](Self::remove) by the aliases `path`'s document was indexed
@@ -3203,7 +3059,7 @@ impl CorpusIndex {
                     .cloned()
                     .collect();
                 if !narrowed.is_empty() {
-                    return self.apply_secondary_yield(Cow::Owned(narrowed));
+                    return Cow::Owned(narrowed);
                 }
             }
             self.by_alias.get(&key)
@@ -3212,8 +3068,7 @@ impl CorpusIndex {
                 .get(base)
                 .or_else(|| self.by_alias.get(&key))
         };
-        let raw = bucket.map_or(Cow::Borrowed(NONE), |paths| Cow::Borrowed(paths.as_slice()));
-        self.apply_secondary_yield(raw)
+        bucket.map_or(Cow::Borrowed(NONE), |paths| Cow::Borrowed(paths.as_slice()))
     }
 
     /// Sole address owner: resolve a ref spelling (`meridian-lock` ref,
@@ -3285,10 +3140,8 @@ impl CorpusIndex {
         }
 
         // Three rules on the target root only (C-2: no ambient fallback). Miss ⇒
-        // file_not_found scoped to that root, not grey. Pass `""` (vault root)
-        // instead of ambient `from` — a foreign root shares no sibling directory
-        // hierarchy with the calling workspace.
-        match index.three_rules(addr.path(), "", |path| corpus.contains(Some(&root), path)) {
+        // file_not_found scoped to that root, not grey.
+        match index.three_rules(addr.path(), from, |path| corpus.contains(Some(&root), path)) {
             Some(path) => RefResolution::Rooted { root, path },
             None => RefResolution::NotFound {
                 root: Some(root),
@@ -3369,12 +3222,6 @@ pub trait HashDomain: std::fmt::Debug {
     /// `false` means "not hashed", never "not addressable": the excluded file
     /// is still served by every door the caller names a path at.
     fn contains(&self, rel: &str) -> bool;
-
-    /// Declared secondary-place prefixes whose candidates yield to any
-    /// candidate outside them during stage-1 link/ref resolution.
-    fn secondary_prefixes(&self) -> &[String] {
-        &[]
-    }
 }
 
 /// The existence question — "is there a file at this ambient-root-relative
@@ -3484,33 +3331,13 @@ impl<'a> RootedCorpus<'a> {
     }
 
     /// Bind one mounted root's corpus under its canonical name, building that
-    /// root's own name index (honoring any in-domain `meridian/domain.md`
-    /// `secondary:` declaration). Chainable.
+    /// root's own name index. Chainable.
     #[must_use]
     pub fn with_root(mut self, name: MountName, docs: &'a Docs) -> Self {
         let mut index = CorpusIndex::new();
         for (path, doc) in docs {
             index.insert(path, doc);
         }
-        self.mounted.insert(name, MountedRoot { index, docs });
-        self
-    }
-
-    /// [`Self::with_root`] with explicit normalized `secondary:` prefixes from
-    /// that mounted root's loaded domain config (required when its
-    /// `meridian/domain.md` is self-ignored or `mdfs_config.yaml` is in use).
-    #[must_use]
-    pub fn with_root_secondary(
-        mut self,
-        name: MountName,
-        docs: &'a Docs,
-        secondary_prefixes: &[String],
-    ) -> Self {
-        let mut index = CorpusIndex::new();
-        for (path, doc) in docs {
-            index.insert(path, doc);
-        }
-        index.set_secondary_prefixes(secondary_prefixes);
         self.mounted.insert(name, MountedRoot { index, docs });
         self
     }
@@ -4184,33 +4011,20 @@ fn fm_uncomment(remainder: &str) -> &str {
     }
 }
 
-/// Join a flow sequence that spans lines (`key: [a,` / `  b]`): strip
-/// unquoted YAML `#` comments per line before joining (preserving Obsidian
-/// flow `#tag` items like `[#a, #b]`, plain scalar apostrophes like `[Bob's Note]`,
-/// and `\"`/`''` escapes) and accept either an indented or column-0 closing `]`.
-/// Continuation is indented by construction (except a column-0 closing `]`);
-/// any other column-0 line is the next key or closing fence, and an unclosed
-/// sequence serves what it opened rather than swallowing the rest of the
-/// frontmatter. A value that is not a flow sequence passes through.
-fn fm_flow_join(lines: &[&str], at: usize, value: String) -> String {
-    if !value.starts_with('[') {
-        return value;
-    }
-    let mut value = strip_yaml_comment(&value, YamlScanMode::Flow)
-        .trim()
-        .to_string();
-    if !has_unquoted_byte(&value, b']') {
+/// Join a flow sequence that spans lines (`key: [a,` / `  b]`): continue
+/// until the bracket closes — inside the block only. Continuation is indented
+/// by construction; a column-0 line is the next key or the closing fence, and
+/// an unclosed sequence serves what it opened rather than swallowing the rest
+/// of the frontmatter. A value that is not an unclosed `[` passes through.
+fn fm_flow_join(lines: &[&str], at: usize, mut value: String) -> String {
+    if value.starts_with('[') && !value.contains(']') {
         for line in &lines[at + 1..] {
-            let uncommented = strip_yaml_comment(line, YamlScanMode::Flow).trim();
-            if uncommented.is_empty() {
-                continue;
-            }
-            if !line.starts_with([' ', '\t']) && !uncommented.starts_with(']') {
+            if !line.starts_with([' ', '\t']) {
                 break;
             }
             value.push(' ');
-            value.push_str(uncommented);
-            if has_unquoted_byte(uncommented, b']') {
+            value.push_str(line.trim());
+            if value.contains(']') {
                 break;
             }
         }
@@ -4220,12 +4034,11 @@ fn fm_flow_join(lines: &[&str], at: usize, value: String) -> String {
 
 /// The items of the YAML block sequence that follows the key line at `at`,
 /// each the text after its `-` marker, trimmed, spelling kept (quotes and all
-/// — the item lanes decide what to strip), with any trailing unquoted YAML `#`
-/// comment (preceded by whitespace) removed so rendered flow text stays valid.
-/// Items may be indented or sit at column 0 ([`fm_is_col0_item`]). Blank and
-/// comment lines do not end a sequence; any other column-0 line (the next key,
-/// or the closing fence) does, and so does an indented shape that is not an
-/// item — stop, never guess.
+/// — the item lanes decide what to strip). Items may be indented or sit at
+/// column 0 ([`fm_is_col0_item`]). Blank and comment lines do not end a
+/// sequence; any other column-0 line (the next key, or the closing fence)
+/// does, and so does an indented shape that is not an item — stop, never
+/// guess.
 fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
     let mut items = Vec::new();
     let mut next = at + 1;
@@ -4242,10 +4055,7 @@ fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
             break;
         };
         if !item.is_empty() {
-            let cleaned = strip_yaml_comment(item, YamlScanMode::BlockItem).trim();
-            if !cleaned.is_empty() {
-                items.push(cleaned.to_string());
-            }
+            items.push(item.to_string());
             continue;
         }
         // A bare `-` carries its value on the lines indented past the dash,
@@ -4259,10 +4069,7 @@ fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
             if text.is_empty() || text.starts_with('#') || indent <= dash_indent {
                 break;
             }
-            let cleaned = strip_yaml_comment(text, YamlScanMode::BlockItem).trim();
-            if !cleaned.is_empty() {
-                parts.push(cleaned);
-            }
+            parts.push(text);
             next += 1;
         }
         if !parts.is_empty() {
@@ -4463,260 +4270,6 @@ fn fm_key_line<'a>(lines: &[&'a str], key: &str) -> Option<(usize, &'a str)> {
     })
 }
 
-/// The domain configuration page path (`meridian/domain.md`), shared so
-/// `model`, `fs`, and `view` speak one spelling.
-pub const DOMAIN_CONFIG_PATH: &str = "meridian/domain.md";
-
-/// Normalize already-decoded secondary-place prefix text (no comment stripping
-/// or quote peeling — callers decode YAML syntax first so quoted `#` stays).
-fn normalize_secondary_prefix_decoded(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.is_empty() || segs.iter().any(|s| *s == "." || *s == "..") {
-        return None;
-    }
-    let mut prefix = segs.join("/");
-    prefix.push('/');
-    Some(prefix)
-}
-
-/// Decode one YAML item (strip unquoted `#` comment, then `scalar::decode`)
-/// and normalize it as a secondary-place prefix.
-fn parse_secondary_item(raw: &str) -> Option<String> {
-    let uncommented = strip_yaml_comment(raw, YamlScanMode::Scalar).trim();
-    if uncommented.is_empty() {
-        return None;
-    }
-    match scalar::decode(uncommented) {
-        scalar::Scalar::Quoted(decoded) => normalize_secondary_prefix_decoded(&decoded),
-        scalar::Scalar::Plain(plain) => normalize_secondary_prefix_decoded(plain),
-    }
-}
-
-/// Parse raw YAML item tokens into normalized, sorted, deduplicated secondary
-/// prefixes. Used only by YAML readers; already-decoded slices go through
-/// [`normalize_secondary_prefixes`].
-fn parse_secondary_items<I, S>(items: I) -> Vec<String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut out: Vec<String> = items
-        .into_iter()
-        .filter_map(|raw| parse_secondary_item(raw.as_ref()))
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Normalize already-decoded secondary-place prefixes: trim whitespace and
-/// leading or trailing `/`, drop empty or `.`/`..`-bearing entries, append a
-/// single `/` for whole-segment prefix matching, sort and deduplicate.
-/// Idempotent: never re-strips `#` or quotes from decoded prefix strings.
-#[must_use]
-pub fn normalize_secondary_prefixes<I, S>(prefixes: I) -> Vec<String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut out: Vec<String> = prefixes
-        .into_iter()
-        .filter_map(|raw| normalize_secondary_prefix_decoded(raw.as_ref()))
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Parse `secondary:` from a frontmatter block or bare YAML config text into
-/// normalized secondary-place prefixes. Shares [`fm_flow_join`],
-/// [`fm_flow_below`], and [`fm_block_items`] with [`fm_value`] so SQL
-/// `frontmatter.value`, `model`, `fs::domain`, and `view::store` never diverge.
-#[must_use]
-pub fn parse_secondary_prefixes_yaml(yaml: &str) -> Vec<String> {
-    let lines: Vec<&str> = yaml.lines().collect();
-    let Some((at, remainder)) = fm_key_line(&lines, "secondary") else {
-        return Vec::new();
-    };
-    let remainder = if remainder.trim_start().starts_with('[') {
-        strip_yaml_comment(remainder, YamlScanMode::Flow)
-    } else {
-        strip_yaml_comment(remainder, YamlScanMode::Scalar)
-    };
-    if let scalar::Scalar::Quoted(one) = scalar::decode(remainder)
-        && !is_flow_list(&one)
-    {
-        return normalize_secondary_prefix_decoded(&one)
-            .into_iter()
-            .collect();
-    }
-    let value = fm_flow_join(&lines, at, scalar::text(remainder));
-    if !value.trim().is_empty() {
-        return parse_secondary_value(&value);
-    }
-    if let Some(flow) = fm_flow_below(&lines, at) {
-        return parse_secondary_value(&flow);
-    }
-    parse_secondary_items(fm_block_items(&lines, at))
-}
-
-#[derive(Clone, Copy)]
-enum YamlScanMode {
-    /// Flow sequence line (`[a, b]`, continuation lines): quotes open only at
-    /// item start (index 0 or after `[` / `,` + spaces); `#` comments strip
-    /// after `]`, after an item token, or at item start when `#` is followed
-    /// by space/tab/EOL (preserving Obsidian flow `#tag` items like `[#a, #b]`).
-    Flow,
-    /// Single scalar / key remainder: quotes open only at leading token start;
-    /// `#` at index 0 or preceded by space/tab outside quotes is a comment.
-    Scalar,
-    /// Block sequence item text (`- <item>`): quotes open only at leading token
-    /// start; preserves leading `#tag` at index 0 while stripping trailing
-    /// ` # ...` preceded by space/tab outside quotes.
-    BlockItem,
-}
-
-/// Shared single-pass YAML quote/escape scanner:
-/// - Double quotes open only at item/scalar start and honor `\.` escapes.
-/// - Single quotes open only at item/scalar start and honor `''` escapes.
-/// - Mid-token apostrophes/quotes (`Bob's Note`, `team's-past/`) stay plain.
-///
-/// Calls `on_unquoted(idx, byte, expect_item_start, after_close)` for each
-/// unquoted byte and returns `Some(idx)` when the callback signals a match.
-fn scan_yaml_unquoted(
-    line: &str,
-    flow_delimiters: bool,
-    mut on_unquoted: impl FnMut(usize, u8, bool, bool) -> bool,
-) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    let mut quote = 0u8;
-    let mut expect_item_start = true;
-    let mut after_close = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if quote != 0 {
-            if quote == b'"' && c == b'\\' {
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            if quote == b'\'' && c == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
-            if c == quote {
-                quote = 0;
-            }
-            i += 1;
-            continue;
-        }
-        if expect_item_start && (c == b'"' || c == b'\'') {
-            quote = c;
-            expect_item_start = false;
-            i += 1;
-            continue;
-        }
-        if on_unquoted(i, c, expect_item_start, after_close) {
-            return Some(i);
-        }
-        if flow_delimiters && matches!(c, b'[' | b',') && !after_close {
-            expect_item_start = true;
-        } else if flow_delimiters && c == b']' {
-            after_close = true;
-            expect_item_start = false;
-        } else if !matches!(c, b' ' | b'\t') {
-            expect_item_start = false;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Return the slice of `line` before an unquoted YAML `#` comment according to
-/// `mode`.
-fn strip_yaml_comment(line: &str, mode: YamlScanMode) -> &str {
-    let bytes = line.as_bytes();
-    let flow = matches!(mode, YamlScanMode::Flow);
-    let cut = scan_yaml_unquoted(line, flow, |i, c, expect_item_start, after_close| {
-        if c != b'#' {
-            return false;
-        }
-        let preceded_by_ws = i > 0 && matches!(bytes[i - 1], b' ' | b'\t');
-        match mode {
-            YamlScanMode::Scalar => i == 0 || preceded_by_ws,
-            YamlScanMode::BlockItem => preceded_by_ws,
-            YamlScanMode::Flow => {
-                if after_close {
-                    return i == 0 || preceded_by_ws;
-                }
-                if !(i == 0 || preceded_by_ws) {
-                    return false;
-                }
-                if expect_item_start {
-                    bytes.get(i + 1).is_none_or(|b| matches!(b, b' ' | b'\t'))
-                } else {
-                    true
-                }
-            }
-        }
-    });
-    cut.map_or(line, |idx| &line[..idx])
-}
-
-/// Index of the first `needle` byte outside single or double quotes in a flow
-/// sequence line.
-fn find_unquoted_byte(line: &str, needle: u8) -> Option<usize> {
-    scan_yaml_unquoted(line, true, |_, c, _, _| c == needle)
-}
-
-/// Whether `line` contains `needle` outside single or double quotes in a flow
-/// sequence line.
-fn has_unquoted_byte(line: &str, needle: u8) -> bool {
-    find_unquoted_byte(line, needle).is_some()
-}
-
-/// Parse a `secondary:` value string (bare scalar or flow list `[a/, b/]`) into
-/// normalized secondary-place prefixes — matches what [`fm_value`] stores in
-/// SQL `frontmatter.value`.
-#[must_use]
-pub fn parse_secondary_value(value: &str) -> Vec<String> {
-    let trimmed = value.trim();
-    let inner = if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some(close) = find_unquoted_byte(rest, b']') {
-            &rest[..close]
-        } else {
-            strip_yaml_comment(rest, YamlScanMode::Flow).trim()
-        }
-    } else {
-        strip_yaml_comment(trimmed, YamlScanMode::Scalar).trim()
-    };
-    let mut items = Vec::new();
-    let mut start = 0usize;
-    scan_yaml_unquoted(inner, true, |i, c, _, _| {
-        if c == b',' {
-            items.push(&inner[start..i]);
-            start = i + 1;
-        }
-        false
-    });
-    items.push(&inner[start..]);
-    parse_secondary_items(items)
-}
-
-/// Extract normalized secondary-place prefixes from a parsed
-/// [`DOMAIN_CONFIG_PATH`] document.
-#[must_use]
-pub fn secondary_prefixes_from_doc(doc: &Document) -> Vec<String> {
-    let Some(fm) = find_frontmatter(&doc.root) else {
-        return Vec::new();
-    };
-    parse_secondary_prefixes_yaml(&doc.raw[fm.span.clone()])
-}
-
 /// The revision of stage 1's candidate and pick rule ([`pick_source_relative`]).
 /// Bump it with ANY change to which file a link resolves to: the sql drawer
 /// stores `link.dest_path` pinned to the source file's fingerprint, which a
@@ -4726,11 +4279,7 @@ pub fn secondary_prefixes_from_doc(doc: &Document) -> Vec<String> {
 ///
 /// `1`: the exact-directory sibling pick (#283) — a candidate merely beneath
 /// the source's directory, or under a directory sharing its prefix bytes, is no
-/// longer a sibling (card `mrd-sql-cache-key`). Declared `secondary:` prefix
-/// yielding (U27) stays at `1` so existing `-r1` drawers for workspaces without
-/// `secondary:` stay warm; `SqlStore` tracks committed `secondary:` prefixes in
-/// append-only `hist.secondary_prefixes` and incrementally reprojects colliding
-/// targets when `secondary:` is present or changes.
+/// longer a sibling (card `mrd-sql-cache-key`).
 pub const RESOLVE_REV: u32 = 1;
 
 /// Source-relative shortest-unambiguous pick over stage-1 candidates: prefer a
@@ -7112,248 +6661,6 @@ mod node_layout_tests {
             entries.iter().map(|(p, a)| (*p, a.as_slice())),
         );
         assert_eq!(bulk_rev, ordered);
-    }
-
-    #[test]
-    fn corpus_index_secondary_prefix_yields_on_whole_segments_and_tracks_heap() {
-        let empty = crate::build(String::new(), syntax::parse(""));
-        let domain_doc = crate::build(
-            "---\nsecondary:\n  - \"past/\"\n---\n# Domain\n".to_owned(),
-            syntax::parse("---\nsecondary:\n  - \"past/\"\n---\n# Domain\n"),
-        );
-
-        let mut idx = crate::CorpusIndex::new();
-        idx.insert("past/ab/id1/id1.md", &empty);
-        idx.insert("past-other/id2.md", &empty);
-        idx.insert("past/cd/id2.md", &empty);
-        idx.insert("past/ef/onlypast.md", &empty);
-        idx.insert("live/id1/id1.md", &empty);
-        idx.insert(crate::DOMAIN_CONFIG_PATH, &domain_doc);
-
-        assert_eq!(idx.secondary_prefixes(), &["past/"]);
-        // Primary wins unambiguously, even from inside the secondary folder.
-        assert_eq!(idx.linkpath_candidates("id1"), vec!["live/id1/id1.md"]);
-        assert_eq!(
-            idx.resolve_linkpath("id1", "past/ab/id1/sibling.md"),
-            Some("live/id1/id1.md".to_owned())
-        );
-        // Whole-segment boundary: `past-other/` is NOT under `past/`, so `past/` yields to it.
-        assert_eq!(idx.linkpath_candidates("id2"), vec!["past-other/id2.md"]);
-        // Past-only remains reachable.
-        assert_eq!(
-            idx.linkpath_candidates("onlypast"),
-            vec!["past/ef/onlypast.md"]
-        );
-        // Removing `meridian/domain.md` clears secondary prefixes.
-        let before_drop = idx.clone();
-        assert_eq!(idx.heap_bytes_delta(&[&before_drop]), 0);
-        idx.remove(crate::DOMAIN_CONFIG_PATH, &domain_doc);
-        assert_eq!(idx.secondary_prefixes(), [] as [String; 0]);
-        assert_eq!(idx.linkpath_candidates("id1").len(), 2);
-    }
-
-    #[test]
-    fn secondary_prefixes_handle_inline_comments_in_value_and_multiline_flow() {
-        // Block-list items joined by `fm_value` into `[item1 # comment, item2]`.
-        assert_eq!(
-            crate::parse_secondary_value("[\"past/\"  # older copy, \"archive/\"]"),
-            vec!["archive/", "past/"]
-        );
-        // Trailing comment after flow list close bracket.
-        assert_eq!(
-            crate::parse_secondary_value("[\"archive/old/\", 'past/'] # trailing [note]"),
-            vec!["archive/old/", "past/"]
-        );
-        // Multiline flow list with inline comments and column-0 closing bracket.
-        let multiline_col0 = "version: 2\nsecondary: [\n  \"past/\", # older copy\n  # full-line comment\n  \"archive/\"\n]\n";
-        assert_eq!(
-            crate::parse_secondary_prefixes_yaml(multiline_col0),
-            vec!["archive/", "past/"]
-        );
-        // Multiline flow list with indented closing bracket.
-        let multiline_indented =
-            "version: 2\nsecondary: [\n  \"past/\", # older copy\n  \"archive/\" # second\n  ]\n";
-        assert_eq!(
-            crate::parse_secondary_prefixes_yaml(multiline_indented),
-            vec!["archive/", "past/"]
-        );
-        // Flow list opening on the line below the key, with inline comments.
-        let flow_below = "version: 2\nsecondary:\n  [ # open\n    \"past/\", # older copy\n    \"archive/\"\n  ]\n";
-        assert_eq!(
-            crate::parse_secondary_prefixes_yaml(flow_below),
-            vec!["archive/", "past/"]
-        );
-    }
-
-    #[test]
-    fn secondary_prefixes_parser_and_fm_value_agree_on_comments_commas_apostrophes_and_quoted_hash()
-    {
-        // 1. Block list with inline comments containing commas and apostrophes.
-        let block_comments = "---\nversion: 2\nsecondary:\n  - \"past/\"  # older, legacy copy\n  - \"archive/\"  # don't touch\n---\n";
-        assert_eq!(
-            crate::parse_secondary_prefixes_yaml(block_comments),
-            vec!["archive/", "past/"],
-            "parse_secondary_prefixes_yaml must not invent phantom prefixes from block comment commas/apostrophes"
-        );
-        let fm_block = crate::fm_value(block_comments, "secondary").expect("fm_value");
-        assert_eq!(
-            crate::parse_secondary_value(&fm_block),
-            vec!["archive/", "past/"],
-            "fm_value -> parse_secondary_value parity on block comments (got fm_block={fm_block:?})"
-        );
-
-        // 2. Multiline flow list with inline comments, commas/apostrophes, and col-0 `]`.
-        let multiline_flow = "---\nversion: 2\nsecondary: [\n  \"past/\", # older, legacy copy\n  # full-line comment\n  \"archive/\" # don't touch\n] # trailing\n---\n";
-        assert_eq!(
-            crate::parse_secondary_prefixes_yaml(multiline_flow),
-            vec!["archive/", "past/"]
-        );
-        let fm_flow = crate::fm_value(multiline_flow, "secondary").expect("fm_value");
-        assert_eq!(
-            crate::parse_secondary_value(&fm_flow),
-            vec!["archive/", "past/"],
-            "fm_value -> parse_secondary_value parity on multiline flow with col-0 `]` (got fm_flow={fm_flow:?})"
-        );
-
-        // 3. Quoted scalar containing `#` must not truncate at `#`.
-        let quoted_hash = "---\nsecondary: \"dir#1/\"\n---\n";
-        assert_eq!(
-            crate::parse_secondary_prefixes_yaml(quoted_hash),
-            vec!["dir#1/"],
-            "quoted scalar with # must keep #1"
-        );
-        let flow_hash = "---\nsecondary: [\"dir#1/\", \"past/\"] # trailing\n---\n";
-        assert_eq!(
-            crate::parse_secondary_prefixes_yaml(flow_hash),
-            vec!["dir#1/", "past/"]
-        );
-    }
-
-    #[test]
-    fn resolve_ref_does_not_leak_ambient_from_dir_into_mounted_root() {
-        let empty = std::sync::Arc::new(crate::build(String::new(), syntax::parse("")));
-        let mut ambient = crate::Docs::new();
-        ambient.insert(
-            "past/a1/id1/caller.md".to_owned(),
-            std::sync::Arc::clone(&empty),
-        );
-
-        let mut remote = crate::Docs::new();
-        remote.insert("live/id1.md".to_owned(), std::sync::Arc::clone(&empty));
-        remote.insert(
-            "past/a1/id1/id1.md".to_owned(),
-            std::sync::Arc::clone(&empty),
-        );
-
-        let mount = addr::MountName::parse("remote").unwrap();
-        let mounts = addr::MountSet::new([mount.clone()]);
-        let corpus = crate::RootedCorpus::ambient(&ambient).with_root(mount.clone(), &remote);
-        let ambient_idx = crate::CorpusIndex::new();
-
-        // Ambient caller sits in `past/a1/id1/`, which happens to match a folder
-        // inside `remote`, but `remote` shares no sibling directory hierarchy with
-        // ambient: shortest path `live/id1.md` must win identically from any ambient `from`.
-        let from_top = ambient_idx.resolve_ref("remote:id1", "top.md", &corpus, &mounts);
-        let from_matching_dir =
-            ambient_idx.resolve_ref("remote:id1", "past/a1/id1/caller.md", &corpus, &mounts);
-        assert_eq!(
-            from_matching_dir, from_top,
-            "ambient caller directory must not affect resolution inside a foreign mounted root"
-        );
-    }
-
-    /// PR #767 R1 P1 #1 (`model/lib.rs:4198`, LIVE ON ALL NOTES): `fm_flow_join`
-    /// must preserve Obsidian flow tag lists `tags: [#a, #b]` (and match block
-    /// list parity) while still stripping trailing comments after `]`.
-    #[test]
-    fn pr767_r1_p1_1_fm_flow_join_preserves_obsidian_flow_tags() {
-        let raw = "---\ntags: [#a, #b] # trailing comment\n---\n# Note\n";
-        let doc = crate::build(raw.to_owned(), syntax::parse(raw));
-        let fm = crate::find_frontmatter(&doc.root).expect("fm");
-        let fm_text = &doc.raw[fm.span.clone()];
-        assert_eq!(
-            crate::fm_value(fm_text, "tags").as_deref(),
-            Some("[#a, #b]"),
-            "fm_value must not truncate flow tag list at `#b`"
-        );
-        assert_eq!(
-            crate::fm_tags(fm_text, "tags"),
-            vec!["a", "b"],
-            "fm_tags must extract both #a and #b from flow list"
-        );
-        let block = "---\ntags:\n  - #a # comment\n  - #b\n---\n# Note\n";
-        assert_eq!(
-            crate::fm_tags(block, "tags"),
-            vec!["a", "b"],
-            "block list tags must match flow list parity"
-        );
-    }
-
-    /// PR #767 R1 P1 #2 (`model/lib.rs:4543-4646`, LIVE ON ALL NOTES): YAML
-    /// quote scanning must not enter quote mode at mid-word apostrophes
-    /// (`aliases: [Bob's Note]`, `secondary: [team's-past/, archive/]`) and
-    /// must honor `\"` and `''` escapes inside quoted scalars.
-    #[test]
-    fn pr767_r1_p1_2_quote_scanner_handles_apostrophes_and_escapes() {
-        // Plain scalar apostrophe in aliases must close at `]` and not swallow indented lines.
-        let alias_yaml = "---\naliases: [Bob's Note]\n  continued: nope\ntitle: Ok\n---\n";
-        assert_eq!(
-            crate::fm_value(alias_yaml, "aliases").as_deref(),
-            Some("[Bob's Note]"),
-            "apostrophe in plain flow scalar must not hide closing `]`"
-        );
-        let alias_space_apo = "---\naliases: [Bob 'n' Sue]\n  continued: nope\n---\n";
-        assert_eq!(
-            crate::fm_value(alias_space_apo, "aliases").as_deref(),
-            Some("[Bob 'n' Sue]")
-        );
-
-        // Plain scalar apostrophe in secondary: flow list.
-        let sec_apo = "---\nsecondary: [team's-past/, archive/]\n---\n";
-        assert_eq!(
-            crate::parse_secondary_prefixes_yaml(sec_apo),
-            vec!["archive/", "team's-past/"]
-        );
-
-        // Escaped `\"` in double-quoted flow/block items and `''` in single-quoted items.
-        let sec_dq_esc = "---\nsecondary: [\"a\\\"b/\", \"past/\"] # note\n---\n";
-        assert_eq!(
-            crate::parse_secondary_prefixes_yaml(sec_dq_esc),
-            vec!["a\"b/", "past/"]
-        );
-        let sec_single_esc = "---\nsecondary: ['it''s/', 'past/'] # note\n---\n";
-        assert_eq!(
-            crate::parse_secondary_prefixes_yaml(sec_single_esc),
-            vec!["it's/", "past/"]
-        );
-        let block_esc = "---\nnotes:\n  - \"say \\\"hi\\\" # x\" # trailing\n---\n";
-        assert_eq!(
-            crate::fm_value(block_esc, "notes").as_deref(),
-            Some("[\"say \\\"hi\\\" # x\"]"),
-            "escaped quotes in block item must preserve `# x` inside quotes while stripping trailing comment"
-        );
-    }
-
-    /// PR #767 R1 P1 #3 (`model/lib.rs:4485-4512`): `normalize_secondary_prefixes`
-    /// must be idempotent on already-decoded prefixes containing ` #` or leading `#`.
-    #[test]
-    fn pr767_r1_p1_3_normalize_secondary_prefixes_is_idempotent() {
-        let parsed = crate::parse_secondary_prefixes_yaml(
-            "---\nsecondary: [\"archive #2/\", \"#archive/\", \"past\"]\n---\n",
-        );
-        assert_eq!(parsed, vec!["#archive/", "archive #2/", "past/"]);
-        assert_eq!(
-            crate::normalize_secondary_prefixes(&parsed),
-            parsed,
-            "normalize_secondary_prefixes must be idempotent on decoded prefixes"
-        );
-        let mut idx = crate::CorpusIndex::new();
-        idx.set_secondary_prefixes(&parsed);
-        assert_eq!(
-            idx.secondary_prefixes(),
-            parsed.as_slice(),
-            "CorpusIndex::set_secondary_prefixes must not re-strip decoded `#`"
-        );
     }
     /// Every node of every resident tree carries this layout, so a variant that
     /// grows past 32 payload bytes moves the residency ledger's per-node cost.
