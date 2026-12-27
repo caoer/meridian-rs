@@ -1848,6 +1848,32 @@ impl ColdEntry {
         }
         Ok(())
     }
+
+    /// Wait up to `budget` for this cold entry to land while honoring
+    /// [`fs::caller::check`] promptly on every slice (never masked by
+    /// `fs::caller::hold`).
+    fn wait_cancellable(&self, budget: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + budget;
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            fs::caller::check()?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the workspace's cold entry (watcher arm and checkpoint restore) \
+                     is still running",
+                ));
+            }
+            done = self
+                .landed
+                .wait_timeout(done, left.min(Duration::from_millis(10)))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        fs::caller::check()?;
+        Ok(())
+    }
 }
 
 /// A workspace's published `(ring, memo)` pair, resolved together before
@@ -3592,6 +3618,7 @@ pub(crate) enum RingMemo {
     Live(Arc<Mutex<fs::DomainCache>>),
     RingReplaced,
     RootReplacedBusy,
+    Cancelled,
     IoError(io::Error),
 }
 
@@ -8369,6 +8396,147 @@ impl Registry {
             }
         }
         unreachable!("loop returns on attempt 1")
+    }
+
+    fn wait_cold_entry_cancellable(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+        remaining: Duration,
+    ) -> Option<RingMemo> {
+        let running = {
+            let entries = self
+                .cold_entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            entries.get(workspace).cloned()
+        };
+        if let Some(running) = running {
+            match running.wait_cancellable(remaining) {
+                Ok(()) => {
+                    if running.unregistered() {
+                        return Some(RingMemo::RingReplaced);
+                    }
+                    return None;
+                }
+                Err(_) if fs::caller::check().is_err() => return Some(RingMemo::Cancelled),
+                Err(_) => return Some(RingMemo::RootReplacedBusy),
+            }
+        }
+        Some(if self.is_live_prime_ring(workspace, ring) {
+            RingMemo::RootReplacedBusy
+        } else {
+            RingMemo::RingReplaced
+        })
+    }
+
+    /// Cancellable, bounded variant of [`Self::domain_cache_for_ring`] for
+    /// background floor passes (`mrd-backstop`) running under
+    /// `Succession::background_pass()`.
+    ///
+    /// Never installs `fs::caller::hold()`, never launches a cold checkpoint
+    /// restore while holding `background_pass()`, bounds lock/apply/cold-wait
+    /// steps by `budget`, and returns [`RingMemo::Cancelled`] separately from
+    /// [`RingMemo::RingReplaced`] when `fs::caller::check()` trips (handover
+    /// `granting()` / `quiescing()` / shutdown / last subscriber gone).
+    pub(crate) fn domain_cache_for_ring_cancellable(
+        &self,
+        workspace: &Path,
+        ring: &crate::ring::WorkspaceRing,
+        budget: Duration,
+    ) -> RingMemo {
+        if fs::caller::check().is_err() {
+            return RingMemo::Cancelled;
+        }
+        let deadline = Instant::now() + budget;
+        for attempt in 0..2 {
+            if fs::caller::check().is_err() {
+                return RingMemo::Cancelled;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return RingMemo::RootReplacedBusy;
+            };
+            if remaining.is_zero() {
+                return RingMemo::RootReplacedBusy;
+            }
+            let resident = {
+                let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                if !Self::ring_matches_prime(&rings, workspace, ring) {
+                    return RingMemo::RingReplaced;
+                }
+                self.published_memo(workspace)
+            };
+            let Some((cache, feed)) = resident else {
+                if let Some(outcome) = self.wait_cold_entry_cancellable(workspace, ring, remaining)
+                {
+                    return outcome;
+                }
+                continue;
+            };
+            let live_ring = {
+                let rings = self.rings.lock().unwrap_or_else(PoisonError::into_inner);
+                if !Self::ring_matches_prime(&rings, workspace, ring) {
+                    return RingMemo::RingReplaced;
+                }
+                rings.get(workspace).cloned()
+            };
+            let checked = {
+                let locked = if let Some(feed) = &feed {
+                    let applying = timing::op::phase("memo.apply");
+                    let res = self.apply_pending_and_lock_checked(
+                        workspace,
+                        &cache,
+                        feed,
+                        Some(remaining),
+                    );
+                    applying.stop();
+                    res.map(|(memo, _, cleanup)| (memo, cleanup))
+                } else {
+                    self.lock_published_memo(workspace, &cache, Some(remaining))
+                        .map(|memo| (memo, feed::ApplyCleanup::default()))
+                };
+                match locked {
+                    Ok((mut memo, cleanup)) => {
+                        Self::bind_memo_stamps(&mut memo, live_ring);
+                        let checked = memo.into_checked();
+                        drop(cleanup);
+                        Some(checked)
+                    }
+                    Err(_) if fs::caller::check().is_err() => return RingMemo::Cancelled,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return if self.is_live_prime_ring(workspace, ring) {
+                            RingMemo::RootReplacedBusy
+                        } else {
+                            RingMemo::RingReplaced
+                        };
+                    }
+                    Err(_) => None,
+                }
+            };
+            if let Some(checked) = checked
+                && self.is_published_prime_pair(workspace, ring, &cache)
+                && checked.still_matches(workspace)
+                && feed.as_ref().is_none_or(|feed| !feed.detect_root_lost())
+            {
+                return RingMemo::Live(cache);
+            }
+            if fs::caller::check().is_err() {
+                return RingMemo::Cancelled;
+            }
+            if !self.is_live_prime_ring(workspace, ring) {
+                return RingMemo::RingReplaced;
+            }
+            if let Some(feed) = &feed {
+                Self::collapse_feed_root(feed);
+                self.retire_lost_feed(workspace, feed, &cache);
+            } else {
+                self.retire_replaced_memo(workspace, &cache);
+            }
+            if let Some(outcome) = Self::retired_root_outcome(workspace, attempt) {
+                return outcome;
+            }
+        }
+        RingMemo::RootReplacedBusy
     }
 
     fn resident_memo_for_ring(

@@ -3014,6 +3014,18 @@ fn run_backstop_worker_loop(
             // `flush_detect` / `grant: true`, and a committed handover
             // permanently keeps new passes out.
             if let Some(_bg) = worker_succession.background_pass() {
+                #[cfg(test)]
+                struct BgHoldTestGuard<'a>(&'a crate::ring::WorkspaceRing);
+                #[cfg(test)]
+                impl Drop for BgHoldTestGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.set_backstop_holding_bg_for_test(false);
+                    }
+                }
+                #[cfg(test)]
+                worker_ring.set_backstop_holding_bg_for_test(true);
+                #[cfg(test)]
+                let _bg_test = BgHoldTestGuard(worker_ring);
                 let stopping = Arc::clone(worker_shutdown);
                 let succ = Arc::clone(worker_succession);
                 let ring_watch = Arc::clone(worker_ring);
@@ -3029,15 +3041,18 @@ fn run_backstop_worker_loop(
                     stop_worker() || worker_succession.granting() || worker_succession.quiescing()
                 };
                 match worker_ring.run_floor_pass_unless(worker_ws, worker_reg, paused) {
-                    Ok(crate::ring::FloorPassOutcome::RingReplaced) => break,
+                    Ok(crate::ring::FloorPassOutcome::RingReplaced) => {
+                        worker_ring.mark_detached();
+                        break;
+                    }
                     Ok(crate::ring::FloorPassOutcome::Ran { anchored: true, .. }) => {
                         retry_streak = 0;
                     }
                     Ok(crate::ring::FloorPassOutcome::Skipped) => {
-                        if !paused() && worker_ring.floor_due() {
-                            sleep_for = next_backstop_retry_sleep(&mut retry_streak);
-                        } else if !worker_ring.floor_due() {
+                        if !worker_ring.floor_cadence_due() {
                             retry_streak = 0;
+                        } else if !paused() {
+                            sleep_for = next_backstop_retry_sleep(&mut retry_streak);
                         }
                     }
                     Ok(crate::ring::FloorPassOutcome::Ran {
@@ -3058,7 +3073,7 @@ fn run_backstop_worker_loop(
                     }
                 }
             }
-        } else if !worker_ring.floor_due() {
+        } else if !worker_ring.floor_cadence_due() {
             retry_streak = 0;
         }
         if stop_worker() {
@@ -3076,7 +3091,11 @@ fn ensure_backstop_worker(
     succession: &Arc<Succession>,
     detect_workers: &Arc<DetectWorkers>,
 ) {
-    if ring.is_backstop_worker_running() || shutdown.load(Ordering::SeqCst) || succession.handed() {
+    if ring.is_backstop_worker_running()
+        || ring.is_detached()
+        || shutdown.load(Ordering::SeqCst)
+        || succession.handed()
+    {
         return;
     }
     if !ring.try_claim_backstop_worker() {
@@ -3095,6 +3114,8 @@ fn ensure_backstop_worker(
     let spawn = thread::Builder::new()
         .name("mrd-backstop".to_owned())
         .spawn(move || {
+            #[cfg(test)]
+            worker_ring.record_backstop_spawn_for_test();
             let _guard = BackstopWorkerGuard {
                 ring: Arc::clone(&worker_ring),
                 workers: Arc::clone(&worker_pool),
@@ -12263,6 +12284,8 @@ mod push_loop_floor_tests {
 
         let server = RunningServer::start(test_config(&tmp)).unwrap();
         let reg = server.registry();
+        reg.stream_ordered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let sock = server.socket_path().to_path_buf();
 
         let mut sub = Conn::open(&sock);
@@ -12639,9 +12662,181 @@ mod push_loop_floor_tests {
             !detached_ring.is_backstop_worker_running(),
             "mrd-backstop must exit immediately on RingReplaced instead of spinning"
         );
+        let spawns_after_exit = detached_ring.backstop_spawn_count_for_test();
+        // Stay subscribed across >= 4 PUSH_TICK (50 ms) windows: push_loop_with
+        // must never respawn mrd-backstop on a detached ring.
+        std::thread::sleep(super::PUSH_TICK * 4 + Duration::from_millis(20));
+        assert_eq!(
+            detached_ring.backstop_spawn_count_for_test(),
+            spawns_after_exit,
+            "detached ring must not respawn mrd-backstop on subsequent PUSH_TICKs"
+        );
+        assert!(
+            !detached_ring.is_backstop_worker_running(),
+            "detached ring mrd-backstop must remain stopped"
+        );
 
         drop(sub);
         server.shutdown();
+    }
+
+    /// Forward-fix P1 #2: slow failing/unanchored floor passes (> 250-312 ms)
+    /// arm `WalkPace`, whose cooldown must NOT wipe `retry_streak = 0` on the
+    /// next tick — backoff must grow exponentially across consecutive failures.
+    #[test]
+    fn backstop_worker_slow_failure_preserves_backoff_across_walk_pace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv0\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.stream_ordered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let sock = server.socket_path().to_path_buf();
+
+        let mut sub = Conn::open(&sock);
+        assert_eq!(
+            sub.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
+            json!(true)
+        );
+        assert_eq!(sub.call(&json!({"op": "sub"}))["ok"], json!(true));
+        let ring = reg.ring(&ws);
+        ring.set_floor_cadence_for_test(Duration::from_millis(50));
+
+        // Hold `.meridian/write.lock` with a dirty file so every floor pass
+        // finishes unanchored (`WouldBlock` -> `Ran { anchored: false }`)
+        // after a 350 ms walk (> 250..312 ms streak-0 backoff, so WalkPace
+        // outlives the first retry sleep).
+        std::fs::write(ws.join("a.md"), "# A\n\ndirty_under_flock\n").unwrap();
+        let flock = fs::WriteLock::acquire(&fs::WorkspaceRoot(ws.clone())).expect("acquire flock");
+
+        let mut gaps = Vec::new();
+        let mut prev_end: Option<Instant> = None;
+        for attempt in 0..4 {
+            let (enter_tx, enter_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), enter_tx, release_rx));
+            if attempt == 0 {
+                ring.expire_detect_clocks_for_test();
+            }
+            enter_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("backstop pass #{attempt} did not start: {e}"));
+            if let Some(end) = prev_end {
+                gaps.push(end.elapsed());
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            let _ = release_tx.send(());
+            prev_end = Some(Instant::now());
+        }
+        drop(flock);
+        drop(sub);
+        server.shutdown();
+
+        // After 3 slow failures (streak 0->1, 1->2, 2->3), the gap before
+        // pass #4 uses streak 2 (>= 1000 ms), whereas a WalkPace streak reset
+        // traps every gap near ~350 ms.
+        assert!(
+            gaps[2] >= Duration::from_millis(900),
+            "retry_streak was wiped across WalkPace cooldown; expected gap[2] >= 900ms, got {gaps:?}"
+        );
+    }
+
+    /// Forward-fix P1 #3: a warm handover requested while `mrd-backstop` is
+    /// waiting inside `domain_cache_for_ring` (e.g. contended `feed.lock_apply`)
+    /// must abort the wait promptly, drop `Succession::background_pass()`, and
+    /// grant within `DRAIN_BOUND`.
+    #[test]
+    fn handover_while_backstop_waits_in_domain_cache_grants_promptly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv1\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.stream_ordered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let sock = server.socket_path().to_path_buf();
+
+        let mut sub = Conn::open(&sock);
+        assert_eq!(
+            sub.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
+            json!(true)
+        );
+        assert_eq!(sub.call(&json!({"op": "sub"}))["ok"], json!(true));
+        let ring = reg.ring(&ws);
+        let feed = reg.live_feed(&ws).expect("live feed");
+
+        // Block `feed.lock_apply` so `mrd-backstop` enters `background_pass()`
+        // and blocks inside `domain_cache_for_ring`.
+        let apply_guard = feed.lock_apply(None).expect("lock feed apply_gate");
+        ring.expire_detect_clocks_for_test();
+        let enter_deadline = Instant::now() + Duration::from_secs(5);
+        while !ring.is_backstop_holding_bg_for_test() && Instant::now() < enter_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            ring.is_backstop_holding_bg_for_test(),
+            "mrd-backstop must enter background_pass() and block on domain_cache"
+        );
+
+        // Request a real warm handover while `apply_guard` remains held.
+        let succ_cfg = test_config(&tmp);
+        let (ho_tx, ho_rx) = mpsc::channel();
+        let ho_thread = std::thread::spawn(move || {
+            let res = RunningServer::succeed(succ_cfg);
+            let _ = ho_tx.send(res);
+        });
+
+        let grant_deadline = Instant::now() + Duration::from_secs(5);
+        while !server.succession.granting() && Instant::now() < grant_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            server.succession.granting(),
+            "handover must raise granting()"
+        );
+
+        // `mrd-backstop` MUST abort its domain_cache wait and drop `_bg` even
+        // while `apply_guard` stays held.
+        let bg_drop_deadline = Instant::now() + Duration::from_secs(2);
+        while ring.is_backstop_holding_bg_for_test() && Instant::now() < bg_drop_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let dropped_while_contended = !ring.is_backstop_holding_bg_for_test();
+        if dropped_while_contended {
+            drop(apply_guard);
+            let successor = ho_rx
+                .recv_timeout(crate::succession::DRAIN_BOUND)
+                .expect("handover must grant within DRAIN_BOUND")
+                .expect("warm handover must succeed");
+            ho_thread.join().unwrap();
+            assert!(server.handed_over(), "predecessor must commit handover");
+            drop(sub);
+            successor.shutdown();
+            server.shutdown();
+        } else {
+            // Keep `apply_guard` held until handover returns (Undrained::Background)
+            // so the RED failure directly demonstrates handover failure, then
+            // clean up cleanly.
+            let ho_res =
+                ho_rx.recv_timeout(crate::succession::DRAIN_BOUND + Duration::from_secs(3));
+            drop(apply_guard);
+            let _ = ho_thread.join();
+            drop(sub);
+            server.shutdown();
+            panic!(
+                "mrd-backstop held Succession::background_pass() across domain_cache_for_ring \
+                 for > 2s after granting() raised; handover result={ho_res:?}"
+            );
+        }
     }
 
     /// PR #790 R1 P1 #2: retry backoff is bounded exponential with jitter in
