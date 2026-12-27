@@ -1083,6 +1083,8 @@ Scope: the existence read runs where the domain arm runs, so it answers for the 
 **Standing surface:** `meridian/domain.md` only.  
 **Legacy filename (not design):** `mdfs_config.yaml` may still be *read* when it is the **only** domain config present (old workspaces). Do not create it; do not teach it. Two at once is an error (ambiguous domain), not a precedence rule. See `crates/fs/src/domain.rs`.
 
+**Staged domain-config change (`--commit-gate`):** the engine never judges a commit under a second hash domain. Before loading the worktree domain or taking the check-slot lock, `mrd check --commit-gate` asks git whether the commit's staged paths (index against `HEAD`, or indexed paths on an unborn branch) contain `meridian/domain.md` or `mdfs_config.yaml` — covering regular edits, deletions, symlinks, gitlinks, and unmerged entries without reading the file or consulting the worktree (an unstaged edit is not a change of the commit; a git failure refuses `cannot-assess`). When either config is in that list, `--commit-gate` prints `this commit changes the hash domain: staged check not run, run mrd check after it` on stderr (and `{"domain_changed": true, "checked": false, "notice": "..."}` with `--json`) and exits 0; bare `mrd check --staged` runs as usual. A target outside the hash domain is not a gate: in the staged interval an excluded target counts as missing only when it is in neither the index nor on disk; present in either one it is grey, not red.
+
 Worked counterfactual — a wrong ignore implementation fails this fixture pair:
 
 | Domain | Fingerprint (computed) |

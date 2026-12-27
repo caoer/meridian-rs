@@ -256,7 +256,7 @@ fn put_with_zero_busy_wait_refuses_immediately() {
 
 /// A guarded put's premise is re-checked by the engine on every retry: if the
 /// target moves while `write.lock` is held, retrying past `workspace_busy`
-/// refuses `cas_mismatch` and never lands on the moved bytes.
+/// refuses `cas_mismatch` or `write_conflict` and never lands on the moved bytes.
 #[test]
 fn guarded_put_refuses_when_premise_moves_during_busy_wait() {
     let sb = sandbox();
@@ -307,10 +307,13 @@ fn guarded_put_refuses_when_premise_moves_during_busy_wait() {
         stderr(&out)
     );
     let payload: Value = serde_json::from_str(&stdout(&out)).expect("json refusal");
-    assert_eq!(
-        payload["error"]["code"],
-        Value::String("cas_mismatch".into()),
-        "expected cas_mismatch after premise moved: {payload}"
+    // Which guard sees the move first depends on whether the daemon has taken
+    // the change event before the retry: the node token against the moved
+    // document, or the pre-lock bytes against the disk under `write.lock`.
+    let code = payload["error"]["code"].as_str().unwrap_or_default();
+    assert!(
+        matches!(code, "cas_mismatch" | "write_conflict"),
+        "expected cas_mismatch or write_conflict after premise moved: {payload}"
     );
     let after = std::fs::read_to_string(ws.join("doc.md")).expect("after");
     assert!(

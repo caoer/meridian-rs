@@ -2946,10 +2946,23 @@ fn spawn_conn(
     session: Session,
     reading: Reading,
 ) -> io::Result<()> {
+    spawn_conn_with(ctx, stream, session, reading, UnixStream::set_read_timeout)
+}
+
+fn spawn_conn_with<F>(
+    ctx: &Arc<ConnCtx>,
+    stream: UnixStream,
+    session: Session,
+    reading: Reading,
+    set_read_timeout: F,
+) -> io::Result<()>
+where
+    F: Fn(&UnixStream, Option<Duration>) -> io::Result<()> + Clone + Send + 'static,
+{
     let ctx = Arc::clone(ctx);
     thread::Builder::new()
         .spawn(move || {
-            if let Err(e) = serve_conn(&ctx, stream, session, reading) {
+            if let Err(e) = serve_conn_with(&ctx, stream, session, reading, set_read_timeout) {
                 timing::say!("registry: connection error ({e})");
             }
         })
@@ -3424,15 +3437,66 @@ fn next_prewarm_delay(
     current.saturating_mul(2).min(quiet_max.max(base)).max(base)
 }
 
+/// Whether the peer of `stream` has already closed its write end, so every
+/// byte the peer will ever send is already queued in the kernel receive buffer
+/// and a subsequent read drains those bytes to EOF without blocking.
+///
+/// On Linux, `POLLRDHUP` fires on peer `shutdown(SHUT_WR)` as well as full
+/// `close()`, and `POLLHUP` fires on full `close()`. On macOS/BSD (`AF_UNIX`),
+/// `poll(POLLIN)` sets `POLLHUP` as soon as the peer closes its write end
+/// (both `shutdown(SHUT_WR)` and full `close()`). Neither fires while the
+/// peer's write side is still open.
+fn socket_peer_write_closed(stream: &UnixStream) -> bool {
+    #[cfg(target_os = "linux")]
+    let (events, closed_mask) = (
+        libc::POLLIN | libc::POLLRDHUP,
+        libc::POLLHUP | libc::POLLRDHUP,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (events, closed_mask) = (libc::POLLIN, libc::POLLHUP);
+
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is one valid, initialised `pollfd` on the stack, `nfds` is
+    // 1, and `stream` is borrowed for the call, so its fd stays open.
+    let ready = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    ready > 0 && (pfd.revents & closed_mask) != 0
+}
+
+/// On macOS/XNU, `setsockopt(SO_RCVTIMEO / SO_SNDTIMEO)` returns `EINVAL`
+/// (`ErrorKind::InvalidInput`) once the peer of an accepted `AF_UNIX` stream
+/// has closed (for example, `ccc-statusd`'s 60 s `reclaimStray` `LOCAL_PEERPID`
+/// probe, or a client that wrote pipelined requests and closed immediately).
+/// On a peer-closed socket, queued bytes still drain to EOF without blocking;
+/// on an open socket, `InvalidInput` remains a genuine error and must propagate.
+fn is_peer_closed_timeout_err(stream: &UnixStream, err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::InvalidInput && socket_peer_write_closed(stream)
+}
+
 /// Park a connection at a request boundary for a handover in progress, or
 /// respawn it if the handover was abandoned in the same instant.
-fn park_for_handover(
+fn park_for_handover_with<F>(
     ctx: &Arc<ConnCtx>,
     stream: UnixStream,
     session: Session,
     reading: Reading,
-) -> io::Result<()> {
-    stream.set_read_timeout(None)?;
+    set_read_timeout: F,
+) -> io::Result<()>
+where
+    F: Fn(&UnixStream, Option<Duration>) -> io::Result<()> + Clone + Send + 'static,
+{
+    // On Darwin, a peer-closed socket returns `EINVAL` from `SO_RCVTIMEO`
+    // while buffered pipelined requests are still unread in the kernel receive
+    // queue: ignore that `EINVAL` and still park/respawn `stream` so the
+    // successor (or respawned `serve_conn`) drains them to EOF.
+    if let Err(err) = set_read_timeout(&stream, None)
+        && !is_peer_closed_timeout_err(&stream, &err)
+    {
+        return Err(err);
+    }
     let parked = Parked {
         stream,
         workspace: session.attached,
@@ -3443,24 +3507,37 @@ fn park_for_handover(
             attached: kept.workspace,
             rev: kept.rev,
         };
-        return spawn_conn(ctx, kept.stream, session, reading);
+        return spawn_conn_with(ctx, kept.stream, session, reading, set_read_timeout);
     }
     Ok(())
 }
 
 /// Serve one connection: the request-line loop over the accepted socket, then —
 /// if a `sub` armed the connection — the push plane.
-fn serve_conn(
+fn serve_conn_with<F>(
     ctx: &Arc<ConnCtx>,
     stream: UnixStream,
     mut session: Session,
     reading: Reading,
-) -> io::Result<()> {
+    set_read_timeout: F,
+) -> io::Result<()>
+where
+    F: Fn(&UnixStream, Option<Duration>) -> io::Result<()> + Clone + Send + 'static,
+{
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream.try_clone()?;
     // The wait for a request line ticks, so a connection between two
     // requests can leave for a successor (`docs/wire-contract.md` §A.3).
-    stream.set_read_timeout(Some(succession::PARK_TICK))?;
+    // When `SO_RCVTIMEO` fails with Darwin's peer-closed `EINVAL`,
+    // `socket_peer_write_closed` proves the peer's write end is already shut,
+    // so `read_until` strictly drains already-buffered bytes to EOF without
+    // ever parking — continuing preserves queued pipelined requests and exits
+    // cleanly with `Ok(())` on an empty probe.
+    if let Err(err) = set_read_timeout(&stream, Some(succession::PARK_TICK))
+        && !is_peer_closed_timeout_err(&stream, &err)
+    {
+        return Err(err);
+    }
     // One request line, kept across ticks: `read_until` appends what it
     // consumed before a timeout, so nothing read is lost.
     let mut pending: Vec<u8> = Vec::new();
@@ -3474,7 +3551,7 @@ fn serve_conn(
             if ctx.succession.quiescing() {
                 drop(reader);
                 drop(writer);
-                return park_for_handover(ctx, stream, session, reading);
+                return park_for_handover_with(ctx, stream, session, reading, set_read_timeout);
             }
             if ctx.shutdown.load(Ordering::SeqCst) {
                 return Ok(());
@@ -3502,7 +3579,12 @@ fn serve_conn(
                 // The driver is not a request in flight: the drain waits for
                 // every other connection, never for this one.
                 drop(reading);
-                stream.set_read_timeout(None)?;
+                if let Err(err) = set_read_timeout(&stream, None) {
+                    if is_peer_closed_timeout_err(&stream, &err) {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
                 let resume = |parked: Parked| resume_conn(ctx, parked);
                 succession::grant(&ctx.succession, &ctx.registry, &stream, line, &resume)?;
                 return Ok(());
@@ -3838,11 +3920,6 @@ const PUSH_TICK: Duration = Duration::from_millis(50);
 /// - **peer wedged on a quiet workspace** (R2b) — neither of the above can fire
 ///   there, so `deadlines.idle_write` drops a sub that has written zero frames
 ///   for that long.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "ownership is the mechanism: the push plane HOLDS the subscription \
-              claim, and returning from this function is what releases it"
-)]
 // One §6.7 seam (the shared currency instrument) and the succession state
 // ride beside the seven the push plane always took — the retire_cmd/view
 // precedent.
@@ -3860,6 +3937,48 @@ fn push_loop(
     pushing: Pushing,
     deadlines: PushDeadlines,
 ) -> io::Result<()> {
+    push_loop_with(
+        ws,
+        registry,
+        writer,
+        rev,
+        from_seq,
+        guard,
+        shutdown,
+        succession,
+        detect_workers,
+        pushing,
+        deadlines,
+        UnixStream::set_write_timeout,
+        UnixStream::set_read_timeout,
+    )
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "ownership is the mechanism: the push plane HOLDS the subscription \
+              claim, and returning from this function is what releases it"
+)]
+#[allow(clippy::too_many_arguments)]
+fn push_loop_with<FW, FR>(
+    ws: &Path,
+    registry: &Arc<Registry>,
+    writer: &mut UnixStream,
+    rev: Rev,
+    from_seq: u64,
+    guard: SubGuard,
+    shutdown: &Arc<AtomicBool>,
+    succession: &Arc<Succession>,
+    detect_workers: &Arc<DetectWorkers>,
+    pushing: Pushing,
+    deadlines: PushDeadlines,
+    set_write_timeout: FW,
+    set_read_timeout: FR,
+) -> io::Result<()>
+where
+    FW: Fn(&UnixStream, Option<Duration>) -> io::Result<()>,
+    FR: Fn(&UnixStream, Option<Duration>) -> io::Result<()>,
+{
     // The guard's ring is the epoch the `sub` was acked on — and the claim has
     // protected it from the reaper since arm time, so it cannot have been
     // replaced by a fresh epoch in between.
@@ -3867,10 +3986,20 @@ fn push_loop(
     // A timed-out write may leave a partial frame on the wire; the connection is
     // dropped right after, so the client reads a truncated line then EOF,
     // redials, and resyncs by root (§7.1).
-    writer.set_write_timeout(Some(deadlines.write))?;
+    if let Err(err) = set_write_timeout(writer, Some(deadlines.write)) {
+        if is_peer_closed_timeout_err(writer, &err) {
+            return Ok(());
+        }
+        return Err(err);
+    }
     let mut probe = writer.try_clone()?;
     // The probe read parks for the tick, so it replaces the sleep.
-    probe.set_read_timeout(Some(PUSH_TICK))?;
+    if let Err(err) = set_read_timeout(&probe, Some(PUSH_TICK)) {
+        if is_peer_closed_timeout_err(&probe, &err) {
+            return Ok(());
+        }
+        return Err(err);
+    }
     let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
     let mut delivered = from_seq;
     guard.served(delivered);
@@ -5726,6 +5855,9 @@ mod settle_race_tests;
 
 #[cfg(test)]
 mod caller_leave_tests;
+
+#[cfg(test)]
+mod darwin_peer_closed_timeout_tests;
 
 #[cfg(test)]
 mod ctx_sql_busy_deadline_tests;

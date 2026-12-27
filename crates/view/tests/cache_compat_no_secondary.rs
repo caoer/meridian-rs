@@ -82,6 +82,17 @@ fn cache_from_55160e946_and_bf22f2bba_opens_warm_ignoring_secondary_prefixes_tab
             .expect("snapshot run")
             .expect("query must succeed without aborted txn");
         assert_eq!(rows[0][0].as_i64(), Some(3));
+        // snapshot: false (`begin_held_read`) on the same warm cache.
+        let held = shared
+            .lock()
+            .unwrap()
+            .begin_held_read(&shared)
+            .expect("begin_held_read must succeed on 55160e946 cache");
+        let (_, held_rows) = held
+            .run("SELECT count(*) FROM doc")
+            .expect("held run")
+            .expect("snapshot:false query must succeed");
+        assert_eq!(held_rows[0][0].as_i64(), Some(3));
     }
 
     // Case 2: bf22f2bba-style v18 cache WITH populated `hist.secondary_prefixes`
@@ -152,5 +163,16 @@ fn cache_from_55160e946_and_bf22f2bba_opens_warm_ignoring_secondary_prefixes_tab
             .expect("snapshot run")
             .expect("query must succeed");
         assert_eq!(rows[0][0].as_i64(), Some(3), "{label}");
+        // snapshot: false (`begin_held_read`) on the same warm cache.
+        let held = shared
+            .lock()
+            .unwrap()
+            .begin_held_read(&shared)
+            .unwrap_or_else(|e| panic!("{label}: begin_held_read failed: {e}"));
+        let (_, held_rows) = held
+            .run("SELECT count(*) FROM doc")
+            .expect("held run")
+            .expect("snapshot:false query must succeed");
+        assert_eq!(held_rows[0][0].as_i64(), Some(3), "{label}");
     }
 }

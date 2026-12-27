@@ -840,7 +840,7 @@ fn check_frontmatter(raw: &str, fm: &model::Node, path: &Path) -> Result<(), Con
 /// YAML metadata block is not one), so [`parse`] has to recognise the shape
 /// here or refuse it as a shape it is not.
 fn closed_empty_frontmatter(raw: &str) -> bool {
-    let Some(rest) = raw.strip_prefix("---\n") else {
+    let Some(rest) = syntax::strip_frontmatter_open(raw) else {
         return false;
     };
     for line in rest.lines() {
@@ -1402,3 +1402,14 @@ fn line_at(raw: &str, byte: usize) -> usize {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod crlf_tests {
+    use super::closed_empty_frontmatter;
+
+    #[test]
+    fn closed_empty_frontmatter_accepts_crlf() {
+        assert!(closed_empty_frontmatter("---\r\n---\r\n"));
+        assert!(closed_empty_frontmatter("---\r\n  \r\n---\r\n# Body\r\n"));
+    }
+}

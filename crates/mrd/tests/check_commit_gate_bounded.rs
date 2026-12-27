@@ -1710,3 +1710,232 @@ fn backgrounded_caller_aborts_without_opt_out_and_completes_with_allow_detach() 
         "backgrounded check with MRD_CHECK_ALLOW_DETACH=1 must complete exit 0"
     );
 }
+
+/// §12.1: when the commit's staged paths (index against HEAD) include
+/// `meridian/domain.md` or `mdfs_config.yaml`:
+/// - `--commit-gate` emits the exact notice on stderr and minimal JSON
+///   (`{"domain_changed": true, "checked": false, "notice": ...}`), exits 0
+///   before loading the worktree domain (even when worktree has dual configs)
+///   and without taking `CheckSlot` (Row #1 & #7).
+/// - bare `--staged` still evaluates worktree pins and refuses exit 1 (Row #3).
+/// - an unstaged edit to `meridian/domain.md` (index == HEAD) does NOT waive
+///   `--commit-gate`, so a drifted pin still refuses exit 1 (Row #4).
+#[test]
+fn staged_domain_change_emits_notice_permits_commit_and_skips_slot_lock() {
+    const EXPECTED: &str =
+        "this commit changes the hash domain: staged check not run, run mrd check after it";
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (home, cache, ws) = setup_repo(tmp.path());
+    let _reaper = common::DaemonReaper {
+        home: home.clone(),
+        cache_home: cache.clone(),
+    };
+
+    write(
+        &ws,
+        "meridian/domain.md",
+        "---\nversion: 2\nignore:\n  - \"meridian/**\"\n---\n# Domain\n",
+    );
+    git(&ws, &["add", "meridian/domain.md"]);
+    git(&ws, &["commit", "-qm", "seed domain"]);
+
+    // Drift source.md so pins are RED in both worktree and index.
+    write(
+        &ws,
+        "source.md",
+        "# Source\n\n## Rule\n\ndrifted body\n\n## Extra\n\nv1\n",
+    );
+    git(&ws, &["add", "source.md"]);
+
+    // Row #4: UNSTAGED edit to meridian/domain.md (index == HEAD) must NOT waive --commit-gate.
+    write(
+        &ws,
+        "meridian/domain.md",
+        "---\nversion: 2\nignore:\n  - \"meridian/**\"\n  - \"notes/**\"\n---\n# Domain\n",
+    );
+    let unstaged_out = common::mrd_command(&home, &cache)
+        .args([
+            "check",
+            "--commit-gate",
+            "--json",
+            "--",
+            "agents/card-a/card-a.md",
+        ])
+        .current_dir(&ws)
+        .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .output()
+        .expect("run unstaged domain edit commit-gate");
+    assert_eq!(
+        unstaged_out.status.code(),
+        Some(1),
+        "unstaged domain.md edit must NOT bypass --commit-gate on RED pin: {}",
+        said(&unstaged_out)
+    );
+
+    // Stage meridian/domain.md so the commit itself changes the hash domain.
+    git(&ws, &["add", "meridian/domain.md"]);
+
+    // Row #3: bare `mrd check --staged` (without --commit-gate) MUST still run worktree checks and exit 1.
+    let bare_staged = common::mrd_command(&home, &cache)
+        .args([
+            "check",
+            "--staged",
+            "--json",
+            "--",
+            "agents/card-a/card-a.md",
+        ])
+        .current_dir(&ws)
+        .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .output()
+        .expect("run bare --staged");
+    assert_eq!(
+        bare_staged.status.code(),
+        Some(1),
+        "bare --staged must still evaluate worktree pins and refuse exit 1: {}",
+        said(&bare_staged)
+    );
+
+    // Row #1: break worktree with dual domain configs (Domain::load would abort exit 2)
+    // AND hold MRD_CHECK_LOCK exclusively (CheckSlot would refuse exit 75).
+    write(&ws, "mdfs_config.yaml", "version: 2\n");
+    let lock = tmp.path().join("held.lock");
+    let holder_ready = tmp.path().join("holder.ready");
+    let mut holder = Command::new("python3")
+        .args([
+            "-c",
+            "import fcntl, sys, time\n\
+             f = open(sys.argv[1], 'w')\n\
+             fcntl.flock(f, fcntl.LOCK_EX)\n\
+             open(sys.argv[2], 'w').close()\n\
+             time.sleep(60)\n",
+        ])
+        .arg(&lock)
+        .arg(&holder_ready)
+        .spawn()
+        .expect("spawn lock holder");
+    let start = std::time::Instant::now();
+    while !holder_ready.exists() && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(holder_ready.exists(), "lock holder did not arm");
+
+    let out = common::mrd_command(&home, &cache)
+        .args([
+            "check",
+            "--commit-gate",
+            "--json",
+            "--",
+            "agents/card-a/card-a.md",
+        ])
+        .current_dir(&ws)
+        .env("MRD_CHECK_LOCK", &lock)
+        .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .output()
+        .expect("run domain-changed commit-gate");
+
+    let _ = holder.kill();
+    let _ = holder.wait();
+
+    let text = said(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "domain-changed commit-gate must exit 0 before Domain::load and CheckSlot: {text}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().any(|l| l == EXPECTED),
+        "stderr must carry the exact §12.1 notice line: {stderr:?}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "domain_changed": true,
+            "checked": false,
+            "notice": EXPECTED,
+        }),
+        "Row #7: JSON must carry only the measured domain-changed fields"
+    );
+}
+
+/// PR #784 R2: when `--commit-gate --json` cannot ask git during the pre-check
+/// (e.g. corrupt HEAD target ref while `meridian/domain.md` is tracked), it
+/// must refuse exit 1 (never fail open as unborn/domain-changed) AND print a
+/// minimal valid JSON object (`{"checked": false, "reason": ...}`) on stdout.
+#[test]
+fn commit_gate_json_emits_structured_refusal_when_precheck_git_fails() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (home, cache, ws) = setup_repo(tmp.path());
+    let _reaper = common::DaemonReaper {
+        home: home.clone(),
+        cache_home: cache.clone(),
+    };
+
+    write(
+        &ws,
+        "meridian/domain.md",
+        "---\nversion: 2\nignore:\n  - \"meridian/**\"\n---\n# Domain\n",
+    );
+    git(&ws, &["add", "meridian/domain.md"]);
+    git(&ws, &["commit", "-qm", "seed domain"]);
+
+    // Corrupt the branch ref HEAD points to.
+    let head_ref_out = Command::new("git")
+        .args(["symbolic-ref", "HEAD"])
+        .current_dir(&ws)
+        .output()
+        .expect("git symbolic-ref HEAD");
+    assert!(head_ref_out.status.success());
+    let head_ref = String::from_utf8_lossy(&head_ref_out.stdout)
+        .trim()
+        .to_owned();
+    std::fs::write(ws.join(".git").join(&head_ref), "not-a-valid-oid\n").expect("corrupt HEAD ref");
+
+    let out = common::mrd_command(&home, &cache)
+        .args([
+            "check",
+            "--commit-gate",
+            "--json",
+            "--",
+            "agents/card-a/card-a.md",
+        ])
+        .current_dir(&ws)
+        .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .output()
+        .expect("run commit-gate on corrupt HEAD");
+
+    let text = said(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "corrupt HEAD must fail closed exit 1, not fail open as domain-changed: {text}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("stdout must be valid JSON on refusal ({e}): {text}"));
+    let obj = json.as_object().expect("JSON object");
+    assert_eq!(
+        obj.len(),
+        2,
+        "JSON refusal must contain only measured fields (checked + reason): {json}"
+    );
+    assert_eq!(obj.get("checked"), Some(&serde_json::json!(false)));
+    let reason = obj
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .expect("reason string");
+    assert!(
+        reason.contains("grey(cannot-assess)"),
+        "reason must name grey(cannot-assess): {reason:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("this commit changes the hash domain"),
+        "must not emit §12.1 domain-changed notice on corrupt HEAD: {stderr:?}"
+    );
+}
