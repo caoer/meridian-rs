@@ -553,21 +553,62 @@ CREATE TABLE IF NOT EXISTS hist.secondary_prefixes (\
     prefixes TEXT NOT NULL\
 )";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecondaryPrefixesSchema {
+    /// Table does not exist yet (pre-U27 v18 cache or v17-migrated cache).
+    Absent,
+    /// Legacy 1-column table `(prefixes TEXT NOT NULL)`.
+    OneCol,
+    /// Current 2-column append-only table `(gen BIGINT NOT NULL, prefixes TEXT NOT NULL)`.
+    TwoCol,
+}
+
+struct OpenedSecondaryPrefixes {
+    prefixes: Arc<[String]>,
+    two_col_since: Option<i64>,
+}
+
+enum SecondaryPrefixesError {
+    /// Corrupt/malformed `hist.secondary_prefixes` (invalid JSON, `NULL` or
+    /// non-TEXT `prefixes`, table lacking a `prefixes` column, or `DuckDB`
+    /// schema/storage corruption): open/recover/swap self-heals via recreate.
+    Corrupt(String),
+    /// Transient `DuckDB` / I/O error (OOM, lock, interrupt, OS I/O): must
+    /// propagate without destroying a valid cache.
+    Transient(ViewError),
+}
+
+impl SecondaryPrefixesError {
+    fn into_view_error(self) -> ViewError {
+        match self {
+            Self::Corrupt(msg) => ViewError::Io(std::io::Error::other(msg)),
+            Self::Transient(err) => err,
+        }
+    }
+}
+
+const TWO_COL_SECONDARY_PREFIXES_SQL: &str =
+    "SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1";
+const ONE_COL_SECONDARY_PREFIXES_SQL: &str = "SELECT prefixes FROM hist.secondary_prefixes LIMIT 1";
+
 fn append_secondary_prefixes(
     conn: &Connection,
     generation: i64,
     prefixes: &[String],
+    known_two_col: bool,
 ) -> Result<(), duckdb::Error> {
-    let has_gen: i64 = conn.query_row(
-        "SELECT count(*) FROM duckdb_columns() \
-         WHERE database_name = current_database() \
-           AND schema_name = 'hist' AND table_name = 'secondary_prefixes' AND column_name = 'gen'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_gen == 0 {
-        conn.execute_batch("DROP TABLE IF EXISTS hist.secondary_prefixes")?;
-        conn.execute_batch(CREATE_SECONDARY_PREFIXES_SQL)?;
+    if !known_two_col {
+        let has_gen: i64 = conn.query_row(
+            "SELECT count(*) FROM duckdb_columns() \
+             WHERE database_name = current_database() \
+               AND schema_name = 'hist' AND table_name = 'secondary_prefixes' AND column_name = 'gen'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_gen == 0 {
+            conn.execute_batch("DROP TABLE IF EXISTS hist.secondary_prefixes")?;
+            conn.execute_batch(CREATE_SECONDARY_PREFIXES_SQL)?;
+        }
     }
     let encoded = serde_json::to_string(prefixes).unwrap_or_else(|_| "[]".to_owned());
     conn.execute(
@@ -578,8 +619,10 @@ fn append_secondary_prefixes(
 }
 
 #[cfg(test)]
-static DUCKDB_COLUMNS_SECONDARY_SCANS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static DUCKDB_COLUMNS_SECONDARY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SECONDARY_PREFIXES_SQL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn is_secondary_prefixes_schema_miss(err: &duckdb::Error) -> bool {
     match err {
@@ -590,40 +633,40 @@ fn is_secondary_prefixes_schema_miss(err: &duckdb::Error) -> bool {
     }
 }
 
-fn read_secondary_prefixes_row(
-    stmt: &mut duckdb::Statement<'_>,
-) -> Result<Option<Vec<String>>, ViewError> {
-    let mut rows = stmt.query([])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let encoded: String = row.get(0)?;
-    let prefixes: Vec<String> = serde_json::from_str(&encoded)
-        .map_err(|e| ViewError::Io(std::io::Error::other(e.to_string())))?;
-    Ok(Some(prefixes))
+fn classify_duckdb_secondary_error(err: duckdb::Error) -> SecondaryPrefixesError {
+    if matches!(
+        &err,
+        duckdb::Error::InvalidColumnType(..)
+            | duckdb::Error::InvalidColumnIndex(_)
+            | duckdb::Error::FromSqlConversionFailure(..)
+    ) || is_corrupt_or_schema_error(&err)
+    {
+        SecondaryPrefixesError::Corrupt(err.to_string())
+    } else {
+        SecondaryPrefixesError::Transient(ViewError::Duckdb(err))
+    }
 }
 
-pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<String>>, ViewError> {
-    const TWO_COL_SQL: &str =
-        "SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1";
-    match conn.prepare(TWO_COL_SQL) {
-        Ok(mut stmt) => return read_secondary_prefixes_row(&mut stmt),
-        Err(err) if is_secondary_prefixes_schema_miss(&err) => {}
-        Err(err) => return Err(err.into()),
-    }
+fn inspect_secondary_prefixes_schema(
+    conn: &Connection,
+) -> Result<SecondaryPrefixesSchema, SecondaryPrefixesError> {
     #[cfg(test)]
-    DUCKDB_COLUMNS_SECONDARY_SCANS.fetch_add(1, Ordering::SeqCst);
+    DUCKDB_COLUMNS_SECONDARY_SCANS.with(|c| c.set(c.get() + 1));
+    let mut col_count = 0usize;
     let mut has_prefixes = false;
     let mut has_gen = false;
     {
-        let mut stmt = conn.prepare(
-            "SELECT column_name FROM duckdb_columns() \
-             WHERE database_name = current_database() \
-               AND schema_name = 'hist' AND table_name = 'secondary_prefixes'",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(0)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT column_name FROM duckdb_columns() \
+                 WHERE database_name = current_database() \
+                   AND schema_name = 'hist' AND table_name = 'secondary_prefixes'",
+            )
+            .map_err(classify_duckdb_secondary_error)?;
+        let mut rows = stmt.query([]).map_err(classify_duckdb_secondary_error)?;
+        while let Some(row) = rows.next().map_err(classify_duckdb_secondary_error)? {
+            let name: String = row.get(0).map_err(classify_duckdb_secondary_error)?;
+            col_count += 1;
             match name.as_str() {
                 "prefixes" => has_prefixes = true,
                 "gen" => has_gen = true,
@@ -631,16 +674,87 @@ pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<St
             }
         }
     }
-    if !has_prefixes {
-        return Ok(None);
+    if col_count == 0 {
+        return Ok(SecondaryPrefixesSchema::Absent);
     }
-    let sql = if has_gen {
-        TWO_COL_SQL
+    if !has_prefixes {
+        return Err(SecondaryPrefixesError::Corrupt(format!(
+            "hist.secondary_prefixes exists with {col_count} column(s) but lacks required `prefixes` column"
+        )));
+    }
+    Ok(if has_gen {
+        SecondaryPrefixesSchema::TwoCol
     } else {
-        "SELECT prefixes FROM hist.secondary_prefixes LIMIT 1"
+        SecondaryPrefixesSchema::OneCol
+    })
+}
+
+fn read_secondary_prefixes_row(
+    stmt: &mut duckdb::Statement<'_>,
+) -> Result<Option<Vec<String>>, SecondaryPrefixesError> {
+    #[cfg(test)]
+    SECONDARY_PREFIXES_SQL_READS.with(|c| c.set(c.get() + 1));
+    let mut rows = stmt.query([]).map_err(classify_duckdb_secondary_error)?;
+    let Some(row) = rows.next().map_err(classify_duckdb_secondary_error)? else {
+        return Ok(None);
     };
-    let mut stmt = conn.prepare(sql)?;
+    let encoded: String = row.get(0).map_err(classify_duckdb_secondary_error)?;
+    let prefixes: Vec<String> = serde_json::from_str(&encoded).map_err(|e| {
+        SecondaryPrefixesError::Corrupt(format!("corrupt hist.secondary_prefixes JSON: {e}"))
+    })?;
+    Ok(Some(prefixes))
+}
+
+fn read_secondary_prefixes_for_schema(
+    conn: &Connection,
+    schema: SecondaryPrefixesSchema,
+) -> Result<Option<Vec<String>>, SecondaryPrefixesError> {
+    let sql = match schema {
+        SecondaryPrefixesSchema::Absent => return Ok(None),
+        SecondaryPrefixesSchema::TwoCol => TWO_COL_SECONDARY_PREFIXES_SQL,
+        SecondaryPrefixesSchema::OneCol => ONE_COL_SECONDARY_PREFIXES_SQL,
+    };
+    let mut stmt = conn.prepare(sql).map_err(classify_duckdb_secondary_error)?;
     read_secondary_prefixes_row(&mut stmt)
+}
+
+/// Safe inside an active `BEGIN` transaction: inspects scoped `duckdb_columns()`
+/// FIRST so a missing table or legacy 1-column schema never executes a failing
+/// `prepare` (which aborts the transaction under `DuckDB`'s default
+/// `ALL_ERRORS_INVALIDATE_TRANSACTION`).
+fn read_secondary_prefixes_metadata_first(
+    conn: &Connection,
+) -> Result<(Option<Vec<String>>, SecondaryPrefixesSchema), SecondaryPrefixesError> {
+    let schema = inspect_secondary_prefixes_schema(conn)?;
+    let prefixes = read_secondary_prefixes_for_schema(conn, schema)?;
+    Ok((prefixes, schema))
+}
+
+/// Open-time (autocommit, outside `BEGIN`) reader: optimistically tries the
+/// 2-column query so modern caches incur 0 `duckdb_columns()` scans at open,
+/// falling back to `read_secondary_prefixes_metadata_first` on Catalog/Binder
+/// miss (pre-U27 absent table, legacy 1-col, or malformed table lacking
+/// `prefixes`).
+fn read_secondary_prefixes_at_open(
+    conn: &Connection,
+) -> Result<(Vec<String>, SecondaryPrefixesSchema), SecondaryPrefixesError> {
+    match conn.prepare(TWO_COL_SECONDARY_PREFIXES_SQL) {
+        Ok(mut stmt) => Ok((
+            read_secondary_prefixes_row(&mut stmt)?.unwrap_or_default(),
+            SecondaryPrefixesSchema::TwoCol,
+        )),
+        Err(err) if is_secondary_prefixes_schema_miss(&err) => {
+            let (prefixes, schema) = read_secondary_prefixes_metadata_first(conn)?;
+            Ok((prefixes.unwrap_or_default(), schema))
+        }
+        Err(err) => Err(classify_duckdb_secondary_error(err)),
+    }
+}
+
+pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<String>>, ViewError> {
+    read_secondary_prefixes_metadata_first(conn)
+        .map(|(prefixes, _)| prefixes)
+        .map_err(SecondaryPrefixesError::into_view_error)
 }
 
 fn body_tables_present(conn: &Connection) -> Result<bool, ViewError> {
@@ -2106,11 +2220,19 @@ pub struct SqlStore {
     /// committed state without executing a fallible `DuckDB` query.
     committed_gen: i64,
     /// Committed `secondary:` prefixes at `committed_gen` (`[]` on an empty
-    /// or pre-U27 cache), populated once at `finalize_open` and updated in
-    /// memory right after `COMMIT` in [`Self::append_batched`] so steady hot
-    /// paths (`committed_secondary_prefixes`, `begin_held_read`) execute zero
-    /// SQL queries even when `self.manifest` is `None`.
-    committed_secondary_prefixes: Vec<String>,
+    /// or pre-U27 cache), populated once at open and updated in memory right
+    /// after `COMMIT` in [`Self::append_batched`] so steady hot paths
+    /// (`committed_secondary_prefixes`, `begin_held_read`, and
+    /// `SnapshotReader::begin`) execute zero SQL queries even when
+    /// `self.manifest` is `None`.
+    committed_secondary_prefixes: Arc<[String]>,
+    /// Lowest committed generation at which `hist.secondary_prefixes` is known
+    /// to exist with the 2-column `(gen, prefixes)` schema (`Some(0)` when
+    /// created or opened as 2-col, `Some(gen)` once upgraded at `COMMIT`,
+    /// `None` while absent or legacy 1-col). Shared with [`SnapshotSlot`] so
+    /// lock-free snapshot readers never run a speculatively-failing prepare
+    /// inside an active `BEGIN` transaction.
+    secondary_prefixes_two_col_since: Option<i64>,
     /// Monotonic counter incremented immediately after `COMMIT` succeeds in
     /// [`Self::append_batched`] and preserved across [`Self::replace_instance`],
     /// so callers can detect that an append committed a new generation even if
@@ -3167,6 +3289,19 @@ struct SnapshotSlot {
 struct ReadSource {
     conn: Connection,
     policy: std::sync::Weak<InstancePolicy>,
+    committed_gen: i64,
+    committed_secondary: Arc<[String]>,
+    two_col_since_gen: Option<i64>,
+}
+
+enum SecondaryLookup<'a> {
+    Known(&'a Arc<[String]>),
+    Cached {
+        slot: &'a Mutex<SnapshotSlot>,
+        cached_gen: i64,
+        cached_secondary: Arc<[String]>,
+        two_col_since_gen: Option<i64>,
+    },
 }
 
 impl fmt::Debug for SnapshotReader {
@@ -3186,7 +3321,7 @@ impl SnapshotReader {
         shared: &Arc<Mutex<SqlStore>>,
         peer_pid: Option<u32>,
     ) -> Result<Option<SqlRead>, ViewError> {
-        let (conn, policy) = {
+        let (conn, policy, cached_gen, cached_secondary, two_col_since_gen) = {
             let slot = self
                 .0
                 .lock()
@@ -3201,9 +3336,25 @@ impl SnapshotReader {
                 return Ok(None);
             };
             policy.check()?;
-            (source.conn.try_clone()?, policy)
+            (
+                source.conn.try_clone()?,
+                policy,
+                source.committed_gen,
+                Arc::clone(&source.committed_secondary),
+                source.two_col_since_gen,
+            )
         };
-        let mut read = SqlStore::pin_read(conn, &policy, peer_pid, None)?;
+        let mut read = SqlStore::pin_read(
+            conn,
+            &policy,
+            peer_pid,
+            SecondaryLookup::Cached {
+                slot: &self.0,
+                cached_gen,
+                cached_secondary,
+                two_col_since_gen,
+            },
+        )?;
         if read.pinned_gen == 0 {
             return Ok(None);
         }
@@ -3263,9 +3414,25 @@ impl SqlStore {
             slot.source = Some(ReadSource {
                 conn: self.conn.try_clone()?,
                 policy: Arc::downgrade(&self.policy),
+                committed_gen: self.committed_gen,
+                committed_secondary: Arc::clone(&self.committed_secondary_prefixes),
+                two_col_since_gen: self.secondary_prefixes_two_col_since,
             });
         }
         Ok(self.snapshots.clone())
+    }
+
+    fn publish_snapshot_cache(&self) {
+        let mut slot = self
+            .snapshots
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(source) = slot.source.as_mut() {
+            source.committed_gen = self.committed_gen;
+            source.committed_secondary = Arc::clone(&self.committed_secondary_prefixes);
+            source.two_col_since_gen = self.secondary_prefixes_two_col_since;
+        }
     }
 
     /// Temporarily pause [`SnapshotReader::begin`] so no new snapshot reads can
@@ -3434,6 +3601,14 @@ impl SqlStore {
         next.on_closed = self.on_closed.take();
         next.before_close = self.before_close.take();
         *self = next;
+        {
+            let mut slot = self
+                .snapshots
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.source = None;
+        }
         if Arc::strong_count(&self.snapshots.0) > 1 {
             self.snapshot_reader()?;
         }
@@ -3552,7 +3727,7 @@ impl SqlStore {
             store.body_text_rg_state = BodyTextRgState::Persisted;
             schema_span.stop();
             let fin_span = timing::op::phase("sql.open.finalize");
-            let out = Self::finalize_open(store, BodyTextRg::default(), 0);
+            let out = Self::finalize_open(store, BodyTextRg::default(), 0, Arc::from([]), Some(0));
             fin_span.stop();
             return out;
         }
@@ -3560,6 +3735,8 @@ impl SqlStore {
         schema_span.stop();
         if let Some((body_text_rg, rg_state)) =
             Self::resolve_body_text_rg_at_open(&store, &open_schema)
+            && let Some(opened_secondary) =
+                Self::resolve_secondary_prefixes_at_open(&store, &open_schema)?
         {
             store.body_text_rg_state = rg_state;
             if let OpenSchema::MigrateV17(ref pin) = open_schema {
@@ -3576,7 +3753,13 @@ impl SqlStore {
                             store.body_text_rg_state = BodyTextRgState::Persisted;
                         }
                         let fin_span = timing::op::phase("sql.open.finalize");
-                        let out = Self::finalize_open(store, body_text_rg, pin.generation + 1);
+                        let out = Self::finalize_open(
+                            store,
+                            body_text_rg,
+                            pin.generation + 1,
+                            opened_secondary.prefixes,
+                            opened_secondary.two_col_since,
+                        );
                         fin_span.stop();
                         return out;
                     }
@@ -3597,13 +3780,62 @@ impl SqlStore {
                     OpenSchema::Recreate => 0,
                 };
                 let fin_span = timing::op::phase("sql.open.finalize");
-                let out = Self::finalize_open(store, body_text_rg, committed_gen);
+                let out = Self::finalize_open(
+                    store,
+                    body_text_rg,
+                    committed_gen,
+                    opened_secondary.prefixes,
+                    opened_secondary.two_col_since,
+                );
                 fin_span.stop();
                 return out;
             }
         }
         drop(store);
         Self::recreate_tracked(file, memory_limit, max_threads, path_state)
+    }
+
+    /// Resolve committed `secondary:` prefixes and table schema at open (outside
+    /// `BEGIN`), before `finalize_open`. Corrupt JSON, `NULL`/wrong-type
+    /// `prefixes`, malformed tables lacking `prefixes`, or `DuckDB` corrupt/schema
+    /// errors return `Ok(None)` so `open`/`recover_retired`/`swap_in` self-heal
+    /// via [`Self::recreate_tracked`]; transient errors (OOM, lock, interrupt,
+    /// OS I/O) propagate as `Err`.
+    fn resolve_secondary_prefixes_at_open(
+        store: &SqlStore,
+        open_schema: &OpenSchema,
+    ) -> Result<Option<OpenedSecondaryPrefixes>, ViewError> {
+        if matches!(open_schema, OpenSchema::Recreate) {
+            return Ok(None);
+        }
+        match read_secondary_prefixes_at_open(&store.conn) {
+            Ok((prefixes, schema)) => {
+                let two_col_since = (schema == SecondaryPrefixesSchema::TwoCol).then_some(0);
+                let has_committed_gen = match open_schema {
+                    OpenSchema::Current(pin) => pin.generation > 0,
+                    OpenSchema::MigrateV17(_) => true,
+                    OpenSchema::Recreate => false,
+                };
+                let committed = if has_committed_gen {
+                    Arc::from(prefixes)
+                } else {
+                    Arc::from([])
+                };
+                Ok(Some(OpenedSecondaryPrefixes {
+                    prefixes: committed,
+                    two_col_since,
+                }))
+            }
+            Err(SecondaryPrefixesError::Corrupt(msg)) => {
+                timing::say!(
+                    "sql-cache: {} hist.secondary_prefixes corrupt/malformed ({msg}); \
+                     falling back to recreate",
+                    store.file.display(),
+                );
+                Ok(None)
+            }
+            Err(SecondaryPrefixesError::Transient(err)) => Err(err),
+        }
     }
 
     /// Resolve `hist.body_text`'s row-group geometry at open: O(1) lookup from
@@ -3764,7 +3996,7 @@ impl SqlStore {
         init_cache_schema(&conn)?;
         let mut store = Self::adopt_base(conn, file, memory_limit, max_threads, true)?;
         store.body_text_rg_state = BodyTextRgState::Persisted;
-        Self::finalize_open(store, BodyTextRg::default(), 0)
+        Self::finalize_open(store, BodyTextRg::default(), 0, Arc::from([]), Some(0))
     }
 
     /// Apply pure instance-global settings on a freshly-opened connection,
@@ -3795,7 +4027,8 @@ impl SqlStore {
             uncheckpointed: dirty || wal_nonempty(file),
             synced_seq: 0,
             committed_gen: 0,
-            committed_secondary_prefixes: Vec::new(),
+            committed_secondary_prefixes: Arc::from([]),
+            secondary_prefixes_two_col_since: None,
             commit_epoch: 0,
             checkpoint_failed: false,
             opened_file_id: SqlFileIdentity::new(sql_file_identity(file)),
@@ -3840,6 +4073,8 @@ impl SqlStore {
         mut store: SqlStore,
         body_text_rg: BodyTextRg,
         committed_gen: i64,
+        committed_secondary_prefixes: Arc<[String]>,
+        secondary_prefixes_two_col_since: Option<i64>,
     ) -> Result<SqlStore, ViewError> {
         let has_pin_meta: i64 = store.conn.query_row(
             "SELECT count(*) FROM information_schema.tables \
@@ -3872,11 +4107,8 @@ impl SqlStore {
         store.threads = threads;
         store.body_text_rg = body_text_rg;
         store.committed_gen = committed_gen;
-        store.committed_secondary_prefixes = if committed_gen > 0 {
-            read_secondary_prefixes(&store.conn)?.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        store.committed_secondary_prefixes = committed_secondary_prefixes;
+        store.secondary_prefixes_two_col_since = secondary_prefixes_two_col_since;
         Ok(store)
     }
 
@@ -3971,13 +4203,15 @@ impl SqlStore {
     /// The latest committed `secondary:` prefixes stored in this cache (`[]` if
     /// no generation has been committed yet or the file predates
     /// `hist.secondary_prefixes`). Served directly from the in-memory field
-    /// maintained at `finalize_open` and `COMMIT`, avoiding any SQL query on
+    /// maintained at open and `COMMIT`, avoiding any SQL query or allocation on
     /// steady hot paths even when `self.manifest` is `None`.
     ///
     /// # Errors
-    /// Infallible on steady stores (kept `Result` for API stability).
-    pub fn committed_secondary_prefixes(&self) -> Result<Vec<String>, ViewError> {
-        Ok(self.committed_secondary_prefixes.clone())
+    /// [`ViewError::Busy`] when the store instance is retired (pending
+    /// [`Self::recover_retired`]).
+    pub fn committed_secondary_prefixes(&self) -> Result<&[String], ViewError> {
+        self.policy.check()?;
+        Ok(&self.committed_secondary_prefixes)
     }
 
     /// The file's current committed pin (`gen > 0`), `None` for a fresh
@@ -4383,9 +4617,12 @@ impl SqlStore {
         {
             return Ok(held);
         }
+        let known_secondary = (self.committed_gen == pin.generation)
+            .then_some(self.committed_secondary_prefixes.as_ref());
         Ok(Box::new(Manifest::load_for_pin(
             &self.conn,
             pin.generation,
+            known_secondary,
         )?))
     }
 
@@ -4524,8 +4761,12 @@ impl SqlStore {
                 self.committed_gen = self.committed_gen.max(plan.counts.generation);
                 self.commit_epoch = self.commit_epoch.wrapping_add(1);
                 if plan.counts.generation == 1 || plan.secondary_changed {
-                    self.committed_secondary_prefixes = plan.index.secondary_prefixes().to_vec();
+                    self.committed_secondary_prefixes = Arc::from(plan.index.secondary_prefixes());
+                    if self.secondary_prefixes_two_col_since.is_none() {
+                        self.secondary_prefixes_two_col_since = Some(plan.counts.generation);
+                    }
                 }
+                self.publish_snapshot_cache();
                 rg
             }
             Err(e) => {
@@ -5003,6 +5244,7 @@ impl SqlStore {
                 &self.conn,
                 plan.counts.generation,
                 plan.index.secondary_prefixes(),
+                self.secondary_prefixes_two_col_since.is_some(),
             )?;
         }
         Ok(())
@@ -5154,7 +5396,7 @@ impl SqlStore {
             self.conn.try_clone()?,
             &self.policy,
             peer_pid,
-            Some(self.committed_secondary_prefixes.as_slice()),
+            SecondaryLookup::Known(&self.committed_secondary_prefixes),
         )
     }
 
@@ -5162,7 +5404,7 @@ impl SqlStore {
         conn: Connection,
         policy: &Arc<InstancePolicy>,
         peer_pid: Option<u32>,
-        known_secondary: Option<&[String]>,
+        secondary: SecondaryLookup<'_>,
     ) -> Result<SqlRead, ViewError> {
         // `try_clone` shares the attached database instance but does not
         // inherit this connection's current catalog.
@@ -5188,13 +5430,61 @@ impl SqlStore {
         } else {
             None
         };
-        let secondary_prefixes = if pinned_gen > 0 {
-            match known_secondary {
-                Some(sec) => sec.to_vec(),
-                None => read_secondary_prefixes(&conn)?.unwrap_or_default(),
+        let secondary_prefixes: Arc<[String]> = if pinned_gen > 0 {
+            match secondary {
+                SecondaryLookup::Known(sec) => Arc::clone(sec),
+                SecondaryLookup::Cached {
+                    slot,
+                    cached_gen,
+                    cached_secondary,
+                    mut two_col_since_gen,
+                } => {
+                    if pinned_gen == cached_gen {
+                        cached_secondary
+                    } else {
+                        let refreshed = {
+                            let guard = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.source.as_ref().and_then(|source| {
+                                let same_policy = source
+                                    .policy
+                                    .upgrade()
+                                    .is_some_and(|p| Arc::ptr_eq(&p, policy));
+                                if !same_policy {
+                                    return None;
+                                }
+                                if let Some(since) = source.two_col_since_gen {
+                                    two_col_since_gen = Some(since);
+                                }
+                                (source.committed_gen == pinned_gen)
+                                    .then(|| Arc::clone(&source.committed_secondary))
+                            })
+                        };
+                        if let Some(sec) = refreshed {
+                            sec
+                        } else if two_col_since_gen.is_some_and(|since| pinned_gen >= since) {
+                            Arc::from(
+                                read_secondary_prefixes_for_schema(
+                                    &conn,
+                                    SecondaryPrefixesSchema::TwoCol,
+                                )
+                                .map_err(SecondaryPrefixesError::into_view_error)?
+                                .unwrap_or_default(),
+                            )
+                        } else {
+                            Arc::from(
+                                read_secondary_prefixes_metadata_first(&conn)
+                                    .map_err(SecondaryPrefixesError::into_view_error)?
+                                    .0
+                                    .unwrap_or_default(),
+                            )
+                        }
+                    }
+                }
             }
         } else {
-            Vec::new()
+            Arc::from([])
         };
         let interrupt = conn.interrupt_handle();
         let read_id = policy.register_read(&interrupt, peer_pid);
@@ -5726,7 +6016,7 @@ pub struct SqlRead {
     pinned_gen: i64,
     fingerprint: String,
     sampled_utc_ms: Option<i64>,
-    secondary_prefixes: Vec<String>,
+    secondary_prefixes: Arc<[String]>,
     policy: Arc<InstancePolicy>,
     /// The shared store this read was opened on
     /// ([`SqlStore::begin_held_read`]); declared after `conn`, so the read's
@@ -11395,18 +11685,31 @@ mod column_miss_tests {
         );
     }
 
-    /// PR #766 R1 P1 (`store.rs:579`, `mw_sql.rs:215-220`): steady hot-path
-    /// reads (`committed_secondary_prefixes`, `begin_held_read`, and lock-free
+    /// PR #766 R1 P1 + PR #768 R1 P1 #2 / P2 #5 / P3 #7: steady hot-path reads
+    /// (`committed_secondary_prefixes`, `begin_held_read`, and lock-free
     /// `SnapshotReader::begin`) on a reopened post-swap/post-adopt store
-    /// (`manifest == None`) must execute ZERO catalog-wide `duckdb_columns()`
-    /// scans, even when `secondary: []`.
+    /// (`manifest == None`) with non-empty prefixes and across prefix changes
+    /// (`["past/"] -> ["archive/"] -> []`) must execute ZERO `duckdb_columns()`
+    /// scans AND ZERO `hist.secondary_prefixes` SQL reads.
     #[test]
     fn hot_path_reads_do_not_scan_duckdb_columns_for_secondary_prefixes() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let file = tmp_store(&dir);
+        let docs = fixture_v1();
         {
             let mut store = SqlStore::open(&file).expect("open");
-            sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
+            let cat = model::catalog::EagerCatalog::new(&docs)
+                .with_secondary_prefixes(&["past/".to_owned()]);
+            store
+                .sync_catalog(
+                    &cat,
+                    &model::catalog::RootedCatalog::ambient(&cat),
+                    None,
+                    None,
+                    "b3b:v1",
+                    None,
+                )
+                .expect("cold");
         }
         // Reopen fresh (as after `swap_in` / `adopt_base`): `manifest` is `None`.
         let reopened = SqlStore::open(&file).expect("reopen");
@@ -11421,32 +11724,490 @@ mod column_miss_tests {
             .snapshot_reader()
             .expect("snapshot_reader");
 
-        let before = DUCKDB_COLUMNS_SECONDARY_SCANS.load(Ordering::SeqCst);
-        let started = Instant::now();
-        let iters = 20;
-        for _ in 0..iters {
-            {
-                let guard = shared.lock().unwrap();
-                let sec = guard.committed_secondary_prefixes().expect("committed sec");
-                assert_eq!(sec, Vec::<String>::new());
-                let held = guard.begin_held_read(&shared).expect("begin_held_read");
-                assert_eq!(held.secondary_prefixes(), &[] as &[String]);
+        let assert_hot_reads = |expected: &[String], iters: u32| {
+            let scans_before = DUCKDB_COLUMNS_SECONDARY_SCANS.with(std::cell::Cell::get);
+            let sql_before = SECONDARY_PREFIXES_SQL_READS.with(std::cell::Cell::get);
+            let started = Instant::now();
+            for _ in 0..iters {
+                {
+                    let guard = shared.lock().unwrap();
+                    let sec = guard.committed_secondary_prefixes().expect("committed sec");
+                    assert_eq!(sec, expected);
+                    let held = guard.begin_held_read(&shared).expect("begin_held_read");
+                    assert_eq!(held.secondary_prefixes(), expected);
+                }
+                let snap = snapshots
+                    .begin(&shared, None)
+                    .expect("snapshot begin")
+                    .expect("pinned snapshot");
+                assert_eq!(snap.secondary_prefixes(), expected);
             }
+            let elapsed = started.elapsed();
+            let scans = DUCKDB_COLUMNS_SECONDARY_SCANS.with(std::cell::Cell::get) - scans_before;
+            let sql_reads = SECONDARY_PREFIXES_SQL_READS.with(std::cell::Cell::get) - sql_before;
+            eprintln!(
+                "hot_path_secondary_prefixes ({expected:?}): {iters} iters took {elapsed:?} ({:.2}ms/iter), duckdb_columns scans={scans}, sql_reads={sql_reads}",
+                elapsed.as_secs_f64() * 1000.0 / f64::from(iters)
+            );
+            assert_eq!(scans, 0, "expected 0 duckdb_columns() scans");
+            assert_eq!(sql_reads, 0, "expected 0 hist.secondary_prefixes SQL reads");
+        };
+
+        assert_hot_reads(&["past/".to_owned()], 10);
+
+        // Switch prefixes -> ["archive/"] and verify all three hot paths update
+        // without SQL reads or catalog scans.
+        {
+            let mut guard = shared.lock().unwrap();
+            let cat = model::catalog::EagerCatalog::new(&docs)
+                .with_secondary_prefixes(&["archive/".to_owned()]);
+            guard
+                .sync_catalog(
+                    &cat,
+                    &model::catalog::RootedCatalog::ambient(&cat),
+                    None,
+                    None,
+                    "b3b:v1",
+                    None,
+                )
+                .expect("switch to archive/")
+                .expect("must append");
+        }
+        assert_hot_reads(&["archive/".to_owned()], 5);
+
+        // Clear prefixes -> [] and verify all three hot paths update cleanly.
+        {
+            let mut guard = shared.lock().unwrap();
+            let cat = model::catalog::EagerCatalog::new(&docs).with_secondary_prefixes(&[]);
+            guard
+                .sync_catalog(
+                    &cat,
+                    &model::catalog::RootedCatalog::ambient(&cat),
+                    None,
+                    None,
+                    "b3b:v1",
+                    None,
+                )
+                .expect("clear secondary")
+                .expect("must append");
+        }
+        assert_hot_reads(&[], 5);
+    }
+
+    /// PR #768 R1 P1 #1/#2 (`store.rs:609-623`, `store.rs:3204`): on a pre-U27
+    /// v18 cache lacking `hist.secondary_prefixes`, `SnapshotReader::begin`
+    /// must NOT run a speculatively-failing `TWO_COL_SQL` prepare inside
+    /// `BEGIN` (which aborts the `DuckDB` txn with `Current transaction is
+    /// aborted`), must execute queries cleanly on both cache-hit (0 SQL / 0
+    /// scans) and forced gen-miss paths (metadata-first, no abort).
+    #[test]
+    fn pr768_r1_snapshot_reader_pre_u27_absent_table_never_aborts_txn() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        {
+            let mut store = SqlStore::open(&file).expect("open");
+            sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
+        }
+        {
+            let conn = Connection::open(&file).expect("raw open");
+            conn.execute_batch("DROP TABLE hist.secondary_prefixes")
+                .expect("drop hist.secondary_prefixes");
+        }
+
+        let reopened = SqlStore::open(&file).expect("reopen pre-U27 cache");
+        let shared = Arc::new(Mutex::new(reopened));
+        let snapshots = shared
+            .lock()
+            .unwrap()
+            .snapshot_reader()
+            .expect("snapshot_reader");
+
+        // Steady path: 0 duckdb_columns() scans, 0 SQL reads, valid transaction.
+        let scans_before = DUCKDB_COLUMNS_SECONDARY_SCANS.with(std::cell::Cell::get);
+        let sql_before = SECONDARY_PREFIXES_SQL_READS.with(std::cell::Cell::get);
+        for _ in 0..5 {
             let snap = snapshots
                 .begin(&shared, None)
-                .expect("snapshot begin")
+                .expect("SnapshotReader::begin must not abort txn on pre-U27 cache")
                 .expect("pinned snapshot");
             assert_eq!(snap.secondary_prefixes(), &[] as &[String]);
+            let (_, rows) = snap
+                .run("SELECT count(*) FROM doc")
+                .expect("run on pre-U27 snapshot")
+                .expect("query on pre-U27 snapshot must succeed without aborted txn");
+            assert!(rows[0][0].as_i64().unwrap_or(0) > 0);
         }
-        let elapsed = started.elapsed();
-        let scans = DUCKDB_COLUMNS_SECONDARY_SCANS.load(Ordering::SeqCst) - before;
-        eprintln!(
-            "hot_path_secondary_prefixes: {iters} iters took {elapsed:?} ({:.2}ms/iter), duckdb_columns scans={scans}",
-            elapsed.as_secs_f64() * 1000.0 / f64::from(iters)
+        assert_eq!(
+            DUCKDB_COLUMNS_SECONDARY_SCANS.with(std::cell::Cell::get) - scans_before,
+            0,
+            "steady pre-U27 SnapshotReader::begin must execute 0 duckdb_columns() scans"
         );
         assert_eq!(
-            scans, 0,
-            "steady hot-path committed_secondary_prefixes + begin_held_read + SnapshotReader::begin must execute 0 duckdb_columns() scans, got {scans} across {iters} iterations ({elapsed:?})"
+            SECONDARY_PREFIXES_SQL_READS.with(std::cell::Cell::get) - sql_before,
+            0,
+            "steady pre-U27 SnapshotReader::begin must execute 0 secondary_prefixes SQL reads"
+        );
+
+        // Forced gen-miss path (simulates racing a concurrent writer before
+        // SnapshotSlot updates): must use metadata-first, never abort the txn.
+        {
+            let mut slot = snapshots
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.source.as_mut().expect("source").committed_gen = 0;
+        }
+        let miss_snap = snapshots
+            .begin(&shared, None)
+            .expect("pre-U27 gen-miss SnapshotReader::begin must not abort txn")
+            .expect("pinned snapshot");
+        assert_eq!(miss_snap.secondary_prefixes(), &[] as &[String]);
+        let (_, rows) = miss_snap
+            .run("SELECT count(*) FROM doc")
+            .expect("run after pre-U27 gen-miss")
+            .expect("query after pre-U27 gen-miss must succeed without aborted txn");
+        assert!(rows[0][0].as_i64().unwrap_or(0) > 0);
+    }
+
+    /// PR #768 R1 P1 #1/#2: on a legacy 1-column `hist.secondary_prefixes
+    /// (prefixes TEXT)` cache, `SnapshotReader::begin` must succeed without
+    /// aborting the txn (both steady cache-hit and forced gen-miss), report
+    /// the legacy prefixes, keep a pinned snapshot valid across a concurrent
+    /// 1-col -> 2-col upgrade, and use direct 2-col reads (0 `duckdb_columns()`
+    /// scans) on post-upgrade gen-misses.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pr768_r1_snapshot_reader_legacy_one_col_never_aborts_and_spans_upgrade() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let docs = fixture_v1();
+        {
+            let mut store = SqlStore::open(&file).expect("open");
+            let cat = model::catalog::EagerCatalog::new(&docs)
+                .with_secondary_prefixes(&["past/".to_owned()]);
+            store
+                .sync_catalog(
+                    &cat,
+                    &model::catalog::RootedCatalog::ambient(&cat),
+                    None,
+                    None,
+                    "b3b:v1",
+                    None,
+                )
+                .expect("cold");
+        }
+        {
+            let conn = Connection::open(&file).expect("raw open");
+            conn.execute_batch(
+                "DROP TABLE hist.secondary_prefixes; \
+                 CREATE TABLE hist.secondary_prefixes (prefixes TEXT NOT NULL); \
+                 INSERT INTO hist.secondary_prefixes VALUES ('[\"past/\"]');",
+            )
+            .expect("downgrade to 1-col");
+        }
+
+        let reopened = SqlStore::open(&file).expect("reopen legacy 1-col");
+        let shared = Arc::new(Mutex::new(reopened));
+        let snapshots = shared
+            .lock()
+            .unwrap()
+            .snapshot_reader()
+            .expect("snapshot_reader");
+
+        // Steady cache hit on 1-col cache: 0 scans, 0 SQL reads.
+        let scans_before = DUCKDB_COLUMNS_SECONDARY_SCANS.with(std::cell::Cell::get);
+        let sql_before = SECONDARY_PREFIXES_SQL_READS.with(std::cell::Cell::get);
+        let snap_before = snapshots
+            .begin(&shared, None)
+            .expect("SnapshotReader::begin must not abort txn on 1-col cache")
+            .expect("pinned snapshot");
+        assert_eq!(snap_before.secondary_prefixes(), &["past/".to_owned()]);
+        assert_eq!(snap_before.pinned_gen(), 1);
+        assert_eq!(
+            DUCKDB_COLUMNS_SECONDARY_SCANS.with(std::cell::Cell::get) - scans_before,
+            0
+        );
+        assert_eq!(
+            SECONDARY_PREFIXES_SQL_READS.with(std::cell::Cell::get) - sql_before,
+            0
+        );
+
+        // Forced gen-miss on 1-col cache: metadata-first, no txn abort.
+        {
+            let mut slot = snapshots
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.source.as_mut().expect("source").committed_gen = 0;
+        }
+        let miss_one_col = snapshots
+            .begin(&shared, None)
+            .expect("1-col gen-miss SnapshotReader::begin must not abort txn")
+            .expect("pinned snapshot");
+        assert_eq!(miss_one_col.secondary_prefixes(), &["past/".to_owned()]);
+        let (_, miss_rows) = miss_one_col
+            .run("SELECT count(*) FROM doc")
+            .expect("run on 1-col gen-miss")
+            .expect("1-col gen-miss query must succeed");
+        assert!(miss_rows[0][0].as_i64().unwrap_or(0) > 0);
+
+        // Concurrently upgrade 1-col -> 2-col by clearing secondary prefixes
+        // while `snap_before` is still open.
+        {
+            let mut guard = shared.lock().unwrap();
+            let cleared = model::catalog::EagerCatalog::new(&docs).with_secondary_prefixes(&[]);
+            let counts = guard
+                .sync_catalog(
+                    &cleared,
+                    &model::catalog::RootedCatalog::ambient(&cleared),
+                    None,
+                    None,
+                    "b3b:v1",
+                    None,
+                )
+                .expect("upgrade sync")
+                .expect("must append gen 2");
+            assert_eq!(counts.generation, 2);
+        }
+
+        // Old snapshot still executes SQL cleanly and retains gen 1 + ["past/"].
+        let (_, rows_before) = snap_before
+            .run("SELECT count(*) FROM doc")
+            .expect("run on pre-upgrade snapshot")
+            .expect("pre-upgrade query must succeed");
+        assert!(rows_before[0][0].as_i64().unwrap_or(0) > 0);
+
+        // New snapshot after upgrade sees gen 2 + [] with 0 scans & 0 SQL reads.
+        let scans_after = DUCKDB_COLUMNS_SECONDARY_SCANS.with(std::cell::Cell::get);
+        let sql_after = SECONDARY_PREFIXES_SQL_READS.with(std::cell::Cell::get);
+        let snap_after = snapshots
+            .begin(&shared, None)
+            .expect("post-upgrade snapshot begin")
+            .expect("pinned snapshot");
+        assert_eq!(snap_after.pinned_gen(), 2);
+        assert_eq!(snap_after.secondary_prefixes(), &[] as &[String]);
+        assert_eq!(
+            DUCKDB_COLUMNS_SECONDARY_SCANS.with(std::cell::Cell::get) - scans_after,
+            0
+        );
+        assert_eq!(
+            SECONDARY_PREFIXES_SQL_READS.with(std::cell::Cell::get) - sql_after,
+            0
+        );
+        let (_, rows_after) = snap_after
+            .run("SELECT count(*) FROM doc")
+            .expect("run on post-upgrade snapshot")
+            .expect("post-upgrade query must succeed");
+        assert!(rows_after[0][0].as_i64().unwrap_or(0) > 0);
+
+        // Forced gen-miss AFTER upgrade: `pinned_gen (2) >= two_col_since_gen (2)`
+        // runs `TWO_COL_SQL` directly with 0 `duckdb_columns()` scans and 1 SQL read.
+        {
+            let mut slot = snapshots
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.source.as_mut().expect("source").committed_gen = 1;
+        }
+        let scans_miss2 = DUCKDB_COLUMNS_SECONDARY_SCANS.with(std::cell::Cell::get);
+        let sql_miss2 = SECONDARY_PREFIXES_SQL_READS.with(std::cell::Cell::get);
+        let snap_miss2 = snapshots
+            .begin(&shared, None)
+            .expect("post-upgrade gen-miss begin")
+            .expect("pinned snapshot");
+        assert_eq!(snap_miss2.pinned_gen(), 2);
+        assert_eq!(snap_miss2.secondary_prefixes(), &[] as &[String]);
+        assert_eq!(
+            DUCKDB_COLUMNS_SECONDARY_SCANS.with(std::cell::Cell::get) - scans_miss2,
+            0,
+            "post-upgrade gen-miss must use direct TWO_COL_SQL with 0 duckdb_columns() scans"
+        );
+        assert_eq!(
+            SECONDARY_PREFIXES_SQL_READS.with(std::cell::Cell::get) - sql_miss2,
+            1,
+            "post-upgrade gen-miss must run exactly 1 direct TWO_COL_SQL read"
+        );
+        let (_, rows_miss2) = snap_miss2
+            .run("SELECT count(*) FROM doc")
+            .expect("run on post-upgrade gen-miss")
+            .expect("post-upgrade gen-miss query must succeed");
+        assert!(rows_miss2[0][0].as_i64().unwrap_or(0) > 0);
+    }
+
+    /// PR #768 R1 P1 #3 (`store.rs:3875`) + P2 #6 (`store.rs:628`): corrupt
+    /// JSON, NULL/wrong-type `prefixes`, or a malformed `hist.secondary_prefixes`
+    /// table lacking a `prefixes` column must self-heal via `recreate_tracked`
+    /// during `open` instead of wedging or silently returning `[]`.
+    #[test]
+    fn pr768_r1_corrupt_or_malformed_secondary_prefixes_recreates_at_open() {
+        let cases: [(&str, &str); 4] = [
+            (
+                "corrupt_json",
+                "DELETE FROM hist.secondary_prefixes; \
+                 INSERT INTO hist.secondary_prefixes VALUES (1, '{not json');",
+            ),
+            (
+                "null_prefixes",
+                "DROP TABLE hist.secondary_prefixes; \
+                 CREATE TABLE hist.secondary_prefixes (gen BIGINT, prefixes TEXT); \
+                 INSERT INTO hist.secondary_prefixes VALUES (1, NULL);",
+            ),
+            (
+                "wrong_type_prefixes",
+                "DROP TABLE hist.secondary_prefixes; \
+                 CREATE TABLE hist.secondary_prefixes (gen BIGINT, prefixes BIGINT); \
+                 INSERT INTO hist.secondary_prefixes VALUES (1, 42);",
+            ),
+            (
+                "missing_prefixes_column",
+                "DROP TABLE hist.secondary_prefixes; \
+                 CREATE TABLE hist.secondary_prefixes (gen BIGINT, other TEXT); \
+                 INSERT INTO hist.secondary_prefixes VALUES (1, '[\"past/\"]');",
+            ),
+        ];
+
+        for (name, sql) in cases {
+            let dir = tempfile::tempdir().expect("tmpdir");
+            let file = tmp_store(&dir);
+            {
+                let mut store = SqlStore::open(&file).expect("open");
+                let docs = fixture_v1();
+                let cat = model::catalog::EagerCatalog::new(&docs)
+                    .with_secondary_prefixes(&["past/".to_owned()]);
+                store
+                    .sync_catalog(
+                        &cat,
+                        &model::catalog::RootedCatalog::ambient(&cat),
+                        None,
+                        None,
+                        "b3b:v1",
+                        None,
+                    )
+                    .expect("cold");
+            }
+            {
+                let conn = Connection::open(&file).expect("raw open");
+                conn.execute_batch(sql).expect(name);
+            }
+            let mut reopened = SqlStore::open(&file)
+                .unwrap_or_else(|e| panic!("case {name}: open must self-heal via recreate: {e}"));
+            assert!(
+                reopened.pin().expect("pin").is_none(),
+                "case {name}: corrupt/malformed hist.secondary_prefixes must recreate empty cache"
+            );
+            assert_eq!(
+                reopened.committed_secondary_prefixes().expect("sec"),
+                &[] as &[String],
+                "case {name}: recreated cache must have empty secondary prefixes"
+            );
+            // Subsequent sync into the recreated cache succeeds cleanly.
+            let counts = sync_ambient(&mut reopened, &fixture_v1(), "b3b:v1")
+                .unwrap_or_else(|| panic!("case {name}: recreated cache must accept fresh sync"));
+            assert_eq!(counts.generation, 1);
+        }
+    }
+
+    /// PR #768 R1 P2 #4 (`store.rs:3979`): `committed_secondary_prefixes` must
+    /// enforce `self.policy.check()?` and refuse on a retired store.
+    #[test]
+    fn pr768_r1_committed_secondary_prefixes_refuses_when_retired() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        let mut store = SqlStore::open(&file).expect("open");
+        let docs = fixture_v1();
+        let cat =
+            model::catalog::EagerCatalog::new(&docs).with_secondary_prefixes(&["past/".to_owned()]);
+        store
+            .sync_catalog(
+                &cat,
+                &model::catalog::RootedCatalog::ambient(&cat),
+                None,
+                None,
+                "b3b:v1",
+                None,
+            )
+            .expect("cold");
+
+        InstancePolicy::retire(&store.policy, "test retirement");
+        assert!(
+            store.committed_secondary_prefixes().is_err(),
+            "committed_secondary_prefixes must refuse on a retired store"
+        );
+        store.recover_retired().expect("recover_retired");
+        assert_eq!(
+            store
+                .committed_secondary_prefixes()
+                .expect("after recovery"),
+            &["past/".to_owned()]
+        );
+    }
+
+    /// PR #768 R1 P1 #3 (`store.rs:3875`): `swap_in` and `recover_retired` on a
+    /// cache with corrupt `hist.secondary_prefixes` JSON must self-heal via
+    /// `recreate_tracked` instead of leaving the store permanently wedged.
+    #[test]
+    fn pr768_r1_swap_in_and_recover_retired_self_heal_corrupt_secondary_prefixes() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let live_file = tmp_store(&dir);
+        let built_file = dir.path().join("built.duckdb");
+        let docs = fixture_v1();
+
+        let mut store = SqlStore::open(&live_file).expect("open live");
+        sync_ambient(&mut store, &docs, "b3b:v1").expect("sync live");
+        store.checkpoint().expect("checkpoint live");
+
+        // Build a second cache with corrupt `hist.secondary_prefixes` JSON and
+        // clean shutdown (no WAL) so `swap_in` renames and reopens it.
+        {
+            let mut built = SqlStore::open(&built_file).expect("open built");
+            sync_ambient(&mut built, &docs, "b3b:v1").expect("sync built");
+            built
+                .conn
+                .execute_batch(
+                    "DELETE FROM hist.secondary_prefixes; \
+                     INSERT INTO hist.secondary_prefixes VALUES (1, '{corrupt');",
+                )
+                .expect("corrupt built secondary_prefixes");
+            built.checkpoint().expect("checkpoint built");
+        }
+
+        store
+            .swap_in(&built_file)
+            .expect("swap_in must self-heal corrupt hist.secondary_prefixes via recreate");
+        assert!(
+            store.pin().expect("pin after swap_in recreate").is_none(),
+            "swap_in of corrupt secondary_prefixes must recreate empty cache"
+        );
+        assert_eq!(
+            store
+                .committed_secondary_prefixes()
+                .expect("sec after swap_in"),
+            &[] as &[String]
+        );
+
+        // Now corrupt the live store's `hist.secondary_prefixes`, retire it,
+        // and verify `recover_retired` self-heals via recreate instead of wedging.
+        sync_ambient(&mut store, &docs, "b3b:v1").expect("resync live");
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM hist.secondary_prefixes; \
+                 INSERT INTO hist.secondary_prefixes VALUES (1, '{corrupt');",
+            )
+            .expect("corrupt live secondary_prefixes");
+        InstancePolicy::retire(&store.policy, "test corrupt recover");
+        store
+            .recover_retired()
+            .expect("recover_retired must self-heal corrupt hist.secondary_prefixes");
+        assert!(
+            store.pin().expect("pin after recover_retired").is_none(),
+            "recover_retired of corrupt secondary_prefixes must recreate empty cache"
+        );
+        assert_eq!(
+            store
+                .committed_secondary_prefixes()
+                .expect("sec after recover_retired"),
+            &[] as &[String]
         );
     }
 }

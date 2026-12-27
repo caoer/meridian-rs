@@ -354,7 +354,11 @@ impl<'a> EagerCatalog<'a> {
     /// `meridian/domain.md` entry in `docs`.
     #[must_use]
     pub fn with_secondary_prefixes(mut self, prefixes: &[String]) -> Self {
-        self.secondary_prefixes = Some(crate::normalize_secondary_prefixes(prefixes));
+        let normalized = crate::normalize_secondary_prefixes(prefixes);
+        if let Some(index) = self.index.get_mut() {
+            index.set_secondary_prefixes(&normalized);
+        }
+        self.secondary_prefixes = Some(normalized);
         self
     }
     /// The documents this catalog serves.
@@ -575,5 +579,26 @@ mod tests {
         assert!(!path_matches_qualified_key("xarea/page.md", "area/page"));
         assert!(!path_matches_qualified_key("other/page.md", "area/page"));
         assert!(!path_matches_qualified_key("page.md", "page"));
+    }
+
+    #[test]
+    fn eager_catalog_with_secondary_prefixes_updates_already_warmed_index() {
+        let mut docs = Docs::new();
+        let domain_src = "---\nversion: 2\nsecondary:\n  - past/\n---\n# Domain\n".to_owned();
+        let parsed = syntax::parse(&domain_src);
+        docs.insert(
+            crate::DOMAIN_CONFIG_PATH.to_owned(),
+            std::sync::Arc::new(crate::build(domain_src, parsed)),
+        );
+        let catalog = EagerCatalog::new(&docs);
+        // Warm OnceLock<CorpusIndex> BEFORE calling with_secondary_prefixes(&[]).
+        assert_eq!(catalog.index().secondary_prefixes(), &["past/".to_owned()]);
+        let overridden = catalog.with_secondary_prefixes(&[]);
+        assert_eq!(overridden.secondary_prefixes().as_ref(), &[] as &[String]);
+        assert_eq!(
+            overridden.index().secondary_prefixes(),
+            &[] as &[String],
+            "with_secondary_prefixes must update already-initialized OnceLock<CorpusIndex>"
+        );
     }
 }

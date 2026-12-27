@@ -212,8 +212,7 @@ impl<'a> ResidentSql<'a> {
         if pin.fingerprint != head.0
             || !base.complete
             || pin.base_fold.as_deref() != Some(base.fold.as_str())
-            || guard.committed_secondary_prefixes().ok().as_deref()
-                != Some(scope.domain.secondary_prefixes())
+            || guard.committed_secondary_prefixes().ok() != Some(scope.domain.secondary_prefixes())
         {
             return Ok(None);
         }

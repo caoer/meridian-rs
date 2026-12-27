@@ -756,9 +756,16 @@ impl Manifest {
     /// rows and the latest committed `secondary_prefixes` (empty when the table
     /// is absent or empty, as on pre-U27 v18 or v17-migrated caches) for the
     /// no-op check; other indexes load lazily on demand.
-    pub(crate) fn load_for_pin(conn: &Connection, generation: i64) -> Result<Self, ViewError> {
+    pub(crate) fn load_for_pin(
+        conn: &Connection,
+        generation: i64,
+        known_secondary: Option<&[String]>,
+    ) -> Result<Self, ViewError> {
         let rooted = RootedIndex::load(conn)?;
-        let secondary_prefixes = super::read_secondary_prefixes(conn)?.unwrap_or_default();
+        let secondary_prefixes = match known_secondary {
+            Some(sec) => sec.to_vec(),
+            None => super::read_secondary_prefixes(conn)?.unwrap_or_default(),
+        };
         Ok(Self {
             generation,
             secondary_prefixes,

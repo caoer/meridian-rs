@@ -1057,7 +1057,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<BuiltCompact, St
     if pinned.as_ref().map(|p| p.fingerprint.as_str()) != at.as_ref().map(|(fp, _, _)| fp.as_str())
         || at
             .as_ref()
-            .is_some_and(|(_, sec, _)| sec.as_slice() != committed_sec.as_slice())
+            .is_some_and(|(_, sec, _)| sec.as_slice() != committed_sec)
     {
         return Err(Stopped::Failed(
             "the rebuild file lost its pin before swap".to_owned(),
@@ -1108,7 +1108,7 @@ fn swap(
             let live_secondary_moved = engine.index.secondary_prefixes()
                 != built.secondary_prefixes.as_slice()
                 || (store.pin().ok().flatten().is_some()
-                    && store.committed_secondary_prefixes().ok().as_deref()
+                    && store.committed_secondary_prefixes().ok()
                         != Some(built.secondary_prefixes.as_slice()));
             if live_secondary_moved {
                 return Err(Stopped::Failed(
