@@ -73,6 +73,21 @@ pub enum DialectKind {
     Comment,
 }
 
+/// Strip an opening YAML frontmatter fence (`---\n` or `---\r\n`) at byte 0,
+/// returning the remaining text after the opening fence line.
+#[must_use]
+pub fn strip_frontmatter_open(input: &str) -> Option<&str> {
+    input
+        .strip_prefix("---\n")
+        .or_else(|| input.strip_prefix("---\r\n"))
+}
+
+/// Whether `input` opens a YAML frontmatter fence at byte 0 (`---\n` or `---\r\n`).
+#[must_use]
+pub fn opens_frontmatter(input: &str) -> bool {
+    strip_frontmatter_open(input).is_some()
+}
+
 /// Markdown bytes → dialect nodes with byte-exact spans. Pure; the whole crate
 /// surface. Input is `&str` because the wire refuses non-UTF-8 files upstream
 /// (`invalid_utf8`) — disk bytes and string bytes are the same bytes here.
@@ -107,8 +122,7 @@ pub fn parse(input: &str) -> Vec<DialectNode> {
     for (ev, range) in Parser::new_ext(input, parser_options()).into_offset_iter() {
         match ev {
             Event::Start(Tag::MetadataBlock(_)) => {
-                if range.start != 0 || !(input.starts_with("---\n") || input.starts_with("---\r\n"))
-                {
+                if range.start != 0 || !opens_frontmatter(input) {
                     continue;
                 }
                 fm_mask.push(range.clone());

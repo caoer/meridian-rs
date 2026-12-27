@@ -484,3 +484,47 @@ fn op_resolve_honors_secondary_prefixes_from_mdfs_config_yaml() {
     drop(conn);
     drop(server);
 }
+
+/// PR #767 R1 P1 #6 (`server.rs:5510`): cold `op: resolve` must propagate
+/// `Domain::load` errors (such as dual-config ambiguity when both
+/// `meridian/domain.md` and `mdfs_config.yaml` exist) as `io_error` instead
+/// of silently swallowing them.
+#[test]
+fn pr767_r1_p1_6_op_resolve_cold_propagates_dual_domain_config_error() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    write(&ws, "notes/a.md", "# A\n");
+    write(
+        &ws,
+        "meridian/domain.md",
+        "---\nversion: 2\n---\n# Domain\n",
+    );
+
+    let server = RunningServer::start(test_config(&tmp)).unwrap();
+    let mut conn = Conn::open(server.socket_path());
+    let hello = conn.hello_v3(&ws);
+    assert!(hello["ok"].as_bool().unwrap(), "hello: {hello}");
+
+    // Introduce dual-config ambiguity after hello (while the engine is still cold
+    // so `op: resolve` enters `resolve_cold`).
+    write(&ws, "mdfs_config.yaml", "version: 2\nignore: []\n");
+
+    let res = conn.call(&json!({
+        "op": "resolve",
+        "from": "notes/a.md",
+        "ref": "a"
+    }));
+    assert!(
+        !res["ok"].as_bool().unwrap(),
+        "cold op: resolve must refuse dual domain config with io_error, got: {res}"
+    );
+    assert_eq!(
+        res["error"]["code"], "io_error",
+        "expected io_error on dual domain config, got: {res}"
+    );
+
+    drop(conn);
+    drop(server);
+}

@@ -4185,20 +4185,23 @@ fn fm_uncomment(remainder: &str) -> &str {
 }
 
 /// Join a flow sequence that spans lines (`key: [a,` / `  b]`): strip
-/// unquoted `#` comments per line before joining and accept either an indented
-/// or column-0 closing `]`. Continuation is indented by construction (except a
-/// column-0 closing `]`); any other column-0 line is the next key or closing
-/// fence, and an unclosed sequence serves what it opened rather than swallowing
-/// the rest of the frontmatter. A value that is not a flow sequence passes
-/// through.
+/// unquoted YAML `#` comments per line before joining (preserving Obsidian
+/// flow `#tag` items like `[#a, #b]`, plain scalar apostrophes like `[Bob's Note]`,
+/// and `\"`/`''` escapes) and accept either an indented or column-0 closing `]`.
+/// Continuation is indented by construction (except a column-0 closing `]`);
+/// any other column-0 line is the next key or closing fence, and an unclosed
+/// sequence serves what it opened rather than swallowing the rest of the
+/// frontmatter. A value that is not a flow sequence passes through.
 fn fm_flow_join(lines: &[&str], at: usize, value: String) -> String {
     if !value.starts_with('[') {
         return value;
     }
-    let mut value = strip_unquoted_comment(&value).trim().to_string();
+    let mut value = strip_yaml_comment(&value, YamlScanMode::Flow)
+        .trim()
+        .to_string();
     if !has_unquoted_byte(&value, b']') {
         for line in &lines[at + 1..] {
-            let uncommented = strip_unquoted_comment(line).trim();
+            let uncommented = strip_yaml_comment(line, YamlScanMode::Flow).trim();
             if uncommented.is_empty() {
                 continue;
             }
@@ -4239,7 +4242,7 @@ fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
             break;
         };
         if !item.is_empty() {
-            let cleaned = strip_trailing_unquoted_comment(item).trim();
+            let cleaned = strip_yaml_comment(item, YamlScanMode::BlockItem).trim();
             if !cleaned.is_empty() {
                 items.push(cleaned.to_string());
             }
@@ -4256,7 +4259,7 @@ fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
             if text.is_empty() || text.starts_with('#') || indent <= dash_indent {
                 break;
             }
-            let cleaned = strip_trailing_unquoted_comment(text).trim();
+            let cleaned = strip_yaml_comment(text, YamlScanMode::BlockItem).trim();
             if !cleaned.is_empty() {
                 parts.push(cleaned);
             }
@@ -4483,7 +4486,7 @@ fn normalize_secondary_prefix_decoded(raw: &str) -> Option<String> {
 /// Decode one YAML item (strip unquoted `#` comment, then `scalar::decode`)
 /// and normalize it as a secondary-place prefix.
 fn parse_secondary_item(raw: &str) -> Option<String> {
-    let uncommented = strip_unquoted_comment(raw).trim();
+    let uncommented = strip_yaml_comment(raw, YamlScanMode::Scalar).trim();
     if uncommented.is_empty() {
         return None;
     }
@@ -4493,9 +4496,27 @@ fn parse_secondary_item(raw: &str) -> Option<String> {
     }
 }
 
-/// Normalize declared secondary-place prefixes: trim whitespace and leading or
-/// trailing `/`, drop empty or `.`/`..`-bearing entries, append a single `/`
-/// for whole-segment prefix matching, sort and deduplicate.
+/// Parse raw YAML item tokens into normalized, sorted, deduplicated secondary
+/// prefixes. Used only by YAML readers; already-decoded slices go through
+/// [`normalize_secondary_prefixes`].
+fn parse_secondary_items<I, S>(items: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = items
+        .into_iter()
+        .filter_map(|raw| parse_secondary_item(raw.as_ref()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Normalize already-decoded secondary-place prefixes: trim whitespace and
+/// leading or trailing `/`, drop empty or `.`/`..`-bearing entries, append a
+/// single `/` for whole-segment prefix matching, sort and deduplicate.
+/// Idempotent: never re-strips `#` or quotes from decoded prefix strings.
 #[must_use]
 pub fn normalize_secondary_prefixes<I, S>(prefixes: I) -> Vec<String>
 where
@@ -4504,7 +4525,7 @@ where
 {
     let mut out: Vec<String> = prefixes
         .into_iter()
-        .filter_map(|raw| parse_secondary_item(raw.as_ref()))
+        .filter_map(|raw| normalize_secondary_prefix_decoded(raw.as_ref()))
         .collect();
     out.sort();
     out.dedup();
@@ -4521,7 +4542,11 @@ pub fn parse_secondary_prefixes_yaml(yaml: &str) -> Vec<String> {
     let Some((at, remainder)) = fm_key_line(&lines, "secondary") else {
         return Vec::new();
     };
-    let remainder = strip_unquoted_comment(remainder);
+    let remainder = if remainder.trim_start().starts_with('[') {
+        strip_yaml_comment(remainder, YamlScanMode::Flow)
+    } else {
+        strip_yaml_comment(remainder, YamlScanMode::Scalar)
+    };
     if let scalar::Scalar::Quoted(one) = scalar::decode(remainder)
         && !is_flow_list(&one)
     {
@@ -4536,27 +4561,120 @@ pub fn parse_secondary_prefixes_yaml(yaml: &str) -> Vec<String> {
     if let Some(flow) = fm_flow_below(&lines, at) {
         return parse_secondary_value(&flow);
     }
-    normalize_secondary_prefixes(fm_block_items(&lines, at))
+    parse_secondary_items(fm_block_items(&lines, at))
 }
 
-/// Index of the first `needle` byte outside single or double quotes.
-fn find_unquoted_byte(line: &str, needle: u8) -> Option<usize> {
+#[derive(Clone, Copy)]
+enum YamlScanMode {
+    /// Flow sequence line (`[a, b]`, continuation lines): quotes open only at
+    /// item start (index 0 or after `[` / `,` + spaces); `#` comments strip
+    /// after `]`, after an item token, or at item start when `#` is followed
+    /// by space/tab/EOL (preserving Obsidian flow `#tag` items like `[#a, #b]`).
+    Flow,
+    /// Single scalar / key remainder: quotes open only at leading token start;
+    /// `#` at index 0 or preceded by space/tab outside quotes is a comment.
+    Scalar,
+    /// Block sequence item text (`- <item>`): quotes open only at leading token
+    /// start; preserves leading `#tag` at index 0 while stripping trailing
+    /// ` # ...` preceded by space/tab outside quotes.
+    BlockItem,
+}
+
+/// Shared single-pass YAML quote/escape scanner:
+/// - Double quotes open only at item/scalar start and honor `\.` escapes.
+/// - Single quotes open only at item/scalar start and honor `''` escapes.
+/// - Mid-token apostrophes/quotes (`Bob's Note`, `team's-past/`) stay plain.
+///
+/// Calls `on_unquoted(idx, byte, expect_item_start, after_close)` for each
+/// unquoted byte and returns `Some(idx)` when the callback signals a match.
+fn scan_yaml_unquoted(
+    line: &str,
+    flow_delimiters: bool,
+    mut on_unquoted: impl FnMut(usize, u8, bool, bool) -> bool,
+) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
     let mut quote = 0u8;
-    for (i, &c) in line.as_bytes().iter().enumerate() {
+    let mut expect_item_start = true;
+    let mut after_close = false;
+    while i < bytes.len() {
+        let c = bytes[i];
         if quote != 0 {
+            if quote == b'"' && c == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if quote == b'\'' && c == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
             if c == quote {
                 quote = 0;
             }
-        } else if c == b'"' || c == b'\'' {
+            i += 1;
+            continue;
+        }
+        if expect_item_start && (c == b'"' || c == b'\'') {
             quote = c;
-        } else if c == needle {
+            expect_item_start = false;
+            i += 1;
+            continue;
+        }
+        if on_unquoted(i, c, expect_item_start, after_close) {
             return Some(i);
         }
+        if flow_delimiters && matches!(c, b'[' | b',') && !after_close {
+            expect_item_start = true;
+        } else if flow_delimiters && c == b']' {
+            after_close = true;
+            expect_item_start = false;
+        } else if !matches!(c, b' ' | b'\t') {
+            expect_item_start = false;
+        }
+        i += 1;
     }
     None
 }
 
-/// Whether `line` contains `needle` outside single or double quotes.
+/// Return the slice of `line` before an unquoted YAML `#` comment according to
+/// `mode`.
+fn strip_yaml_comment(line: &str, mode: YamlScanMode) -> &str {
+    let bytes = line.as_bytes();
+    let flow = matches!(mode, YamlScanMode::Flow);
+    let cut = scan_yaml_unquoted(line, flow, |i, c, expect_item_start, after_close| {
+        if c != b'#' {
+            return false;
+        }
+        let preceded_by_ws = i > 0 && matches!(bytes[i - 1], b' ' | b'\t');
+        match mode {
+            YamlScanMode::Scalar => i == 0 || preceded_by_ws,
+            YamlScanMode::BlockItem => preceded_by_ws,
+            YamlScanMode::Flow => {
+                if after_close {
+                    return i == 0 || preceded_by_ws;
+                }
+                if !(i == 0 || preceded_by_ws) {
+                    return false;
+                }
+                if expect_item_start {
+                    bytes.get(i + 1).is_none_or(|b| matches!(b, b' ' | b'\t'))
+                } else {
+                    true
+                }
+            }
+        }
+    });
+    cut.map_or(line, |idx| &line[..idx])
+}
+
+/// Index of the first `needle` byte outside single or double quotes in a flow
+/// sequence line.
+fn find_unquoted_byte(line: &str, needle: u8) -> Option<usize> {
+    scan_yaml_unquoted(line, true, |_, c, _, _| c == needle)
+}
+
+/// Whether `line` contains `needle` outside single or double quotes in a flow
+/// sequence line.
 fn has_unquoted_byte(line: &str, needle: u8) -> bool {
     find_unquoted_byte(line, needle).is_some()
 }
@@ -4571,29 +4689,22 @@ pub fn parse_secondary_value(value: &str) -> Vec<String> {
         if let Some(close) = find_unquoted_byte(rest, b']') {
             &rest[..close]
         } else {
-            strip_unquoted_comment(rest).trim()
+            strip_yaml_comment(rest, YamlScanMode::Flow).trim()
         }
     } else {
-        strip_unquoted_comment(trimmed).trim()
+        strip_yaml_comment(trimmed, YamlScanMode::Scalar).trim()
     };
     let mut items = Vec::new();
     let mut start = 0usize;
-    let mut quote = 0u8;
-    let bytes = inner.as_bytes();
-    for (i, &c) in bytes.iter().enumerate() {
-        if quote != 0 {
-            if c == quote {
-                quote = 0;
-            }
-        } else if c == b'"' || c == b'\'' {
-            quote = c;
-        } else if c == b',' {
+    scan_yaml_unquoted(inner, true, |i, c, _, _| {
+        if c == b',' {
             items.push(&inner[start..i]);
             start = i + 1;
         }
-    }
+        false
+    });
     items.push(&inner[start..]);
-    normalize_secondary_prefixes(items)
+    parse_secondary_items(items)
 }
 
 /// Extract normalized secondary-place prefixes from a parsed
@@ -4604,45 +4715,6 @@ pub fn secondary_prefixes_from_doc(doc: &Document) -> Vec<String> {
         return Vec::new();
     };
     parse_secondary_prefixes_yaml(&doc.raw[fm.span.clone()])
-}
-
-/// Return the slice of `line` before an unquoted YAML `#` comment (a `#` at
-/// index 0 or preceded by ASCII space/tab, outside single/double quotes).
-fn strip_unquoted_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut quote = 0u8;
-    for (i, &c) in bytes.iter().enumerate() {
-        if quote != 0 {
-            if c == quote {
-                quote = 0;
-            }
-        } else if c == b'"' || c == b'\'' {
-            quote = c;
-        } else if c == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
-            return &line[..i];
-        }
-    }
-    line
-}
-
-/// Like [`strip_unquoted_comment`], but preserves a leading `#` at index 0
-/// (e.g. `- #mytag` in YAML block lists) while stripping trailing ` # ...`
-/// comments preceded by whitespace.
-fn strip_trailing_unquoted_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut quote = 0u8;
-    for (i, &c) in bytes.iter().enumerate() {
-        if quote != 0 {
-            if c == quote {
-                quote = 0;
-            }
-        } else if c == b'"' || c == b'\'' {
-            quote = c;
-        } else if c == b'#' && i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
-            return &line[..i];
-        }
-    }
-    line
 }
 
 /// The revision of stage 1's candidate and pick rule ([`pick_source_relative`]).
@@ -7187,6 +7259,100 @@ mod node_layout_tests {
         assert_eq!(
             from_matching_dir, from_top,
             "ambient caller directory must not affect resolution inside a foreign mounted root"
+        );
+    }
+
+    /// PR #767 R1 P1 #1 (`model/lib.rs:4198`, LIVE ON ALL NOTES): `fm_flow_join`
+    /// must preserve Obsidian flow tag lists `tags: [#a, #b]` (and match block
+    /// list parity) while still stripping trailing comments after `]`.
+    #[test]
+    fn pr767_r1_p1_1_fm_flow_join_preserves_obsidian_flow_tags() {
+        let raw = "---\ntags: [#a, #b] # trailing comment\n---\n# Note\n";
+        let doc = crate::build(raw.to_owned(), syntax::parse(raw));
+        let fm = crate::find_frontmatter(&doc.root).expect("fm");
+        let fm_text = &doc.raw[fm.span.clone()];
+        assert_eq!(
+            crate::fm_value(fm_text, "tags").as_deref(),
+            Some("[#a, #b]"),
+            "fm_value must not truncate flow tag list at `#b`"
+        );
+        assert_eq!(
+            crate::fm_tags(fm_text, "tags"),
+            vec!["a", "b"],
+            "fm_tags must extract both #a and #b from flow list"
+        );
+        let block = "---\ntags:\n  - #a # comment\n  - #b\n---\n# Note\n";
+        assert_eq!(
+            crate::fm_tags(block, "tags"),
+            vec!["a", "b"],
+            "block list tags must match flow list parity"
+        );
+    }
+
+    /// PR #767 R1 P1 #2 (`model/lib.rs:4543-4646`, LIVE ON ALL NOTES): YAML
+    /// quote scanning must not enter quote mode at mid-word apostrophes
+    /// (`aliases: [Bob's Note]`, `secondary: [team's-past/, archive/]`) and
+    /// must honor `\"` and `''` escapes inside quoted scalars.
+    #[test]
+    fn pr767_r1_p1_2_quote_scanner_handles_apostrophes_and_escapes() {
+        // Plain scalar apostrophe in aliases must close at `]` and not swallow indented lines.
+        let alias_yaml = "---\naliases: [Bob's Note]\n  continued: nope\ntitle: Ok\n---\n";
+        assert_eq!(
+            crate::fm_value(alias_yaml, "aliases").as_deref(),
+            Some("[Bob's Note]"),
+            "apostrophe in plain flow scalar must not hide closing `]`"
+        );
+        let alias_space_apo = "---\naliases: [Bob 'n' Sue]\n  continued: nope\n---\n";
+        assert_eq!(
+            crate::fm_value(alias_space_apo, "aliases").as_deref(),
+            Some("[Bob 'n' Sue]")
+        );
+
+        // Plain scalar apostrophe in secondary: flow list.
+        let sec_apo = "---\nsecondary: [team's-past/, archive/]\n---\n";
+        assert_eq!(
+            crate::parse_secondary_prefixes_yaml(sec_apo),
+            vec!["archive/", "team's-past/"]
+        );
+
+        // Escaped `\"` in double-quoted flow/block items and `''` in single-quoted items.
+        let sec_dq_esc = "---\nsecondary: [\"a\\\"b/\", \"past/\"] # note\n---\n";
+        assert_eq!(
+            crate::parse_secondary_prefixes_yaml(sec_dq_esc),
+            vec!["a\"b/", "past/"]
+        );
+        let sec_single_esc = "---\nsecondary: ['it''s/', 'past/'] # note\n---\n";
+        assert_eq!(
+            crate::parse_secondary_prefixes_yaml(sec_single_esc),
+            vec!["it's/", "past/"]
+        );
+        let block_esc = "---\nnotes:\n  - \"say \\\"hi\\\" # x\" # trailing\n---\n";
+        assert_eq!(
+            crate::fm_value(block_esc, "notes").as_deref(),
+            Some("[\"say \\\"hi\\\" # x\"]"),
+            "escaped quotes in block item must preserve `# x` inside quotes while stripping trailing comment"
+        );
+    }
+
+    /// PR #767 R1 P1 #3 (`model/lib.rs:4485-4512`): `normalize_secondary_prefixes`
+    /// must be idempotent on already-decoded prefixes containing ` #` or leading `#`.
+    #[test]
+    fn pr767_r1_p1_3_normalize_secondary_prefixes_is_idempotent() {
+        let parsed = crate::parse_secondary_prefixes_yaml(
+            "---\nsecondary: [\"archive #2/\", \"#archive/\", \"past\"]\n---\n",
+        );
+        assert_eq!(parsed, vec!["#archive/", "archive #2/", "past/"]);
+        assert_eq!(
+            crate::normalize_secondary_prefixes(&parsed),
+            parsed,
+            "normalize_secondary_prefixes must be idempotent on decoded prefixes"
+        );
+        let mut idx = crate::CorpusIndex::new();
+        idx.set_secondary_prefixes(&parsed);
+        assert_eq!(
+            idx.secondary_prefixes(),
+            parsed.as_slice(),
+            "CorpusIndex::set_secondary_prefixes must not re-strip decoded `#`"
         );
     }
     /// Every node of every resident tree carries this layout, so a variant that

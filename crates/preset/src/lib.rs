@@ -724,7 +724,7 @@ fn birth_vars<'a>(
 /// or never closes one — in which case there is no frontmatter plane to govern
 /// and the whole text fills as body.
 fn frontmatter_block_end(template: &str) -> Option<usize> {
-    let mut offset = template.strip_prefix("---\n").map(|_| 4)?;
+    let mut offset = template.len() - syntax::strip_frontmatter_open(template)?.len();
     while offset < template.len() {
         let line = template[offset..].split_inclusive('\n').next()?;
         if line.trim_end_matches(['\n', '\r']) == "---" {
@@ -1422,4 +1422,22 @@ pub fn pins_floor(def: &PresetDef) -> bool {
             .inputs
             .iter()
             .all(|pin| pin.starts_with(&def.floor_prefix))
+}
+
+#[cfg(test)]
+mod crlf_tests {
+    use super::*;
+
+    /// PR #767 R1 P1 #5 (`preset/lib.rs:727`): CRLF template frontmatter must
+    /// be recognized identically to LF frontmatter by `frontmatter_block_end`.
+    #[test]
+    fn pr767_r1_p1_5_frontmatter_block_end_accepts_crlf() {
+        let tpl = "---\r\ntitle: {{title}}\r\n---\r\nBody\r\n";
+        let end = frontmatter_block_end(tpl);
+        assert_eq!(
+            end,
+            Some("---\r\ntitle: {{title}}\r\n---\r\n".len()),
+            "frontmatter_block_end must recognize CRLF opening fence"
+        );
+    }
 }

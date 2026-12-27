@@ -189,3 +189,76 @@ fn mrd_links_in_process_honors_mdfs_config_yaml_secondary_prefixes() {
         "in-process mrd links must honor mdfs_config.yaml secondary: prefixes: {body}"
     );
 }
+
+/// PR #767 R1 P1 #4 (`walk.rs:111-116`, `check_cmd.rs:2190,2291`): when
+/// `meridian/domain.md` is staged with `secondary: ["past/"]` while the
+/// unstaged worktree clears `secondary:`, `mrd check --staged` must evaluate
+/// staged pins under the STAGED `meridian/domain.md` (green, exit 0), not the
+/// unstaged worktree's `domain.secondary_prefixes()`.
+#[test]
+fn pr767_r1_p1_4_mrd_check_staged_uses_staged_domain_not_worktree_domain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(ws.join("live/a1b2c3d4")).unwrap();
+    std::fs::create_dir_all(ws.join("past/a1/a1b2c3d4")).unwrap();
+    std::fs::create_dir_all(ws.join("meridian")).unwrap();
+
+    let config = home.join("MERIDIAN.md");
+    std::fs::write(&config, "---\ntype: meridian-config\nversion: 1\n---\n").unwrap();
+
+    let live_raw = "# Live\n\nActive state. ^n1\n";
+    let old_raw = "# Older\n\nStale state. ^n1\n";
+    std::fs::write(ws.join("live/a1b2c3d4/a1b2c3d4.md"), live_raw).unwrap();
+    std::fs::write(ws.join("past/a1/a1b2c3d4/a1b2c3d4.md"), old_raw).unwrap();
+    std::fs::write(
+        ws.join("meridian/domain.md"),
+        "---\nversion: 2\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
+    )
+    .unwrap();
+
+    let live_fp = anchor_fp(live_raw, "n1");
+    let live_oid = git_blob_oid(&ws, "live/a1b2c3d4/a1b2c3d4.md");
+    std::fs::write(
+        ws.join("past/a1/a1b2c3d4/note.md"),
+        format!(
+            "# Note\n\n{}",
+            pin_block("a1b2c3d4", &live_oid, "n1", &live_fp)
+        ),
+    )
+    .unwrap();
+
+    git_ok(&ws, &["init", "-q"]);
+    git_ok(&ws, &["config", "user.email", "t@example.invalid"]);
+    git_ok(&ws, &["config", "user.name", "t"]);
+    git_ok(&ws, &["add", "-A"]);
+    git_ok(&ws, &["commit", "-q", "-m", "seed"]);
+
+    // Modify `meridian/domain.md` ONLY in the worktree (unstaged) to drop `secondary:`.
+    // The git index still has `secondary: ["past/"]`!
+    std::fs::write(
+        ws.join("meridian/domain.md"),
+        "---\nversion: 2\n---\n# Domain\n",
+    )
+    .unwrap();
+
+    // `--commit-gate` gates on the staged interval (green, exit 0) even though
+    // the unstaged worktree dropped `secondary:` and is red.
+    let gate = run_mrd(&ws, &config, &home, &["check", "--commit-gate"]);
+    assert!(
+        gate.status.success(),
+        "mrd check --commit-gate must evaluate staged meridian/domain.md (secondary: [past/]), not unstaged worktree domain.\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&gate.stdout),
+        String::from_utf8_lossy(&gate.stderr),
+    );
+    let out = run_mrd(&ws, &config, &home, &["check", "--staged"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (_, staged_part) = stdout
+        .split_once("interval: staged")
+        .unwrap_or_else(|| panic!("expected staged interval in output:\n{stdout}"));
+    assert!(
+        !staged_part.contains("red content-drifted"),
+        "staged interval must be green under staged meridian/domain.md, got:\n{stdout}"
+    );
+}

@@ -5507,9 +5507,12 @@ fn resolve_cold(
             docs.insert(rel_str, Arc::new(doc));
         }
     }
-    if let Ok(domain) = fs::domain::Domain::load(&root) {
-        index.set_secondary_prefixes(domain.secondary_prefixes());
-    }
+    let domain = fs::domain::Domain::load(&root).map_err(|e| {
+        let mut err = ErrorBody::new(ErrorCode::IoError);
+        err.cause = Some(e.to_string());
+        Box::new(err)
+    })?;
+    index.set_secondary_prefixes(domain.secondary_prefixes());
     wire_serve::read::resolve(&index, &docs, from, link, want_content)
 }
 
