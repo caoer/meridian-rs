@@ -131,14 +131,22 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
             }
             Ok(false) | Err(git::GitFail::NotARepo { .. }) => {}
             Err(other) => {
-                return Err(Fail::with_code(
-                    EXIT_FINDING,
-                    format!(
-                        "check refuses ({STAGED}): {GREY_CANNOT_ASSESS} — {other}; the interval a \
-                         commit records could not be read, and a commit nobody could vouch for is \
-                         not a verified one"
-                    ),
-                ));
+                let reason = format!(
+                    "check refuses ({STAGED}): {GREY_CANNOT_ASSESS} — {other}; the interval a \
+                     commit records could not be read, and a commit nobody could vouch for is \
+                     not a verified one"
+                );
+                if matches!(parsed.format, Format::Json) {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "checked": false,
+                            "reason": reason,
+                        }))
+                        .expect("json")
+                    );
+                }
+                return Err(Fail::with_code(EXIT_FINDING, reason));
             }
         }
     }

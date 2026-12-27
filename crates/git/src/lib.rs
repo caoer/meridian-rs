@@ -1062,8 +1062,11 @@ impl Repo {
         Ok(out)
     }
 
-    /// Whether `HEAD` resolves — false on an unborn branch, where nothing can be
-    /// removed from a commit that has no parent.
+    /// Whether `HEAD` resolves — `Ok(false)` only on a genuine unborn branch
+    /// (`rev-parse --verify --quiet HEAD` exits 1 with empty stderr and
+    /// `symbolic-ref --quiet HEAD` succeeds). A corrupt or unreadable `HEAD`
+    /// ref, signal kill, or other git failure returns `Err(GitFail::...)`
+    /// rather than masquerading as an unborn branch.
     fn head_exists(&self) -> Result<bool, GitFail> {
         let mut cmd = self.command();
         cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
@@ -1071,7 +1074,22 @@ impl Repo {
             program: self.program.clone(),
             source,
         })?;
-        Ok(out.status.success())
+        if out.status.success() {
+            return Ok(true);
+        }
+        if out.status.code() == Some(1) && out.stderr.is_empty() {
+            let mut sym = self.command();
+            sym.args(["symbolic-ref", "--quiet", "HEAD"]);
+            let sym_out = sym.output().map_err(|source| GitFail::Spawn {
+                program: self.program.clone(),
+                source,
+            })?;
+            if sym_out.status.success() {
+                return Ok(false);
+            }
+            return self.harvest(sym_out, "symbolic-ref HEAD").map(|_| false);
+        }
+        self.harvest(out, "rev-parse --verify HEAD").map(|_| false)
     }
 
     /// The stage-0 index entries among `paths`, by repo-relative path, in ONE
@@ -2608,6 +2626,72 @@ mod tests {
             got.is_empty(),
             "narrow index_entries must not expand directory prefixes: {:?}",
             got.keys().collect::<Vec<_>>()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staged_changes_any_refuses_corrupt_head_instead_of_treating_as_unborn() {
+        let base = std::env::temp_dir().join(format!(
+            "meridian-git-corrupt-head-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let unborn = base.join("unborn");
+        let corrupt = base.join("corrupt");
+        fs::create_dir_all(unborn.join("meridian")).expect("mkdir unborn");
+        fs::create_dir_all(corrupt.join("meridian")).expect("mkdir corrupt");
+
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        // Genuine unborn branch: only staged domain path triggers Ok(true).
+        run_git(&unborn, &["init", "-q"]);
+        fs::write(unborn.join("notes.md"), "a\n").expect("write notes");
+        run_git(&unborn, &["add", "notes.md"]);
+        let unborn_repo = Repo::at(&unborn);
+        let cfg = ["meridian/domain.md".to_owned()];
+        assert!(!unborn_repo.staged_changes_any(&cfg).expect("unborn false"));
+        fs::write(unborn.join("meridian/domain.md"), "version: 2\n").expect("write domain");
+        run_git(&unborn, &["add", "meridian/domain.md"]);
+        assert!(unborn_repo.staged_changes_any(&cfg).expect("unborn true"));
+
+        // Committed repo whose HEAD target ref becomes corrupt: must return Err(GitFail::Refused),
+        // never fall back to `git ls-files` and report already-tracked meridian/domain.md as staged.
+        run_git(&corrupt, &["init", "-q"]);
+        run_git(&corrupt, &["config", "user.email", "test@example.com"]);
+        run_git(&corrupt, &["config", "user.name", "Test"]);
+        fs::write(corrupt.join("meridian/domain.md"), "version: 2\n").expect("write domain");
+        run_git(&corrupt, &["add", "meridian/domain.md"]);
+        run_git(&corrupt, &["commit", "-qm", "seed domain"]);
+        let corrupt_repo = Repo::at(&corrupt);
+        assert!(!corrupt_repo.staged_changes_any(&cfg).expect("clean head"));
+
+        let head_ref = run_git(&corrupt, &["symbolic-ref", "HEAD"]);
+        fs::write(corrupt.join(".git").join(&head_ref), "not-a-valid-oid\n")
+            .expect("corrupt head ref");
+        let err = corrupt_repo
+            .staged_changes_any(&cfg)
+            .expect_err("corrupt HEAD ref must refuse, not masquerade as unborn branch");
+        assert!(
+            matches!(err, GitFail::Refused { .. }),
+            "expected GitFail::Refused on corrupt HEAD ref, got: {err:?}"
         );
 
         let _ = fs::remove_dir_all(&base);

@@ -1372,7 +1372,9 @@ absent field reads as "not checked", where a `null` would assert a read that
 never happened. When `--commit-gate` skips a domain-changing commit (§12.1),
 `--json` emits `{"domain_changed": true, "checked": false, "notice": "this
 commit changes the hash domain: staged check not run, run mrd check after it"}`
-and omits every unchecked field. A top-level `fence` block reports the
+and omits every unchecked field. When that pre-check cannot ask git (for
+example, a corrupt or unreadable `HEAD` ref), `--json` emits `{"checked":
+false, "reason": "..."}` and exits 1. A top-level `fence` block reports the
 checkout's commit-fence coverage — the git hooks of § `mrd skill hook` — on
 every checked run.
 

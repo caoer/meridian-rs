@@ -1862,3 +1862,80 @@ fn staged_domain_change_emits_notice_permits_commit_and_skips_slot_lock() {
         "Row #7: JSON must carry only the measured domain-changed fields"
     );
 }
+
+/// PR #784 R2: when `--commit-gate --json` cannot ask git during the pre-check
+/// (e.g. corrupt HEAD target ref while `meridian/domain.md` is tracked), it
+/// must refuse exit 1 (never fail open as unborn/domain-changed) AND print a
+/// minimal valid JSON object (`{"checked": false, "reason": ...}`) on stdout.
+#[test]
+fn commit_gate_json_emits_structured_refusal_when_precheck_git_fails() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (home, cache, ws) = setup_repo(tmp.path());
+    let _reaper = common::DaemonReaper {
+        home: home.clone(),
+        cache_home: cache.clone(),
+    };
+
+    write(
+        &ws,
+        "meridian/domain.md",
+        "---\nversion: 2\nignore:\n  - \"meridian/**\"\n---\n# Domain\n",
+    );
+    git(&ws, &["add", "meridian/domain.md"]);
+    git(&ws, &["commit", "-qm", "seed domain"]);
+
+    // Corrupt the branch ref HEAD points to.
+    let head_ref_out = Command::new("git")
+        .args(["symbolic-ref", "HEAD"])
+        .current_dir(&ws)
+        .output()
+        .expect("git symbolic-ref HEAD");
+    assert!(head_ref_out.status.success());
+    let head_ref = String::from_utf8_lossy(&head_ref_out.stdout)
+        .trim()
+        .to_owned();
+    std::fs::write(ws.join(".git").join(&head_ref), "not-a-valid-oid\n").expect("corrupt HEAD ref");
+
+    let out = common::mrd_command(&home, &cache)
+        .args([
+            "check",
+            "--commit-gate",
+            "--json",
+            "--",
+            "agents/card-a/card-a.md",
+        ])
+        .current_dir(&ws)
+        .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .output()
+        .expect("run commit-gate on corrupt HEAD");
+
+    let text = said(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "corrupt HEAD must fail closed exit 1, not fail open as domain-changed: {text}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("stdout must be valid JSON on refusal ({e}): {text}"));
+    let obj = json.as_object().expect("JSON object");
+    assert_eq!(
+        obj.len(),
+        2,
+        "JSON refusal must contain only measured fields (checked + reason): {json}"
+    );
+    assert_eq!(obj.get("checked"), Some(&serde_json::json!(false)));
+    let reason = obj
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .expect("reason string");
+    assert!(
+        reason.contains("grey(cannot-assess)"),
+        "reason must name grey(cannot-assess): {reason:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("this commit changes the hash domain"),
+        "must not emit §12.1 domain-changed notice on corrupt HEAD: {stderr:?}"
+    );
+}
