@@ -194,8 +194,9 @@ or writes short, the engine shuts down and clears the helper stream
 immediately so a partial write cannot desynchronize 8-byte framing; the
 subscription ends and the feed returns to FSEvents (§5) until a later retry
 reconnects cleanly. A fence record whose payload is not 8 bytes, or whose
-serial is `0` or above the feed's highest issued barrier serial, is refused
-without advancing `cookie_seen` and ends the subscription.
+serial is `0` or above the highest barrier serial issued on the current
+helper subscription (reset to `0` on join and leave), is refused without
+advancing `cookie_seen` and ends the subscription.
 
 **What a write is, here.** The kernel raises a content event when the writer
 closes the file, and not before: a process that writes and holds the

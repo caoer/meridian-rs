@@ -129,6 +129,8 @@ impl HelperLink {
             return false;
         };
         let bytes = serial.to_le_bytes();
+        sync.helper_asked_serial
+            .fetch_max(serial, Ordering::Release);
         #[cfg(test)]
         let partial = self.inject_partial_ask_bytes.swap(0, Ordering::AcqRel);
         #[cfg(not(test))]
@@ -303,6 +305,8 @@ impl FeedSync {
     fn join_helper(&self) {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.helper = true;
+        s.helper_fence_proven = false;
+        self.helper_asked_serial.store(0, Ordering::Release);
         s.collapse(RescanCause::MissedEvent);
         drop(s);
         self.cookie.notify_all();
@@ -316,6 +320,8 @@ impl FeedSync {
             return false;
         }
         s.helper = false;
+        s.helper_fence_proven = false;
+        self.helper_asked_serial.store(0, Ordering::Release);
         s.collapse(RescanCause::MissedEvent);
         drop(s);
         self.cookie.notify_all();
@@ -365,15 +371,19 @@ fn admit_record(
             );
             return Err("an invalid fence serial (0) from the helper");
         }
-        let issued = sync.cookie_serial.load(Ordering::Acquire);
+        let mut s = sync.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !s.helper {
+            return Err("a fence received after leaving the helper");
+        }
+        let issued = sync.helper_asked_serial.load(Ordering::Acquire);
         if serial > issued {
+            drop(s);
             timing::say!(
-                "feed: {} refused fence serial {serial} above issued {issued}; dropping subscription",
+                "feed: {} refused fence serial {serial} above current subscription issued {issued}; dropping subscription",
                 workspace.display(),
             );
             return Err("a fence serial above any issued barrier");
         }
-        let mut s = sync.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.cookie_seen = s.cookie_seen.max(serial);
         drop(s);
         sync.cookie.notify_all();
@@ -847,6 +857,46 @@ mod tests {
             !feed.on_helper()
         });
         assert_eq!(feed.sync.state.lock().unwrap().cookie_seen, seen_before);
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+    }
+
+    /// A fence serial that was issued on an EARLIER helper subscription
+    /// (`serial <= feed.cookie_serial`) but has NOT been asked on the CURRENT
+    /// subscription (`helper_asked_serial == 0`) must be refused and end the
+    /// subscription.
+    #[test]
+    fn a_stale_pre_join_serial_is_refused_on_new_helper_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let helper = FakeHelper::start(dir.path());
+        let feed = feed_on_helper(&root, &helper);
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+
+        // Issue and prove serial 1 on subscription #1.
+        assert_eq!(feed.cookie_barrier(&root, WAIT), CookieOutcome::Seen);
+        assert_eq!(feed.sync.state.lock().unwrap().cookie_seen, 1);
+
+        // Drop and reconnect as subscription #2: feed-wide `cookie_serial` is
+        // still 1, but `helper_asked_serial` reset to 0 on `join_helper`.
+        helper.hang_up();
+        until("the feed to leave subscription #1", || !feed.on_helper());
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+
+        feed.set_helper_retry_after(Duration::ZERO);
+        until("retry to establish subscription #2", || {
+            feed.retry_helper();
+            feed.on_helper()
+        });
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+
+        // Sending serial 1 on subscription #2 before any barrier is asked on
+        // subscription #2 must be refused (`1 > 0`).
+        helper.send_fence(1);
+        until(
+            "stale pre-join fence serial to drop new helper subscription",
+            || !feed.on_helper(),
+        );
         assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
     }
 }

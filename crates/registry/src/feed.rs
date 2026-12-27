@@ -423,6 +423,12 @@ struct FeedSync {
     /// The next barrier carries `fetch_add(1, Release) + 1`; helper fence
     /// sightings read this with `Acquire` and refuse any serial above it.
     cookie_serial: AtomicU64,
+    /// Highest barrier serial written on the CURRENT helper subscription
+    /// (`docs/fsevents-helper.md` §4). Reset to `0` on `join_helper` and
+    /// `leave_helper`; bumped before writing in `HelperLink::ask`; checked
+    /// under `sync.state` in `admit_record` so a stale pre-join or future
+    /// fence serial cannot advance `cookie_seen`.
+    helper_asked_serial: AtomicU64,
     /// Flipped `true` when the watcher sees [`COOKIE_DIR`] itself removed or
     /// moved (`DELETE_SELF` / `MOVE_SELF`), so the next barrier re-arms even
     /// if the filesystem reuses `(st_dev, st_ino)`. Never set on a timeout: a
@@ -1093,6 +1099,13 @@ struct FeedState {
     /// records are admitted and the kernel watcher's events are discarded.
     /// `false`: the reverse.
     helper: bool,
+    /// Whether a real barrier fence has completed `Seen` on the CURRENT helper
+    /// stream since the last join, collapse, or timeout (`merkle-spec` §6.7).
+    /// Reset `false` on init, `join_helper`, `leave_helper`, `collapse_from`,
+    /// `restore_doubt`, any barrier/probe timeout (even non-collapsing), and
+    /// failed `HelperLink::ask`; set `true` only when a barrier returns `Seen`
+    /// while `self.helper == true`.
+    helper_fence_proven: bool,
     /// Last error delivered by the kernel watcher (e.g. post-start
     /// `MaxFilesWatch` when arming a new directory); surfaced as part of
     /// [`WorkspaceFeed::degraded_cause`] while `incomplete_watch_count() > 0`.
@@ -1317,6 +1330,7 @@ impl WorkspaceFeed {
             }),
             cookie: Condvar::new(),
             cookie_serial: AtomicU64::new(0),
+            helper_asked_serial: AtomicU64::new(0),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             cookie_watch_lost: AtomicBool::new(false),
             #[cfg(unix)]
@@ -2034,6 +2048,9 @@ impl WorkspaceFeed {
         if s.doubt.is_none() && !root_lost && s.losses == losses {
             if vouch_serial.is_some_and(|need| s.cookie_seen >= need) {
                 s.cookie_timeout_at = None;
+                if s.helper {
+                    s.helper_fence_proven = true;
+                }
                 drop(s);
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
@@ -2049,9 +2066,12 @@ impl WorkspaceFeed {
                 #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 return (CookieOutcome::Seen, ProbeOutcome::Seen);
             }
+            s.helper_fence_proven = false;
             s.collapse(RescanCause::CookieTimeout);
             s.cookie_timeout_at = Some(Instant::now());
             self.sync.answer_parked(&s);
+        } else {
+            s.helper_fence_proven = false;
         }
         (CookieOutcome::Unproven, ProbeOutcome::Unproven)
     }
@@ -2087,6 +2107,11 @@ impl WorkspaceFeed {
         // changes under the wait is a collapse, which answers `Unproven`.
         if let Some(link) = self.helper.get().filter(|_| self.on_helper()) {
             if !link.ask(&self.sync, workspace, serial) {
+                self.sync
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .helper_fence_proven = false;
                 return BarrierAttempt::Unproven;
             }
             let target = *progress.vouch_serial.get_or_insert(serial);
@@ -2313,10 +2338,16 @@ impl WorkspaceFeed {
         if s.cookie_seen >= serial {
             // The stream is live — a standing holdoff was transient.
             s.cookie_timeout_at = None;
+            if s.helper {
+                s.helper_fence_proven = true;
+            }
             return BarrierAttempt::Seen;
         }
         match waited {
             Ok(false) => {
+                // Any barrier or probe timeout (even non-collapsing) revokes
+                // the helper's proven-fence health until a fresh fence proves it.
+                s.helper_fence_proven = false;
                 if collapse_on_timeout {
                     s.collapse(RescanCause::CookieTimeout);
                     s.cookie_timeout_at = Some(Instant::now());
@@ -2669,16 +2700,23 @@ impl WorkspaceFeed {
             .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
     }
 
-    /// Whether a barrier timed out and no subsequent fence/cookie has succeeded
-    /// yet (`cookie_timeout_at.is_some()`), even after the 60 s holdoff expires.
+    /// Single-lock check for the macOS healthy helper backstop cadence
+    /// (`merkle-spec` §6.7): true iff the workspace root has not been lost,
+    /// the feed is on `mrd-fsevents-helper`, a real barrier fence has been
+    /// proven on the current helper stream since the last join/collapse/timeout,
+    /// and there is no standing doubt or uncleared cookie timeout.
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn has_uncleared_cookie_timeout(&self) -> bool {
-        self.sync
+    pub(crate) fn macos_helper_backstop_healthy(&self) -> bool {
+        #[cfg(unix)]
+        if self.sync.root_lost.load(Ordering::Acquire) {
+            return false;
+        }
+        let s = self
+            .sync
             .state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cookie_timeout_at
-            .is_some()
+            .unwrap_or_else(PoisonError::into_inner);
+        s.helper && s.helper_fence_proven && s.doubt.is_none() && s.cookie_timeout_at.is_none()
     }
 
     /// Test seam: put this feed directly into §6.7 cookie holdoff (matching a
@@ -2705,23 +2743,12 @@ impl WorkspaceFeed {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        s.helper_fence_proven = false;
         s.cookie_timeout_at = Some(
             Instant::now()
                 .checked_sub(age)
                 .expect("monotonic clock must exceed test cookie timeout age"),
         );
-    }
-
-    /// Test seam: clear `cookie_timeout_at` directly (simulating a helper
-    /// failure path that never set `cookie_timeout_at`, to verify
-    /// `last_probe_unproven` independently holds 30 s).
-    #[cfg(test)]
-    pub(crate) fn clear_cookie_timeout_for_test(&self) {
-        self.sync
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cookie_timeout_at = None;
     }
 
     /// Test seam: whether `rel` is currently queued in `s.dirty`.
@@ -3430,6 +3457,7 @@ impl FeedState {
     /// [`Self::collapse`], the log line also naming what lost the events:
     /// one cause can have several sources.
     fn collapse_from(&mut self, cause: RescanCause, source: &str) {
+        self.helper_fence_proven = false;
         self.doubt = Some(match self.doubt {
             Some(open) if open.rung() >= cause.rung() => open,
             _ => cause,
@@ -3455,6 +3483,7 @@ impl FeedState {
     /// Restore an uncommitted doubt collapse without double-counting
     /// `overflows`/`rescans_total` (already recorded when originally collapsed).
     fn restore_doubt(&mut self, cause: RescanCause) {
+        self.helper_fence_proven = false;
         self.doubt = Some(match self.doubt {
             Some(open) if open.rung() >= cause.rung() => open,
             _ => cause,
