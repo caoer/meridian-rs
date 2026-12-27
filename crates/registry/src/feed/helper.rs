@@ -411,6 +411,8 @@ pub(crate) mod fake {
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -424,6 +426,7 @@ pub(crate) mod fake {
         pub(crate) socket: PathBuf,
         queue: mpsc::Sender<Vec<u8>>,
         hang_up: mpsc::Sender<()>,
+        drop_fences: Arc<AtomicBool>,
     }
 
     impl FakeHelper {
@@ -432,6 +435,8 @@ pub(crate) mod fake {
             let listener = UnixListener::bind(&socket).unwrap();
             let (queue, queued) = mpsc::channel::<Vec<u8>>();
             let (hang_up, ended) = mpsc::channel::<()>();
+            let drop_fences = Arc::new(AtomicBool::new(false));
+            let drop_fences_bg = Arc::clone(&drop_fences);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut stream) = stream else { return };
@@ -457,8 +462,10 @@ pub(crate) mod fake {
                         let mut out: Vec<u8> = queued.try_iter().flatten().collect();
                         let (serials, _) = asked.as_chunks::<8>();
                         let whole = serials.len() * 8;
-                        for serial in serials {
-                            wire::encode(fse::FENCE, wire::Node::Unknown, serial, &mut out);
+                        if !drop_fences_bg.load(Ordering::Relaxed) {
+                            for serial in serials {
+                                wire::encode(fse::FENCE, wire::Node::Unknown, serial, &mut out);
+                            }
                         }
                         asked.drain(..whole);
                         if !out.is_empty() && stream.write_all(&out).is_err() {
@@ -471,7 +478,14 @@ pub(crate) mod fake {
                 socket,
                 queue,
                 hang_up,
+                drop_fences,
             }
+        }
+
+        /// Simulate a wedged helper: keep the subscription socket open
+        /// (`on_helper() == true`), but silently drop incoming fence requests.
+        pub(crate) fn set_drop_fences(&self, drop: bool) {
+            self.drop_fences.store(drop, Ordering::Relaxed);
         }
 
         /// End the open subscription; the next one is accepted.

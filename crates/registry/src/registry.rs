@@ -9911,12 +9911,14 @@ impl Registry {
     }
 
     /// Whether `workspace` currently has a live, healthy `mrd-fsevents-helper`
-    /// feed (`on_helper() == true` and `vouch_state() == VouchProbe::Vouched`
-    /// — no root loss, no §6.7 cookie holdoff, no standing doubt).
+    /// feed (`on_helper() == true`, no uncleared cookie timeout, and
+    /// `vouch_state() == VouchProbe::Vouched` — no root loss, no §6.7 cookie
+    /// holdoff, no standing doubt).
     ///
     /// Used on macOS to select `DETECT_MACOS_HEALTHY_FLOOR_CADENCE` while the
     /// helper feed is healthy, reverting immediately to `DETECT_FLOOR_CADENCE`
-    /// (30 s) the moment the helper is absent, disconnected, or unvouchable.
+    /// (30 s) the moment the helper is absent, disconnected, has an uncleared
+    /// cookie timeout, or is unvouchable.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn macos_helper_backstop_healthy(&self, workspace: &Path) -> bool {
         let feed = {
@@ -9929,7 +9931,9 @@ impl Registry {
         let Some(feed) = feed else {
             return false;
         };
-        feed.on_helper() && feed.vouch_state() == feed::VouchProbe::Vouched
+        feed.on_helper()
+            && !feed.has_uncleared_cookie_timeout()
+            && feed.vouch_state() == feed::VouchProbe::Vouched
     }
 
     /// Whether `workspace` currently has a live ordered feed with no unwatched
@@ -10136,7 +10140,23 @@ impl Registry {
         timeout: Duration,
         doubt_on_timeout: bool,
     ) -> (io::Result<model::MerkleRoot>, Duration) {
-        self.door_observation_as_timed(workspace, cache, timeout, doubt_on_timeout)
+        let (res, wait, _) =
+            self.door_observation_as_timed(workspace, cache, timeout, doubt_on_timeout);
+        (res, wait)
+    }
+
+    /// Like [`Self::door_observation`], also returning whether the observation
+    /// completed via a proven fence/cookie vouch (`true`) or fell back to
+    /// `door_floor_sweep_timed` without a proven fence (`false`).
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn door_observation_with_vouched(
+        &self,
+        workspace: &Path,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        timeout: Duration,
+    ) -> io::Result<(model::MerkleRoot, bool)> {
+        let (res, _, vouched) = self.door_observation_as_timed(workspace, cache, timeout, true);
+        res.map(|root| (root, vouched))
     }
 
     pub(crate) fn door_observation_as(
@@ -10157,7 +10177,7 @@ impl Registry {
         cache: &Arc<Mutex<fs::DomainCache>>,
         timeout: Duration,
         doubt_on_timeout: bool,
-    ) -> (io::Result<model::MerkleRoot>, Duration) {
+    ) -> (io::Result<model::MerkleRoot>, Duration, bool) {
         let mut queueing_wait = Duration::ZERO;
         // Timed from entry, exactly one stopped, the floor's name refined at
         // the branch that decides — see `currency_refresh`.
@@ -10189,7 +10209,7 @@ impl Registry {
                 floor_span.stop_as(refused);
                 if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref())
                 {
-                    return (Err(err), queueing_wait);
+                    return (Err(err), queueing_wait, false);
                 }
                 return (
                     Err(io::Error::new(
@@ -10197,6 +10217,7 @@ impl Registry {
                         "workspace memo detached before door observation",
                     )),
                     queueing_wait,
+                    false,
                 );
             };
             Some(checked)
@@ -10204,7 +10225,7 @@ impl Registry {
             if let Some(err) = self.retire_replaced_door_cache(workspace, cache, None) {
                 let (_, refused) = FloorTrigger::NoFeed.door();
                 floor_span.stop_as(refused);
-                return (Err(err), queueing_wait);
+                return (Err(err), queueing_wait, false);
             }
             None
         };
@@ -10271,7 +10292,7 @@ impl Registry {
                             queueing_wait = queueing_wait.saturating_add(defer_started.elapsed());
                             if let Err(e) = resumed {
                                 floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                                return (Err(e), queueing_wait);
+                                return (Err(e), queueing_wait, false);
                             }
                             rem = wait_deadline.saturating_duration_since(Instant::now());
                             if rem.is_zero() {
@@ -10282,6 +10303,7 @@ impl Registry {
                                         "feed absorb deferred for retrying floor sweep",
                                     )),
                                     queueing_wait,
+                                    false,
                                 );
                             }
                         }
@@ -10292,10 +10314,10 @@ impl Registry {
                             {
                                 let (_, refused) = FloorTrigger::Collapse.door();
                                 floor_span.stop_as(refused);
-                                return (Err(err), queueing_wait);
+                                return (Err(err), queueing_wait, false);
                             }
                             floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                            return (Err(e), queueing_wait);
+                            return (Err(e), queueing_wait, false);
                         }
                     }
                 }
@@ -10317,7 +10339,7 @@ impl Registry {
                     // REACHABLE ERROR SET — decided by one argument at the call site.
                     Err(e) => {
                         floor_span.stop_as(DOOR_LOCK_CONTENDED);
-                        return (Err(e), queueing_wait);
+                        return (Err(e), queueing_wait, false);
                     }
                 }
             };
@@ -10363,12 +10385,12 @@ impl Registry {
         if let Some(root) = vouched_root {
             if self.require_published_cache_root(workspace, cache).is_ok() {
                 vouched_span.stop();
-                return (Ok(root), queueing_wait);
+                return (Ok(root), queueing_wait, true);
             }
             let (_, refused) = FloorTrigger::Collapse.door();
             floor_span.stop_as(refused);
             if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref()) {
-                return (Err(err), queueing_wait);
+                return (Err(err), queueing_wait, false);
             }
             return (
                 Err(io::Error::new(
@@ -10376,12 +10398,13 @@ impl Registry {
                     "workspace memo detached during vouched door observation",
                 )),
                 queueing_wait,
+                false,
             );
         }
         if let Some(err) = self.retire_replaced_door_cache(workspace, cache, feed.as_ref()) {
             let (_, refused) = trigger.door();
             floor_span.stop_as(refused);
-            return (Err(err), queueing_wait);
+            return (Err(err), queueing_wait, false);
         }
         // The FALLBACK, on the write plane. Prepare under a brief memo lock,
         // release the mutex across the filesystem walk, stat pass, and mover
@@ -10396,7 +10419,7 @@ impl Registry {
             floor_span,
             &mut queueing_wait,
         );
-        (res, queueing_wait)
+        (res, queueing_wait, false)
     }
 
     #[cfg(test)]

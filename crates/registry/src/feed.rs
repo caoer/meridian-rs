@@ -2660,6 +2660,18 @@ impl WorkspaceFeed {
             .is_some_and(|at| at.elapsed() < s.cookie_holdoff)
     }
 
+    /// Whether a barrier timed out and no subsequent fence/cookie has succeeded
+    /// yet (`cookie_timeout_at.is_some()`), even after the 60 s holdoff expires.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn has_uncleared_cookie_timeout(&self) -> bool {
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cookie_timeout_at
+            .is_some()
+    }
+
     /// Test seam: put this feed directly into §6.7 cookie holdoff (matching a
     /// live `CookieTimeout` collapse + holdoff timestamp).
     #[cfg(test)]
@@ -2672,6 +2684,35 @@ impl WorkspaceFeed {
         s.collapse(RescanCause::CookieTimeout);
         s.cookie_timeout_at = Some(Instant::now());
         self.sync.answer_parked(&s);
+    }
+
+    /// Test seam: backdate `cookie_timeout_at` by `age` (past `cookie_holdoff`)
+    /// without clearing it, simulating an expired holdoff with no proven fence
+    /// since the timeout.
+    #[cfg(test)]
+    pub(crate) fn set_expired_cookie_timeout_for_test(&self, age: Duration) {
+        let mut s = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        s.cookie_timeout_at = Some(
+            Instant::now()
+                .checked_sub(age)
+                .expect("monotonic clock must exceed test cookie timeout age"),
+        );
+    }
+
+    /// Test seam: clear `cookie_timeout_at` directly (simulating a helper
+    /// failure path that never set `cookie_timeout_at`, to verify
+    /// `last_probe_unproven` independently holds 30 s).
+    #[cfg(test)]
+    pub(crate) fn clear_cookie_timeout_for_test(&self) {
+        self.sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cookie_timeout_at = None;
     }
 
     /// Test seam: whether `rel` is currently queued in `s.dirty`.

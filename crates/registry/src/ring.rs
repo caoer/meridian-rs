@@ -57,13 +57,14 @@ pub const DETECT_CADENCE: Duration = Duration::from_millis(250);
 pub const DETECT_FLOOR_CADENCE: Duration = Duration::from_secs(30);
 
 /// Fixed longer backstop cadence used on macOS while the workspace's
-/// `mrd-fsevents-helper` feed is healthy (`on_helper() && Vouched`, and the
-/// last vouched probe succeeded). Reverts immediately to
-/// [`DETECT_FLOOR_CADENCE`] (30 s) the moment the helper feed is absent,
-/// disconnected, unvouchable, or a probe returns unproven. Linux paths never
-/// use this cadence.
+/// `mrd-fsevents-helper` feed is healthy (`on_helper()`, no uncleared cookie
+/// timeout, `Vouched`, and the last vouched probe/backstop fence succeeded).
+/// Reverts immediately to [`DETECT_FLOOR_CADENCE`] (30 s) the moment the
+/// helper feed is absent, disconnected, has an uncleared cookie timeout, is
+/// unvouchable, or a probe/backstop observation falls back without a proven
+/// fence. Linux paths never use this cadence.
 #[cfg(any(target_os = "macos", test))]
-pub const DETECT_MACOS_HEALTHY_FLOOR_CADENCE: Duration = Duration::from_secs(600);
+pub const DETECT_MACOS_HEALTHY_FLOOR_CADENCE: Duration = Duration::from_secs(120);
 
 /// How long priming waits for the flock: [`PRIME_FLOCK_BUDGET`]; tests
 /// shorten it.
@@ -3186,6 +3187,16 @@ impl WorkspaceRing {
             if pause() {
                 return Ok(told);
             }
+            #[cfg(any(target_os = "macos", test))]
+            let obs_vouched = registry
+                .door_observation_with_vouched(
+                    &ws_root.0,
+                    &cache,
+                    crate::registry::DOOR_COOKIE_TIMEOUT,
+                )
+                .map_err(|e| io_error_body(&e))?
+                .1;
+            #[cfg(not(any(target_os = "macos", test)))]
             registry
                 .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                 .map_err(|e| io_error_body(&e))?;
@@ -3194,18 +3205,20 @@ impl WorkspaceRing {
             }
             told |= self.drain_counted(ws_root, None, false, Some(&mut waited));
             #[cfg(any(target_os = "macos", test))]
-            if self.macos_healthy_backstop_enabled()
-                && self.state().last_probe_unproven
-                && matches!(
-                    registry.door_observation_probe(
-                        &ws_root.0,
-                        &cache,
-                        crate::registry::DOOR_COOKIE_TIMEOUT,
-                    ),
-                    crate::registry::VouchedProbe::Vouched(_)
-                )
-            {
-                self.state().last_probe_unproven = false;
+            if self.macos_healthy_backstop_enabled() {
+                if obs_vouched {
+                    self.state().last_probe_unproven = false;
+                } else {
+                    let recovered = matches!(
+                        registry.door_observation_probe(
+                            &ws_root.0,
+                            &cache,
+                            crate::registry::DOOR_COOKIE_TIMEOUT,
+                        ),
+                        crate::registry::VouchedProbe::Vouched(_)
+                    );
+                    self.state().last_probe_unproven = !recovered;
+                }
             }
         } else {
             match registry.door_observation_probe(
@@ -3300,22 +3313,34 @@ impl WorkspaceRing {
             }
             if last {
                 if force_floor {
+                    #[cfg(any(target_os = "macos", test))]
+                    let obs_vouched = registry
+                        .door_observation_with_vouched(
+                            &ws_root.0,
+                            &cache,
+                            crate::registry::DOOR_COOKIE_TIMEOUT,
+                        )
+                        .map_err(|e| io_error_body(&e))?
+                        .1;
+                    #[cfg(not(any(target_os = "macos", test)))]
                     registry
                         .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                         .map_err(|e| io_error_body(&e))?;
                     #[cfg(any(target_os = "macos", test))]
-                    if self.macos_healthy_backstop_enabled()
-                        && self.state().last_probe_unproven
-                        && matches!(
-                            registry.door_observation_probe(
-                                &ws_root.0,
-                                &cache,
-                                crate::registry::DOOR_COOKIE_TIMEOUT,
-                            ),
-                            crate::registry::VouchedProbe::Vouched(_)
-                        )
-                    {
-                        self.state().last_probe_unproven = false;
+                    if self.macos_healthy_backstop_enabled() {
+                        if obs_vouched {
+                            self.state().last_probe_unproven = false;
+                        } else {
+                            let recovered = matches!(
+                                registry.door_observation_probe(
+                                    &ws_root.0,
+                                    &cache,
+                                    crate::registry::DOOR_COOKIE_TIMEOUT,
+                                ),
+                                crate::registry::VouchedProbe::Vouched(_)
+                            );
+                            self.state().last_probe_unproven = !recovered;
+                        }
                     }
                 } else {
                     match registry.door_observation_probe(
@@ -4005,14 +4030,12 @@ impl WorkspaceRing {
         let probe = registry.door_observation_probe(&ws_root.0, cache, self.probe_budget);
         let vouched = matches!(probe, crate::registry::VouchedProbe::Vouched(_));
         let publishable = vouched || matches!(probe, crate::registry::VouchedProbe::LookTimedOut);
+        #[cfg(any(target_os = "macos", test))]
+        if self.macos_healthy_backstop_enabled() {
+            self.state().last_probe_unproven = !vouched;
+        }
         if !full && !publishable {
-            let mut state = self.state();
-            state.last_detect = Some(Instant::now());
-            #[cfg(any(target_os = "macos", test))]
-            if self.macos_healthy_backstop_enabled() {
-                state.last_probe_unproven = true;
-            }
-            drop(state);
+            self.state().last_detect = Some(Instant::now());
             drop(write_lock);
             return Ok(unpublished(work));
         }
@@ -4021,10 +4044,6 @@ impl WorkspaceRing {
 
         let converged = |state: &mut RingState, root: &Root, scope: &fs::domain::Scope| {
             state.last_detect = Some(Instant::now());
-            #[cfg(any(target_os = "macos", test))]
-            if self.macos_healthy_backstop_enabled() {
-                state.last_probe_unproven = !vouched;
-            }
             // Only clear `watch.unread` when disk currency was actually vouched
             // under the flock, and only anchor `last_floor` when the baseline
             // stands on the observation (never when a race held it behind).
