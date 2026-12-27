@@ -56,6 +56,15 @@ pub const DETECT_CADENCE: Duration = Duration::from_millis(250);
 /// backstop — the staleness bound a silent capture loss can put on frames.
 pub const DETECT_FLOOR_CADENCE: Duration = Duration::from_secs(30);
 
+/// Fixed longer backstop cadence used on macOS while the workspace's
+/// `mrd-fsevents-helper` feed is healthy (`on_helper() && Vouched`, and the
+/// last vouched probe succeeded). Reverts immediately to
+/// [`DETECT_FLOOR_CADENCE`] (30 s) the moment the helper feed is absent,
+/// disconnected, unvouchable, or a probe returns unproven. Linux paths never
+/// use this cadence.
+#[cfg(any(target_os = "macos", test))]
+pub const DETECT_MACOS_HEALTHY_FLOOR_CADENCE: Duration = Duration::from_secs(600);
+
 /// How long priming waits for the flock: [`PRIME_FLOCK_BUDGET`]; tests
 /// shorten it.
 pub const PRIME_FLOCK_BUDGET: Duration = Duration::from_secs(3);
@@ -210,6 +219,11 @@ pub struct WorkspaceRing {
     /// O(moved) path; full snapshot count on the fallback/whole-view path).
     #[cfg(test)]
     settle_leaves_touched: AtomicUsize,
+    /// Test seam on non-macOS targets: opt a single test ring into the macOS
+    /// healthy-helper backstop cadence path while leaving all other non-macOS
+    /// tests on the unmodified Linux path.
+    #[cfg(all(not(target_os = "macos"), test))]
+    macos_healthy_backstop: AtomicBool,
 }
 
 /// A test seam's announce and resume channels.
@@ -244,6 +258,12 @@ struct RingState {
     /// the [`DETECT_FLOOR_CADENCE`] fallback clock's anchor. `None` until
     /// the first cycle, so the backstop never pre-empts priming.
     last_floor: Option<Instant>,
+    /// On macOS, set to `true` whenever a `door_observation_probe` returns
+    /// `Unproven` or `LookTimedOut`, reverting the backstop cadence to
+    /// [`DETECT_FLOOR_CADENCE`] (30 s) until a subsequent probe returns
+    /// `Vouched(_)`.
+    #[cfg(any(target_os = "macos", test))]
+    last_probe_unproven: bool,
     /// The outside changes numbered on the ring and not told yet, in `seq`
     /// order. Bounded by the ring's own history.
     holes: VecDeque<Hole>,
@@ -552,6 +572,8 @@ impl WorkspaceRing {
                 root_id: None,
                 last_detect: None,
                 last_floor: None,
+                #[cfg(any(target_os = "macos", test))]
+                last_probe_unproven: false,
                 holes: VecDeque::new(),
             }),
             instance,
@@ -601,6 +623,8 @@ impl WorkspaceRing {
             journal_follows: AtomicUsize::new(0),
             #[cfg(test)]
             settle_leaves_touched: AtomicUsize::new(0),
+            #[cfg(all(not(target_os = "macos"), test))]
+            macos_healthy_backstop: AtomicBool::new(false),
         }
     }
 
@@ -645,6 +669,58 @@ impl WorkspaceRing {
     #[cfg(test)]
     pub(crate) fn has_last_detect_for_test(&self) -> bool {
         self.state().last_detect.is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn macos_healthy_backstop_enabled(&self) -> bool {
+        true
+    }
+
+    #[cfg(all(not(target_os = "macos"), test))]
+    #[inline]
+    fn macos_healthy_backstop_enabled(&self) -> bool {
+        self.macos_healthy_backstop.load(Ordering::Relaxed)
+    }
+
+    /// Test seam on non-macOS targets: enable or disable the macOS
+    /// healthy-helper backstop cadence on this ring.
+    #[cfg(all(not(target_os = "macos"), test))]
+    pub(crate) fn set_macos_healthy_backstop_for_test(&self, enabled: bool) {
+        self.macos_healthy_backstop
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Test seam: backdate `last_floor` by `age` and clear `last_detect` so
+    /// the next `detect` evaluates the backstop cadence at `age` without
+    /// sleeping.
+    #[cfg(test)]
+    pub(crate) fn age_last_floor_for_test(&self, age: Duration) -> Instant {
+        let at = Instant::now()
+            .checked_sub(age)
+            .expect("monotonic clock must exceed test backstop age");
+        let mut state = self.state();
+        state.last_floor = Some(at);
+        state.last_detect = None;
+        at
+    }
+
+    /// Test seam: read the current `last_floor` anchor.
+    #[cfg(test)]
+    pub(crate) fn last_floor_for_test(&self) -> Option<Instant> {
+        self.state().last_floor
+    }
+
+    /// Test seam: set `last_probe_unproven`.
+    #[cfg(test)]
+    pub(crate) fn set_last_probe_unproven_for_test(&self, unproven: bool) {
+        self.state().last_probe_unproven = unproven;
+    }
+
+    /// Test seam: read `last_probe_unproven`.
+    #[cfg(test)]
+    pub(crate) fn last_probe_unproven_for_test(&self) -> bool {
+        self.state().last_probe_unproven
     }
 
     /// Requested heap this ring's state owns: its frames
@@ -2586,6 +2662,9 @@ impl WorkspaceRing {
         // §6.7 pre-check inputs, read and RELEASED before any registry
         // borrow: no path may hold this state lock while acquiring a memo
         // (the sanctioned order is memo → ring state, never the reverse).
+        #[cfg(any(target_os = "macos", test))]
+        let helper_healthy = self.macos_healthy_backstop_enabled()
+            && registry.macos_helper_backstop_healthy(&ws_root.0);
         let (floor_due, baseline, rescopes, untold) = {
             let state = self.state();
             if state
@@ -2594,9 +2673,17 @@ impl WorkspaceRing {
             {
                 return Ok(false);
             }
+            #[cfg(any(target_os = "macos", test))]
+            let floor_cadence = if helper_healthy && !state.last_probe_unproven {
+                DETECT_MACOS_HEALTHY_FLOOR_CADENCE
+            } else {
+                DETECT_FLOOR_CADENCE
+            };
+            #[cfg(not(any(target_os = "macos", test)))]
+            let floor_cadence = DETECT_FLOOR_CADENCE;
             let due = state
                 .last_floor
-                .is_none_or(|at| at.elapsed() >= DETECT_FLOOR_CADENCE);
+                .is_none_or(|at| at.elapsed() >= floor_cadence);
             // Backstop due (or never primed): the floor cycle answers.
             (
                 due,
@@ -3106,18 +3193,46 @@ impl WorkspaceRing {
                 return Ok(told);
             }
             told |= self.drain_counted(ws_root, None, false, Some(&mut waited));
+            #[cfg(any(target_os = "macos", test))]
+            if self.macos_healthy_backstop_enabled()
+                && self.state().last_probe_unproven
+                && matches!(
+                    registry.door_observation_probe(
+                        &ws_root.0,
+                        &cache,
+                        crate::registry::DOOR_COOKIE_TIMEOUT,
+                    ),
+                    crate::registry::VouchedProbe::Vouched(_)
+                )
+            {
+                self.state().last_probe_unproven = false;
+            }
         } else {
             match registry.door_observation_probe(
                 &ws_root.0,
                 &cache,
                 crate::registry::DOOR_COOKIE_TIMEOUT,
             ) {
-                crate::registry::VouchedProbe::Vouched(_) => {}
+                crate::registry::VouchedProbe::Vouched(_) => {
+                    #[cfg(any(target_os = "macos", test))]
+                    if self.macos_healthy_backstop_enabled() {
+                        self.state().last_probe_unproven = false;
+                    }
+                }
                 crate::registry::VouchedProbe::LookTimedOut => {
                     unlocked_vouched = false;
+                    #[cfg(any(target_os = "macos", test))]
+                    if self.macos_healthy_backstop_enabled() {
+                        self.state().last_probe_unproven = true;
+                    }
                 }
                 crate::registry::VouchedProbe::Unproven => {
-                    self.state().last_detect = Some(Instant::now());
+                    let mut state = self.state();
+                    state.last_detect = Some(Instant::now());
+                    #[cfg(any(target_os = "macos", test))]
+                    if self.macos_healthy_backstop_enabled() {
+                        state.last_probe_unproven = true;
+                    }
                     return Ok(told);
                 }
             }
@@ -3188,15 +3303,46 @@ impl WorkspaceRing {
                     registry
                         .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
                         .map_err(|e| io_error_body(&e))?;
-                } else if matches!(
-                    registry.door_observation_probe(
+                    #[cfg(any(target_os = "macos", test))]
+                    if self.macos_healthy_backstop_enabled()
+                        && self.state().last_probe_unproven
+                        && matches!(
+                            registry.door_observation_probe(
+                                &ws_root.0,
+                                &cache,
+                                crate::registry::DOOR_COOKIE_TIMEOUT,
+                            ),
+                            crate::registry::VouchedProbe::Vouched(_)
+                        )
+                    {
+                        self.state().last_probe_unproven = false;
+                    }
+                } else {
+                    match registry.door_observation_probe(
                         &ws_root.0,
                         &cache,
                         crate::registry::DOOR_COOKIE_TIMEOUT,
-                    ),
-                    crate::registry::VouchedProbe::Unproven
-                ) {
-                    break;
+                    ) {
+                        crate::registry::VouchedProbe::Vouched(_) => {
+                            #[cfg(any(target_os = "macos", test))]
+                            if self.macos_healthy_backstop_enabled() {
+                                self.state().last_probe_unproven = false;
+                            }
+                        }
+                        crate::registry::VouchedProbe::LookTimedOut => {
+                            #[cfg(any(target_os = "macos", test))]
+                            if self.macos_healthy_backstop_enabled() {
+                                self.state().last_probe_unproven = true;
+                            }
+                        }
+                        crate::registry::VouchedProbe::Unproven => {
+                            #[cfg(any(target_os = "macos", test))]
+                            if self.macos_healthy_backstop_enabled() {
+                                self.state().last_probe_unproven = true;
+                            }
+                            break;
+                        }
+                    }
                 }
                 if self.baseline_at_memo(&cache)? {
                     if force_floor {
@@ -3860,7 +4006,13 @@ impl WorkspaceRing {
         let vouched = matches!(probe, crate::registry::VouchedProbe::Vouched(_));
         let publishable = vouched || matches!(probe, crate::registry::VouchedProbe::LookTimedOut);
         if !full && !publishable {
-            self.state().last_detect = Some(Instant::now());
+            let mut state = self.state();
+            state.last_detect = Some(Instant::now());
+            #[cfg(any(target_os = "macos", test))]
+            if self.macos_healthy_backstop_enabled() {
+                state.last_probe_unproven = true;
+            }
+            drop(state);
             drop(write_lock);
             return Ok(unpublished(work));
         }
@@ -3869,6 +4021,10 @@ impl WorkspaceRing {
 
         let converged = |state: &mut RingState, root: &Root, scope: &fs::domain::Scope| {
             state.last_detect = Some(Instant::now());
+            #[cfg(any(target_os = "macos", test))]
+            if self.macos_healthy_backstop_enabled() {
+                state.last_probe_unproven = !vouched;
+            }
             // Only clear `watch.unread` when disk currency was actually vouched
             // under the flock, and only anchor `last_floor` when the baseline
             // stands on the observation (never when a race held it behind).
@@ -7247,5 +7403,7 @@ mod tests {
 
 #[cfg(test)]
 mod follow_tests;
+#[cfg(test)]
+mod macos_backstop_tests;
 #[cfg(test)]
 mod retention_tests;

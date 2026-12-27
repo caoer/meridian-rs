@@ -9910,6 +9910,28 @@ impl Registry {
         feed.is_some() && self.stream_ordered(feed.as_deref())
     }
 
+    /// Whether `workspace` currently has a live, healthy `mrd-fsevents-helper`
+    /// feed (`on_helper() == true` and `vouch_state() == VouchProbe::Vouched`
+    /// — no root loss, no §6.7 cookie holdoff, no standing doubt).
+    ///
+    /// Used on macOS to select `DETECT_MACOS_HEALTHY_FLOOR_CADENCE` while the
+    /// helper feed is healthy, reverting immediately to `DETECT_FLOOR_CADENCE`
+    /// (30 s) the moment the helper is absent, disconnected, or unvouchable.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn macos_helper_backstop_healthy(&self, workspace: &Path) -> bool {
+        let feed = {
+            let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);
+            match feeds.get(workspace) {
+                Some(FeedSlot::Live(feed)) => Some(Arc::clone(feed)),
+                _ => None,
+            }
+        };
+        let Some(feed) = feed else {
+            return false;
+        };
+        feed.on_helper() && feed.vouch_state() == feed::VouchProbe::Vouched
+    }
+
     /// Whether `workspace` currently has a live ordered feed with no unwatched
     /// or lost root, no §6.7 cookie holdoff, and no standing doubt collapse, so
     /// a cookie barrier can vouch without falling to a floor sweep.
