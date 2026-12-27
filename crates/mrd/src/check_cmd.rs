@@ -916,6 +916,8 @@ struct StagedBytes {
     files: fs::DomainFiles,
     removed: BTreeSet<String>,
     excluded_divergence: Vec<git::StagedPath>,
+    domain: fs::domain::Domain,
+    outside: Vec<fs::ExcludedMarkdown>,
 }
 
 /// Ambient existence view for the staged interval: in-domain paths known absent
@@ -991,6 +993,21 @@ fn assess_scoped(
     let mut div_map: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
     let mut git_status: Option<Interval> = None;
     if staged {
+        match staged_domain_from_index(&repo) {
+            StagedDomain::CannotAsk(_) => {
+                scoped_phase.stop();
+                return Ok(ScopedOutcome::Fallback(
+                    "staged domain config cannot be read from index".to_owned(),
+                ));
+            }
+            StagedDomain::Loaded(staged_domain) if staged_domain != *domain => {
+                scoped_phase.stop();
+                return Ok(ScopedOutcome::Fallback(
+                    "staged domain config diverges from worktree".to_owned(),
+                ));
+            }
+            StagedDomain::NotARepo | StagedDomain::Loaded(_) => {}
+        }
         match repo.staged_divergence_paths(paths) {
             Ok(entries) => {
                 for (rel, bytes) in entries {
@@ -1413,6 +1430,8 @@ fn assess_scoped(
                 files: fs::DomainFiles::default(),
                 removed: BTreeSet::new(),
                 excluded_divergence: Vec::new(),
+                domain: domain.clone(),
+                outside: Vec::new(),
             }),
         }
     } else {
@@ -2120,7 +2139,7 @@ fn assess_in_process(
     // below and the out-of-domain pin holders both read that one list.
     let (worktree_files, worktree_fold, outside) = fs::domain_snapshot_with_excluded(root)
         .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?;
-    let mut interval = staged_interval(probe, domain, &worktree_files);
+    let mut interval = staged_interval(root, probe, domain, &worktree_files);
 
     // The corpora are built before the mount table, because they say which roots the
     // table must build; each interval's corpus is built exactly once.
@@ -2143,7 +2162,11 @@ fn assess_in_process(
     let excluded = excluded_holders(root, &outside);
     let staged_excluded_base = match &interval {
         Interval::Diverges(bytes) => {
-            let mut docs = excluded.clone();
+            let mut docs = if bytes.domain == *domain {
+                excluded.clone()
+            } else {
+                excluded_holders(root, &bytes.outside)
+            };
             for (rel, opt_bytes) in &bytes.excluded_divergence {
                 match opt_bytes {
                     Some(raw) => {
@@ -2188,15 +2211,18 @@ fn assess_in_process(
     // table, under the same domain its snapshot was taken under.
     let rows_of = |docs: &model::Docs,
                    extra_holders: &model::Docs,
-                   disk: &dyn model::AmbientDisk| {
-        let corpus = mounts.rooted(docs, domain, root).with_ambient_disk(disk);
+                   disk: &dyn model::AmbientDisk,
+                   interval_domain: &fs::domain::Domain| {
+        let corpus = mounts
+            .rooted(docs, interval_domain, root)
+            .with_ambient_disk(disk);
         let colouring = timing::phase("check.pins");
         let colors =
             view::walk::lock_pin_colors_rooted_with_sources(&corpus, mounts.set(), extra_holders);
         colouring.stop();
         crate::pins_lane::rows(colors)
     };
-    let worktree_rows = rows_of(&worktree_docs, &excluded, root);
+    let worktree_rows = rows_of(&worktree_docs, &excluded, root, domain);
     let mut foreign_cache = check::ForeignAnchoringCache::default();
     let worktree = assess_rows(
         root,
@@ -2209,9 +2235,10 @@ fn assess_in_process(
     )?;
     let staged = match (&mut interval, &mut staged_docs) {
         (Interval::Diverges(bytes), Some(docs)) => {
+            let staged_domain = &bytes.domain;
             match filter_staged_corpus_against_index(
                 root,
-                domain,
+                staged_domain,
                 &mounts,
                 docs,
                 &staged_excluded_base,
@@ -2233,8 +2260,8 @@ fn assess_in_process(
                         paths: bytes.paths.clone(),
                         report: assess_rows(
                             root,
-                            domain,
-                            &rows_of(docs, &staged_excluded, &staged_disk),
+                            staged_domain,
+                            &rows_of(docs, &staged_excluded, &staged_disk, staged_domain),
                             &mounted,
                             paths,
                             check::LiveSource::Index,
@@ -3074,6 +3101,8 @@ fn reconcile_coinciding_staged(
         files: fs::DomainFiles::default(),
         removed: BTreeSet::new(),
         excluded_divergence: Vec::new(),
+        domain: domain.clone(),
+        outside: Vec::new(),
     });
     Ok(Some(Assessed {
         paths: diverged,
@@ -3226,6 +3255,61 @@ fn build_corpus(files: fs::DomainFiles) -> model::Docs {
 /// edit, `git add -p`, `git commit <pathspec>`, `git stash`, and any concurrent
 /// writer between `git add` and hook fire. A workspace that is not a git repository
 /// has one interval, a supported state.
+enum StagedDomain {
+    Loaded(fs::domain::Domain),
+    NotARepo,
+    CannotAsk(String),
+}
+
+/// Derive the [`fs::domain::Domain`] directly from the git index (never from
+/// untracked or unstaged worktree files), failing closed on dual config or
+/// invalid UTF-8.
+fn staged_domain_from_index(repo: &git::Repo) -> StagedDomain {
+    let config_paths = [
+        fs::domain::DOMAIN_CONFIG_PATH.to_owned(),
+        fs::domain::CONFIG_FILE_NAME.to_owned(),
+    ];
+    let entries = match repo.index_bytes(&config_paths) {
+        Ok(entries) => entries,
+        Err(git::GitFail::NotARepo { .. }) => return StagedDomain::NotARepo,
+        Err(other) => return StagedDomain::CannotAsk(other.to_string()),
+    };
+    let domain_md = entries
+        .iter()
+        .find(|(p, _)| p == fs::domain::DOMAIN_CONFIG_PATH)
+        .and_then(|(_, b)| b.as_deref());
+    let legacy_yaml = entries
+        .iter()
+        .find(|(p, _)| p == fs::domain::CONFIG_FILE_NAME)
+        .and_then(|(_, b)| b.as_deref());
+    match (domain_md, legacy_yaml) {
+        (Some(_), Some(_)) => StagedDomain::CannotAsk(format!(
+            "staged index declares both {} and {}",
+            fs::domain::DOMAIN_CONFIG_PATH,
+            fs::domain::CONFIG_FILE_NAME
+        )),
+        (Some(raw), None) => match std::str::from_utf8(raw) {
+            Ok(text) => StagedDomain::Loaded(fs::domain::Domain::from_markdown(text)),
+            Err(e) => StagedDomain::CannotAsk(format!(
+                "staged {} is not valid UTF-8: {e}",
+                fs::domain::DOMAIN_CONFIG_PATH
+            )),
+        },
+        (None, Some(raw)) => match std::str::from_utf8(raw) {
+            Ok(text) => StagedDomain::Loaded(fs::domain::Domain::from_config(text)),
+            Err(e) => StagedDomain::CannotAsk(format!(
+                "staged {} is not valid UTF-8: {e}",
+                fs::domain::CONFIG_FILE_NAME
+            )),
+        },
+        (None, None) => StagedDomain::Loaded(fs::domain::Domain::new()),
+    }
+}
+
+fn is_domain_config_path(rel: &str) -> bool {
+    rel == fs::domain::DOMAIN_CONFIG_PATH || rel == fs::domain::CONFIG_FILE_NAME
+}
+
 enum StagedProbe {
     /// The interval is settled without the index's bytes.
     Settled(Interval),
@@ -3233,6 +3317,7 @@ enum StagedProbe {
     Diverges {
         divergence: Vec<git::StagedPath>,
         paths: Vec<String>,
+        staged_domain: fs::domain::Domain,
     },
 }
 
@@ -3268,50 +3353,93 @@ fn probe_staged(root: &fs::WorkspaceRoot, domain: &fs::domain::Domain) -> Staged
         // wearing a wider label.
         Err(other) => return StagedProbe::Settled(Interval::CannotAsk(other.to_string())),
     };
-    let paths = divergence
+    let staged_domain = match staged_domain_from_index(&repo) {
+        StagedDomain::NotARepo => return StagedProbe::Settled(Interval::NoRepository),
+        StagedDomain::CannotAsk(reason) => {
+            return StagedProbe::Settled(Interval::CannotAsk(reason));
+        }
+        StagedDomain::Loaded(d) => d,
+    };
+    let domain_diverged = staged_domain != *domain;
+    let mut paths = divergence
         .iter()
         .filter(|(rel, bytes)| {
             domain.contains(Path::new(rel))
+                || staged_domain.contains(Path::new(rel))
+                || is_domain_config_path(rel)
                 || is_diverged_excluded_holder(root, rel, bytes.as_deref())
         })
         .map(|(rel, _)| rel.clone())
         .collect::<Vec<_>>();
+    if domain_diverged && !paths.iter().any(|p| is_domain_config_path(p)) {
+        let cfg = if root.0.join(fs::domain::DOMAIN_CONFIG_PATH).exists() {
+            fs::domain::DOMAIN_CONFIG_PATH
+        } else {
+            fs::domain::CONFIG_FILE_NAME
+        };
+        paths.push(cfg.to_owned());
+        paths.sort();
+        paths.dedup();
+    }
     if paths.is_empty() {
         // Nothing diverges, or everything that does is outside the hash domain
         // and carries no `meridian-lock` block — code, assets, a lock file — so
         // there is nothing here a second assessment could say.
         return StagedProbe::Settled(Interval::Coincides);
     }
-    StagedProbe::Diverges { divergence, paths }
+    StagedProbe::Diverges {
+        divergence,
+        paths,
+        staged_domain,
+    }
 }
 
 /// The interval the commit spans: the worktree snapshot with the index's bytes
 /// overlaid, or the settled interval when the index carries nothing the worktree
 /// does not.
 fn staged_interval(
+    root: &fs::WorkspaceRoot,
     probe: StagedProbe,
     domain: &fs::domain::Domain,
     worktree_files: &fs::DomainFiles,
 ) -> Interval {
     match probe {
         StagedProbe::Settled(interval) => interval,
-        StagedProbe::Diverges { divergence, paths } => {
+        StagedProbe::Diverges {
+            divergence,
+            paths,
+            staged_domain,
+        } => {
+            let (base_files, outside) = if staged_domain == *domain {
+                (std::borrow::Cow::Borrowed(worktree_files), Vec::new())
+            } else {
+                match fs::domain_snapshot_with_excluded_under(root, &staged_domain) {
+                    Ok((files, _fold, outside)) => (std::borrow::Cow::Owned(files), outside),
+                    Err(e) => {
+                        return Interval::CannotAsk(format!(
+                            "cannot read corpus under staged domain: {e}"
+                        ));
+                    }
+                }
+            };
             let removed: BTreeSet<String> = divergence
                 .iter()
-                .filter(|(rel, bytes)| bytes.is_none() && domain.contains(Path::new(rel)))
+                .filter(|(rel, bytes)| bytes.is_none() && staged_domain.contains(Path::new(rel)))
                 .map(|(rel, _)| rel.clone())
                 .collect();
             let excluded_divergence: Vec<git::StagedPath> = divergence
                 .iter()
-                .filter(|(rel, _)| is_md_path(rel) && !domain.contains(Path::new(rel)))
+                .filter(|(rel, _)| is_md_path(rel) && !staged_domain.contains(Path::new(rel)))
                 .cloned()
                 .collect();
-            let (files, _fold) = fs::overlay_snapshot(worktree_files, &divergence, domain);
+            let (files, _fold) = fs::overlay_snapshot(&base_files, &divergence, &staged_domain);
             Interval::Diverges(StagedBytes {
                 paths,
                 files,
                 removed,
                 excluded_divergence,
+                domain: staged_domain,
+                outside,
             })
         }
     }
@@ -4132,6 +4260,8 @@ mod tests {
             files: fs::DomainFiles::default(),
             removed: BTreeSet::new(),
             excluded_divergence: Vec::new(),
+            domain: fs::domain::Domain::new(),
+            outside: Vec::new(),
         }));
         assert!(
             interval.contains(&format!("{} path(s) differ", all.len())),
@@ -4211,6 +4341,101 @@ mod tests {
         assert!(
             !said.contains(" more"),
             "there is no remainder, so the line must not claim one: {said}"
+        );
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn staged_check_uses_git_index_domain_and_fails_closed_on_dual_config() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let ws = dir.path();
+        git_ok(ws, &["init", "-q"]);
+        std::fs::create_dir_all(ws.join("meridian")).unwrap();
+        std::fs::create_dir_all(ws.join("notes")).unwrap();
+
+        // Staged domain keeps `notes/**` in-domain (and self-ignores `meridian/**`).
+        std::fs::write(
+            ws.join("meridian/domain.md"),
+            "---\nversion: 2\nignore:\n  - \"meridian/**\"\n---\n# Domain\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("notes/target.md"), "# Target\n\n## Sec\n\nBody.\n").unwrap();
+        let bogus_fp = format!("fp1.span2.b3.{}", "ab".repeat(32));
+        std::fs::write(
+            ws.join("holder.md"),
+            format!(
+                "# Holder\n\n```meridian-lock\nversion: 2\npins:\n  - object: \"[[notes/target]]\"\n    hash: \"0000000000000000\"\n    path: [\"Target\", \"Sec\"]\n    fingerprint: \"{bogus_fp}\"\n```\n"
+            ),
+        )
+        .unwrap();
+        git_ok(
+            ws,
+            &["add", "meridian/domain.md", "notes/target.md", "holder.md"],
+        );
+        git_ok(ws, &["commit", "-q", "-m", "init"]);
+
+        // Now unstaged-edit `meridian/domain.md` in the worktree to ignore `notes/**`.
+        // Worktree excludes `notes/target.md`, but the git index STILL keeps it in-domain!
+        std::fs::write(
+            ws.join("meridian/domain.md"),
+            "---\nversion: 2\nignore:\n  - \"meridian/**\"\n  - \"notes/**\"\n---\n# Domain\n",
+        )
+        .unwrap();
+
+        let root = fs::WorkspaceRoot(ws.to_path_buf());
+        let wt_domain = fs::domain::Domain::load(&root).expect("load wt domain");
+        assert!(!wt_domain.contains(Path::new("notes/target.md")));
+
+        // 1) Self-ignored domain.md is the SOLE diverged file -> probe must NOT coincide.
+        let probe = probe_staged(&root, &wt_domain);
+        assert!(
+            matches!(probe, StagedProbe::Diverges { .. }),
+            "diverged self-ignored meridian/domain.md must not return Coincides"
+        );
+
+        // 2) Full in-process staged assessment must grade `notes/target.md` as in-domain (red pin, not excluded/grey).
+        let built = assess_in_process(&root, &wt_domain, probe, &[], None).expect("assess");
+        let staged = built.staged.expect("staged assessment");
+        assert_eq!(
+            staged.report.pins.red.len(),
+            1,
+            "staged interval must evaluate pin under staged domain (red, not excluded by unstaged worktree ignore): {:?}",
+            staged.report.pins
+        );
+
+        // 3) Path-scoped `assess_scoped` must fall back when staged domain diverges from worktree.
+        let scoped = assess_scoped(&root, &wt_domain, &["holder.md".to_owned()], true)
+            .expect("assess_scoped");
+        assert!(
+            matches!(scoped, ScopedOutcome::Fallback(_)),
+            "assess_scoped must fall back when staged domain diverges from worktree"
+        );
+
+        // 4) Dual-config staged in git index (both meridian/domain.md and mdfs_config.yaml) must fail closed.
+        std::fs::write(ws.join("mdfs_config.yaml"), "version: 2\n").unwrap();
+        git_ok(ws, &["add", "mdfs_config.yaml"]);
+        let dual_probe = probe_staged(&root, &wt_domain);
+        assert!(
+            matches!(dual_probe, StagedProbe::Settled(Interval::CannotAsk(_))),
+            "dual staged domain config must fail closed with CannotAsk"
         );
     }
 }
