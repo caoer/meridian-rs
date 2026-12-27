@@ -6369,45 +6369,6 @@ pub fn domain_snapshot_with_excluded(
     Ok((files, folded, excluded))
 }
 
-/// Like [`domain_snapshot_with_excluded`], using an explicit [`domain::Domain`]
-/// rather than loading the worktree's config from disk (for example, assessing
-/// a git-staged interval whose domain config diverges from the worktree).
-///
-/// # Errors
-/// I/O failure traversing the root or reading a member.
-pub fn domain_snapshot_with_excluded_under(
-    root: &WorkspaceRoot,
-    domain: &domain::Domain,
-) -> io::Result<(DomainFiles, model::MerkleRoot, Vec<ExcludedMarkdown>)> {
-    let mut excluded = Vec::new();
-    let mut rels = Vec::new();
-    walk_domain_dir(
-        &root.0,
-        &PathBuf::new(),
-        domain,
-        &mut rels,
-        Some(&mut excluded),
-    )?;
-    rels.sort();
-    excluded.sort();
-    let members = read_and_digest_members(root, &rels, PARALLEL_READ_FLOOR)?;
-    caller::check()?;
-    let leaves: model::Leaves = rels
-        .iter()
-        .cloned()
-        .zip(members.iter().map(|(_, digest)| *digest))
-        .collect();
-    let files = rels
-        .iter()
-        .zip(members)
-        .filter_map(|(rel, (bytes, _))| Some((rel.to_str()?.to_owned(), bytes)))
-        .collect();
-    let leaf_refs: Vec<(&[u8], [u8; 32])> =
-        leaves.iter().map(|(rel, d)| (hash_name(rel), *d)).collect();
-    let folded = try_served_root(&leaf_refs, domain.version())?;
-    Ok((files, folded, excluded))
-}
-
 /// The markdown under the root the hash domain does not carry, as
 /// [`domain_snapshot_with_excluded`] lists it, sorted — from the walk alone:
 /// no member is read.

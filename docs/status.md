@@ -1282,8 +1282,14 @@ carries more, the staged bytes are assessed in a second pass. The exit is
 worst-of across both intervals: the worse answer decides. Every refusal names
 its interval. The interval line states the case: `coincides` (the index adds
 nothing, so the one pass IS a commit's interval), `diverges` (N paths differ,
-assessed separately), `no-repository`, or — asked but unreadable —
-`grey(cannot-assess)`, which fails closed on exit 1.
+assessed separately), `no-repository`, `domain-changed`, or — asked but
+unreadable — `grey(cannot-assess)`, which fails closed on exit 1. When the git
+index's domain config (`meridian/domain.md` or `mdfs_config.yaml`) differs from
+the worktree's, or is unmerged, a symlink, or a gitlink (`wire-contract.md`
+§12.1), `--staged` / `--commit-gate` does not judge the corpus under a second
+domain: before taking the check slot it prints `this commit changes the hash
+domain: staged check not run, run mrd check after it` on stderr (and in
+`--json`) and exits 0, with no second walk and no full-corpus fallback.
 
 **The exit triad stays closed** (0 green / 1 finding / 2 bad invocation): grey
 rides leg 1 — a grey pin or an unaskable object store refuses

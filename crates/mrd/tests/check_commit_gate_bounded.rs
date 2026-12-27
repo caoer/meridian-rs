@@ -1710,3 +1710,98 @@ fn backgrounded_caller_aborts_without_opt_out_and_completes_with_allow_detach() 
         "backgrounded check with MRD_CHECK_ALLOW_DETACH=1 must complete exit 0"
     );
 }
+
+/// §12.1: when the staged domain config differs from the worktree one (or is
+/// unmerged, a symlink, or a gitlink), `mrd check --commit-gate` emits the one-line
+/// notice on stderr and in `--json`, lets the commit through (exit 0), and takes
+/// no CheckSlot lock (succeeds even while another unrelated process holds
+/// `MRD_CHECK_LOCK` exclusively).
+#[test]
+fn staged_domain_change_emits_notice_permits_commit_and_skips_slot_lock() {
+    const EXPECTED: &str =
+        "this commit changes the hash domain: staged check not run, run mrd check after it";
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (home, cache, ws) = setup_repo(tmp.path());
+    let _reaper = common::DaemonReaper {
+        home: home.clone(),
+        cache_home: cache.clone(),
+    };
+
+    write(
+        &ws,
+        "meridian/domain.md",
+        "---\nversion: 2\nignore:\n  - \"meridian/**\"\n---\n# Domain\n",
+    );
+    git(&ws, &["add", "meridian/domain.md"]);
+    git(&ws, &["commit", "-qm", "seed domain"]);
+
+    // Diverge staged vs worktree domain config.
+    write(
+        &ws,
+        "meridian/domain.md",
+        "---\nversion: 2\nignore:\n  - \"meridian/**\"\n  - \"notes/**\"\n---\n# Domain\n",
+    );
+
+    // Hold MRD_CHECK_LOCK exclusively in an unrelated child process so any
+    // CheckSlot acquisition would refuse exit 75 (busy).
+    let lock = tmp.path().join("held.lock");
+    let holder_ready = tmp.path().join("holder.ready");
+    let mut holder = Command::new("python3")
+        .args([
+            "-c",
+            "import fcntl, sys, time\n\
+             f = open(sys.argv[1], 'w')\n\
+             fcntl.flock(f, fcntl.LOCK_EX)\n\
+             open(sys.argv[2], 'w').close()\n\
+             time.sleep(60)\n",
+        ])
+        .arg(&lock)
+        .arg(&holder_ready)
+        .spawn()
+        .expect("spawn lock holder");
+    let start = std::time::Instant::now();
+    while !holder_ready.exists() && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(holder_ready.exists(), "lock holder did not arm");
+
+    let out = common::mrd_command(&home, &cache)
+        .args([
+            "check",
+            "--commit-gate",
+            "--json",
+            "--",
+            "agents/card-a/card-a.md",
+        ])
+        .current_dir(&ws)
+        .env("MRD_CHECK_LOCK", &lock)
+        .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .output()
+        .expect("run domain-changed commit-gate");
+
+    let _ = holder.kill();
+    let _ = holder.wait();
+
+    let text = said(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "domain-changed commit-gate must exit 0 without taking CheckSlot: {text}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().any(|l| l == EXPECTED),
+        "stderr must carry the exact §12.1 notice line: {stderr:?}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(json["red"], false);
+    assert_eq!(json["notice"], EXPECTED);
+    assert_eq!(json["interval"]["state"], "domain-changed");
+    assert_eq!(json["interval"]["spans_the_commit"], false);
+    assert_eq!(json["interval"]["notice"], EXPECTED);
+    assert_eq!(json["commit_gate"]["permits"], true);
+    assert_eq!(json["commit_gate"]["verdict"], "domain-changed");
+    assert_eq!(json["commit_gate"]["detail"], EXPECTED);
+}
