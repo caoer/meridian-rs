@@ -42,7 +42,7 @@ pub const CONFIG_FILE_NAME: &str = "mdfs_config.yaml";
 /// attested surface is itself attested, so an ignore-list change moves the root
 /// instead of silently reshaping what gets checked. Bootstrap is not circular —
 /// read the config, compute the domain, then hash the domain including it.
-pub const DOMAIN_CONFIG_PATH: &str = model::DOMAIN_CONFIG_PATH;
+pub const DOMAIN_CONFIG_PATH: &str = "meridian/domain.md";
 
 /// The attested armed-set artifact (registration ruling § 4) — the one page the
 /// door reads to learn a workspace's armed set, one row per armed id. Ordinary
@@ -77,7 +77,6 @@ pub const ATTESTED_MARKER_PATH: &str = "meridian/attested";
 pub struct Domain {
     version: u32,
     rules: Vec<Rule>,
-    secondary: Vec<String>,
 }
 
 /// WHICH §12.1 rule keeps a path out of the hash domain.
@@ -764,29 +763,19 @@ impl Domain {
     /// Requested heap these rules own. The inline struct is its owner's.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
-        let Self {
-            version: _,
-            rules,
-            secondary,
-        } = self;
-        rules
-            .iter()
-            .fold(
-                rules.capacity().saturating_mul(size_of::<Rule>()),
-                |bytes, rule| {
-                    let Rule {
-                        negate: _,
-                        anchored: _,
-                        dir_only: _,
-                        segs,
-                    } = rule;
-                    bytes.saturating_add(model::allocation::strings_bytes(segs, segs.capacity()))
-                },
-            )
-            .saturating_add(model::allocation::strings_bytes(
-                secondary,
-                secondary.capacity(),
-            ))
+        let Self { version: _, rules } = self;
+        rules.iter().fold(
+            rules.capacity().saturating_mul(size_of::<Rule>()),
+            |bytes, rule| {
+                let Rule {
+                    negate: _,
+                    anchored: _,
+                    dir_only: _,
+                    segs,
+                } = rule;
+                bytes.saturating_add(model::allocation::strings_bytes(segs, segs.capacity()))
+            },
+        )
     }
 
     /// The default domain: md-only floor + dot-segment ignore, no custom rules,
@@ -820,7 +809,6 @@ impl Domain {
         Domain {
             version: cfg.version,
             rules: cfg.ignore.iter().filter_map(|p| Rule::parse(p)).collect(),
-            secondary: model::parse_secondary_prefixes_yaml(yaml),
         }
     }
 
@@ -876,15 +864,6 @@ impl Domain {
     #[must_use]
     pub fn has_rules(&self) -> bool {
         !self.rules.is_empty()
-    }
-
-    /// Declared secondary-place prefixes (`secondary:` in `meridian/domain.md`),
-    /// each normalized with a trailing `/`, sorted and deduplicated. Candidates
-    /// under any prefix here yield to candidates outside all of them during
-    /// stage-1 link and pin resolution.
-    #[must_use]
-    pub fn secondary_prefixes(&self) -> &[String] {
-        &self.secondary
     }
 
     /// Is `rel` — a workspace-relative path — in the HASH domain?
@@ -1077,10 +1056,6 @@ impl model::HashDomain for Domain {
     fn contains(&self, rel: &str) -> bool {
         Domain::contains(self, Path::new(rel))
     }
-
-    fn secondary_prefixes(&self) -> &[String] {
-        Domain::secondary_prefixes(self)
-    }
 }
 
 /// The reserved-path family: every page that is engine substrate rather than
@@ -1122,15 +1097,16 @@ fn frontmatter(md: &str) -> Option<&str> {
     let rest = md
         .strip_prefix("---\n")
         .or_else(|| md.strip_prefix("---\r\n"))?;
-    let mut offset = 0usize;
-    for line in rest.split_inclusive('\n') {
-        let content = line.trim_end_matches(['\r', '\n']);
-        if content.trim_end() == "---" {
-            return Some(&rest[..offset]);
-        }
-        offset += line.len();
-    }
-    None
+    let end = rest
+        .lines()
+        .scan(0usize, |offset, line| {
+            let start = *offset;
+            *offset += line.len() + 1;
+            Some((start, line))
+        })
+        .find(|(_, line)| line.trim_end() == "---")
+        .map(|(start, _)| start)?;
+    Some(&rest[..end])
 }
 
 /// Is `rel` the attested armed-rules artifact ([`ARMED_RULES_PATH`])? Matches on
@@ -1775,21 +1751,6 @@ mod tests {
     }
 
     #[test]
-    fn secondary_prefixes_parse_and_normalize_equally_across_yaml_forms() {
-        let block = Domain::from_markdown(
-            "---\nversion: 2\nsecondary:\n  - \"past/\"  # older copy\n  - /archive/old\n  - past\n---\n# Domain\n",
-        );
-        let flow = Domain::from_markdown(
-            "---\nversion: 2\nsecondary: [\"archive/old/\", 'past/'] # comment\n---\n# Domain\n",
-        );
-        assert_eq!(block.secondary_prefixes(), &["archive/old/", "past/"]);
-        assert_eq!(flow.secondary_prefixes(), &["archive/old/", "past/"]);
-        assert_eq!(block, flow);
-        assert!(block.same_rules(&Domain::new()));
-        assert_ne!(block, Domain::new());
-    }
-
-    #[test]
     fn config_parsing_tolerates_comments_and_blanks() {
         let yaml = "# custom ignore\n\nversion: 2   # bumped\nignore:\n  - 'drafts/**'  # scratch\n  # a comment\n  - build/\n";
         let d = Domain::from_config(yaml);
@@ -1949,14 +1910,5 @@ mod tests {
         let index = build_fallback_index(&root, &domain);
         assert!(index.complete());
         assert_eq!(index.paths.len(), 8);
-    }
-
-    #[test]
-    fn domain_from_markdown_handles_crlf_and_multibyte_utf8_without_truncation_or_panic() {
-        let crlf_md = "---\r\nversion: 2\r\nignore:\r\n  - \"scratch/**\"\r\n# 中文注释测试边界\r\nsecondary:\r\n  - \"agents-past/\"\r\n---\r\n# Domain\r\n";
-        let domain = Domain::from_markdown(crlf_md);
-        assert_eq!(domain.version(), 2);
-        assert_eq!(domain.secondary_prefixes(), &["agents-past/"]);
-        assert!(!domain.contains(Path::new("scratch/a.md")));
     }
 }

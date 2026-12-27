@@ -66,10 +66,6 @@ impl DocumentCatalog for DeltaCatalog<'_> {
         self.eager.index()
     }
 
-    fn secondary_prefixes(&self) -> std::borrow::Cow<'_, [String]> {
-        self.eager.secondary_prefixes()
-    }
-
     fn link_roots(&self) -> BTreeSet<addr::MountName> {
         self.eager.link_roots()
     }

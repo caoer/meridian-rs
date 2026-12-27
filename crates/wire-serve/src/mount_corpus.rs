@@ -137,11 +137,7 @@ impl MountCorpora {
             let docs = mount
                 .docs()
                 .expect("an eager lane's mounted root owns its documents");
-            corpus = corpus.with_root_secondary(
-                mount.name.clone(),
-                docs,
-                mount.catalog().secondary_prefixes().as_ref(),
-            );
+            corpus = corpus.with_root(mount.name.clone(), docs);
         }
         corpus
     }
@@ -273,14 +269,11 @@ pub fn load_mounts_where_from(
 /// so re-resolving it would ask a second owner an answered question.
 fn build_in_process(root: &Path) -> Result<Arc<dyn ServedCorpus>, String> {
     let root = fs::WorkspaceRoot(root.to_path_buf());
-    let domain = fs::domain::Domain::load(&root)
-        .map_err(|e| format!("cannot read the mounted domain: {e}"))?;
     let (files, _fingerprint) =
         fs::domain_snapshot(&root).map_err(|e| format!("cannot read the mounted corpus: {e}"))?;
     let (_index, docs, unserved) = fs::build_corpus(files);
     Ok(Arc::new(BuiltCorpus {
-        catalog: model::catalog::EagerCatalog::owned(docs)
-            .with_secondary_prefixes(domain.secondary_prefixes()),
+        catalog: model::catalog::EagerCatalog::owned(docs),
         unserved,
     }))
 }
