@@ -560,7 +560,8 @@ fn append_secondary_prefixes(
 ) -> Result<(), duckdb::Error> {
     let has_gen: i64 = conn.query_row(
         "SELECT count(*) FROM duckdb_columns() \
-         WHERE schema_name = 'hist' AND table_name = 'secondary_prefixes' AND column_name = 'gen'",
+         WHERE database_name = current_database() \
+           AND schema_name = 'hist' AND table_name = 'secondary_prefixes' AND column_name = 'gen'",
         [],
         |row| row.get(0),
     )?;
@@ -576,13 +577,49 @@ fn append_secondary_prefixes(
     Ok(())
 }
 
+#[cfg(test)]
+static DUCKDB_COLUMNS_SECONDARY_SCANS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn is_secondary_prefixes_schema_miss(err: &duckdb::Error) -> bool {
+    match err {
+        duckdb::Error::DuckDBFailure(_, Some(msg)) => {
+            msg.contains("Catalog Error") || msg.contains("Binder Error")
+        }
+        _ => false,
+    }
+}
+
+fn read_secondary_prefixes_row(
+    stmt: &mut duckdb::Statement<'_>,
+) -> Result<Option<Vec<String>>, ViewError> {
+    let mut rows = stmt.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let encoded: String = row.get(0)?;
+    let prefixes: Vec<String> = serde_json::from_str(&encoded)
+        .map_err(|e| ViewError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(Some(prefixes))
+}
+
 pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<String>>, ViewError> {
+    const TWO_COL_SQL: &str =
+        "SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1";
+    match conn.prepare(TWO_COL_SQL) {
+        Ok(mut stmt) => return read_secondary_prefixes_row(&mut stmt),
+        Err(err) if is_secondary_prefixes_schema_miss(&err) => {}
+        Err(err) => return Err(err.into()),
+    }
+    #[cfg(test)]
+    DUCKDB_COLUMNS_SECONDARY_SCANS.fetch_add(1, Ordering::SeqCst);
     let mut has_prefixes = false;
     let mut has_gen = false;
     {
         let mut stmt = conn.prepare(
             "SELECT column_name FROM duckdb_columns() \
-             WHERE schema_name = 'hist' AND table_name = 'secondary_prefixes'",
+             WHERE database_name = current_database() \
+               AND schema_name = 'hist' AND table_name = 'secondary_prefixes'",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -598,19 +635,12 @@ pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<St
         return Ok(None);
     }
     let sql = if has_gen {
-        "SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1"
+        TWO_COL_SQL
     } else {
         "SELECT prefixes FROM hist.secondary_prefixes LIMIT 1"
     };
     let mut stmt = conn.prepare(sql)?;
-    let mut rows = stmt.query([])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let encoded: String = row.get(0)?;
-    let prefixes: Vec<String> = serde_json::from_str(&encoded)
-        .map_err(|e| ViewError::Io(std::io::Error::other(e.to_string())))?;
-    Ok(Some(prefixes))
+    read_secondary_prefixes_row(&mut stmt)
 }
 
 fn body_tables_present(conn: &Connection) -> Result<bool, ViewError> {
@@ -2075,6 +2105,12 @@ pub struct SqlStore {
     /// `COMMIT` succeeds in [`Self::append_batched`] so callers can check
     /// committed state without executing a fallible `DuckDB` query.
     committed_gen: i64,
+    /// Committed `secondary:` prefixes at `committed_gen` (`[]` on an empty
+    /// or pre-U27 cache), populated once at `finalize_open` and updated in
+    /// memory right after `COMMIT` in [`Self::append_batched`] so steady hot
+    /// paths (`committed_secondary_prefixes`, `begin_held_read`) execute zero
+    /// SQL queries even when `self.manifest` is `None`.
+    committed_secondary_prefixes: Vec<String>,
     /// Monotonic counter incremented immediately after `COMMIT` succeeds in
     /// [`Self::append_batched`] and preserved across [`Self::replace_instance`],
     /// so callers can detect that an append committed a new generation even if
@@ -3759,6 +3795,7 @@ impl SqlStore {
             uncheckpointed: dirty || wal_nonempty(file),
             synced_seq: 0,
             committed_gen: 0,
+            committed_secondary_prefixes: Vec::new(),
             commit_epoch: 0,
             checkpoint_failed: false,
             opened_file_id: SqlFileIdentity::new(sql_file_identity(file)),
@@ -3835,6 +3872,11 @@ impl SqlStore {
         store.threads = threads;
         store.body_text_rg = body_text_rg;
         store.committed_gen = committed_gen;
+        store.committed_secondary_prefixes = if committed_gen > 0 {
+            read_secondary_prefixes(&store.conn)?.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Ok(store)
     }
 
@@ -3926,17 +3968,16 @@ impl SqlStore {
         }
     }
 
-    /// Committed `secondary:` prefixes recorded in this store (empty when the
-    /// file predates `hist.secondary_prefixes`). Uses the in-memory manifest
-    /// when warm, avoiding any SQL query on steady checks.
+    /// The latest committed `secondary:` prefixes stored in this cache (`[]` if
+    /// no generation has been committed yet or the file predates
+    /// `hist.secondary_prefixes`). Served directly from the in-memory field
+    /// maintained at `finalize_open` and `COMMIT`, avoiding any SQL query on
+    /// steady hot paths even when `self.manifest` is `None`.
     ///
     /// # Errors
-    /// Propagates any unexpected `DuckDB` or decoding error.
+    /// Infallible on steady stores (kept `Result` for API stability).
     pub fn committed_secondary_prefixes(&self) -> Result<Vec<String>, ViewError> {
-        if let Some(manifest) = &self.manifest {
-            return Ok(manifest.secondary_prefixes.clone());
-        }
-        Ok(read_secondary_prefixes(&self.conn)?.unwrap_or_default())
+        Ok(self.committed_secondary_prefixes.clone())
     }
 
     /// The file's current committed pin (`gen > 0`), `None` for a fresh
@@ -4482,6 +4523,9 @@ impl SqlStore {
                 }
                 self.committed_gen = self.committed_gen.max(plan.counts.generation);
                 self.commit_epoch = self.commit_epoch.wrapping_add(1);
+                if plan.counts.generation == 1 || plan.secondary_changed {
+                    self.committed_secondary_prefixes = plan.index.secondary_prefixes().to_vec();
+                }
                 rg
             }
             Err(e) => {
@@ -5110,9 +5154,7 @@ impl SqlStore {
             self.conn.try_clone()?,
             &self.policy,
             peer_pid,
-            self.manifest
-                .as_ref()
-                .map(|m| m.secondary_prefixes.as_slice()),
+            Some(self.committed_secondary_prefixes.as_slice()),
         )
     }
 
@@ -11350,6 +11392,61 @@ mod column_miss_tests {
         assert!(
             msg.contains("checkpoint_on_shutdown") || msg.contains("locked"),
             "unexpected PRAGMA error: {msg}"
+        );
+    }
+
+    /// PR #766 R1 P1 (`store.rs:579`, `mw_sql.rs:215-220`): steady hot-path
+    /// reads (`committed_secondary_prefixes`, `begin_held_read`, and lock-free
+    /// `SnapshotReader::begin`) on a reopened post-swap/post-adopt store
+    /// (`manifest == None`) must execute ZERO catalog-wide `duckdb_columns()`
+    /// scans, even when `secondary: []`.
+    #[test]
+    fn hot_path_reads_do_not_scan_duckdb_columns_for_secondary_prefixes() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let file = tmp_store(&dir);
+        {
+            let mut store = SqlStore::open(&file).expect("open");
+            sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
+        }
+        // Reopen fresh (as after `swap_in` / `adopt_base`): `manifest` is `None`.
+        let reopened = SqlStore::open(&file).expect("reopen");
+        assert!(
+            reopened.manifest.is_none(),
+            "reopened store starts with manifest == None"
+        );
+        let shared = Arc::new(Mutex::new(reopened));
+        let snapshots = shared
+            .lock()
+            .unwrap()
+            .snapshot_reader()
+            .expect("snapshot_reader");
+
+        let before = DUCKDB_COLUMNS_SECONDARY_SCANS.load(Ordering::SeqCst);
+        let started = Instant::now();
+        let iters = 20;
+        for _ in 0..iters {
+            {
+                let guard = shared.lock().unwrap();
+                let sec = guard.committed_secondary_prefixes().expect("committed sec");
+                assert_eq!(sec, Vec::<String>::new());
+                let held = guard.begin_held_read(&shared).expect("begin_held_read");
+                assert_eq!(held.secondary_prefixes(), &[] as &[String]);
+            }
+            let snap = snapshots
+                .begin(&shared, None)
+                .expect("snapshot begin")
+                .expect("pinned snapshot");
+            assert_eq!(snap.secondary_prefixes(), &[] as &[String]);
+        }
+        let elapsed = started.elapsed();
+        let scans = DUCKDB_COLUMNS_SECONDARY_SCANS.load(Ordering::SeqCst) - before;
+        eprintln!(
+            "hot_path_secondary_prefixes: {iters} iters took {elapsed:?} ({:.2}ms/iter), duckdb_columns scans={scans}",
+            elapsed.as_secs_f64() * 1000.0 / f64::from(iters)
+        );
+        assert_eq!(
+            scans, 0,
+            "steady hot-path committed_secondary_prefixes + begin_held_read + SnapshotReader::begin must execute 0 duckdb_columns() scans, got {scans} across {iters} iterations ({elapsed:?})"
         );
     }
 }
