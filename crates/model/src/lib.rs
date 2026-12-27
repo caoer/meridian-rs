@@ -4011,34 +4011,187 @@ fn fm_uncomment(remainder: &str) -> &str {
     }
 }
 
-/// Join a flow sequence that spans lines (`key: [a,` / `  b]`): continue
-/// until the bracket closes — inside the block only. Continuation is indented
-/// by construction; a column-0 line is the next key or the closing fence, and
-/// an unclosed sequence serves what it opened rather than swallowing the rest
-/// of the frontmatter. A value that is not an unclosed `[` passes through.
-fn fm_flow_join(lines: &[&str], at: usize, mut value: String) -> String {
-    if value.starts_with('[') && !value.contains(']') {
+/// Whether `#` at byte index `hash_idx` (at flow item start) introduces an
+/// Obsidian `#tag` item on this line rather than a YAML comment. A `#tag`
+/// carries at least one non-whitespace/non-delimiter byte after `#` and is
+/// followed on the same line (after optional spaces/tabs) by `,` or `]`, so
+/// line-ending comments (`[a, #note`) and standalone comment lines (`  #TODO`)
+/// stay comments.
+fn is_flow_tag_item(bytes: &[u8], hash_idx: usize) -> bool {
+    let mut j = hash_idx + 1;
+    let start = j;
+    while j < bytes.len() && !matches!(bytes[j], b' ' | b'\t' | b',' | b']' | b'[') {
+        j += 1;
+    }
+    if j == start {
+        return false;
+    }
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    matches!(bytes.get(j), Some(b',' | b']'))
+}
+
+/// Strip an unquoted YAML `#` comment from one flow-sequence line and return
+/// `(slice_before_comment, resulting_bracket_depth)`.
+///
+/// - Double quotes open only at item start and honor `\.` escapes.
+/// - Single quotes open only at item start and honor `''` escapes.
+/// - Mid-token apostrophes (`Bob's Note`, `Bob 'n' Sue`) stay plain.
+/// - Bracket depth is tracked across `[` and `]` so nested flow sequences
+///   (`[[1, 2], ["a # b"]]`) do not close the outer sequence on an inner `]`.
+fn scan_yaml_flow(line: &str, initial_depth: usize) -> (&str, usize) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut quote = 0u8;
+    let mut expect_item_start = true;
+    let mut depth = initial_depth;
+    let mut saw_open = initial_depth > 0;
+    let mut after_close = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quote != 0 {
+            if quote == b'"' && c == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if quote == b'\'' && c == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if expect_item_start && !after_close && (c == b'"' || c == b'\'') {
+            quote = c;
+            expect_item_start = false;
+            i += 1;
+            continue;
+        }
+        if c == b'#' {
+            let preceded_by_ws = i > 0 && matches!(bytes[i - 1], b' ' | b'\t');
+            if after_close {
+                if i == 0 || preceded_by_ws {
+                    return (&line[..i], depth);
+                }
+            } else if (i == 0 || preceded_by_ws)
+                && (!expect_item_start || !is_flow_tag_item(bytes, i))
+            {
+                return (&line[..i], depth);
+            }
+        }
+        if !after_close && c == b'[' {
+            depth += 1;
+            saw_open = true;
+            expect_item_start = true;
+        } else if !after_close && c == b',' {
+            expect_item_start = true;
+        } else if !after_close && c == b']' {
+            depth = depth.saturating_sub(1);
+            expect_item_start = false;
+            if saw_open && depth == 0 {
+                after_close = true;
+            }
+        } else if !matches!(c, b' ' | b'\t') {
+            expect_item_start = false;
+        }
+        i += 1;
+    }
+    (line, depth)
+}
+
+/// Strip an unquoted trailing YAML `#` comment from a block sequence item
+/// (`- <item>`), preserving leading `#tag` tokens (e.g. `- #a`), `#` inside
+/// quoted scalars (with `\"` / `''` escapes), and mid-token apostrophes.
+fn strip_yaml_block_item(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut quote = 0u8;
+    let mut expect_item_start = true;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quote != 0 {
+            if quote == b'"' && c == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if quote == b'\'' && c == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if expect_item_start && (c == b'"' || c == b'\'') {
+            quote = c;
+            expect_item_start = false;
+            i += 1;
+            continue;
+        }
+        if c == b'#' {
+            let preceded_by_ws = i > 0 && matches!(bytes[i - 1], b' ' | b'\t');
+            let leading_comment =
+                expect_item_start && bytes.get(i + 1).is_none_or(|b| matches!(b, b' ' | b'\t'));
+            if preceded_by_ws || leading_comment {
+                return &line[..i];
+            }
+        }
+        if !matches!(c, b' ' | b'\t') {
+            expect_item_start = false;
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Join a flow sequence that spans lines (`key: [a,` / `  b]`): strip unquoted
+/// YAML `#` comments per line before joining (preserving Obsidian flow `#tag`
+/// items like `[#a, #b]`, plain scalar apostrophes like `[Bob's Note]`, and
+/// `\"`/`''` escapes) and accept either an indented or column-0 closing `]`.
+/// Continuation is indented by construction (except a column-0 closing `]`);
+/// any other column-0 line is the next key or the closing fence, and an
+/// unclosed sequence serves what it opened rather than swallowing the rest of
+/// the frontmatter. A value that is not a flow sequence passes through.
+fn fm_flow_join(lines: &[&str], at: usize, value: String) -> String {
+    if !value.starts_with('[') {
+        return value;
+    }
+    let (first, mut depth) = scan_yaml_flow(&value, 0);
+    let mut out = first.trim().to_string();
+    if depth > 0 {
         for line in &lines[at + 1..] {
-            if !line.starts_with([' ', '\t']) {
+            let (stripped, next_depth) = scan_yaml_flow(line, depth);
+            let uncommented = stripped.trim();
+            if uncommented.is_empty() {
+                continue;
+            }
+            if !line.starts_with([' ', '\t']) && !uncommented.starts_with(']') {
                 break;
             }
-            value.push(' ');
-            value.push_str(line.trim());
-            if value.contains(']') {
+            out.push(' ');
+            out.push_str(uncommented);
+            depth = next_depth;
+            if depth == 0 {
                 break;
             }
         }
     }
-    value
+    out
 }
 
 /// The items of the YAML block sequence that follows the key line at `at`,
 /// each the text after its `-` marker, trimmed, spelling kept (quotes and all
-/// — the item lanes decide what to strip). Items may be indented or sit at
-/// column 0 ([`fm_is_col0_item`]). Blank and comment lines do not end a
-/// sequence; any other column-0 line (the next key, or the closing fence)
-/// does, and so does an indented shape that is not an item — stop, never
-/// guess.
+/// — the item lanes decide what to strip), with unquoted trailing `#` comments
+/// removed. Items may be indented or sit at column 0 ([`fm_is_col0_item`]).
+/// Blank and comment lines do not end a sequence; any other column-0 line (the
+/// next key, or the closing fence) does, and so does an indented shape that is
+/// not an item — stop, never guess.
 fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
     let mut items = Vec::new();
     let mut next = at + 1;
@@ -4051,9 +4204,10 @@ fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
         if !line.starts_with([' ', '\t']) && !fm_is_col0_item(line) {
             break;
         }
-        let Some(item) = fm_item_text(trimmed) else {
+        let Some(raw_item) = fm_item_text(trimmed) else {
             break;
         };
+        let item = strip_yaml_block_item(raw_item).trim();
         if !item.is_empty() {
             items.push(item.to_string());
             continue;
@@ -4069,7 +4223,10 @@ fn fm_block_items(lines: &[&str], at: usize) -> Vec<String> {
             if text.is_empty() || text.starts_with('#') || indent <= dash_indent {
                 break;
             }
-            parts.push(text);
+            let part = strip_yaml_block_item(text).trim();
+            if !part.is_empty() {
+                parts.push(part);
+            }
             next += 1;
         }
         if !parts.is_empty() {
@@ -6675,6 +6832,71 @@ mod node_layout_tests {
             size_of::<crate::Node>() <= 120,
             "Node grew to {} bytes",
             size_of::<crate::Node>()
+        );
+    }
+
+    #[test]
+    fn fm_flow_and_block_strip_yaml_comments_preserving_obsidian_tags() {
+        let raw = "---\ntags: [#a, #b] # trailing comment\n---\n# Note\n";
+        let doc = crate::build(raw.to_owned(), syntax::parse(raw));
+        let fm = crate::find_frontmatter(&doc.root).expect("fm");
+        let fm_text = &doc.raw[fm.span.clone()];
+        assert_eq!(
+            crate::fm_value(fm_text, "tags").as_deref(),
+            Some("[#a, #b]")
+        );
+        assert_eq!(crate::fm_tags(fm_text, "tags"), vec!["a", "b"]);
+
+        let block = "---\ntags:\n  - #a # comment\n  - #b\n---\n# Note\n";
+        assert_eq!(crate::fm_tags(block, "tags"), vec!["a", "b"]);
+        assert_eq!(crate::fm_value(block, "tags").as_deref(), Some("[#a, #b]"));
+    }
+
+    #[test]
+    fn fm_yaml_scanner_handles_apostrophes_escapes_multiline_comments_and_nested_brackets() {
+        // Mid-token apostrophes must not open quotes and swallow following indented lines.
+        let alias_yaml =
+            "---\naliases: [Bob's Note] # comment\n  continued: nope\ntitle: Ok\n---\n";
+        assert_eq!(
+            crate::fm_value(alias_yaml, "aliases").as_deref(),
+            Some("[Bob's Note]")
+        );
+        let alias_space_apo = "---\naliases: [Bob 'n' Sue] # comment\n  continued: nope\n---\n";
+        assert_eq!(
+            crate::fm_value(alias_space_apo, "aliases").as_deref(),
+            Some("[Bob 'n' Sue]")
+        );
+
+        // Escaped quotes inside flow and block items preserve `#` inside quotes while stripping trailing comments.
+        let flow_esc = "---\naliases: [\"a\\\"b # 1\", 'it''s # 2'] # trailing\n---\n";
+        assert_eq!(
+            crate::fm_value(flow_esc, "aliases").as_deref(),
+            Some("[\"a\\\"b # 1\", 'it''s # 2']")
+        );
+        let block_esc = "---\nnotes:\n  - \"say \\\"hi\\\" # x\" # trailing\n  - 'it''s # y' # trailing\n  - Bob's Note # trailing\n---\n";
+        assert_eq!(
+            crate::fm_value(block_esc, "notes").as_deref(),
+            Some("[\"say \\\"hi\\\" # x\", 'it''s # y', Bob's Note]")
+        );
+
+        // Multiline flow line-ending `#note` and standalone `#TODO` lines are comments, not fused tags.
+        let multiline_comment =
+            "---\ntags: [type/rule, #note\n  #TODO\n  rules/check\n] # trailing\n---\n";
+        assert_eq!(
+            crate::fm_tags(multiline_comment, "tags"),
+            vec!["type/rule", "rules/check"]
+        );
+
+        // Nested flow brackets track depth so inner `]` does not treat quoted `#` in later elements as comments.
+        let nested_single = "---\nmatrix: [[1, 2], [\"a # b\"]] # trailing\n---\n";
+        assert_eq!(
+            crate::fm_value(nested_single, "matrix").as_deref(),
+            Some("[[1, 2], [\"a # b\"]]")
+        );
+        let nested_multi = "---\nmatrix: [[1, 2],\n  [\"a # b\"]] # trailing\n---\n";
+        assert_eq!(
+            crate::fm_value(nested_multi, "matrix").as_deref(),
+            Some("[[1, 2], [\"a # b\"]]")
         );
     }
 }
