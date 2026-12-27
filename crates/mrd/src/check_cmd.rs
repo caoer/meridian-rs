@@ -98,8 +98,6 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     })?;
     let root = fs::WorkspaceRoot(canonical.clone());
 
-    let domain = fs::domain::Domain::load(&root)
-        .map_err(|e| Fail::tool(format!("cannot read the hash domain: {e}")))?;
     let paths = workspace_paths(&canonical, &cwd, &parsed.paths)?;
 
     let scoped_paths = is_scoped_paths(&paths);
@@ -107,17 +105,46 @@ pub(crate) fn dispatch(args: &[String]) -> Result<(), Fail> {
     let bound = crate::check_guard::wall_clock_bound(scoped_gate);
     let _watchdog = crate::check_guard::Watchdog::arm(bound);
 
-    // When a commit changes the hash domain (staged domain config differs from
-    // worktree, or is unmerged, a symlink, or a gitlink), do not judge the
-    // corpus under a second domain: emit the §12.1 notice and let the commit
-    // through without taking CheckSlot or walking the corpus.
-    if parsed.staged && staged_domain_changed(&root, &domain) {
-        eprintln!("{DOMAIN_CHANGED_NOTICE}");
-        if matches!(parsed.format, Format::Json) {
-            emit_domain_changed_json(&canonical, parsed.commit_gate, parsed.require_pins);
+    // Under `--commit-gate`, if the commit's staged paths (index against HEAD)
+    // include the hash-domain config, skip before loading the worktree domain
+    // or taking CheckSlot (`wire-contract.md` §12.1).
+    if parsed.commit_gate {
+        let config_paths = [
+            fs::domain::DOMAIN_CONFIG_PATH.to_owned(),
+            fs::domain::CONFIG_FILE_NAME.to_owned(),
+        ];
+        match git::Repo::at(&root.0).staged_changes_any(&config_paths) {
+            Ok(true) => {
+                eprintln!("{DOMAIN_CHANGED_NOTICE}");
+                if matches!(parsed.format, Format::Json) {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "domain_changed": true,
+                            "checked": false,
+                            "notice": DOMAIN_CHANGED_NOTICE,
+                        }))
+                        .expect("json")
+                    );
+                }
+                return Ok(());
+            }
+            Ok(false) | Err(git::GitFail::NotARepo { .. }) => {}
+            Err(other) => {
+                return Err(Fail::with_code(
+                    EXIT_FINDING,
+                    format!(
+                        "check refuses ({STAGED}): {GREY_CANNOT_ASSESS} — {other}; the interval a \
+                         commit records could not be read, and a commit nobody could vouch for is \
+                         not a verified one"
+                    ),
+                ));
+            }
         }
-        return Ok(());
     }
+
+    let domain = fs::domain::Domain::load(&root)
+        .map_err(|e| Fail::tool(format!("cannot read the hash domain: {e}")))?;
 
     // One-at-a-time non-blocking slot lock + session-lifetime/wall-clock guard
     // (`docs/status.md` § `mrd check`): refuse `busy` (exit 75) immediately when
@@ -1163,12 +1190,13 @@ fn assess_scoped(
         &mut staged_docs,
     );
 
-    // Exclude holders and targets absent from the active GIT_INDEX_FILE from
-    // the staged interval before unresolved lookup and colouring, and record
-    // excluded targets known present in the index (e.g. deleted only on disk).
+    // Exclude holders and in-domain targets absent from the active
+    // GIT_INDEX_FILE from the staged interval before unresolved lookup and
+    // colouring, and record excluded targets known present in the index (an
+    // excluded target counts as missing only when in neither index nor disk).
     let mut absent_in_index: BTreeSet<String> = div_map
         .iter()
-        .filter(|(_, bytes)| bytes.is_none())
+        .filter(|(rel, bytes)| bytes.is_none() && domain.contains(Path::new(rel)))
         .map(|(rel, _)| rel.clone())
         .collect();
     let present_in_index_extra: BTreeSet<String> = div_map
@@ -1415,7 +1443,7 @@ fn assess_scoped(
         .keys()
         .filter(|rel| {
             domain.contains(Path::new(rel))
-                || ambient_targets.contains(rel.as_str())
+                || present_in_index_extra.contains(rel.as_str())
                 || excluded_holders
                     .get(rel.as_str())
                     .is_some_and(|d| !view::read_face::page_lock_items(d).is_empty())
@@ -3277,70 +3305,6 @@ fn build_corpus(files: fs::DomainFiles) -> model::Docs {
 const DOMAIN_CHANGED_NOTICE: &str =
     "this commit changes the hash domain: staged check not run, run mrd check after it";
 
-/// Whether the git index's domain config (`meridian/domain.md` or
-/// `mdfs_config.yaml`) differs from the worktree's `domain`, or is unmerged, a
-/// symlink, a gitlink, dual-configured, or invalid UTF-8 (`wire-contract.md`
-/// §12.1). Returns `false` outside a git repo or on a git invocation error so
-/// the normal lane reports `NoRepository` / `CannotAsk`.
-fn staged_domain_changed(root: &fs::WorkspaceRoot, domain: &fs::domain::Domain) -> bool {
-    let repo = git::Repo::at(&root.0);
-    let config_paths = [
-        fs::domain::DOMAIN_CONFIG_PATH.to_owned(),
-        fs::domain::CONFIG_FILE_NAME.to_owned(),
-    ];
-    let Ok(entries) = repo.index_config_entries(&config_paths) else {
-        return false;
-    };
-    let domain_md = entries.get(fs::domain::DOMAIN_CONFIG_PATH);
-    let legacy_yaml = entries.get(fs::domain::CONFIG_FILE_NAME);
-    match (domain_md, legacy_yaml) {
-        (Some(git::IndexConfigEntry::NonRegular), _)
-        | (_, Some(git::IndexConfigEntry::NonRegular))
-        | (Some(_), Some(_)) => true,
-        (Some(git::IndexConfigEntry::Regular(raw)), None) => match std::str::from_utf8(raw) {
-            Ok(text) => fs::domain::Domain::from_markdown(text) != *domain,
-            Err(_) => true,
-        },
-        (None, Some(git::IndexConfigEntry::Regular(raw))) => match std::str::from_utf8(raw) {
-            Ok(text) => fs::domain::Domain::from_config(text) != *domain,
-            Err(_) => true,
-        },
-        (None, None) => fs::domain::Domain::new() != *domain,
-    }
-}
-
-/// Emit `--json` output when the staged check is skipped because the commit
-/// changes the hash domain (§12.1).
-fn emit_domain_changed_json(workspace: &Path, commit_gate: bool, require_pins: bool) {
-    let mut value = json!({
-        "workspace": workspace.display().to_string(),
-        "red": false,
-        "write_history": WRITE_HISTORY_NOT_ASSESSED,
-        "notice": DOMAIN_CHANGED_NOTICE,
-        "interval": {
-            "state": "domain-changed",
-            "spans_the_commit": false,
-            "notice": DOMAIN_CHANGED_NOTICE,
-            "cannot_ask_detail": Value::Null,
-            "diverged_paths": [],
-            "staged": Value::Null,
-        },
-    });
-    if commit_gate {
-        value["commit_gate"] = json!({
-            "gated_interval": STAGED,
-            "permits": true,
-            "verdict": "domain-changed",
-            "detail": DOMAIN_CHANGED_NOTICE,
-            "gated_planes": ["pins"],
-            "write_history": WRITE_HISTORY_NOT_ASSESSED,
-            "pin_coverage": 0,
-            "require_pins": require_pins,
-        });
-    }
-    println!("{}", serde_json::to_string_pretty(&value).expect("json"));
-}
-
 enum StagedProbe {
     /// The interval is settled without the index's bytes.
     Settled(Interval),
@@ -3413,7 +3377,7 @@ fn staged_interval(
         StagedProbe::Diverges { divergence, paths } => {
             let removed: BTreeSet<String> = divergence
                 .iter()
-                .filter(|(_, bytes)| bytes.is_none())
+                .filter(|(rel, bytes)| bytes.is_none() && domain.contains(Path::new(rel)))
                 .map(|(rel, _)| rel.clone())
                 .collect();
             let present_extra: BTreeSet<String> = divergence
@@ -4356,134 +4320,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_domain_changed_detects_diverged_unmerged_symlink_gitlink_and_dual() {
-        let dir = tempfile::tempdir().expect("tmpdir");
-        let ws = dir.path();
-        git_ok(ws, &["init", "-q"]);
-        std::fs::create_dir_all(ws.join("meridian")).unwrap();
-        let domain_incl = "---\nversion: 2\nignore:\n  - \"meridian/**\"\n---\n# Domain\n";
-        let domain_excl =
-            "---\nversion: 2\nignore:\n  - \"meridian/**\"\n  - \"notes/**\"\n---\n# Domain\n";
-        std::fs::write(ws.join("meridian/domain.md"), domain_incl).unwrap();
-        git_ok(ws, &["add", "meridian/domain.md"]);
-        git_ok(ws, &["commit", "-q", "-m", "init"]);
-
-        let root = fs::WorkspaceRoot(ws.to_path_buf());
-        let wt_domain = fs::domain::Domain::load(&root).expect("load wt domain");
-        // Clean committed config matches index.
-        assert!(!staged_domain_changed(&root, &wt_domain));
-
-        // 1) Diverged worktree vs staged config.
-        std::fs::write(ws.join("meridian/domain.md"), domain_excl).unwrap();
-        let wt_excl = fs::domain::Domain::load(&root).expect("load wt excl");
-        assert!(staged_domain_changed(&root, &wt_excl));
-
-        // Restoring worktree to match index returns false.
-        std::fs::write(ws.join("meridian/domain.md"), domain_incl).unwrap();
-        assert!(!staged_domain_changed(&root, &wt_domain));
-
-        // 2) Dual config staged in index.
-        std::fs::write(ws.join("mdfs_config.yaml"), "version: 2\n").unwrap();
-        git_ok(ws, &["add", "mdfs_config.yaml"]);
-        assert!(staged_domain_changed(&root, &wt_domain));
-        git_ok(ws, &["rm", "-q", "-f", "mdfs_config.yaml"]);
-        assert!(!staged_domain_changed(&root, &wt_domain));
-
-        // 3) Symlink (mode 120000) in index for meridian/domain.md.
-        let blob_out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(ws)
-            .args(["hash-object", "-w", "--stdin"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write as _;
-                child
-                    .stdin
-                    .take()
-                    .unwrap()
-                    .write_all(b"../outside.md")
-                    .unwrap();
-                child.wait_with_output()
-            })
-            .expect("hash-object");
-        assert!(blob_out.status.success());
-        let link_oid = String::from_utf8(blob_out.stdout)
-            .unwrap()
-            .trim()
-            .to_owned();
-        git_ok(
-            ws,
-            &[
-                "update-index",
-                "--cacheinfo",
-                &format!("120000,{link_oid},meridian/domain.md"),
-            ],
-        );
-        assert!(staged_domain_changed(&root, &wt_domain));
-
-        // 4) Unmerged (stage 1) entry in index for meridian/domain.md.
-        let index_info = format!(
-            "0 {zero}\tmeridian/domain.md\n100644 {link_oid} 1\tmeridian/domain.md\n",
-            zero = "0".repeat(40)
-        );
-        let mut child = std::process::Command::new("git")
-            .arg("-C")
-            .arg(ws)
-            .args(["update-index", "--index-info"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .expect("update-index");
-        {
-            use std::io::Write as _;
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(index_info.as_bytes())
-                .unwrap();
-        }
-        assert!(child.wait().unwrap().success());
-        assert!(staged_domain_changed(&root, &wt_domain));
-
-        // 5) Gitlink (mode 160000) in index for meridian/domain.md.
-        let head_out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(ws)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .expect("rev-parse");
-        let head_oid = String::from_utf8(head_out.stdout)
-            .unwrap()
-            .trim()
-            .to_owned();
-        let gitlink_info = format!(
-            "0 {zero}\tmeridian/domain.md\n160000 {head_oid} 0\tmeridian/domain.md\n",
-            zero = "0".repeat(40)
-        );
-        let mut child = std::process::Command::new("git")
-            .arg("-C")
-            .arg(ws)
-            .args(["update-index", "--index-info"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .expect("update-index");
-        {
-            use std::io::Write as _;
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(gitlink_info.as_bytes())
-                .unwrap();
-        }
-        assert!(child.wait().unwrap().success());
-        assert!(staged_domain_changed(&root, &wt_domain));
-    }
-
-    #[test]
-    fn staged_excluded_target_presence_and_absence_follow_git_index() {
+    fn staged_excluded_target_missing_only_when_in_neither_index_nor_disk() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let ws = dir.path();
         git_ok(ws, &["init", "-q"]);
@@ -4519,60 +4356,71 @@ mod tests {
         let root = fs::WorkspaceRoot(ws.to_path_buf());
         let wt_domain = fs::domain::Domain::load(&root).expect("load wt domain");
 
-        // 1) Intact indexed excluded target deleted ONLY on disk (no other divergence):
-        // worktree sees red file-not-found, staged MUST see grey outside-hash-domain (permits commit).
+        // 1) In index, deleted on disk (solo): grey, NOT red.
         std::fs::remove_file(ws.join("notes/target.md")).unwrap();
-        let probe_solo = probe_staged(&root, &wt_domain);
-        let built_solo = assess_in_process(&root, &wt_domain, probe_solo, &[], None).unwrap();
+        let built_solo = assess_in_process(
+            &root,
+            &wt_domain,
+            probe_staged(&root, &wt_domain),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(built_solo.worktree.report.pins.red.len(), 1);
         let staged_solo = built_solo.staged.expect("reconciled staged assessment");
-        assert_eq!(
-            staged_solo.report.pins.red.len(),
-            0,
-            "indexed excluded target deleted only on disk must not be RED on staged (solo): {:?}",
-            staged_solo.report.pins
-        );
+        assert_eq!(staged_solo.report.pins.red.len(), 0);
         assert_eq!(staged_solo.report.pins.unattested.len(), 1);
 
-        // 2) Same under assess_scoped (`-- holder.md`).
-        let scoped = assess_scoped(&root, &wt_domain, &["holder.md".to_owned()], true).unwrap();
-        let ScopedOutcome::Built(scoped_built) = scoped else {
+        // 2) In index, deleted on disk (assess_scoped): grey, NOT red.
+        let ScopedOutcome::Built(scoped_built) =
+            assess_scoped(&root, &wt_domain, &["holder.md".to_owned()], true).unwrap()
+        else {
             panic!("expected scoped built");
         };
         let scoped_staged = scoped_built.staged.expect("scoped staged assessment");
-        assert_eq!(
-            scoped_staged.report.pins.red.len(),
-            0,
-            "indexed excluded target deleted only on disk must not be RED in assess_scoped: {:?}",
-            scoped_staged.report.pins
-        );
+        assert_eq!(scoped_staged.report.pins.red.len(), 0);
         assert_eq!(scoped_staged.report.pins.unattested.len(), 1);
 
-        // 3) Same with an unrelated unstaged in-domain edit (Interval::Diverges).
+        // 3) In index, deleted on disk + unstaged in-domain edit (Diverges): grey, NOT red.
         std::fs::write(ws.join("other.md"), "# Other\n\nEdited unstaged.\n").unwrap();
-        let probe_div = probe_staged(&root, &wt_domain);
-        let built_div = assess_in_process(&root, &wt_domain, probe_div, &[], None).unwrap();
+        let built_div = assess_in_process(
+            &root,
+            &wt_domain,
+            probe_staged(&root, &wt_domain),
+            &[],
+            None,
+        )
+        .unwrap();
         let staged_div = built_div.staged.expect("staged assessment");
-        assert_eq!(
-            staged_div.report.pins.red.len(),
-            0,
-            "indexed excluded target deleted only on disk must not be RED on Diverges: {:?}",
-            staged_div.report.pins
-        );
+        assert_eq!(staged_div.report.pins.red.len(), 0);
         assert_eq!(staged_div.report.pins.unattested.len(), 1);
 
-        // 4) Reverse: git rm --cached notes/target.md while file stays on disk + unstaged in-domain edit:
-        // staged MUST see red file-not-found (target absent from commit).
+        // 4) On disk, removed from index (git rm --cached): still on disk -> grey, NOT red (§12.1).
         std::fs::write(ws.join("notes/target.md"), "# Target\n\n## Sec\n\nBody.\n").unwrap();
         git_ok(ws, &["rm", "-q", "--cached", "notes/target.md"]);
-        let probe_rm = probe_staged(&root, &wt_domain);
-        let built_rm = assess_in_process(&root, &wt_domain, probe_rm, &[], None).unwrap();
+        let built_rm = assess_in_process(
+            &root,
+            &wt_domain,
+            probe_staged(&root, &wt_domain),
+            &[],
+            None,
+        )
+        .unwrap();
         let staged_rm = built_rm.staged.expect("staged assessment");
-        assert_eq!(
-            staged_rm.report.pins.red.len(),
-            1,
-            "git rm --cached of excluded target must be RED on Diverges even when file stays on disk: {:?}",
-            staged_rm.report.pins
-        );
+        assert_eq!(staged_rm.report.pins.red.len(), 0);
+        assert_eq!(staged_rm.report.pins.unattested.len(), 1);
+
+        // 5) Neither in index nor on disk: RED file-not-found.
+        std::fs::remove_file(ws.join("notes/target.md")).unwrap();
+        let built_gone = assess_in_process(
+            &root,
+            &wt_domain,
+            probe_staged(&root, &wt_domain),
+            &[],
+            None,
+        )
+        .unwrap();
+        let staged_gone = built_gone.staged.expect("staged assessment");
+        assert_eq!(staged_gone.report.pins.red.len(), 1);
     }
 }

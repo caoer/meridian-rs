@@ -1711,11 +1711,15 @@ fn backgrounded_caller_aborts_without_opt_out_and_completes_with_allow_detach() 
     );
 }
 
-/// §12.1: when the staged domain config differs from the worktree one (or is
-/// unmerged, a symlink, or a gitlink), `mrd check --commit-gate` emits the one-line
-/// notice on stderr and in `--json`, lets the commit through (exit 0), and takes
-/// no CheckSlot lock (succeeds even while another unrelated process holds
-/// `MRD_CHECK_LOCK` exclusively).
+/// §12.1: when the commit's staged paths (index against HEAD) include
+/// `meridian/domain.md` or `mdfs_config.yaml`:
+/// - `--commit-gate` emits the exact notice on stderr and minimal JSON
+///   (`{"domain_changed": true, "checked": false, "notice": ...}`), exits 0
+///   before loading the worktree domain (even when worktree has dual configs)
+///   and without taking `CheckSlot` (Row #1 & #7).
+/// - bare `--staged` still evaluates worktree pins and refuses exit 1 (Row #3).
+/// - an unstaged edit to `meridian/domain.md` (index == HEAD) does NOT waive
+///   `--commit-gate`, so a drifted pin still refuses exit 1 (Row #4).
 #[test]
 fn staged_domain_change_emits_notice_permits_commit_and_skips_slot_lock() {
     const EXPECTED: &str =
@@ -1736,15 +1740,67 @@ fn staged_domain_change_emits_notice_permits_commit_and_skips_slot_lock() {
     git(&ws, &["add", "meridian/domain.md"]);
     git(&ws, &["commit", "-qm", "seed domain"]);
 
-    // Diverge staged vs worktree domain config.
+    // Drift source.md so pins are RED in both worktree and index.
+    write(
+        &ws,
+        "source.md",
+        "# Source\n\n## Rule\n\ndrifted body\n\n## Extra\n\nv1\n",
+    );
+    git(&ws, &["add", "source.md"]);
+
+    // Row #4: UNSTAGED edit to meridian/domain.md (index == HEAD) must NOT waive --commit-gate.
     write(
         &ws,
         "meridian/domain.md",
         "---\nversion: 2\nignore:\n  - \"meridian/**\"\n  - \"notes/**\"\n---\n# Domain\n",
     );
+    let unstaged_out = common::mrd_command(&home, &cache)
+        .args([
+            "check",
+            "--commit-gate",
+            "--json",
+            "--",
+            "agents/card-a/card-a.md",
+        ])
+        .current_dir(&ws)
+        .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .output()
+        .expect("run unstaged domain edit commit-gate");
+    assert_eq!(
+        unstaged_out.status.code(),
+        Some(1),
+        "unstaged domain.md edit must NOT bypass --commit-gate on RED pin: {}",
+        said(&unstaged_out)
+    );
 
-    // Hold MRD_CHECK_LOCK exclusively in an unrelated child process so any
-    // CheckSlot acquisition would refuse exit 75 (busy).
+    // Stage meridian/domain.md so the commit itself changes the hash domain.
+    git(&ws, &["add", "meridian/domain.md"]);
+
+    // Row #3: bare `mrd check --staged` (without --commit-gate) MUST still run worktree checks and exit 1.
+    let bare_staged = common::mrd_command(&home, &cache)
+        .args([
+            "check",
+            "--staged",
+            "--json",
+            "--",
+            "agents/card-a/card-a.md",
+        ])
+        .current_dir(&ws)
+        .env("MERIDIAN_DAEMON_BIN", "/nonexistent/mrd-no-daemon")
+        .env_remove("MERIDIAN_WORKSPACE")
+        .output()
+        .expect("run bare --staged");
+    assert_eq!(
+        bare_staged.status.code(),
+        Some(1),
+        "bare --staged must still evaluate worktree pins and refuse exit 1: {}",
+        said(&bare_staged)
+    );
+
+    // Row #1: break worktree with dual domain configs (Domain::load would abort exit 2)
+    // AND hold MRD_CHECK_LOCK exclusively (CheckSlot would refuse exit 75).
+    write(&ws, "mdfs_config.yaml", "version: 2\n");
     let lock = tmp.path().join("held.lock");
     let holder_ready = tmp.path().join("holder.ready");
     let mut holder = Command::new("python3")
@@ -1788,7 +1844,7 @@ fn staged_domain_change_emits_notice_permits_commit_and_skips_slot_lock() {
     assert_eq!(
         out.status.code(),
         Some(0),
-        "domain-changed commit-gate must exit 0 without taking CheckSlot: {text}"
+        "domain-changed commit-gate must exit 0 before Domain::load and CheckSlot: {text}"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1796,12 +1852,13 @@ fn staged_domain_change_emits_notice_permits_commit_and_skips_slot_lock() {
         "stderr must carry the exact §12.1 notice line: {stderr:?}"
     );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(json["red"], false);
-    assert_eq!(json["notice"], EXPECTED);
-    assert_eq!(json["interval"]["state"], "domain-changed");
-    assert_eq!(json["interval"]["spans_the_commit"], false);
-    assert_eq!(json["interval"]["notice"], EXPECTED);
-    assert_eq!(json["commit_gate"]["permits"], true);
-    assert_eq!(json["commit_gate"]["verdict"], "domain-changed");
-    assert_eq!(json["commit_gate"]["detail"], EXPECTED);
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "domain_changed": true,
+            "checked": false,
+            "notice": EXPECTED,
+        }),
+        "Row #7: JSON must carry only the measured domain-changed fields"
+    );
 }

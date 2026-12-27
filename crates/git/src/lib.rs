@@ -46,18 +46,7 @@
 //! # }
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
-/// One domain-config entry read from the git index by
-/// [`Repo::index_config_entries`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IndexConfigEntry {
-    /// Stage-0 regular file (`100644` or `100755`) with its blob bytes.
-    Regular(Vec<u8>),
-    /// Unmerged (`stage != 0`), symlink (`120000`), gitlink (`160000`), or
-    /// another non-regular index entry.
-    NonRegular,
-}
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -922,97 +911,25 @@ impl Repo {
         self.index_bytes_under(paths, &prefix)
     }
 
-    /// Mode- and stage-aware index lookup for domain config paths: distinguishes
-    /// absent entries (omitted from the map), stage-0 regular files
-    /// (`100644`/`100755`, returning their blob bytes), and any unmerged
-    /// (`stage != 0`), symlink (`120000`), gitlink (`160000`), or other
-    /// non-regular index entry.
+    /// Whether the commit's staged paths (index against `HEAD`, or all indexed
+    /// paths on an unborn branch) include any of `paths` (workspace-relative).
+    /// Covers added, modified, deleted, symlink, gitlink, and unmerged entries
+    /// without reading file bytes or consulting the worktree.
     ///
     /// # Errors
     /// As [`Repo::staged_divergence`].
-    pub fn index_config_entries(
-        &self,
-        paths: &[String],
-    ) -> Result<BTreeMap<String, IndexConfigEntry>, GitFail> {
+    pub fn staged_changes_any(&self, paths: &[String]) -> Result<bool, GitFail> {
         if paths.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(false);
         }
         self.require_repo()?;
-        let prefix = self.rev_parse("--show-prefix")?;
-        let full: Vec<(String, String)> = paths
-            .iter()
-            .map(|rel| (rel.clone(), format!("{prefix}{rel}")))
-            .collect();
-        let wanted: BTreeMap<&str, &str> = full
-            .iter()
-            .map(|(rel, repo_path)| (repo_path.as_str(), rel.as_str()))
-            .collect();
-
-        let mut cmd = self.command();
-        cmd.args(["ls-files", "--full-name", "-s", "-z", "--"]);
-        for (_, repo_path) in &full {
-            cmd.arg(format!(":(top,literal){repo_path}"));
-        }
-        let stdout = self.run(cmd, "ls-files -s")?;
-
-        let mut regular_oids: BTreeMap<String, String> = BTreeMap::new();
-        let mut non_regular: BTreeSet<String> = BTreeSet::new();
-        for record in stdout.split(|b| *b == 0) {
-            if record.is_empty() {
-                continue;
-            }
-            let text = String::from_utf8_lossy(record);
-            let Some((meta, path)) = text.split_once('\t') else {
-                continue;
-            };
-            let Some(&rel) = wanted.get(path) else {
-                continue;
-            };
-            let mut fields = meta.split(' ');
-            let (Some(mode), Some(oid), Some(stage)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            if stage != "0" || (mode != "100644" && mode != "100755") {
-                non_regular.insert(rel.to_owned());
-                regular_oids.remove(rel);
-                continue;
-            }
-            if non_regular.contains(rel) {
-                continue;
-            }
-            if !is_oid(oid) {
-                return Err(GitFail::Unexpected {
-                    what: "ls-files -s".to_owned(),
-                    detail: format!("index entry oid is not an object id: {oid:?}"),
-                });
-            }
-            regular_oids.insert(rel.to_owned(), oid.to_ascii_lowercase());
-        }
-
-        let mut out: BTreeMap<String, IndexConfigEntry> = BTreeMap::new();
-        for rel in non_regular {
-            out.insert(rel, IndexConfigEntry::NonRegular);
-        }
-        if !regular_oids.is_empty() {
-            let rels: Vec<String> = regular_oids.keys().cloned().collect();
-            let oids: Vec<&str> = rels.iter().map(|r| regular_oids[r].as_str()).collect();
-            let blobs = self.blobs_at(&oids)?;
-            for (rel, blob) in rels.into_iter().zip(blobs) {
-                let Some(bytes) = blob else {
-                    let oid = &regular_oids[&rel];
-                    return Err(GitFail::Unexpected {
-                        what: "cat-file --batch".to_owned(),
-                        detail: format!(
-                            "the index names blob {oid}, and the store has no such blob"
-                        ),
-                    });
-                };
-                out.insert(rel, IndexConfigEntry::Regular(bytes));
-            }
-        }
-        Ok(out)
+        let mut args: Vec<&str> = if self.head_exists()? {
+            vec!["diff-index", "--cached", "-z", "--name-only", "HEAD", "--"]
+        } else {
+            vec!["ls-files", "--full-name", "-z", "--"]
+        };
+        args.extend(paths.iter().map(String::as_str));
+        Ok(!self.nul_paths(&args, "diff-index --cached")?.is_empty())
     }
 
     /// The stage-0 index blob oid for each of `paths` (relative to
