@@ -22,7 +22,8 @@ use duckdb::types::Value;
 
 use super::{
     ColMeta, InstancePolicy, Json, ReadGateAbort, SQL_CACHE_CATALOG, SqlRead, SqlStore,
-    manifest::push_resolution_keys, newly_staged_bytes, policy_error, query_hash, run_query_until,
+    explain_reads_body_text, manifest::push_resolution_keys, newly_staged_bytes, policy_error,
+    query_hash, run_query_until,
 };
 use crate::{
     BaseWalk, ExclusionProbe, Rows, ViewError, collect_base, collect_doc, fill_exclusions,
@@ -675,7 +676,20 @@ impl SqlOverlay {
         self.policy.check()?;
         self.policy.set_read_query(self.read_id, query_hash(sql));
         let stop = || self.policy.is_retired() || gone();
-        let permit = match InstancePolicy::acquire_read_permit(&self.policy, &stop) {
+        let Some(conn) = self.conn.as_ref() else {
+            return Err(policy_error("sql overlay connection already closed"));
+        };
+        let permit = match InstancePolicy::acquire_read_permit(&self.policy, &stop, || {
+            if conn
+                .execute_batch(&format!("USE {SQL_CACHE_CATALOG}; BEGIN"))
+                .is_err()
+            {
+                return true;
+            }
+            let reads_body = explain_reads_body_text(conn, sql);
+            let _ = conn.execute_batch("ROLLBACK");
+            reads_body
+        }) {
             Ok(permit) => permit,
             Err(ReadGateAbort::Retired) => {
                 return Err(self
@@ -693,9 +707,6 @@ impl SqlOverlay {
             }
         };
 
-        let Some(conn) = self.conn.as_ref() else {
-            return Err(policy_error("sql overlay connection already closed"));
-        };
         conn.execute_batch(&format!("USE {SQL_CACHE_CATALOG}; BEGIN"))?;
         let opened = txid(conn);
         let out = run(conn, sql);

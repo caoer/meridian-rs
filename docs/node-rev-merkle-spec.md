@@ -1289,18 +1289,26 @@ an in-flight open as in-use. Because
 `DuckDB`'s `threads` bounds the worker pool while each concurrent executing
 statement also scans on its own client thread, a cache with a finite L and
 oversized row groups (`max_body_rg_bytes > 32 MiB`, where
-`2 × next_pow2(max_body_rg_bytes) > 64 MiB`) serializes statement execution to one
-active read at a time (snapshots still pin under the store mutex, and queued
-reads honor retirement, `caller_left`, and swap/handover drain — waking
-immediately with `workspace_busy` during compaction swap or succession drain
-so drain waits only for the executing read rather than the sum of the queue),
-while clean caches remain unserialized. Keeping execution concurrency at 1
-preserves full intra-query parallelism T = floor(L / M) within L/2
-decompression headroom (allowing C > 1 alongside T would let T − 1 + C threads
-decompress toward L); the throughput cost is that any limited cache with a
-`> 32 MiB` row group — including a live-only cache that compaction does not
-rewrite, or a hot cache waiting out compaction cooldown — executes concurrent
-statements serially until the group shrinks or compaction runs. Whenever
+`2 × next_pow2(max_body_rg_bytes) > 64 MiB`) serializes execution of
+**body-text-reading statements** to one active body read at a time in FIFO
+arrival order (snapshots still pin under the store mutex, and queued reads
+honor retirement, `caller_left`, and swap/handover drain). Whether a statement
+reads `hist.body_text` is decided from `DuckDB`'s own `EXPLAIN (FORMAT JSON)`
+plan (expanding `main.body`, user views, CTEs, macros, and `query`/`query_table`
+table functions — never by matching query text), failing closed (gated) when a
+statement cannot be planned (multi-statement calls, `PRAGMA`/`SET`/`CALL`,
+syntax errors, or unreadable plans). Metadata-only statements whose plan does
+not scan `hist.body_text` (`doc`, `frontmatter`, `record`, `section`, `link`,
+`tag`, `task`, etc.) bypass the concurrency-1 cap and run concurrently without
+waiting behind an in-flight `body_text` scan, while `ReadDrainGuard`
+(compaction swap, close, or handover drain) still turns away every arriving
+read — both body-text and metadata — immediately with `workspace_busy` so drain
+waits only for reads already executing rather than a queue or stream of new
+arrivals. Clean caches remain unserialized. Keeping concurrent `hist.body_text`
+execution at 1 preserves full intra-query parallelism T = floor(L / M) within
+L/2 decompression headroom (allowing C > 1 concurrent `body_text` scans
+alongside T would let T − 1 + C threads decompress toward L) without holding up
+metadata queries behind multi-second body scans. Whenever
 L ≥ M, simultaneous decompression therefore stays at or below L/2 and a bloated
 cache runs slower rather than OOMing; when M > L, T clamps at 1, the engine
 logs a warning naming the cache and headroom deficit, and history compaction is
