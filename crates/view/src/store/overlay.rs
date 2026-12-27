@@ -22,7 +22,8 @@ use duckdb::types::Value;
 
 use super::{
     ColMeta, InstancePolicy, Json, ReadGateAbort, SQL_CACHE_CATALOG, SqlRead, SqlStore,
-    manifest::push_resolution_keys, newly_staged_bytes, policy_error, query_hash, run_query_until,
+    explain_body_on_conn, manifest::push_resolution_keys, newly_staged_bytes, policy_error,
+    query_hash, run_query_until, single_explainable_query, watched,
 };
 use crate::{
     BaseWalk, ExclusionProbe, Rows, ViewError, collect_base, collect_doc, fill_exclusions,
@@ -441,6 +442,8 @@ pub struct SqlOverlay {
     _hold: Option<Arc<Mutex<SqlStore>>>,
     settings: Vec<String>,
     spent: bool,
+    #[cfg(test)]
+    fail_preplan_rollback: bool,
 }
 
 impl Drop for SqlOverlay {
@@ -620,6 +623,8 @@ impl SqlRead {
             _hold: self.hold.clone(),
             settings,
             spent: false,
+            #[cfg(test)]
+            fail_preplan_rollback: false,
         };
         self.policy.check()?;
         Ok(overlay)
@@ -666,6 +671,11 @@ impl SqlOverlay {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_preplan_rollback_fail_for_test(&mut self) {
+        self.fail_preplan_rollback = true;
+    }
+
     fn query_until<T>(
         &mut self,
         sql: &str,
@@ -675,7 +685,44 @@ impl SqlOverlay {
         self.policy.check()?;
         self.policy.set_read_query(self.read_id, query_hash(sql));
         let stop = || self.policy.is_retired() || gone();
-        let permit = match InstancePolicy::acquire_read_permit(&self.policy, &stop) {
+        let Some(conn) = self.conn.as_ref() else {
+            return Err(policy_error("sql overlay connection already closed"));
+        };
+        let mut preplan_rollback_failed = false;
+        #[cfg(test)]
+        let force_rb_fail = self.fail_preplan_rollback;
+        #[cfg(not(test))]
+        let force_rb_fail = false;
+
+        let permit_res = InstancePolicy::acquire_read_permit(&self.policy, &stop, || {
+            let Some(body) = single_explainable_query(sql) else {
+                return true;
+            };
+            if self.policy.is_retired() || stop() {
+                return true;
+            }
+            let interrupt = conn.interrupt_handle();
+            let reads_body = watched(&stop, &|| interrupt.interrupt(), || {
+                if conn
+                    .execute_batch(&format!("USE {SQL_CACHE_CATALOG}; BEGIN"))
+                    .is_err()
+                {
+                    return true;
+                }
+                explain_body_on_conn(conn, body)
+            });
+            let rb_ok = conn.execute_batch("ROLLBACK").is_ok() && !force_rb_fail;
+            if !rb_ok {
+                preplan_rollback_failed = true;
+                return true;
+            }
+            reads_body
+        });
+        if preplan_rollback_failed {
+            self.spent = true;
+            return Err(policy_error("sql overlay pre-plan rollback failed"));
+        }
+        let permit = match permit_res {
             Ok(permit) => permit,
             Err(ReadGateAbort::Retired) => {
                 return Err(self
@@ -693,9 +740,6 @@ impl SqlOverlay {
             }
         };
 
-        let Some(conn) = self.conn.as_ref() else {
-            return Err(policy_error("sql overlay connection already closed"));
-        };
         conn.execute_batch(&format!("USE {SQL_CACHE_CATALOG}; BEGIN"))?;
         let opened = txid(conn);
         let out = run(conn, sql);

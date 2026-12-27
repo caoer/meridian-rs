@@ -2231,15 +2231,19 @@ struct RetirementInfo {
 struct ReadGateState {
     /// `Some(1)` on a limited store whose `hist.body_text` carries oversized
     /// row groups (`max_rg > SQL_OVERSIZED_BODY_RG_BYTES`, i.e. `> 32 MiB`),
-    /// serializing executing statements so concurrent client threads cannot
-    /// stack ZSTD decompression buffers past `L / 2`. `None` on clean or
-    /// unlimited stores.
+    /// serializing body-text-reading statements in FIFO arrival order so
+    /// concurrent client threads cannot stack ZSTD decompression buffers past
+    /// `L / 2`, while metadata queries whose plans do not scan `hist.body_text`
+    /// bypass the concurrency cap. `None` on clean or unlimited stores.
     limit: Option<usize>,
     active: usize,
+    next_ticket: u64,
+    waiters: std::collections::VecDeque<u64>,
     /// Number of active drain scopes (compaction swap or handover drain).
-    /// While `> 0` on a gated store (`limit.is_some()`), reads queued for a
-    /// permit exit immediately with [`ReadGateAbort::Draining`] instead of
-    /// stacking behind the executing read, while executing reads finish cleanly.
+    /// While `> 0` on a gated store (`limit.is_some()`), ALL arriving reads
+    /// (both body-text and metadata) exit immediately with
+    /// [`ReadGateAbort::Draining`] instead of stacking behind or racing drain,
+    /// while already executing reads finish cleanly.
     draining: usize,
 }
 
@@ -2318,10 +2322,14 @@ enum ReadGateAbort {
 
 struct ReadPermit<'a> {
     policy: &'a InstancePolicy,
+    counted: bool,
 }
 
 impl Drop for ReadPermit<'_> {
     fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
         let mut guard = self
             .policy
             .read_gate
@@ -2329,7 +2337,347 @@ impl Drop for ReadPermit<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.active = guard.active.saturating_sub(1);
-        self.policy.read_gate.cv.notify_one();
+        self.policy.read_gate.cv.notify_all();
+    }
+}
+
+/// Strips leading ASCII whitespace and SQL comments (`-- …\n` and nested
+/// `/* … */`), returning `None` on an unclosed block comment.
+fn skip_leading_ws_and_comments(sql: &str) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            continue;
+        }
+        break;
+    }
+    Some(&sql[i..])
+}
+
+/// Narrow gate-closing prefilter (never opens the gate — only rejects
+/// statements that must stay gated without calling `EXPLAIN`).
+///
+/// Admits a statement for `EXPLAIN (FORMAT JSON)` planning ONLY when, after
+/// leading whitespace/comments, it:
+/// 1. is non-empty and contains no `;` after stripping at most one trailing `;`
+///    (so `duckdb-rs`'s `prepare()` / `duckdb_extract_statements` can never
+///    execute a preceding statement during planning),
+/// 2. starts with a whole `SELECT`, `WITH`, `FROM`, or `VALUES` keyword
+///    (gating `SET`, `RESET`, `PRAGMA`, `CALL`, `CHECKPOINT`, `DESCRIBE`,
+///    `EXPLAIN`, DDL, DML, etc. immediately), and
+/// 3. does not contain `pivot` in any ASCII case (dynamic `PIVOT` executes a
+///    `SELECT DISTINCT` during `EXPLAIN` binding before `ReadGate`).
+pub(crate) fn single_explainable_query(sql: &str) -> Option<&str> {
+    let after_lead = skip_leading_ws_and_comments(sql)?;
+    let trimmed = after_lead.trim_end();
+    let body = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
+    if body.is_empty() || body.contains(';') {
+        return None;
+    }
+    let bytes = body.as_bytes();
+    let kw_end = bytes
+        .iter()
+        .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
+        .unwrap_or(bytes.len());
+    let kw = &body[..kw_end];
+    let allowed_start = kw.eq_ignore_ascii_case("select")
+        || kw.eq_ignore_ascii_case("with")
+        || kw.eq_ignore_ascii_case("from")
+        || kw.eq_ignore_ascii_case("values");
+    if !allowed_start {
+        return None;
+    }
+    if body.to_ascii_lowercase().contains("pivot") {
+        return None;
+    }
+    Some(body)
+}
+
+/// Returns `true` when a `DuckDB` plan `Table` attribute references
+/// `hist.body_text` (e.g. `"\"sql\".hist.body_text"`, `"hist.body_text"`, or
+/// `"body_text"`), case-insensitively.
+fn table_ref_is_body_text(table: &str) -> bool {
+    let last = table.rsplit('.').next().unwrap_or(table);
+    let cleaned = last.trim().trim_matches('"');
+    cleaned.eq_ignore_ascii_case("body_text")
+}
+
+/// Returns `true` when a `DuckDB` physical plan operator name is a config,
+/// utility, DDL, DML, or side-effecting operator that must stay gated.
+fn is_disallowed_plan_op(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "SET"
+            | "SET_VARIABLE"
+            | "RESET"
+            | "PRAGMA"
+            | "CHECKPOINT"
+            | "CALL"
+            | "ATTACH"
+            | "DETACH"
+            | "LOAD"
+            | "INSTALL"
+            | "EXPORT"
+            | "COPY"
+            | "COPY_TO_FILE"
+            | "VACUUM"
+            | "TRANSACTION"
+            | "EXPLAIN"
+            | "EXECUTE"
+            | "PREPARE"
+            | "DEALLOCATE"
+            | "EXTENSION"
+            | "SIMPLE_UPDATE"
+            | "INVALID"
+    ) || upper.starts_with("CREATE_")
+        || upper.starts_with("ALTER")
+        || upper.starts_with("DROP")
+        || upper.starts_with("INSERT")
+        || upper.starts_with("UPDATE")
+        || upper.starts_with("DELETE")
+        || upper.starts_with("MERGE")
+        || upper.starts_with("PIVOT")
+}
+
+/// Inspects one `DuckDB` `EXPLAIN (FORMAT JSON)` plan node object recursively;
+/// returns `true` if it or any child scans `hist.body_text`, uses a disallowed
+/// utility/config/DDL op, or is malformed (fail-closed).
+fn json_plan_node_reads_body_text(value: &Json) -> bool {
+    let Some(map) = value.as_object() else {
+        return true;
+    };
+    let Some(op_name) = map.get("name").and_then(Json::as_str) else {
+        return true;
+    };
+    if is_disallowed_plan_op(op_name) {
+        return true;
+    }
+    if let Some(extra) = map.get("extra_info") {
+        if let Some(extra_map) = extra.as_object() {
+            if let Some(table_val) = extra_map.get("Table") {
+                match table_val.as_str() {
+                    Some(t) if table_ref_is_body_text(t) => return true,
+                    Some(_) => {}
+                    None => return true,
+                }
+            }
+            if let Some(func_val) = extra_map.get("Function") {
+                match func_val.as_str() {
+                    Some(f)
+                        if f.eq_ignore_ascii_case("query")
+                            || f.eq_ignore_ascii_case("query_table")
+                            || f.eq_ignore_ascii_case("from_query") =>
+                    {
+                        return true;
+                    }
+                    Some(_) => {}
+                    None => return true,
+                }
+            }
+        } else if !extra.is_null() {
+            return true;
+        }
+    }
+    if let Some(children) = map.get("children") {
+        let Some(kids) = children.as_array() else {
+            return true;
+        };
+        if kids.iter().any(json_plan_node_reads_body_text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspects a top-level `DuckDB` `EXPLAIN (FORMAT JSON)` value (which must be
+/// a non-empty array of plan node objects). Empty arrays `[]`, non-arrays, and
+/// malformed nodes fail closed (`true` = gated).
+fn json_plan_reads_body_text(value: &Json) -> bool {
+    let Some(items) = value.as_array() else {
+        return true;
+    };
+    if items.is_empty() {
+        return true;
+    }
+    items.iter().any(json_plan_node_reads_body_text)
+}
+
+/// Runs `EXPLAIN (FORMAT JSON)` on an already-prefiltered single statement
+/// `body`. Any error, empty plan, or unparseable JSON fails closed (`true`).
+pub(crate) fn explain_body_on_conn(conn: &Connection, body: &str) -> bool {
+    let explain_sql = format!("EXPLAIN (FORMAT JSON) {body}");
+    let Ok(mut stmt) = conn.prepare(&explain_sql) else {
+        return true;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return true;
+    };
+    let mut saw_plan = false;
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                let Ok(plan_json) = row.get::<_, String>(1) else {
+                    return true;
+                };
+                let Ok(parsed) = serde_json::from_str::<Json>(&plan_json) else {
+                    return true;
+                };
+                if json_plan_reads_body_text(&parsed) {
+                    return true;
+                }
+                saw_plan = true;
+            }
+            Ok(None) => break,
+            Err(_) => return true,
+        }
+    }
+    !saw_plan
+}
+
+/// Decide from `DuckDB`'s `EXPLAIN (FORMAT JSON)` plan whether `sql` reads
+/// `hist.body_text` (directly, via `main.body`, a view, a macro, or `query()`).
+/// Applies [`single_explainable_query`] first so non-query/utility/DDL/PIVOT
+/// and multi-statement SQL fail closed without calling `EXPLAIN`.
+#[cfg(test)]
+pub(crate) fn explain_reads_body_text(conn: &Connection, sql: &str) -> bool {
+    let Some(body) = single_explainable_query(sql) else {
+        return true;
+    };
+    explain_body_on_conn(conn, body)
+}
+
+/// RAII guard unregistering a temporary scratch planning connection from
+/// `InstancePolicy::reads` before the connection drops.
+struct RegisteredReadGuard<'a> {
+    policy: &'a InstancePolicy,
+    id: u64,
+}
+
+impl Drop for RegisteredReadGuard<'_> {
+    fn drop(&mut self) {
+        self.policy.unregister_read(self.id);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only one-shot hook invoked inside `plan_reads_body_text_via_clone`
+    /// while the scratch planning connection is registered in `InstancePolicy::reads`.
+    static ON_SCRATCH_PLAN_REGISTERED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Plan `sql` on a scratch clone of `conn` (so an `EXPLAIN` error never aborts
+/// `conn`'s pinned transaction). Registers the scratch connection's interrupt
+/// handle in `policy.reads` and wraps planning in `watched(stop, ...)` so
+/// `retire()`, `caller_left`, and drain interrupt slow planning promptly.
+/// Fails closed (`true` = gated) on any prefilter, clone, catalog, or plan error.
+fn plan_reads_body_text_via_clone(
+    policy: &InstancePolicy,
+    conn: &Connection,
+    sql: &str,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> bool {
+    let Some(body) = single_explainable_query(sql) else {
+        return true;
+    };
+    if policy.is_retired() || stop() {
+        return true;
+    }
+    let Ok(scratch) = conn.try_clone() else {
+        return true;
+    };
+    let interrupt = scratch.interrupt_handle();
+    // Declared AFTER `scratch` so `RegisteredReadGuard` drops first and
+    // unregisters `interrupt` before `scratch` closes.
+    let _registered = RegisteredReadGuard {
+        policy,
+        id: policy.register_read(&interrupt, None),
+    };
+    #[cfg(test)]
+    if let Some(hook) = ON_SCRATCH_PLAN_REGISTERED.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+    let reads_body = watched(stop, &|| interrupt.interrupt(), || {
+        if scratch
+            .execute_batch(&format!("USE {SQL_CACHE_CATALOG}; BEGIN"))
+            .is_err()
+        {
+            return true;
+        }
+        explain_body_on_conn(&scratch, body)
+    });
+    let _ = scratch.execute_batch("ROLLBACK");
+    reads_body
+}
+
+/// RAII guard for a FIFO waiter ticket on [`ReadGate`]: ensures any exit
+/// (including a panic inside `stop()`) stops the `sql.read_gate.wait` timing
+/// phase, removes the waiter's ticket from `waiters`, and wakes the next waiter
+/// so no subsequent body-text reader can deadlock behind an orphaned ticket.
+struct TicketGuard<'a> {
+    gate: &'a ReadGate,
+    ticket: u64,
+    wait_span: Option<timing::Phase>,
+    armed: bool,
+}
+
+impl TicketGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TicketGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(span) = self.wait_span.take() {
+            span.stop();
+        }
+        if self.armed {
+            let mut state = self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = state.waiters.iter().position(|&t| t == self.ticket) {
+                state.waiters.remove(pos);
+            }
+            self.gate.cv.notify_all();
+        }
     }
 }
 
@@ -2456,32 +2804,112 @@ impl InstancePolicy {
     fn acquire_read_permit<'a>(
         this: &'a Self,
         stop: &(dyn Fn() -> bool + Sync),
+        reads_body_text: impl FnOnce() -> bool,
     ) -> Result<ReadPermit<'a>, ReadGateAbort> {
         let mut guard = this
             .read_gate
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if this.is_retired() {
+            return Err(ReadGateAbort::Retired);
+        }
+        if stop() {
+            return Err(ReadGateAbort::Interrupted);
+        }
+        let Some(_) = guard.limit else {
+            return Ok(ReadPermit {
+                policy: this,
+                counted: false,
+            });
+        };
+        if guard.draining > 0 {
+            return Err(ReadGateAbort::Draining);
+        }
+        // Release the gate lock before invoking DuckDB EXPLAIN so planning
+        // never blocks permit transitions or drain notifications.
+        drop(guard);
+        let needs_body_gate = reads_body_text();
+
+        guard = this
+            .read_gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if this.is_retired() {
+            return Err(ReadGateAbort::Retired);
+        }
+        if stop() {
+            return Err(ReadGateAbort::Interrupted);
+        }
+        if guard.limit.is_some() && guard.draining > 0 {
+            return Err(ReadGateAbort::Draining);
+        }
+        if !needs_body_gate {
+            return Ok(ReadPermit {
+                policy: this,
+                counted: false,
+            });
+        }
+        if guard.waiters.is_empty() && guard.limit.is_none_or(|cap| guard.active < cap) {
+            guard.active = guard.active.saturating_add(1);
+            return Ok(ReadPermit {
+                policy: this,
+                counted: true,
+            });
+        }
+
+        // Contended body-text read: enqueue FIFO ticket under the lock, release
+        // the lock before arming `TicketGuard` so `TicketGuard::drop` can never
+        // self-deadlock on the gate mutex on any return or panic unwind.
+        let ticket = guard.next_ticket;
+        guard.next_ticket = guard.next_ticket.wrapping_add(1);
+        guard.waiters.push_back(ticket);
+        drop(guard);
+
+        let mut ticket_guard = TicketGuard {
+            gate: &this.read_gate,
+            ticket,
+            wait_span: Some(timing::op::phase("sql.read_gate.wait")),
+            armed: true,
+        };
+
         loop {
             if this.is_retired() {
                 return Err(ReadGateAbort::Retired);
             }
+            // Evaluated outside the gate mutex so a panic in `stop()` never
+            // poisons the mutex; `ticket_guard` cleans up the ticket on unwind.
             if stop() {
                 return Err(ReadGateAbort::Interrupted);
             }
+            let mut guard = this
+                .read_gate
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.limit.is_some() && guard.draining > 0 {
                 return Err(ReadGateAbort::Draining);
             }
-            if guard.limit.is_none_or(|cap| guard.active < cap) {
+            if guard.waiters.front() == Some(&ticket)
+                && guard.limit.is_none_or(|cap| guard.active < cap)
+            {
+                guard.waiters.pop_front();
                 guard.active = guard.active.saturating_add(1);
-                return Ok(ReadPermit { policy: this });
+                ticket_guard.disarm();
+                if guard.limit.is_none_or(|cap| guard.active < cap) {
+                    this.read_gate.cv.notify_all();
+                }
+                return Ok(ReadPermit {
+                    policy: this,
+                    counted: true,
+                });
             }
-            let (next, _) = this
+            let _ = this
                 .read_gate
                 .cv
                 .wait_timeout(guard, LEAVE_TICK)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = next;
         }
     }
 
@@ -5672,7 +6100,9 @@ impl SqlRead {
             .as_ref()
             .expect("SqlRead connection stays open until drop");
         let stop = || self.policy.is_retired() || gone.is_some_and(|g| g());
-        let permit = match InstancePolicy::acquire_read_permit(&self.policy, &stop) {
+        let permit = match InstancePolicy::acquire_read_permit(&self.policy, &stop, || {
+            plan_reads_body_text_via_clone(&self.policy, conn, sql, &stop)
+        }) {
             Ok(permit) => Some(permit),
             Err(ReadGateAbort::Retired) => {
                 let _ = conn.execute_batch("ROLLBACK");
@@ -9471,15 +9901,17 @@ mod config_scope_tests {
         store.tighten_threads_if_needed(0).expect("tighten");
         assert!(store.serializes_reads());
 
-        // Hold the single read slot directly, then verify a queued `run_until`
-        // aborts promptly when `gone` flips true.
-        let holder = InstancePolicy::acquire_read_permit(&store.policy, &|| false)
+        // Hold the single read slot directly, then verify a queued body-text
+        // `run_until` aborts promptly when `gone` flips true.
+        let holder = InstancePolicy::acquire_read_permit(&store.policy, &|| false, || true)
             .expect("acquire holder permit");
         let read1 = store.begin_read().expect("read1");
         let gone = Arc::new(AtomicBool::new(false));
         let gone_flag = Arc::clone(&gone);
         let t1 = std::thread::spawn(move || {
-            read1.run_until("SELECT 1", &|| gone_flag.load(Ordering::Acquire))
+            read1.run_until("SELECT count(*) FROM main.body", &|| {
+                gone_flag.load(Ordering::Acquire)
+            })
         });
         std::thread::sleep(Duration::from_millis(80));
         gone.store(true, Ordering::Release);
@@ -9492,7 +9924,7 @@ mod config_scope_tests {
 
         // Now verify retirement wakes a queued read immediately with Busy.
         let read2 = store.begin_read().expect("read2");
-        let t2 = std::thread::spawn(move || read2.run("SELECT 1"));
+        let t2 = std::thread::spawn(move || read2.run("SELECT count(*) FROM main.body"));
         std::thread::sleep(Duration::from_millis(80));
         InstancePolicy::retire(&store.policy, "test retire");
         let err2 = t2.join().expect("join2").expect_err("retired must error");
@@ -9520,12 +9952,12 @@ mod config_scope_tests {
         // 150 ms while executing on its connection) plus 3 queued reads waiting
         // on the gate.
         let active_read = store.begin_read().expect("active read");
-        let permit =
-            InstancePolicy::acquire_read_permit(&store.policy, &|| false).expect("active permit");
+        let permit = InstancePolicy::acquire_read_permit(&store.policy, &|| false, || true)
+            .expect("active permit");
         let queued: Vec<_> = (0..3)
             .map(|_| {
                 let read = store.begin_read().expect("queued read");
-                std::thread::spawn(move || read.run("SELECT 1"))
+                std::thread::spawn(move || read.run("SELECT count(*) FROM main.body"))
             })
             .collect();
         std::thread::sleep(Duration::from_millis(80));
@@ -9578,6 +10010,609 @@ mod config_scope_tests {
             .expect("lane after drain")
             .expect("query after drain");
         assert_eq!(rows, vec![vec![Json::from(7)]]);
+    }
+
+    /// RED-FIRST (nyc1-sql-query-slow-burst): on a limited cache with an
+    /// oversized `hist.body_text` row group (`> 32 MiB`), an active
+    /// `hist.body_text` scan holding the single `ReadGate` permit must NOT
+    /// block metadata queries (`doc`, `frontmatter`, `record`, `section`)
+    /// whose `DuckDB` plans do not scan `hist.body_text`.
+    #[test]
+    fn bloated_cache_body_gate_does_not_block_metadata_queries() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+        store.body_text_rg.max_rg_bytes = 72 << 20;
+        store.tighten_threads_if_needed(0).expect("tighten");
+        assert!(store.serializes_reads());
+
+        let holder = InstancePolicy::acquire_read_permit(&store.policy, &|| false, || true)
+            .expect("acquire active body permit");
+
+        let queries = [
+            "SELECT count(*) FROM doc",
+            "SELECT count(*) FROM frontmatter WHERE key = 'body_text'",
+            "SELECT count(*) FROM record",
+            "SELECT count(*) FROM section",
+            "SELECT count(*) FROM link",
+        ];
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handles: Vec<_> = (0..20)
+            .map(|i| {
+                let read = store.begin_read().expect("begin metadata read");
+                let sql = queries[i % queries.len()];
+                let tx = done_tx.clone();
+                std::thread::spawn(move || {
+                    let res = read.run(sql);
+                    let _ = tx.send((i, res));
+                })
+            })
+            .collect();
+        drop(done_tx);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut completed = 0usize;
+        while completed < 20 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if let Ok((i, res)) = done_rx.recv_timeout(rem) {
+                let (_, rows) = res
+                    .unwrap_or_else(|e| panic!("metadata query {i} lane error: {e}"))
+                    .unwrap_or_else(|e| panic!("metadata query {i} sql error: {e}"));
+                assert_eq!(rows.len(), 1);
+                completed += 1;
+            } else {
+                drop(holder);
+                for h in handles {
+                    let _ = h.join();
+                }
+                panic!("only {completed}/20 metadata queries completed while body permit was held");
+            }
+        }
+        drop(holder);
+        for h in handles {
+            h.join().expect("join metadata worker");
+        }
+    }
+
+    /// RED-FIRST (nyc1-sql-query-slow-burst): contending body-text queries
+    /// (direct `hist.body_text`, `main.body`, view over `main.body`, macro
+    /// over `main.body`) must still serialize one-at-a-time on a bloated cache
+    /// and record `sql.read_gate.wait` on the op timing ledger.
+    #[test]
+    fn bloated_cache_body_gate_records_wait_phase_and_gates_views_and_macros() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+        store
+            .conn
+            .execute_batch(
+                "CREATE VIEW main.v_body_alias AS SELECT path, text FROM main.body;
+                 CREATE MACRO main.m_body_alias() AS TABLE SELECT path, text FROM main.body;",
+            )
+            .expect("create view and macro");
+        store.body_text_rg.max_rg_bytes = 72 << 20;
+        store.tighten_threads_if_needed(0).expect("tighten");
+        assert!(store.serializes_reads());
+
+        for (label, sql, expect_sql_ok) in [
+            ("main.body", "SELECT count(*) FROM main.body", true),
+            (
+                "view over body",
+                "SELECT count(*) FROM main.v_body_alias",
+                true,
+            ),
+            (
+                "macro over body",
+                "SELECT count(*) FROM main.m_body_alias()",
+                true,
+            ),
+            (
+                "hist.body_text",
+                "SELECT text FROM hist.body_text LIMIT 1",
+                true,
+            ),
+            (
+                "scalar subquery over body_text",
+                "SELECT (SELECT text FROM hist.body_text LIMIT 1)",
+                true,
+            ),
+            (
+                "dynamic query() over body_text",
+                "SELECT * FROM query('SELECT text FROM hist.body_text LIMIT 1')",
+                true,
+            ),
+            (
+                "multi-statement fail-closed",
+                "SELECT 1; SELECT text FROM hist.body_text LIMIT 1",
+                true,
+            ),
+            ("PRAGMA fail-closed", "PRAGMA version", true),
+            ("unparseable SQL fail-closed", "SELECT FROM ???", false),
+        ] {
+            let holder = InstancePolicy::acquire_read_permit(&store.policy, &|| false, || true)
+                .expect("acquire holder permit");
+            let read = store.begin_read().expect("begin body read");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t = std::thread::spawn(move || {
+                let ledger = timing::op::begin();
+                let res = read.run(sql);
+                let rendered = ledger.render();
+                let _ = tx.send((res, rendered));
+            });
+            // Wait deterministically until the worker has finished EXPLAIN and
+            // enqueued its FIFO waiter ticket behind `holder` (zero sleep flake).
+            let enqueue_deadline = Instant::now() + Duration::from_secs(5);
+            while store
+                .policy
+                .read_gate
+                .state
+                .lock()
+                .unwrap()
+                .waiters
+                .is_empty()
+            {
+                assert!(
+                    rx.try_recv().is_err(),
+                    "{label} bypassed ReadGate while holder held the body permit"
+                );
+                assert!(
+                    Instant::now() < enqueue_deadline,
+                    "{label} never enqueued on ReadGate"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "{label} completed while holder still held the body permit"
+            );
+            drop(holder);
+            let (res, rendered) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{label} did not finish after holder released"));
+            t.join().expect("join body waiter");
+            let sql_res = res.unwrap_or_else(|e| panic!("{label} lane error: {e}"));
+            if expect_sql_ok {
+                sql_res.unwrap_or_else(|e| panic!("{label} sql error: {e}"));
+            } else {
+                assert!(sql_res.is_err(), "{label} should return SQL error");
+            }
+            assert!(
+                rendered.contains("sql.read_gate.wait="),
+                "{label} waited on ReadGate without recording sql.read_gate.wait: {rendered}"
+            );
+        }
+    }
+
+    /// FIFO fairness among queued body-text readers and drain barrier over
+    /// both metadata and body-text readers on a bloated cache.
+    #[test]
+    fn bloated_cache_body_gate_fifo_and_drain_barrier() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+        store.body_text_rg.max_rg_bytes = 72 << 20;
+        store.tighten_threads_if_needed(0).expect("tighten");
+        assert!(store.serializes_reads());
+
+        // 1. FIFO arrival ordering among 3 contending body-text waiters.
+        let holder = InstancePolicy::acquire_read_permit(&store.policy, &|| false, || true)
+            .expect("acquire holder permit");
+        let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let mut handles = Vec::new();
+        for idx in 0..3usize {
+            let policy = Arc::clone(&store.policy);
+            let order = Arc::clone(&order);
+            let expected_len = idx + 1;
+            handles.push(std::thread::spawn(move || {
+                let permit = InstancePolicy::acquire_read_permit(&policy, &|| false, || true)
+                    .expect("fifo waiter permit");
+                order.lock().unwrap().push(idx);
+                std::thread::sleep(Duration::from_millis(20));
+                drop(permit);
+            }));
+            // Wait until this waiter has enqueued its FIFO ticket before spawning the next.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let queued = store.policy.read_gate.state.lock().unwrap().waiters.len();
+                if queued >= expected_len {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "waiter {idx} never enqueued");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        drop(holder);
+        for h in handles {
+            h.join().expect("join fifo waiter");
+        }
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2]);
+
+        // 2. ReadDrainGuard turns away BOTH metadata and body-text reads immediately.
+        let drain = store.begin_read_drain();
+        for (label, sql) in [
+            ("metadata", "SELECT count(*) FROM doc"),
+            ("body", "SELECT count(*) FROM main.body"),
+        ] {
+            let read = store.begin_read().expect("begin read during drain");
+            let err = read
+                .run(sql)
+                .expect_err("drain guard must turn away every read");
+            assert!(
+                matches!(err, ViewError::Busy(_)),
+                "{label}: expected Busy(draining), got {err}"
+            );
+        }
+        drop(drain);
+
+        // 3. Direct unit checks on explain_reads_body_text: single trailing ';'
+        // is allowed; any remaining ';' (including inside strings or comments)
+        // fails closed WITHOUT executing any statement during planning.
+        assert!(!explain_reads_body_text(
+            store.connection(),
+            "SELECT count(*) FROM doc;"
+        ));
+        assert!(!explain_reads_body_text(
+            store.connection(),
+            "SELECT path FROM frontmatter WHERE value = 'body_text'"
+        ));
+        assert!(explain_reads_body_text(
+            store.connection(),
+            "SELECT path FROM frontmatter WHERE value = 'a;b'"
+        ));
+        assert!(explain_reads_body_text(
+            store.connection(),
+            "SELECT 1; SELECT 2"
+        ));
+        assert!(explain_reads_body_text(
+            store.connection(),
+            "SELECT 1; CREATE TEMP TABLE should_not_exist_during_explain (x INT)"
+        ));
+        let table_exists: i64 = store
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'should_not_exist_during_explain'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check temp table absence");
+        assert_eq!(
+            table_exists, 0,
+            "explain_reads_body_text must never execute multi-statement SQL"
+        );
+    }
+
+    /// RED-FIRST (PR #780 R1 P1-A): narrow gate-open prefilter (only SELECT /
+    /// WITH / FROM / VALUES without internal ';' or 'pivot') and fail-closed
+    /// on empty JSON plan `[]` and utility/config/DDL statements.
+    #[test]
+    fn r1_p1_a_narrow_gate_prefilter_and_nonempty_plan() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+        let conn = store.connection();
+
+        // Empty JSON plan [] and non-object entries must fail closed.
+        assert!(
+            json_plan_reads_body_text(&serde_json::json!([])),
+            "empty JSON plan [] must fail closed (gated)"
+        );
+        assert!(
+            json_plan_reads_body_text(&serde_json::json!([123])),
+            "non-object JSON plan entry must fail closed (gated)"
+        );
+
+        // Non-query / config / utility / DDL / PIVOT statements must ALL be gated.
+        for sql in [
+            "SET threads = 8",
+            "SET GLOBAL memory_limit = '2GB'",
+            "RESET threads",
+            "PRAGMA threads = 8",
+            "CHECKPOINT",
+            "CALL duckdb_tables()",
+            "CREATE TEMP VIEW v_r1 AS SELECT 1",
+            "DESCRIBE doc",
+            "EXPLAIN SELECT 1",
+            "PIVOT (SELECT path, bytes FROM doc) ON path",
+            "SELECT * FROM (PIVOT doc ON path USING count(*))",
+            "WITH p AS (PIVOT main.body ON path USING count(*)) SELECT * FROM p",
+        ] {
+            assert!(
+                explain_reads_body_text(conn, sql),
+                "statement must fail closed (gated): {sql}"
+            );
+        }
+
+        // Narrow read-only metadata queries starting with SELECT / WITH / FROM /
+        // VALUES (even after leading comments/whitespace) bypass the gate.
+        for sql in [
+            "SELECT count(*) FROM doc",
+            "  -- lead comment\n/* nested /* block */ */ SELECT count(*) FROM doc;",
+            "WITH c AS (SELECT path FROM doc) SELECT count(*) FROM c",
+            "FROM doc SELECT count(*)",
+            "VALUES (1), (2)",
+        ] {
+            assert!(
+                !explain_reads_body_text(conn, sql),
+                "metadata query should bypass body gate: {sql}"
+            );
+        }
+    }
+
+    /// RED-FIRST (PR #780 R1 P1-C): a panic in `stop()` while queued on the
+    /// FIFO `ReadGate` must remove the waiter's ticket via RAII Drop and wake
+    /// subsequent waiters instead of deadlocking permanently.
+    #[test]
+    fn r1_p1_c_fifo_ticket_guard_recovers_from_stop_panic() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+        store.body_text_rg.max_rg_bytes = 72 << 20;
+        store.tighten_threads_if_needed(0).expect("tighten");
+        assert!(store.serializes_reads());
+
+        let holder = InstancePolicy::acquire_read_permit(&store.policy, &|| false, || true)
+            .expect("acquire holder permit");
+
+        // Waiter 1 enqueues its FIFO ticket, then panics inside `stop()` on
+        // its loop check (call #3: #1 pre-plan, #2 post-plan, #3 inside loop).
+        let policy1 = Arc::clone(&store.policy);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls1 = Arc::clone(&calls);
+        let t1 = std::thread::spawn(move || {
+            let _ = InstancePolicy::acquire_read_permit(
+                &policy1,
+                &|| {
+                    assert!(
+                        calls1.fetch_add(1, Ordering::AcqRel) < 2,
+                        "simulated panic in stop()"
+                    );
+                    false
+                },
+                || true,
+            );
+        });
+        assert!(t1.join().is_err(), "waiter 1 must have panicked");
+
+        // Drop holder; waiter 2 MUST acquire the permit promptly (not deadlock
+        // behind waiter 1's orphaned head ticket).
+        drop(holder);
+        let policy2 = Arc::clone(&store.policy);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t2 = std::thread::spawn(move || {
+            let permit = InstancePolicy::acquire_read_permit(&policy2, &|| false, || true)
+                .expect("waiter 2 must acquire permit");
+            drop(permit);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("waiter 2 deadlocked behind panicked waiter 1's orphaned FIFO ticket");
+        t2.join().expect("join waiter 2");
+    }
+
+    /// RED-FIRST (PR #780 R1 P1-D): `SqlOverlay` on a bloated cache bypasses
+    /// `ReadGate` for metadata queries, gates `body` reads, honors drain for
+    /// both, and a real `threads=1` bloated-cache body scan (no synthetic
+    /// permit) never blocks concurrent metadata queries.
+    #[test]
+    fn r1_p1_d_overlay_and_real_threads1_body_scan_on_bloated_cache() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        let docs = fixture_v1();
+        sync_ambient(&mut store, &docs, "b3b:v1").expect("sync");
+        // 256 MiB row group under 256 MiB limit -> sql_thread_memory_for = 512 MiB -> threads = 1!
+        store.body_text_rg.max_rg_bytes = 256 << 20;
+        store.tighten_threads_if_needed(0).expect("tighten");
+        assert!(store.serializes_reads());
+        assert_eq!(next_caller_sees(&store, "threads"), "1");
+
+        // 1. SqlOverlay on a bloated cache: metadata bypasses, body is gated, drain blocks both.
+        let read_ov = store.begin_read().expect("begin_read for overlay");
+        let pending = BTreeMap::new();
+        let ov_index = crate::corpus_index(&docs);
+        let ov_corpus = model::RootedCorpus::ambient(&docs);
+        let mut overlay = read_ov
+            .open_overlay(&pending, &ov_index, &ov_corpus, None, None)
+            .expect("open_overlay");
+        let holder = InstancePolicy::acquire_read_permit(&store.policy, &|| false, || true)
+            .expect("acquire holder permit");
+        let (_, rows) = overlay
+            .run_until("SELECT count(*) FROM doc", &|| false)
+            .expect("overlay metadata lane")
+            .expect("overlay metadata sql");
+        assert_eq!(rows.len(), 1);
+        drop(holder);
+
+        let drain = store.begin_read_drain();
+        let err = overlay
+            .run_until("SELECT count(*) FROM doc", &|| false)
+            .expect_err("drain must reject overlay metadata read");
+        assert!(matches!(err, ViewError::Busy(_)));
+        drop(drain);
+        drop(overlay);
+
+        // 2. Real threads=1 body scan (no synthetic permit!) running concurrently
+        // with 20 metadata queries + a 2nd real body scan.
+        let slow_body_sql = "SELECT count(*) FROM main.body b1, main.body b2, range(300000) r \
+                             WHERE regexp_matches(b1.text, '.*') AND length(b2.text) + r.range >= 0";
+        let body1 = store.begin_read().expect("body1");
+        let (b1_tx, b1_rx) = std::sync::mpsc::channel();
+        let t_b1 = std::thread::spawn(move || {
+            let res = body1.run(slow_body_sql);
+            let _ = b1_tx.send(res);
+        });
+        // Wait until the real body scan holds the gate (active == 1).
+        let wait_active = Instant::now() + Duration::from_secs(5);
+        while store.policy.read_gate.state.lock().unwrap().active == 0 {
+            assert!(
+                Instant::now() < wait_active,
+                "real body scan never acquired ReadGate"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Launch a 2nd real body scan that must queue behind body1 and record sql.read_gate.wait.
+        let body2 = store.begin_read().expect("body2");
+        let (b2_tx, b2_rx) = std::sync::mpsc::channel();
+        let t_b2 = std::thread::spawn(move || {
+            let ledger = timing::op::begin();
+            let res = body2.run("SELECT count(*) FROM main.body");
+            let _ = b2_tx.send((res, ledger.render()));
+        });
+
+        // Simultaneously run 20 metadata queries while body1 is running on threads=1.
+        let meta_handles: Vec<_> = (0..20)
+            .map(|_| {
+                let r = store.begin_read().expect("meta read");
+                std::thread::spawn(move || {
+                    let (_, rows) = r
+                        .run("SELECT count(*) FROM doc")
+                        .expect("meta lane")
+                        .expect("meta sql");
+                    assert_eq!(rows.len(), 1);
+                })
+            })
+            .collect();
+        for h in meta_handles {
+            h.join().expect("meta worker must complete");
+        }
+
+        let b1_res = b1_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("body1 finish");
+        b1_res.expect("body1 lane").expect("body1 sql");
+        t_b1.join().expect("join body1");
+
+        let (b2_res, b2_ledger) = b2_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("body2 finish");
+        b2_res.expect("body2 lane").expect("body2 sql");
+        t_b2.join().expect("join body2");
+        assert!(
+            b2_ledger.contains("sql.read_gate.wait="),
+            "2nd real body scan must wait behind 1st and charge sql.read_gate.wait: {b2_ledger}"
+        );
+    }
+
+    /// PR #780 R1 P1-B: `plan_reads_body_text_via_clone` registers the scratch
+    /// connection in `InstancePolicy::reads` during `EXPLAIN` (and unregisters
+    /// it on drop), and honors `retire()` / `stop()`.
+    #[test]
+    fn r1_p1_b_scratch_plan_registers_and_unregisters_with_policy() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+        store.body_text_rg.max_rg_bytes = 72 << 20;
+        store.tighten_threads_if_needed(0).expect("tighten");
+
+        let read = store.begin_read().expect("begin_read");
+        let reads_before = store.policy.reads.lock().unwrap().len();
+        let saw_registered = Arc::new(AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_registered);
+        let policy_probe = Arc::clone(&store.policy);
+        ON_SCRATCH_PLAN_REGISTERED.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                let during = policy_probe.reads.lock().unwrap().len();
+                saw_flag.store(during == reads_before + 1, Ordering::Release);
+            }));
+        });
+        let (_, rows) = read
+            .run("SELECT count(*) FROM doc")
+            .expect("lane ok")
+            .expect("sql ok");
+        assert_eq!(rows.len(), 1);
+        assert!(
+            saw_registered.load(Ordering::Acquire),
+            "scratch planning connection must be registered in InstancePolicy::reads during EXPLAIN"
+        );
+        assert_eq!(
+            store.policy.reads.lock().unwrap().len(),
+            0,
+            "scratch planning connection and read must both be unregistered after run"
+        );
+
+        // Also verify `stop()` true fails closed immediately without bypassing.
+        let read2 = store.begin_read().expect("begin_read2");
+        assert!(plan_reads_body_text_via_clone(
+            &store.policy,
+            read2.conn.as_ref().unwrap(),
+            "SELECT count(*) FROM doc",
+            &|| true,
+        ));
+        drop(read2);
+    }
+
+    /// PR #780 R1 P1-D (overlay body gate + failed pre-plan ROLLBACK -> spent):
+    /// `SqlOverlay::run_until` gates `body` reads while a body permit is held,
+    /// and marks the overlay `spent` if pre-plan `ROLLBACK` fails.
+    #[test]
+    fn r1_p1_d_overlay_gates_body_and_marks_spent_on_rollback_error() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        let docs = fixture_v1();
+        sync_ambient(&mut store, &docs, "b3b:v1").expect("sync");
+        store.body_text_rg.max_rg_bytes = 72 << 20;
+        store.tighten_threads_if_needed(0).expect("tighten");
+
+        let read_ov = store.begin_read().expect("begin_read");
+        let pending = BTreeMap::new();
+        let ov_index = crate::corpus_index(&docs);
+        let ov_corpus = model::RootedCorpus::ambient(&docs);
+        let mut overlay = read_ov
+            .open_overlay(&pending, &ov_index, &ov_corpus, None, None)
+            .expect("open_overlay");
+
+        // Holding the body permit must block an overlay `body` read (verified
+        // via caller_left interrupt while queued on ReadGate).
+        let holder = InstancePolicy::acquire_read_permit(&store.policy, &|| false, || true)
+            .expect("acquire holder permit");
+        let gone = Arc::new(AtomicBool::new(false));
+        let gone_flag = Arc::clone(&gone);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let res = overlay.run_until("SELECT count(*) FROM body", &|| {
+                gone_flag.load(Ordering::Acquire)
+            });
+            let _ = tx.send((overlay, res));
+        });
+        let enqueue_deadline = Instant::now() + Duration::from_secs(5);
+        while store
+            .policy
+            .read_gate
+            .state
+            .lock()
+            .unwrap()
+            .waiters
+            .is_empty()
+        {
+            assert!(
+                rx.try_recv().is_err(),
+                "overlay body query must not bypass ReadGate"
+            );
+            assert!(
+                Instant::now() < enqueue_deadline,
+                "overlay body query never enqueued on ReadGate"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        gone.store(true, Ordering::Release);
+        let (mut overlay, res) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("overlay abort");
+        t.join().expect("join overlay");
+        let msg = res.expect("lane ok").expect_err("interrupted");
+        assert!(msg.contains("Interrupt"), "expected interrupt, got {msg}");
+        drop(holder);
+
+        // Verify a failed pre-plan ROLLBACK marks overlay spent and refuses further use.
+        overlay.force_preplan_rollback_fail_for_test();
+        let err = overlay
+            .run_until("SELECT count(*) FROM doc", &|| false)
+            .expect_err("failed pre-plan ROLLBACK must return error");
+        assert!(matches!(err, ViewError::Busy(_)));
+        assert!(
+            overlay.spent(),
+            "failed pre-plan ROLLBACK must mark SqlOverlay spent"
+        );
     }
 
     /// Review-458 L1: a transient non-corruption probe error (such as spill
