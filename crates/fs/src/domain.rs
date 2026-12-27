@@ -1097,16 +1097,15 @@ fn frontmatter(md: &str) -> Option<&str> {
     let rest = md
         .strip_prefix("---\n")
         .or_else(|| md.strip_prefix("---\r\n"))?;
-    let end = rest
-        .lines()
-        .scan(0usize, |offset, line| {
-            let start = *offset;
-            *offset += line.len() + 1;
-            Some((start, line))
-        })
-        .find(|(_, line)| line.trim_end() == "---")
-        .map(|(start, _)| start)?;
-    Some(&rest[..end])
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        if content.trim_end() == "---" {
+            return Some(&rest[..offset]);
+        }
+        offset += line.len();
+    }
+    None
 }
 
 /// Is `rel` the attested armed-rules artifact ([`ARMED_RULES_PATH`])? Matches on
@@ -1910,5 +1909,24 @@ mod tests {
         let index = build_fallback_index(&root, &domain);
         assert!(index.complete());
         assert_eq!(index.paths.len(), 8);
+    }
+
+    #[test]
+    fn domain_from_markdown_crlf_does_not_truncate_trailing_ignore() {
+        let ascii_crlf = "---\r\nversion: 2\r\nignore:\r\n  - \"a/**\"\r\n  - \"b/**\"\r\n  - \"c/**\"\r\n  - \"d/**\"\r\n  - \"tail/**\"\r\n---\r\n# Domain\r\n";
+        let ascii_domain = Domain::from_markdown(ascii_crlf);
+        assert_eq!(ascii_domain.version(), 2);
+        assert!(!ascii_domain.contains(Path::new("a/x.md")));
+        assert!(!ascii_domain.contains(Path::new("tail/x.md")));
+        assert!(ascii_domain.contains(Path::new("kept/x.md")));
+    }
+
+    #[test]
+    fn domain_from_markdown_crlf_multibyte_utf8_does_not_panic() {
+        let utf8_crlf = "---\r\nversion: 2\r\nignore:\r\n  - \"scratch/**\"\r\n# 中文注释测试边界\r\n---\r\n# Domain\r\n";
+        let utf8_domain = Domain::from_markdown(utf8_crlf);
+        assert_eq!(utf8_domain.version(), 2);
+        assert!(!utf8_domain.contains(Path::new("scratch/a.md")));
+        assert!(utf8_domain.contains(Path::new("notes/a.md")));
     }
 }
