@@ -434,11 +434,8 @@ fn section_body(raw: &str, pick: impl Fn(&str) -> bool) -> Option<String> {
 /// The document body after the leading `---` frontmatter fence pair. A page with
 /// no frontmatter returns unchanged.
 fn strip_frontmatter(raw: &str) -> &str {
-    let Some(rest) = raw.strip_prefix("---\n") else {
-        return raw;
-    };
-    match rest.find("\n---\n") {
-        Some(idx) => &rest[idx + "\n---\n".len()..],
+    match frontmatter_block_end(raw) {
+        Some(end) => &raw[end..],
         None => raw,
     }
 }
@@ -724,10 +721,13 @@ fn birth_vars<'a>(
 /// or never closes one — in which case there is no frontmatter plane to govern
 /// and the whole text fills as body.
 fn frontmatter_block_end(template: &str) -> Option<usize> {
-    let mut offset = template.strip_prefix("---\n").map(|_| 4)?;
+    let mut offset = template.len() - syntax::strip_frontmatter_open(template)?.len();
     while offset < template.len() {
         let line = template[offset..].split_inclusive('\n').next()?;
-        if line.trim_end_matches(['\n', '\r']) == "---" {
+        if matches!(
+            line.trim_end_matches(['\r', '\n', ' ', '\t']),
+            "---" | "..."
+        ) {
             return Some(offset + line.len());
         }
         offset += line.len();
@@ -1422,4 +1422,26 @@ pub fn pins_floor(def: &PresetDef) -> bool {
             .inputs
             .iter()
             .all(|pin| pin.starts_with(&def.floor_prefix))
+}
+
+#[cfg(test)]
+mod crlf_tests {
+    use super::*;
+
+    #[test]
+    fn frontmatter_block_end_and_strip_frontmatter_accept_crlf() {
+        let tpl = "---\r\ntitle: {{title}}\r\n---\r\nBody\r\n";
+        assert_eq!(
+            frontmatter_block_end(tpl),
+            Some("---\r\ntitle: {{title}}\r\n---\r\n".len()),
+            "frontmatter_block_end must recognize CRLF opening fence"
+        );
+        assert_eq!(
+            strip_frontmatter(tpl),
+            "Body\r\n",
+            "strip_frontmatter must strip CRLF frontmatter"
+        );
+        let dotted = "---\r\ntitle: x\r\n...  \r\nAfter\r\n";
+        assert_eq!(strip_frontmatter(dotted), "After\r\n");
+    }
 }
