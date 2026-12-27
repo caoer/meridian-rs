@@ -11503,6 +11503,204 @@ mod push_loop_floor_tests {
         server.shutdown();
     }
 
+    /// Regression for `sub-blocked-by-long-walk` (`next_walk_at` RAII pacing):
+    /// (b) When a backstop walk runs longer than `floor_cadence` and a `sub` is
+    /// waiting on `cycle_gate`, the waiting `sub` is answered promptly between
+    /// walks with NO second walk starting within the first walk's length;
+    /// (c) after a warm handover (`RunningServer::succeed`), zero frames are
+    /// lost and the successor runs one post-handover backstop walk and then
+    /// paces the next walk by at least that walk's duration.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn waiting_sub_answered_between_walks_and_post_handover_walk_paced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("plan.md"), "# Notes\n\ninitial\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let mut sub1 = Conn::open(&sock);
+        let hi1 = sub1.call(&json!({
+            "op": "hello", "proto": 1, "workspace": ws.to_str().unwrap(),
+        }));
+        assert_eq!(hi1["ok"], json!(true), "{hi1}");
+        let ack1 = sub1.call(&json!({"op": "sub"}));
+        assert_eq!(ack1["ok"], json!(true), "{ack1}");
+        let start_root = ack1["body"]["root"].as_str().unwrap().to_owned();
+
+        let ring = reg.ring(&ws);
+        ring.set_floor_cadence_for_test(Duration::from_millis(60));
+
+        // Park `mrd-detect` inside walk #1 (`Registry::backstop`).
+        let (entered1_tx, entered1_rx) = mpsc::channel();
+        let (release1_tx, release1_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered1_tx, release1_rx));
+        ring.expire_detect_clocks_for_test();
+        entered1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("walk 1 must enter Registry::backstop");
+
+        // Start a waiting `op sub` while walk 1 holds `cycle_gate`.
+        let sock_sub2 = sock.clone();
+        let ws_sub2 = ws.clone();
+        let (sub2_tx, sub2_rx) = mpsc::channel();
+        let sub2_thread = std::thread::spawn(move || {
+            let mut sub2 = Conn::open(&sock_sub2);
+            sub2.set_read_timeout(Duration::from_secs(5));
+            let hi = sub2.call(&json!({
+                "op": "hello", "proto": 1, "workspace": ws_sub2.to_str().unwrap(),
+            }));
+            let ack = sub2.call(&json!({"op": "sub"}));
+            let answered_at = Instant::now();
+            let _ = sub2_tx.send((hi, ack, answered_at, sub2));
+        });
+
+        // Hold walk 1 for 600 ms (> 60 ms floor cadence and > 250 ms detect cadence).
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(
+            sub2_rx.try_recv().is_err(),
+            "waiting sub must not ack ahead of the in-flight walk"
+        );
+
+        std::fs::write(ws.join("during_walk.md"), "# During\n\nwalk 1 edit\n").unwrap();
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered2_tx, release2_rx));
+
+        let released_at = Instant::now();
+        let _ = release1_tx.send(());
+
+        // (b) Waiting `sub2` must answer promptly between walk 1 and walk 2,
+        // and NO second walk may start within `released_at + 450 ms`.
+        let sub2_res = sub2_rx.recv_timeout(Duration::from_secs(3));
+        let no_walk2_until = released_at + Duration::from_millis(450);
+        let remaining = no_walk2_until.saturating_duration_since(Instant::now());
+        if entered2_rx.recv_timeout(remaining).is_ok() {
+            let _ = release2_tx.send(());
+            let _ = sub2_thread.join();
+            server.shutdown();
+            panic!(
+                "walk 2 started within 450 ms of a 600 ms walk ending (after {:?})",
+                released_at.elapsed()
+            );
+        }
+        let _ = reg.pause_in_backstop.lock().unwrap().take();
+
+        let (hi2, ack2, answered_at, mut sub2) =
+            sub2_res.expect("waiting sub2 must answer between walks");
+        sub2_thread.join().unwrap();
+        assert!(
+            answered_at.saturating_duration_since(released_at) < Duration::from_secs(2),
+            "waiting sub2 answered too slowly after walk 1 ended: {:?}",
+            answered_at.saturating_duration_since(released_at)
+        );
+        assert_eq!(hi2["ok"], json!(true), "{hi2}");
+        assert_eq!(ack2["ok"], json!(true), "{ack2}");
+
+        sub1.set_read_timeout(Duration::from_secs(5));
+        let f1 = sub1
+            .read_frame()
+            .expect("sub1 must receive during_walk.md from walk 1");
+        assert_eq!(f1["delta"]["root_before"], json!(start_root), "{f1}");
+        let after_walk1 = f1["delta"]["root_after"].as_str().unwrap().to_owned();
+        assert_eq!(ack2["body"]["root"], json!(after_walk1), "{ack2}");
+
+        // (c) Warm handover: zero frames lost, then on the successor ONE
+        // backstop walk runs and the next walk is paced by its duration.
+        std::fs::write(ws.join("before_handover.md"), "# Handover\n\npre-ho\n").unwrap();
+        let successor = RunningServer::succeed(test_config(&tmp)).expect("warm handover succeeds");
+        assert!(server.handed_over(), "predecessor handed over");
+
+        sub2.set_read_timeout(Duration::from_secs(5));
+        let mut drained = Vec::new();
+        while let Ok(frame) = sub2.read_frame() {
+            drained.push(frame);
+        }
+        assert!(
+            !drained.is_empty(),
+            "before_handover.md must flush to sub2 before handover EOF"
+        );
+        assert_eq!(drained[0]["delta"]["root_before"], json!(after_walk1));
+        let pre_ho_final = drained.last().unwrap()["delta"]["root_after"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Arm successor's first post-handover backstop walk before redialing.
+        let succ_reg = successor.registry();
+        let succ_ring = succ_reg.ring(&ws);
+        succ_ring.set_floor_cadence_for_test(Duration::from_millis(60));
+        let (se1_tx, se1_rx) = mpsc::channel();
+        let (sr1_tx, sr1_rx) = mpsc::channel();
+        *succ_reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), se1_tx, sr1_rx));
+
+        let mut sub_succ = Conn::open(&sock);
+        sub_succ.set_read_timeout(Duration::from_secs(5));
+        assert_eq!(
+            sub_succ.call(&json!({
+                "op": "hello", "proto": 1, "workspace": ws.to_str().unwrap(),
+            }))["ok"],
+            json!(true)
+        );
+        let ack_succ = sub_succ.call(&json!({"op": "sub"}));
+        assert_eq!(ack_succ["ok"], json!(true), "{ack_succ}");
+        assert_eq!(ack_succ["body"]["root"], json!(pre_ho_final), "{ack_succ}");
+
+        // Successor runs its first post-handover walk; hold it for 500 ms.
+        se1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("successor must run its first post-handover backstop walk");
+        std::thread::sleep(Duration::from_millis(500));
+        let (se2_tx, se2_rx) = mpsc::channel();
+        let (sr2_tx, sr2_rx) = mpsc::channel();
+        *succ_reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), se2_tx, sr2_rx));
+        let succ_released = Instant::now();
+        let _ = sr1_tx.send(());
+
+        // No second walk on successor within 350 ms (< 500 ms walk-1 length).
+        let succ_no_walk2_until = succ_released + Duration::from_millis(350);
+        let succ_wait = succ_no_walk2_until.saturating_duration_since(Instant::now());
+        if se2_rx.recv_timeout(succ_wait).is_ok() {
+            let _ = sr2_tx.send(());
+            server.shutdown();
+            successor.shutdown();
+            panic!(
+                "successor started a 2nd backstop walk within 350 ms of a 500 ms walk ending \
+                 (after {:?})",
+                succ_released.elapsed()
+            );
+        }
+        let _ = succ_reg.pause_in_backstop.lock().unwrap().take();
+
+        // Post-handover external edit delivers cleanly chained from `pre_ho_final`.
+        std::fs::write(ws.join("after_handover.md"), "# After\n\npost-ho\n").unwrap();
+        let succ_frame = sub_succ
+            .read_frame()
+            .expect("successor must deliver post-handover edit");
+        assert_eq!(
+            succ_frame["delta"]["root_before"],
+            json!(pre_ho_final),
+            "successor frame must chain from predecessor final root: {succ_frame}"
+        );
+        let succ_paths: Vec<&str> = succ_frame["delta"]["files"]
+            .as_array()
+            .expect("delta.files")
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert!(
+            succ_paths.contains(&"after_handover.md"),
+            "expected after_handover.md on successor: {succ_frame}"
+        );
+
+        server.shutdown();
+        successor.shutdown();
+    }
+
     /// The per-ring detect worker exits once the last subscriber leaves (does
     /// not pin the workspace against reap), and restarts when a new subscriber
     /// connects later.

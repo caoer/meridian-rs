@@ -2583,12 +2583,14 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   all inside one `DETECT_CADENCE`. Any miss releases the flock and skips the
   cycle; a skip costs latency only. The probe's own timeout neither collapses
   the memo nor starts the cookie holdoff: it grants no trust, and the events it
-  waited for still arrive. The backstop cycle (once per `DETECT_FLOOR_CADENCE`)
-  and the priming cycle run the full §6.1 `backstop` + `door_observation` floor
-  UNLOCKED before acquiring `.meridian/write.lock`; under the flock they only
-  run the bounded vouched probe (never a full-corpus floor sweep under the write
-  lock), only call `watch.all_read` when vouched, and anchor `last_floor` to the
-  pre-pass timestamp only once the baseline converges. On a stream that does not
+  waited for still arrive. The backstop cycle (once per `DETECT_FLOOR_CADENCE`,
+  and never sooner than the previous walk took from its end via `next_walk_at`,
+  capping walks at a 50% duty cycle) and the priming cycle run the full §6.1
+  `backstop` + `door_observation` floor UNLOCKED before acquiring
+  `.meridian/write.lock`; under the flock they only run the bounded vouched
+  probe (never a full-corpus floor sweep under the write lock), only call
+  `watch.all_read` when vouched, and anchor `last_floor` to the pre-pass
+  timestamp only once the baseline converges. On a stream that does not
   prove order the unlocked pass runs the floor (§6.4), so a write an ordinary
   cycle's sighting ran ahead of is told when its own event arrives, and at the
   latest by the next backstop cycle.
