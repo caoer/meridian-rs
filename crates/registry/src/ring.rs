@@ -49,11 +49,14 @@ use wire_serve::watch::{Bodies, Late, Minted, Observation, PrimeSnapshot, Step, 
 pub const DETECT_CADENCE: Duration = Duration::from_millis(250);
 
 /// §6.6's surviving poll — the fallback clock. Even under a continuously
-/// quiet vouch the detector still runs its floor pass this often: the push
-/// plane has no guard to touch a silently-lost event's scope (merkle-spec
-/// §6.4 accepts that loss class on the memo plane BECAUSE guards catch it;
-/// no guard reads a subscriber's frames), so the poll is its bounded
-/// backstop — the staleness bound a silent capture loss can put on frames.
+/// quiet vouch the detector runs its floor pass once per `DETECT_FLOOR_CADENCE`
+/// and never sooner than the previous walk took from its end (`next_walk_at`,
+/// capping walks at a 50% duty cycle): the push plane has no guard to touch a
+/// silently-lost event's scope (merkle-spec §6.4 accepts that loss class on
+/// the memo plane BECAUSE guards catch it; no guard reads a subscriber's
+/// frames), so the poll is its bounded backstop — the staleness bound a silent
+/// capture loss can put on frames on an idle desk, while freeing `cycle_gate`
+/// between slow walks on a loaded host.
 pub const DETECT_FLOOR_CADENCE: Duration = Duration::from_secs(30);
 
 /// How long priming waits for the flock: [`PRIME_FLOCK_BUDGET`]; tests
@@ -682,6 +685,13 @@ impl WorkspaceRing {
             return cadence;
         }
         DETECT_FLOOR_CADENCE
+    }
+
+    fn floor_due(&self, state: &RingState) -> bool {
+        state
+            .last_floor
+            .is_none_or(|at| at.elapsed() >= self.floor_cadence())
+            && state.next_walk_at.is_none_or(|at| Instant::now() >= at)
     }
 
     /// Test seam: override [`DETECT_FLOOR_CADENCE`] for this ring so pacing
@@ -2675,10 +2685,7 @@ impl WorkspaceRing {
             {
                 return Ok(false);
             }
-            let due = state
-                .last_floor
-                .is_none_or(|at| at.elapsed() >= self.floor_cadence())
-                && state.next_walk_at.is_none_or(|at| Instant::now() >= at);
+            let due = self.floor_due(&state);
             // Backstop due (or never primed): the floor cycle answers.
             (
                 due,
@@ -2718,6 +2725,21 @@ impl WorkspaceRing {
         if pause() {
             return Ok(false);
         }
+        // Re-check floor eligibility under `cycle_gate` so a concurrent cycle
+        // or handover prep that completed after our unlocked pre-check cannot
+        // launch a back-to-back walk.
+        let floor_due = if floor_due {
+            let state = self.state();
+            if state
+                .last_detect
+                .is_some_and(|at| at.elapsed() < DETECT_CADENCE)
+            {
+                return Ok(false);
+            }
+            self.floor_due(&state)
+        } else {
+            false
+        };
         self.cycle_unless(ws_root, registry, floor_due, &pause)
     }
 
@@ -2794,11 +2816,13 @@ impl WorkspaceRing {
     /// else the byte snapshot.
     /// Then [`Self::cycle_locked`] under the workspace write flock: reconcile
     /// must never observe a mid-batch state. `force_floor` is the §6.6
-    /// fallback clock: once per [`DETECT_FLOOR_CADENCE`] the backstop
-    /// ([`crate::Registry::backstop`]) compares disk to the memo unlocked and
-    /// hints what the stream lost, and the flock-held observation may floor,
-    /// so neither a silent capture loss nor a feed that cannot vouch delays a
-    /// frame past that cadence.
+    /// fallback clock: once per [`DETECT_FLOOR_CADENCE`] (and never sooner
+    /// than the previous walk took from its end via `next_walk_at`, capping
+    /// walks at a 50% duty cycle) the backstop ([`crate::Registry::backstop`])
+    /// compares disk to the memo unlocked and hints what the stream lost, and
+    /// the flock-held observation may floor, so neither a silent capture loss
+    /// nor a feed that cannot vouch delays a frame past that cadence on an
+    /// idle desk while slow walks never loop back-to-back on a loaded host.
     fn cycle(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -2977,10 +3001,7 @@ impl WorkspaceRing {
                 ));
             };
 
-            if !walk_pace.armed {
-                walk_pace.started = Instant::now();
-                walk_pace.armed = true;
-            }
+            walk_pace.armed = true;
             if force_floor
                 && attempt == 0
                 && let Err(e) = registry.backstop(&ws_root.0, &cache)
@@ -3180,7 +3201,6 @@ impl WorkspaceRing {
         // across the corpus walk (merkle-spec §6.7, detect row).
         let mut unlocked_vouched = true;
         if force_floor {
-            walk_pace.started = Instant::now();
             walk_pace.armed = true;
             registry
                 .backstop(&ws_root.0, &cache)
@@ -6600,7 +6620,7 @@ mod tests {
         let _ = ring.prime(&ws, &reg).unwrap();
         ring.set_floor_cadence_for_test(Duration::from_millis(50));
 
-        // Part A: slow walk (180 ms > 50 ms cadence) ending in `WouldBlock`
+        // Part A: slow walk (400 ms > 50 ms cadence) ending in `WouldBlock`
         // (dirty tree while `.meridian/write.lock` is held) must still pace
         // `next_walk_at` for at least its own duration.
         ring.expire_detect_clocks_for_test();
@@ -6614,35 +6634,47 @@ mod tests {
         e1_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("walk 1 must enter backstop");
-        std::thread::sleep(Duration::from_millis(180));
+        std::thread::sleep(Duration::from_millis(400));
         write(&ws.0, "a.md", "# A\n\ndirty under flock\n");
         let flock = fs::WriteLock::acquire(&ws).expect("acquire write.lock");
-        let (e2_tx, e2_rx) = mpsc::channel();
-        let (r2_tx, r2_rx) = mpsc::channel();
-        *reg.pause_in_backstop.lock().unwrap() = Some((ws.0.clone(), e2_tx, r2_rx));
         let _ = r1_tx.send(());
         walk1.join().unwrap();
         drop(flock);
+        let walk1_next = ring
+            .state()
+            .next_walk_at
+            .expect("WalkPace must stamp next_walk_at on WouldBlock exit");
 
-        // Sleep 90 ms (past 50 ms floor cadence, strictly inside 180 ms walk-1
+        // Sleep 100 ms (past 50 ms floor cadence, well inside 400 ms walk-1
         // duration) and probe `detect()`: ordinary cycle may run, but walk 2
         // MUST NOT enter `backstop`.
-        std::thread::sleep(Duration::from_millis(90));
+        std::thread::sleep(Duration::from_millis(100));
+        let (e2_tx, e2_rx) = mpsc::channel();
+        let (r2_tx, r2_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.0.clone(), e2_tx, r2_rx));
         ring.expire_detect_cadence_for_test();
         let ring_bg = Arc::clone(&ring);
         let reg_bg = Arc::clone(&reg);
         let ws_bg = ws.clone();
         let probe = std::thread::spawn(move || ring_bg.detect(&ws_bg, &reg_bg).unwrap());
         let early = e2_rx.recv_timeout(Duration::from_millis(40));
-        if early.is_ok() {
+        let entered_late = early.is_err() && reg.pause_in_backstop.lock().unwrap().take().is_none();
+        if early.is_ok() || entered_late {
             let _ = r2_tx.send(());
             probe.join().unwrap();
             panic!("walk 2 started inside the walk-1 duration cooldown after a WouldBlock exit");
         }
         probe.join().unwrap();
 
-        // Once the full 180 ms walk-1 duration has elapsed, walk 2 runs.
-        std::thread::sleep(Duration::from_millis(90));
+        // Wait until `walk1_next` has actually passed (no hardcoded sleep
+        // race), then confirm walk 2 runs.
+        let wait_until_due = walk1_next
+            .saturating_duration_since(Instant::now())
+            .saturating_add(Duration::from_millis(20));
+        std::thread::sleep(wait_until_due);
+        let (e2_tx, e2_rx) = mpsc::channel();
+        let (r2_tx, r2_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.0.clone(), e2_tx, r2_rx));
         ring.expire_detect_cadence_for_test();
         let ring_bg = Arc::clone(&ring);
         let reg_bg = Arc::clone(&reg);
@@ -6651,29 +6683,30 @@ mod tests {
         e2_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("walk 2 must run once the walk-1 duration cooldown elapses");
-        std::thread::sleep(Duration::from_millis(180));
-        let (e3_tx, e3_rx) = mpsc::channel();
-        let (r3_tx, r3_rx) = mpsc::channel();
-        *reg.pause_in_backstop.lock().unwrap() = Some((ws.0.clone(), e3_tx, r3_rx));
+        std::thread::sleep(Duration::from_millis(400));
         let _ = r2_tx.send(());
         walk2.join().unwrap();
 
-        // Part B: converged slow walk (180 ms > 50 ms cadence) is also paced
-        // for at least 180 ms (no walk 3 at 90 ms).
-        std::thread::sleep(Duration::from_millis(90));
+        // Part B: converged slow walk (400 ms > 50 ms cadence) is also paced
+        // for at least 400 ms (no walk 3 at 100 ms).
+        std::thread::sleep(Duration::from_millis(100));
+        let (e3_tx, e3_rx) = mpsc::channel();
+        let (r3_tx, r3_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.0.clone(), e3_tx, r3_rx));
         ring.expire_detect_cadence_for_test();
         let ring_bg = Arc::clone(&ring);
         let reg_bg = Arc::clone(&reg);
         let ws_bg = ws.clone();
         let probe2 = std::thread::spawn(move || ring_bg.detect(&ws_bg, &reg_bg).unwrap());
         let early2 = e3_rx.recv_timeout(Duration::from_millis(40));
-        if early2.is_ok() {
+        let entered_late2 =
+            early2.is_err() && reg.pause_in_backstop.lock().unwrap().take().is_none();
+        if early2.is_ok() || entered_late2 {
             let _ = r3_tx.send(());
             probe2.join().unwrap();
             panic!("walk 3 started inside the walk-2 duration cooldown after a converged walk");
         }
         probe2.join().unwrap();
-        let _ = reg.pause_in_backstop.lock().unwrap().take();
     }
 
     #[test]
