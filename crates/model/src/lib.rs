@@ -3140,8 +3140,10 @@ impl CorpusIndex {
         }
 
         // Three rules on the target root only (C-2: no ambient fallback). Miss ⇒
-        // file_not_found scoped to that root, not grey.
-        match index.three_rules(addr.path(), from, |path| corpus.contains(Some(&root), path)) {
+        // file_not_found scoped to that root, not grey. Pass `""` (vault root)
+        // instead of ambient `from` — a foreign root shares no sibling directory
+        // hierarchy with the calling workspace.
+        match index.three_rules(addr.path(), "", |path| corpus.contains(Some(&root), path)) {
             Some(path) => RefResolution::Rooted { root, path },
             None => RefResolution::NotFound {
                 root: Some(root),
@@ -6675,6 +6677,46 @@ mod node_layout_tests {
             size_of::<crate::Node>() <= 120,
             "Node grew to {} bytes",
             size_of::<crate::Node>()
+        );
+    }
+
+    #[test]
+    fn resolve_ref_does_not_leak_ambient_from_dir_into_mounted_root() {
+        let empty = std::sync::Arc::new(crate::build(String::new(), syntax::parse("")));
+        let mut ambient = crate::Docs::new();
+        ambient.insert(
+            "past/a1/id1/caller.md".to_owned(),
+            std::sync::Arc::clone(&empty),
+        );
+
+        let mut remote = crate::Docs::new();
+        remote.insert("live/id1.md".to_owned(), std::sync::Arc::clone(&empty));
+        remote.insert(
+            "past/a1/id1/id1.md".to_owned(),
+            std::sync::Arc::clone(&empty),
+        );
+
+        let mount = addr::MountName::parse("remote").unwrap();
+        let mounts = addr::MountSet::new([mount.clone()]);
+        let corpus = crate::RootedCorpus::ambient(&ambient).with_root(mount.clone(), &remote);
+        let ambient_idx = crate::CorpusIndex::new();
+
+        // Ambient caller sits in `past/a1/id1/`, which happens to match a folder
+        // inside `remote`, but `remote` shares no sibling directory hierarchy with
+        // ambient: shortest path `live/id1.md` must win identically from any ambient `from`.
+        let from_top = ambient_idx.resolve_ref("remote:id1", "top.md", &corpus, &mounts);
+        let from_matching_dir =
+            ambient_idx.resolve_ref("remote:id1", "past/a1/id1/caller.md", &corpus, &mounts);
+        assert_eq!(
+            from_top,
+            crate::RefResolution::Rooted {
+                root: mount,
+                path: "live/id1.md".to_owned(),
+            }
+        );
+        assert_eq!(
+            from_matching_dir, from_top,
+            "ambient caller directory must not affect resolution inside a foreign mounted root"
         );
     }
 }
