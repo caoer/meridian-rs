@@ -3424,6 +3424,31 @@ fn next_prewarm_delay(
     current.saturating_mul(2).min(quiet_max.max(base)).max(base)
 }
 
+/// Whether a `setsockopt(SO_RCVTIMEO / SO_SNDTIMEO)` `InvalidInput` error came
+/// from a Unix stream whose peer has already closed.
+///
+/// On Darwin/XNU, `setsockopt` with a valid `SO_RCVTIMEO` or `SO_SNDTIMEO`
+/// returns `EINVAL` (errno 22) once the peer has closed its end — even when
+/// bytes sent before close remain queued in the receive buffer. Connect-and-close
+/// liveness/identity probes (such as `ccc-statusd`'s 60 s `LOCAL_PEERPID` check)
+/// hit this before `serve_conn` sets its read timeout. Requiring `POLLHUP`
+/// ensures genuine invalid-argument errors on live sockets are never swallowed.
+fn is_peer_closed_timeout_err(stream: &UnixStream, err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::InvalidInput && socket_hup(stream)
+}
+
+fn socket_hup(stream: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is one valid, initialised `pollfd` on the stack, `nfds` is
+    // 1, and `stream` is borrowed for the call, so its fd stays open.
+    let ready = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    ready > 0 && (pfd.revents & libc::POLLHUP) != 0
+}
+
 /// Park a connection at a request boundary for a handover in progress, or
 /// respawn it if the handover was abandoned in the same instant.
 fn park_for_handover(
@@ -3432,7 +3457,11 @@ fn park_for_handover(
     session: Session,
     reading: Reading,
 ) -> io::Result<()> {
-    stream.set_read_timeout(None)?;
+    match stream.set_read_timeout(None) {
+        Ok(()) => {}
+        Err(ref e) if is_peer_closed_timeout_err(&stream, e) => return Ok(()),
+        Err(e) => return Err(e),
+    }
     let parked = Parked {
         stream,
         workspace: session.attached,
@@ -3460,7 +3489,14 @@ fn serve_conn(
     let mut writer = stream.try_clone()?;
     // The wait for a request line ticks, so a connection between two
     // requests can leave for a successor (`docs/wire-contract.md` §A.3).
-    stream.set_read_timeout(Some(succession::PARK_TICK))?;
+    // On Darwin/XNU a peer that closed before this call makes `SO_RCVTIMEO`
+    // return `EINVAL` alongside `POLLHUP`; EOF is already queued so reads
+    // drain without blocking and return `Ok(0)` cleanly.
+    let peer_already_closed = match stream.set_read_timeout(Some(succession::PARK_TICK)) {
+        Ok(()) => false,
+        Err(ref e) if is_peer_closed_timeout_err(&stream, e) => true,
+        Err(e) => return Err(e),
+    };
     // One request line, kept across ticks: `read_until` appends what it
     // consumed before a timeout, so nothing read is lost.
     let mut pending: Vec<u8> = Vec::new();
@@ -3471,7 +3507,7 @@ fn serve_conn(
         // caller as well as in an idle one's wait. On a non-handover stop,
         // exit promptly so `stop()` can drain in-flight requests cleanly.
         if pending.is_empty() && reader.buffer().is_empty() {
-            if ctx.succession.quiescing() {
+            if !peer_already_closed && ctx.succession.quiescing() {
                 drop(reader);
                 drop(writer);
                 return park_for_handover(ctx, stream, session, reading);
@@ -3866,11 +3902,20 @@ fn push_loop(
     let ring = Arc::clone(guard.ring());
     // A timed-out write may leave a partial frame on the wire; the connection is
     // dropped right after, so the client reads a truncated line then EOF,
-    // redials, and resyncs by root (§7.1).
-    writer.set_write_timeout(Some(deadlines.write))?;
+    // redials, and resyncs by root (§7.1). On Darwin/XNU, a peer that already
+    // closed returns `EINVAL` with `POLLHUP` on `SO_SNDTIMEO`/`SO_RCVTIMEO`.
+    match writer.set_write_timeout(Some(deadlines.write)) {
+        Ok(()) => {}
+        Err(ref e) if is_peer_closed_timeout_err(writer, e) => return Ok(()),
+        Err(e) => return Err(e),
+    }
     let mut probe = writer.try_clone()?;
     // The probe read parks for the tick, so it replaces the sleep.
-    probe.set_read_timeout(Some(PUSH_TICK))?;
+    match probe.set_read_timeout(Some(PUSH_TICK)) {
+        Ok(()) => {}
+        Err(ref e) if is_peer_closed_timeout_err(&probe, e) => return Ok(()),
+        Err(e) => return Err(e),
+    }
     let ws_root = fs::WorkspaceRoot(ws.to_path_buf());
     let mut delivered = from_seq;
     guard.served(delivered);
@@ -12200,5 +12245,54 @@ mod push_loop_floor_tests {
                 other => panic!("expected Offer::Granted, got {other:?}"),
             }
         }
+    }
+
+    /// Regression for macos-engine-cpu-at-rest (once-a-minute `EINVAL`):
+    /// Darwin/XNU returns `EINVAL` (`ErrorKind::InvalidInput`) from
+    /// `setsockopt(SO_RCVTIMEO / SO_SNDTIMEO)` on a Unix stream whose peer has
+    /// already closed (`POLLHUP`), such as `ccc-statusd`'s 60 s `LOCAL_PEERPID`
+    /// connect-and-close probe. Verify that `is_peer_closed_timeout_err`
+    /// classifies `InvalidInput` + `POLLHUP` only (never an open socket and
+    /// never a non-`InvalidInput` error), and that connect-and-close probes
+    /// leave the server healthy.
+    #[test]
+    fn peer_closed_timeout_err_classifies_hup_invalid_input_only() {
+        let (server_end, client_end) = UnixStream::pair().unwrap();
+        let einval = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        let epipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+
+        // Peer still open: `POLLHUP` is absent, so even `InvalidInput` is not swallowed.
+        assert!(
+            !super::is_peer_closed_timeout_err(&server_end, &einval),
+            "open socket must not classify InvalidInput as peer-closed"
+        );
+
+        // Close peer: `POLLHUP` is raised.
+        drop(client_end);
+        // Wait briefly for kernel hangup visibility (usually immediate on Unix pairs).
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !super::socket_hup(&server_end) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            super::is_peer_closed_timeout_err(&server_end, &einval),
+            "peer-closed socket with InvalidInput must classify as benign peer close"
+        );
+        assert!(
+            !super::is_peer_closed_timeout_err(&server_end, &epipe),
+            "non-InvalidInput error must not match is_peer_closed_timeout_err"
+        );
+
+        // End-to-end connect-and-close probes against a live server.
+        let tmp = tempfile::tempdir().unwrap();
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        for _ in 0..5 {
+            let probe = UnixStream::connect(server.socket_path()).unwrap();
+            drop(probe);
+        }
+        let mut conn = Conn::open(server.socket_path());
+        let pong = conn.call(&json!({"op": "ping"}));
+        assert_eq!(pong["status"], json!("pong"), "{pong}");
+        server.shutdown();
     }
 }

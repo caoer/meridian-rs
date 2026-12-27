@@ -9946,7 +9946,6 @@ impl Registry {
     /// Whether `workspace` currently has a live ordered feed with no unwatched
     /// or lost root, no §6.7 cookie holdoff, and no standing doubt collapse, so
     /// a cookie barrier can vouch without falling to a floor sweep.
-    #[cfg(test)]
     pub(crate) fn feed_can_vouch_now(&self, workspace: &Path) -> bool {
         let feed = {
             let feeds = self.feeds.lock().unwrap_or_else(PoisonError::into_inner);

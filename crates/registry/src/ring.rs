@@ -48,13 +48,37 @@ use wire_serve::watch::{Bodies, Late, Minted, Observation, PrimeSnapshot, Step, 
 /// miss, and on the [`DETECT_FLOOR_CADENCE`] backstop.
 pub const DETECT_CADENCE: Duration = Duration::from_millis(250);
 
-/// §6.6's surviving poll — the fallback clock. Even under a continuously
-/// quiet vouch the detector still runs its floor pass this often: the push
-/// plane has no guard to touch a silently-lost event's scope (merkle-spec
-/// §6.4 accepts that loss class on the memo plane BECAUSE guards catch it;
-/// no guard reads a subscriber's frames), so the poll is its bounded
-/// backstop — the staleness bound a silent capture loss can put on frames.
+/// §6.6's surviving poll — the fallback clock for unvouchable, unordered,
+/// failed, or holdoff feeds (merkle-spec §6.7). Keeps an external edit's
+/// push staleness bounded to 30 s when ordinary cycles cannot vouch.
 pub const DETECT_FLOOR_CADENCE: Duration = Duration::from_secs(30);
+
+/// Backstop floor cadence when a workspace has a live, ordered, vouchable
+/// kernel feed (`inotify` or macOS `mrd-fsevents-helper`) with no standing
+/// doubt, cookie holdoff, or recent unproven probe. Keeps the silent
+/// capture-loss guard and off-lock `leaf_delta` audit active without burning
+/// ~0.43 core at rest on large corpora (360k+ files on macOS APFS).
+pub const DETECT_VOUCHED_FLOOR_CADENCE: Duration = Duration::from_secs(600);
+
+/// Minimum ratio between the healthy-feed backstop interval and the previous
+/// backstop pass's wall duration, capping at-rest backstop CPU on a healthy
+/// ordered feed at ≤ 1% of a core regardless of corpus size.
+pub const DETECT_FLOOR_DUTY_DIVISOR: u32 = 100;
+
+/// Effective backstop cadence for one `detect_unless` check:
+/// - Healthy, live, ordered, vouchable feed: `max(DETECT_VOUCHED_FLOOR_CADENCE,
+///   last_floor_duration * DETECT_FLOOR_DUTY_DIVISOR)`.
+/// - Otherwise (unvouchable, failed, unordered, holdoff, or recently unproven
+///   probe): [`DETECT_FLOOR_CADENCE`] (30 s).
+#[must_use]
+fn backstop_cadence(healthy_ordered_vouchable: bool, last_floor_duration: Duration) -> Duration {
+    if healthy_ordered_vouchable {
+        DETECT_VOUCHED_FLOOR_CADENCE
+            .max(last_floor_duration.saturating_mul(DETECT_FLOOR_DUTY_DIVISOR))
+    } else {
+        DETECT_FLOOR_CADENCE
+    }
+}
 
 /// How long priming waits for the flock: [`PRIME_FLOCK_BUDGET`]; tests
 /// shorten it.
@@ -241,9 +265,19 @@ struct RingState {
     /// first cycle so the first subscriber detects immediately.
     last_detect: Option<Instant>,
     /// When a FLOOR pass (the fold through the detector's memo) last ran —
-    /// the [`DETECT_FLOOR_CADENCE`] fallback clock's anchor. `None` until
-    /// the first cycle, so the backstop never pre-empts priming.
+    /// the [`DETECT_FLOOR_CADENCE`] / [`DETECT_VOUCHED_FLOOR_CADENCE`]
+    /// fallback clock's anchor. `None` until the first cycle, so the backstop
+    /// never pre-empts priming.
     last_floor: Option<Instant>,
+    /// Wall duration of the most recent completed backstop floor pass, used to
+    /// cap at-rest backstop CPU on a healthy ordered feed via
+    /// [`DETECT_FLOOR_DUTY_DIVISOR`].
+    last_floor_duration: Duration,
+    /// Set when an ordinary cycle's `door_observation_probe` returned
+    /// `Unproven` (e.g. unwritable `.meridian/cookies` or untrusted memo),
+    /// keeping the backstop on the 30 s [`DETECT_FLOOR_CADENCE`] until a
+    /// vouched observation succeeds again.
+    last_probe_unproven: bool,
     /// The outside changes numbered on the ring and not told yet, in `seq`
     /// order. Bounded by the ring's own history.
     holes: VecDeque<Hole>,
@@ -552,6 +586,8 @@ impl WorkspaceRing {
                 root_id: None,
                 last_detect: None,
                 last_floor: None,
+                last_floor_duration: Duration::ZERO,
+                last_probe_unproven: false,
                 holes: VecDeque::new(),
             }),
             instance,
@@ -632,6 +668,8 @@ impl WorkspaceRing {
         let mut state = self.state();
         state.last_detect = None;
         state.last_floor = None;
+        state.last_floor_duration = Duration::ZERO;
+        state.last_probe_unproven = false;
     }
 
     /// Test seam: clear `last_detect` only so the next `detect` runs without
@@ -2586,7 +2624,7 @@ impl WorkspaceRing {
         // §6.7 pre-check inputs, read and RELEASED before any registry
         // borrow: no path may hold this state lock while acquiring a memo
         // (the sanctioned order is memo → ring state, never the reverse).
-        let (floor_due, baseline, rescopes, untold) = {
+        let (last_floor, last_floor_duration, last_probe_unproven, baseline, rescopes, untold) = {
             let state = self.state();
             if state
                 .last_detect
@@ -2594,30 +2632,37 @@ impl WorkspaceRing {
             {
                 return Ok(false);
             }
-            let due = state
-                .last_floor
-                .is_none_or(|at| at.elapsed() >= DETECT_FLOOR_CADENCE);
-            // Backstop due (or never primed): the floor cycle answers.
             (
-                due,
-                if due {
-                    None
-                } else {
-                    state
-                        .watch
-                        .root()
-                        .cloned()
-                        .zip(state.watch.scope().cloned())
-                },
+                state.last_floor,
+                state.last_floor_duration,
+                state.last_probe_unproven,
+                state
+                    .watch
+                    .root()
+                    .cloned()
+                    .zip(state.watch.scope().cloned()),
                 state.watch.rescopes(),
                 !state.holes.is_empty() || state.watch.has_debt(),
             )
+        };
+        let floor_due = match last_floor {
+            None => true,
+            Some(at) => {
+                let elapsed = at.elapsed();
+                if elapsed < DETECT_FLOOR_CADENCE {
+                    false
+                } else {
+                    let healthy = !last_probe_unproven && registry.feed_can_vouch_now(&ws_root.0);
+                    elapsed >= backstop_cadence(healthy, last_floor_duration)
+                }
+            }
         };
         // O(1) quiet check through the SHARED memo (§6.7): the feed vouches
         // nothing moved past this epoch's baseline — no walk, no stat, no
         // fold. A stale skip is latency-only: the next cadence re-asks, and
         // the fallback clock floors regardless.
-        if !untold
+        if !floor_due
+            && !untold
             && let Some((root, scope)) = baseline
             && registry.vouched_quiet_under(&ws_root.0, &model::MerkleRoot(root.0), &scope)
         {
@@ -3112,12 +3157,16 @@ impl WorkspaceRing {
                 &cache,
                 crate::registry::DOOR_COOKIE_TIMEOUT,
             ) {
-                crate::registry::VouchedProbe::Vouched(_) => {}
+                crate::registry::VouchedProbe::Vouched(_) => {
+                    self.state().last_probe_unproven = false;
+                }
                 crate::registry::VouchedProbe::LookTimedOut => {
                     unlocked_vouched = false;
                 }
                 crate::registry::VouchedProbe::Unproven => {
-                    self.state().last_detect = Some(Instant::now());
+                    let mut state = self.state();
+                    state.last_detect = Some(Instant::now());
+                    state.last_probe_unproven = true;
                     return Ok(told);
                 }
             }
@@ -3166,8 +3215,10 @@ impl WorkspaceRing {
                     }
                     if force_floor {
                         // A true floor pass found nothing — anchor the §6.6
-                        // fallback clock.
+                        // fallback clock and record its duration for the
+                        // healthy-feed duty-cycle floor.
                         state.last_floor = Some(floor_started);
+                        state.last_floor_duration = floor_started.elapsed();
                     }
                     return Ok(told);
                 }
@@ -3196,11 +3247,14 @@ impl WorkspaceRing {
                     ),
                     crate::registry::VouchedProbe::Unproven
                 ) {
+                    self.state().last_probe_unproven = true;
                     break;
                 }
                 if self.baseline_at_memo(&cache)? {
                     if force_floor {
-                        self.state().last_floor = Some(floor_started);
+                        let mut state = self.state();
+                        state.last_floor = Some(floor_started);
+                        state.last_floor_duration = floor_started.elapsed();
                     }
                     break;
                 }
@@ -3860,7 +3914,10 @@ impl WorkspaceRing {
         let vouched = matches!(probe, crate::registry::VouchedProbe::Vouched(_));
         let publishable = vouched || matches!(probe, crate::registry::VouchedProbe::LookTimedOut);
         if !full && !publishable {
-            self.state().last_detect = Some(Instant::now());
+            let mut state = self.state();
+            state.last_detect = Some(Instant::now());
+            state.last_probe_unproven = true;
+            drop(state);
             drop(write_lock);
             return Ok(unpublished(work));
         }
@@ -3876,9 +3933,12 @@ impl WorkspaceRing {
                 if vouched {
                     let rescopes = state.watch.rescopes();
                     state.watch.all_read(rescopes);
+                    state.last_probe_unproven = false;
                 }
                 if full {
                     state.last_floor = Some(floor_started);
+                    state.last_floor_duration = floor_started.elapsed();
+                    state.last_probe_unproven = !vouched;
                 }
             }
         };
@@ -7242,6 +7302,141 @@ mod tests {
         );
         assert_eq!(det_busy, 0, "spurious det WorkspaceBusy in lock_current");
         assert_eq!(live_busy, 0, "spurious live WorkspaceBusy in lock_current");
+    }
+
+    #[test]
+    fn backstop_cadence_caps_healthy_duty_cycle_and_keeps_unhealthy_at_30s() {
+        assert_eq!(
+            backstop_cadence(true, Duration::ZERO),
+            DETECT_VOUCHED_FLOOR_CADENCE
+        );
+        assert_eq!(
+            backstop_cadence(true, Duration::from_millis(5500)),
+            DETECT_VOUCHED_FLOOR_CADENCE
+        );
+        assert_eq!(
+            backstop_cadence(true, Duration::from_secs(13)),
+            Duration::from_secs(13 * u64::from(DETECT_FLOOR_DUTY_DIVISOR))
+        );
+        assert_eq!(
+            backstop_cadence(true, Duration::MAX),
+            Duration::MAX,
+            "duty multiplication saturates without panic"
+        );
+        assert_eq!(
+            backstop_cadence(false, Duration::ZERO),
+            DETECT_FLOOR_CADENCE
+        );
+        assert_eq!(
+            backstop_cadence(false, Duration::from_secs(13)),
+            DETECT_FLOOR_CADENCE
+        );
+    }
+
+    /// Regression for macos-engine-cpu-at-rest: on a healthy, live, ordered,
+    /// vouchable feed (`inotify` or macOS `mrd-fsevents-helper`), `detect` must
+    /// NOT trigger a full-corpus `Registry::backstop` walk at 35 s (`>= 30 s`
+    /// `DETECT_FLOOR_CADENCE`). Unordered, holdoff, or cookie-unproven feeds
+    /// still fall back to the 30 s cadence.
+    #[test]
+    fn healthy_ordered_feed_defers_backstop_past_30s() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("plan.md", "# Plan\n\ninitial\n")]);
+        let reg = registry_in(tmp.path());
+        let ring = WorkspaceRing::new(&ws);
+        let (root, _) = ring.prime(&ws, &reg).expect("prime");
+        assert_eq!(root, disk_root(&ws));
+
+        // Ensure feed is live, ordered, and vouched quiet.
+        assert!(
+            reg.feed_can_vouch_now(&ws.0),
+            "test fixture must have a healthy, ordered, vouchable feed"
+        );
+        let old_floor = Instant::now()
+            .checked_sub(DETECT_FLOOR_CADENCE + Duration::from_secs(5))
+            .expect("monotonic clock must be > 35s");
+        {
+            let mut state = ring.state();
+            state.last_floor = Some(old_floor);
+            state.last_detect = None;
+        }
+
+        // 1. Healthy ordered feed at 35 s skips `Registry::backstop`.
+        assert!(
+            !ring.detect(&ws, &reg).expect("quiet detect at 35s"),
+            "quiet workspace emits no frame"
+        );
+        assert_eq!(
+            ring.state().last_floor,
+            Some(old_floor),
+            "healthy ordered feed must NOT run Registry::backstop at 35s"
+        );
+
+        // 2. Unordered feed (e.g. macOS FSEvents without helper) at 35 s runs backstop.
+        reg.stream_ordered.store(false, Ordering::Relaxed);
+        ring.state().last_detect = None;
+        assert!(!ring.detect(&ws, &reg).expect("unordered detect at 35s"));
+        assert!(
+            ring.state().last_floor.is_some_and(|at| at > old_floor),
+            "unordered feed must still run backstop at 35s"
+        );
+        reg.stream_ordered.store(true, Ordering::Relaxed);
+
+        // 3. Cookie holdoff at 35 s runs backstop.
+        let feed = reg.live_feed(&ws.0).expect("live feed present");
+        feed.trigger_cookie_holdoff_for_test();
+        {
+            let mut state = ring.state();
+            state.last_floor = Some(old_floor);
+            state.last_detect = None;
+        }
+        assert!(!ring.detect(&ws, &reg).expect("holdoff detect at 35s"));
+        assert!(
+            ring.state().last_floor.is_some_and(|at| at > old_floor),
+            "cookie-holdoff feed must still run backstop at 35s"
+        );
+
+        // 4. Unwritable `.meridian/cookies` (regular file) + external edit:
+        // ordinary cycle marks `last_probe_unproven`, so at 35 s the backstop
+        // runs and publishes the edit.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let ws2 = workspace(tmp2.path(), &[("plan.md", "# Plan\n\nv1\n")]);
+        let blocker = ws2.0.join(crate::feed::COOKIE_DIR);
+        std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        std::fs::write(&blocker, "").unwrap();
+        let reg2 = registry_in(tmp2.path());
+        let ring2 = WorkspaceRing::new(&ws2);
+        let (root2, seq2) = ring2.prime(&ws2, &reg2).expect("prime2");
+        assert_eq!(root2, disk_root(&ws2));
+        write(&ws2.0, "plan.md", "# Plan\n\nv2\n");
+        ring2.state().last_detect = None;
+        assert!(
+            !ring2
+                .detect(&ws2, &reg2)
+                .expect("ordinary cycle skips unproven"),
+            "ordinary cycle skips when cookie cannot be written"
+        );
+        assert!(
+            ring2.state().last_probe_unproven,
+            "unproven probe must latch last_probe_unproven"
+        );
+        let old_floor2 = Instant::now()
+            .checked_sub(DETECT_FLOOR_CADENCE + Duration::from_secs(5))
+            .expect("monotonic clock must be > 35s");
+        {
+            let mut state = ring2.state();
+            state.last_floor = Some(old_floor2);
+            state.last_detect = None;
+        }
+        assert!(
+            ring2
+                .detect(&ws2, &reg2)
+                .expect("backstop at 35s publishes edit"),
+            "unproven feed must still publish external edit on the 30 s backstop"
+        );
+        let frames = ring2.frames_after(seq2);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].delta.root_after, disk_root(&ws2));
     }
 }
 
