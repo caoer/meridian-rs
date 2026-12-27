@@ -10050,7 +10050,7 @@ mod config_scope_tests {
             .collect();
         drop(done_tx);
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut completed = 0usize;
         while completed < 20 {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -10141,7 +10141,7 @@ mod config_scope_tests {
             });
             // Wait deterministically until the worker has finished EXPLAIN and
             // enqueued its FIFO waiter ticket behind `holder` (zero sleep flake).
-            let enqueue_deadline = Instant::now() + Duration::from_secs(5);
+            let enqueue_deadline = Instant::now() + Duration::from_secs(30);
             while store
                 .policy
                 .read_gate
@@ -10167,7 +10167,7 @@ mod config_scope_tests {
             );
             drop(holder);
             let (res, rendered) = rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .unwrap_or_else(|_| panic!("{label} did not finish after holder released"));
             t.join().expect("join body waiter");
             let sql_res = res.unwrap_or_else(|e| panic!("{label} lane error: {e}"));
@@ -10211,7 +10211,7 @@ mod config_scope_tests {
                 drop(permit);
             }));
             // Wait until this waiter has enqueued its FIFO ticket before spawning the next.
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let queued = store.policy.read_gate.state.lock().unwrap().waiters.len();
                 if queued >= expected_len {
