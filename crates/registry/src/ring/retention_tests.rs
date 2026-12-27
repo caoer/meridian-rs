@@ -53,7 +53,7 @@ fn driver_poisoned_gate_is_not_a_permanent_cycle_in_flight() {
     let (_dir, root, registry) = setup();
     let ring = WorkspaceRing::new(&root);
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _held = ring.cycle_gate.lock().unwrap();
+        let _held = ring.cycle_gate.lock();
         panic!("injected prior cycle unwind");
     }));
     assert!(unwind.is_err());
@@ -93,7 +93,7 @@ fn driver_prepares_retention_before_the_write_flock() {
 fn an_active_cycle_still_coalesces_without_priming_twice() {
     let (_dir, root, registry) = setup();
     let ring = WorkspaceRing::new(&root);
-    let active = ring.cycle_gate.lock().unwrap();
+    let active = ring.cycle_gate.lock();
     assert!(!ring.detect(&root, &registry).unwrap());
     assert!(ring.state().watch.root().is_none());
     drop(active);

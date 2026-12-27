@@ -806,6 +806,7 @@ pub fn backstop_movers(
     // Both sides are sorted: the members recorded but no longer walked.
     let mut walked = on_disk.iter().peekable();
     for rel in snapshot.leaves.keys() {
+        caller::check()?;
         while walked.next_if(|w| *w < rel).is_some() {}
         if walked.peek() != Some(&rel) {
             movers.push(rel.clone());

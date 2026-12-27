@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use wire::{DeltaFrame, ErrorBody, ErrorCode, Root};
@@ -84,6 +84,216 @@ const FLAG_DEBT: u8 = 1 << 1;
 /// Lock-free flag bit: `state.watch.root().is_some()`.
 const FLAG_PRIMED: u8 = 1 << 2;
 
+/// Outcome of one background [`WorkspaceRing::run_floor_pass_unless`] pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloorPassOutcome {
+    /// Pass was skipped (not due, paused, unprimed, or transiently replaced).
+    Skipped,
+    /// Pass executed; `anchored` is true when the pass anchored the floor clock.
+    Ran { told: bool, anchored: bool },
+    /// This ring is no longer the workspace's live published ring; the
+    /// `mrd-backstop` worker must exit immediately instead of retrying.
+    RingReplaced,
+}
+
+#[derive(Debug, Default)]
+struct CycleGateState {
+    held: bool,
+    next_ticket: u64,
+    queue: VecDeque<u64>,
+}
+
+/// Fair FIFO single-flight gate for [`WorkspaceRing`] detection cycles.
+///
+/// Blocking callers (`lock`, `lock_unless`, `lock_until`) keep their place in
+/// `queue` so continuous overlapping `op sub` (`prime`) calls cannot starve a
+/// waiting `mrd-backstop` reconcile or pre-handover flush, and `try_lock`
+/// never barges ahead of a queued waiter.
+#[derive(Debug, Default)]
+struct CycleGate {
+    state: Mutex<CycleGateState>,
+    changed: Condvar,
+}
+
+pub(crate) struct CycleGateGuard<'a> {
+    gate: &'a CycleGate,
+}
+
+impl Drop for CycleGateGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.held = false;
+        self.gate.changed.notify_all();
+    }
+}
+
+struct CycleGateTicketGuard<'a> {
+    gate: &'a CycleGate,
+    ticket: Option<u64>,
+}
+
+impl Drop for CycleGateTicketGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            let mut state = self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(pos) = state.queue.iter().position(|&t| t == ticket) {
+                state.queue.remove(pos);
+            }
+            self.gate.changed.notify_all();
+        }
+    }
+}
+
+impl CycleGate {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn try_lock(&self) -> Option<CycleGateGuard<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.held && state.queue.is_empty() {
+            state.held = true;
+            Some(CycleGateGuard { gate: self })
+        } else {
+            None
+        }
+    }
+
+    fn lock(&self) -> CycleGateGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.held && state.queue.is_empty() {
+            state.held = true;
+            return CycleGateGuard { gate: self };
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.queue.push_back(ticket);
+        let mut cancel = CycleGateTicketGuard {
+            gate: self,
+            ticket: Some(ticket),
+        };
+        while state.held || state.queue.front() != Some(&ticket) {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.queue.pop_front();
+        cancel.ticket = None;
+        state.held = true;
+        CycleGateGuard { gate: self }
+    }
+
+    fn lock_unless(&self, pause: &impl Fn() -> bool) -> Option<CycleGateGuard<'_>> {
+        if pause() {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.held && state.queue.is_empty() {
+            state.held = true;
+            return Some(CycleGateGuard { gate: self });
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.queue.push_back(ticket);
+        let mut cancel = CycleGateTicketGuard {
+            gate: self,
+            ticket: Some(ticket),
+        };
+        loop {
+            if !state.held && state.queue.front() == Some(&ticket) {
+                if pause() {
+                    drop(state);
+                    drop(cancel);
+                    return None;
+                }
+                state.queue.pop_front();
+                cancel.ticket = None;
+                state.held = true;
+                return Some(CycleGateGuard { gate: self });
+            }
+            if pause() {
+                drop(state);
+                drop(cancel);
+                return None;
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(10))
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+        }
+    }
+
+    fn lock_until(&self, deadline: Instant) -> Option<CycleGateGuard<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.held && state.queue.is_empty() {
+            state.held = true;
+            return Some(CycleGateGuard { gate: self });
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.queue.push_back(ticket);
+        let mut cancel = CycleGateTicketGuard {
+            gate: self,
+            ticket: Some(ticket),
+        };
+        loop {
+            if !state.held && state.queue.front() == Some(&ticket) {
+                state.queue.pop_front();
+                cancel.ticket = None;
+                state.held = true;
+                return Some(CycleGateGuard { gate: self });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                drop(state);
+                drop(cancel);
+                return None;
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+        }
+    }
+
+    #[cfg(test)]
+    fn queue_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .queue
+            .len()
+    }
+}
+
+/// Monotonically anchor `state.last_floor`: an older background floor pass
+/// must never move a newer pre-handover or competing floor stamp backwards.
+fn anchor_last_floor(state: &mut RingState, floor_started: Instant) {
+    if state.last_floor.is_none_or(|prev| floor_started > prev) {
+        state.last_floor = Some(floor_started);
+    }
+}
+
+/// Parameters for [`WorkspaceRing::try_quiet_memo_advance`].
+struct QuietAdvanceCtx {
+    force_floor: bool,
+    floor_started: Instant,
+    rescopes: u64,
+    unlocked_vouched: bool,
+    update_last_detect: bool,
+}
+
 /// One workspace's delta plane: retained ring, watcher baseline, multi-thread bookkeeping.
 #[derive(Debug)]
 pub struct WorkspaceRing {
@@ -107,14 +317,14 @@ pub struct WorkspaceRing {
     /// `Registry::subscribe` (under the global `rings` map lock) and
     /// `SubGuard::drop` never block on an active reconcile.
     handover: Mutex<HandoverTiming>,
-    /// The cycle's single-flight token. `detect` try-locks it — a cycle in
-    /// flight means this cadence's work is already being done, so the caller
-    /// skips instead of starting a duplicate (the incident shape: N
-    /// subscriber threads × one full-tree re-digest each, continuously).
-    /// `prime` blocks on it — a subscribe must observe a baseline, not skip.
-    /// The SHARED registry memo is the one currency instrument on the watch
-    /// plane too (§6.7).
-    cycle_gate: Mutex<()>,
+    /// The cycle's fair FIFO single-flight token. `detect` try-locks it — a
+    /// cycle in flight or a queued waiter means this cadence's work is already
+    /// handled, so the caller skips instead of starting a duplicate (the
+    /// incident shape: N subscriber threads × one full-tree re-digest each,
+    /// continuously). `prime` blocks on it — a subscribe must observe a
+    /// baseline, not skip. The SHARED registry memo is the one currency
+    /// instrument on the watch plane too (§6.7).
+    cycle_gate: CycleGate,
     retention: Option<Arc<dyn model::bytes::ByteRetention>>,
     /// True for rings minted by `Registry::new_ring` (production and registered
     /// test rings); false only for standalone unit-test rings not inserted in
@@ -122,9 +332,14 @@ pub struct WorkspaceRing {
     registered: bool,
     /// Live subscriptions — drives detection and reaper exemption.
     subscribers: AtomicUsize,
-    /// Single-flight claim for this ring's background detect worker thread so
-    /// N subscribers share at most one detector off their delivery loops.
+    /// Single-flight claim for this ring's background ordinary-detect worker
+    /// thread (`mrd-detect`) so N subscribers share at most one ordinary
+    /// detector off their delivery loops.
     detect_worker_running: AtomicBool,
+    /// Single-flight claim for this ring's background floor/backstop worker
+    /// thread (`mrd-backstop`) so the 30 s `DETECT_FLOOR_CADENCE` stat walk
+    /// runs off `cycle_gate` without holding up `mrd-detect`.
+    backstop_worker_running: AtomicBool,
     /// Active published write doors / run commits holding an eviction pin
     /// acquired under `Registry::rings` lock.
     active_doors: AtomicUsize,
@@ -597,11 +812,12 @@ impl WorkspaceRing {
             seq: AtomicU64::new(seq),
             flags: AtomicU8::new(0),
             handover: Mutex::new(HandoverTiming::default()),
-            cycle_gate: Mutex::new(()),
+            cycle_gate: CycleGate::new(),
             retention,
             registered,
             subscribers: AtomicUsize::new(0),
             detect_worker_running: AtomicBool::new(false),
+            backstop_worker_running: AtomicBool::new(false),
             active_doors: AtomicUsize::new(0),
             served: Mutex::new(BTreeMap::new()),
             next_sub: AtomicU64::new(0),
@@ -687,10 +903,9 @@ impl WorkspaceRing {
         DETECT_FLOOR_CADENCE
     }
 
-    fn floor_due(&self, state: &RingState) -> bool {
-        state
-            .last_floor
-            .is_none_or(|at| at.elapsed() >= self.floor_cadence())
+    fn floor_due_locked(&self, state: &RingState) -> bool {
+        let cadence = self.floor_cadence();
+        state.last_floor.is_none_or(|at| at.elapsed() >= cadence)
             && state.next_walk_at.is_none_or(|at| Instant::now() >= at)
     }
 
@@ -804,13 +1019,23 @@ impl WorkspaceRing {
         self.subscribers.load(Ordering::SeqCst) > 0
     }
 
-    /// Whether a background detect worker is currently running for this ring.
+    /// Whether either background detect or backstop worker is currently
+    /// running for this ring.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn is_detect_worker_running(&self) -> bool {
         self.detect_worker_running.load(Ordering::Acquire)
+            || self.backstop_worker_running.load(Ordering::Acquire)
     }
 
-    /// Atomically claim the single background detect worker slot for this ring.
+    /// Whether the background ordinary-detect worker (`mrd-detect`) is running.
+    #[must_use]
+    pub(crate) fn is_ordinary_detect_worker_running(&self) -> bool {
+        self.detect_worker_running.load(Ordering::Acquire)
+    }
+
+    /// Atomically claim the single background ordinary-detect worker slot for
+    /// this ring.
     #[must_use]
     pub(crate) fn try_claim_detect_worker(&self) -> bool {
         self.detect_worker_running
@@ -818,9 +1043,41 @@ impl WorkspaceRing {
             .is_ok()
     }
 
-    /// Release the background detect worker slot when the worker thread exits.
+    /// Release the background ordinary-detect worker slot when the worker
+    /// thread exits.
     pub(crate) fn release_detect_worker(&self) {
         self.detect_worker_running.store(false, Ordering::Release);
+    }
+
+    /// Whether the background floor/backstop worker (`mrd-backstop`) is
+    /// running for this ring.
+    #[must_use]
+    pub(crate) fn is_backstop_worker_running(&self) -> bool {
+        self.backstop_worker_running.load(Ordering::Acquire)
+    }
+
+    /// Atomically claim the single background floor/backstop worker slot for
+    /// this ring.
+    #[must_use]
+    pub(crate) fn try_claim_backstop_worker(&self) -> bool {
+        self.backstop_worker_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Release the background floor/backstop worker slot when the worker
+    /// thread exits.
+    pub(crate) fn release_backstop_worker(&self) {
+        self.backstop_worker_running.store(false, Ordering::Release);
+    }
+
+    /// Whether this primed ring's [`DETECT_FLOOR_CADENCE`] backstop pass is due
+    /// (gating on both `last_floor` cadence and `WalkPace`'s `next_walk_at`
+    /// <= 50% duty-cycle floor).
+    #[must_use]
+    pub(crate) fn floor_due(&self) -> bool {
+        let state = self.state();
+        state.watch.root().is_some() && self.floor_due_locked(&state)
     }
 
     /// Whether this ring was minted by `Registry::new_ring` (and must still be
@@ -939,50 +1196,43 @@ impl WorkspaceRing {
         self.state().watch.root().cloned()
     }
 
-    fn lock_cycle_gate(&self) -> MutexGuard<'_, ()> {
+    fn lock_cycle_gate(&self) -> CycleGateGuard<'_> {
         // The wait is the slow-op ledger's `ring.cycle_gate.wait` phase.
         let wait = timing::op::phase("ring.cycle_gate.wait");
-        let guard = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let guard = self.cycle_gate.lock();
         wait.stop();
         guard
     }
 
     #[cfg(test)]
-    pub(crate) fn lock_cycle_gate_for_test(&self) -> MutexGuard<'_, ()> {
-        self.cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn lock_cycle_gate_for_test(&self) -> CycleGateGuard<'_> {
+        self.cycle_gate.lock()
     }
 
-    fn acquire_flush_gate(&self, deadline: Instant) -> Result<MutexGuard<'_, ()>, Box<ErrorBody>> {
+    #[cfg(test)]
+    pub(crate) fn lock_cycle_gate_unless_for_test(
+        &self,
+        pause: impl Fn() -> bool,
+    ) -> Option<CycleGateGuard<'_>> {
+        self.cycle_gate.lock_unless(&pause)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cycle_gate_queue_len_for_test(&self) -> usize {
+        self.cycle_gate.queue_len()
+    }
+
+    fn acquire_flush_gate(&self, deadline: Instant) -> Result<CycleGateGuard<'_>, Box<ErrorBody>> {
         let wait = timing::op::phase("ring.cycle_gate.wait");
-        loop {
-            match self.cycle_gate.try_lock() {
-                Ok(guard) => {
-                    wait.stop();
-                    return Ok(guard);
-                }
-                Err(std::sync::TryLockError::Poisoned(e)) => {
-                    wait.stop();
-                    return Ok(e.into_inner());
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        wait.stop();
-                        let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
-                        busy.message = Some(
-                            "watch detect cycle stayed in flight past pre-handover flush deadline"
-                                .to_owned(),
-                        );
-                        return Err(Box::new(busy));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
+        let guard = self.cycle_gate.lock_until(deadline);
+        wait.stop();
+        guard.ok_or_else(|| {
+            let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
+            busy.message = Some(
+                "watch detect cycle stayed in flight past pre-handover flush deadline".to_owned(),
+            );
+            Box::new(busy)
+        })
     }
 
     fn acquire_handover_write_lock(
@@ -2659,16 +2909,27 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
     ) -> Result<bool, Box<ErrorBody>> {
-        self.detect_unless(ws_root, registry, || false)
+        self.detect_mode_unless(ws_root, registry, true, || false)
     }
 
-    /// Like [`Self::detect`], skipping if `pause()` becomes true before or
-    /// right after acquiring `cycle_gate` (prevents a descheduled push thread
-    /// from running a detect pass after handover quiesce / `flush_detect`).
-    pub(crate) fn detect_unless(
+    /// Ordinary (non-floor) detection pass for `mrd-detect`: detects and
+    /// publishes external edits applied to the resident memo without ever
+    /// running the 30 s [`DETECT_FLOOR_CADENCE`] backstop walk or holding
+    /// `cycle_gate` behind `fs::backstop_movers`.
+    pub(crate) fn detect_ordinary_unless(
         &self,
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
+        pause: impl Fn() -> bool,
+    ) -> Result<bool, Box<ErrorBody>> {
+        self.detect_mode_unless(ws_root, registry, false, pause)
+    }
+
+    fn detect_mode_unless(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        allow_floor: bool,
         pause: impl Fn() -> bool,
     ) -> Result<bool, Box<ErrorBody>> {
         if pause() {
@@ -2685,7 +2946,7 @@ impl WorkspaceRing {
             {
                 return Ok(false);
             }
-            let due = self.floor_due(&state);
+            let due = allow_floor && self.floor_due_locked(&state);
             // Backstop due (or never primed): the floor cycle answers.
             (
                 due,
@@ -2717,10 +2978,8 @@ impl WorkspaceRing {
         }
         // Gate 2: the winner's cycle IS this cadence's detection; frames it
         // emits land on the shared ring, which every push loop drains.
-        let _flight = match self.cycle_gate.try_lock() {
-            Ok(flight) => flight,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+        let Some(_flight) = self.cycle_gate.try_lock() else {
+            return Ok(false);
         };
         if pause() {
             return Ok(false);
@@ -2736,11 +2995,358 @@ impl WorkspaceRing {
             {
                 return Ok(false);
             }
-            self.floor_due(&state)
+            self.floor_due_locked(&state)
         } else {
             false
         };
         self.cycle_unless(ws_root, registry, floor_due, &pause)
+    }
+
+    /// Run one [`DETECT_FLOOR_CADENCE`] backstop + unlocked `door_observation`
+    /// floor pass OFF `self.cycle_gate`, then acquire `cycle_gate` (via the
+    /// fair FIFO queue) only for the fast post-observation reconcile and
+    /// monotonic `last_floor` anchoring.
+    ///
+    /// Keeping `Registry::backstop` (`fs::backstop_movers`) and unlocked
+    /// `Registry::door_observation` off `cycle_gate` lets `mrd-detect`
+    /// (`detect_ordinary_unless`), `prime`, and handover `flush_detect` proceed
+    /// immediately while a multi-second floor walk is in flight.
+    pub(crate) fn run_floor_pass_unless(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        pause: impl Fn() -> bool,
+    ) -> Result<FloorPassOutcome, Box<ErrorBody>> {
+        if pause() || !self.floor_due() {
+            return Ok(FloorPassOutcome::Skipped);
+        }
+        let floor_started = Instant::now();
+        let cache = match registry.domain_cache_for_ring(&ws_root.0, self) {
+            crate::registry::RingMemo::Live(cache) => cache,
+            crate::registry::RingMemo::IoError(err) => return Err(io_error_body(&err)),
+            crate::registry::RingMemo::RingReplaced => return Ok(FloorPassOutcome::RingReplaced),
+            crate::registry::RingMemo::RootReplacedBusy => return Ok(FloorPassOutcome::Skipped),
+        };
+        // RAII duty-cycle guard (PR #791 `WalkPace`): declared before any walk
+        // I/O so every exit (`WouldBlock`, `StalePair`, `!stands_at`, `Err`,
+        // `pause()`, quiet, converged) advances `next_walk_at` by at least the
+        // pass duration, capping forced walks at <= 50% duty cycle.
+        let _walk_pace = WalkPace {
+            ring: self,
+            started: floor_started,
+            armed: true,
+        };
+        // Unlocked full-corpus stat walk (`fs::backstop_movers`), strictly off
+        // `cycle_gate` and off `Mutex<DomainCache>`.
+        registry
+            .backstop(&ws_root.0, &cache)
+            .map_err(|e| io_error_body(&e))?;
+        if pause() {
+            return Ok(FloorPassOutcome::Skipped);
+        }
+        // Snapshot `rescopes` immediately before `door_observation` so any
+        // rescope after this observation is never cleared by `all_read`.
+        let rescopes = self.state().watch.rescopes();
+        registry
+            .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+            .map_err(|e| io_error_body(&e))?;
+        if pause() {
+            return Ok(FloorPassOutcome::Skipped);
+        }
+        let Some(flight) = self.cycle_gate.lock_unless(&pause) else {
+            return Ok(FloorPassOutcome::Skipped);
+        };
+        if pause() || self.state().watch.root().is_none() {
+            return Ok(FloorPassOutcome::Skipped);
+        }
+        if !registry.is_published_prime_pair(&ws_root.0, self, &cache) {
+            return Ok(if registry.is_live_prime_ring(&ws_root.0, self) {
+                FloorPassOutcome::Skipped
+            } else {
+                FloorPassOutcome::RingReplaced
+            });
+        }
+        let mut waited = None;
+        let mut told = self.drain_counted(ws_root, None, false, Some(&mut waited));
+        if pause() {
+            return Ok(FloorPassOutcome::Ran {
+                told,
+                anchored: false,
+            });
+        }
+        let (anchored, ring_replaced) = self.reconcile_steady_state(
+            ws_root,
+            registry,
+            &cache,
+            Some(flight),
+            true,
+            floor_started,
+            rescopes,
+            true,
+            &mut waited,
+            &mut told,
+            &pause,
+        )?;
+        if ring_replaced {
+            return Ok(FloorPassOutcome::RingReplaced);
+        }
+        Ok(FloorPassOutcome::Ran { told, anchored })
+    }
+
+    /// Shared steady-state reconcile loop used by both `cycle_inner` (holding
+    /// `cycle_gate` for the entire pass: `releasable_flight` is `None`) and
+    /// `run_floor_pass_unless` (`mrd-backstop`: `releasable_flight` is `Some`,
+    /// dropping `cycle_gate` before any round-2 `door_observation`, re-acquiring
+    /// via the fair FIFO queue, and never clobbering `last_detect`).
+    ///
+    /// Returns `(anchored, ring_replaced)`.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn reconcile_steady_state<'a>(
+        &'a self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        mut releasable_flight: Option<CycleGateGuard<'a>>,
+        force_floor: bool,
+        floor_started: Instant,
+        rescopes: u64,
+        unlocked_vouched: bool,
+        waited: &mut Option<u64>,
+        told: &mut bool,
+        pause: &impl Fn() -> bool,
+    ) -> Result<(bool, bool), Box<ErrorBody>> {
+        let update_last_detect = releasable_flight.is_none();
+
+        if self.try_quiet_memo_advance(
+            ws_root,
+            registry,
+            cache,
+            &QuietAdvanceCtx {
+                force_floor,
+                floor_started,
+                rescopes,
+                unlocked_vouched,
+                update_last_detect,
+            },
+        ) {
+            return Ok((force_floor, false));
+        }
+
+        // Steady state: mint the frame COMPLETELY UNLOCKED (disk reads,
+        // retention, classification, armed hooks) before the flock, which then
+        // covers the publication alone. When the corpus moved on meanwhile,
+        // once more; the second time what the memo holds is numbered as it is,
+        // so edits that keep coming delay a frame by one round, not for good.
+        for last in [false, true] {
+            if pause() {
+                return Ok((false, false));
+            }
+            if last {
+                if let Some(flight) = releasable_flight.take() {
+                    // Drop `cycle_gate` before re-running `door_observation` so
+                    // a race retry on an unvouched feed never holds
+                    // `cycle_gate` across a floor sweep.
+                    drop(flight);
+                    let rescopes_r2 = self.state().watch.rescopes();
+                    registry
+                        .door_observation(&ws_root.0, cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+                        .map_err(|e| io_error_body(&e))?;
+                    if pause() {
+                        return Ok((false, false));
+                    }
+                    let Some(reacquired) = self.cycle_gate.lock_unless(pause) else {
+                        return Ok((false, false));
+                    };
+                    releasable_flight = Some(reacquired);
+                    if pause() || self.state().watch.root().is_none() {
+                        return Ok((false, false));
+                    }
+                    if !registry.is_published_prime_pair(&ws_root.0, self, cache) {
+                        let replaced = !registry.is_live_prime_ring(&ws_root.0, self);
+                        return Ok((false, replaced));
+                    }
+                    *told |= self.drain_counted(ws_root, None, false, Some(waited));
+                    if pause() {
+                        return Ok((false, false));
+                    }
+                    if self.try_quiet_memo_advance(
+                        ws_root,
+                        registry,
+                        cache,
+                        &QuietAdvanceCtx {
+                            force_floor: true,
+                            floor_started,
+                            rescopes: rescopes_r2,
+                            unlocked_vouched: true,
+                            update_last_detect: false,
+                        },
+                    ) {
+                        return Ok((true, false));
+                    }
+                } else if force_floor {
+                    let rescopes_r2 = self.state().watch.rescopes();
+                    registry
+                        .door_observation(&ws_root.0, cache, crate::registry::DOOR_COOKIE_TIMEOUT)
+                        .map_err(|e| io_error_body(&e))?;
+                    if self.try_quiet_memo_advance(
+                        ws_root,
+                        registry,
+                        cache,
+                        &QuietAdvanceCtx {
+                            force_floor: true,
+                            floor_started,
+                            rescopes: rescopes_r2,
+                            unlocked_vouched: true,
+                            update_last_detect: true,
+                        },
+                    ) {
+                        return Ok((true, false));
+                    }
+                } else {
+                    let rescopes_r2 = self.state().watch.rescopes();
+                    let vouched_r2 = match registry.door_observation_probe(
+                        &ws_root.0,
+                        cache,
+                        crate::registry::DOOR_COOKIE_TIMEOUT,
+                    ) {
+                        crate::registry::VouchedProbe::Vouched(_) => true,
+                        crate::registry::VouchedProbe::LookTimedOut => false,
+                        crate::registry::VouchedProbe::Unproven => break,
+                    };
+                    if self.try_quiet_memo_advance(
+                        ws_root,
+                        registry,
+                        cache,
+                        &QuietAdvanceCtx {
+                            force_floor: false,
+                            floor_started,
+                            rescopes: rescopes_r2,
+                            unlocked_vouched: vouched_r2,
+                            update_last_detect: true,
+                        },
+                    ) {
+                        return Ok((false, false));
+                    }
+                }
+            }
+            let seen = memo_observation(cache)?;
+            let step = self.state().watch.step(&seen);
+            let staged = match step {
+                None => None,
+                Some(step) => match wire_serve::watch::stage(ws_root, &step)? {
+                    Some(minted) => Some(Box::new((step, minted))),
+                    // Row B / R1 row 5: hold the baseline for one round when a
+                    // mover is mid-write; on the second round go on to the flock
+                    // with nothing staged so `settle_on` numbers what the memo
+                    // holds.
+                    None if !last => continue,
+                    None => None,
+                },
+            };
+            #[cfg(test)]
+            park(&self.pause_after_stage);
+            if pause() {
+                return Ok((false, false));
+            }
+            let work = Work::Tell { staged, last };
+            match self.cycle_locked(
+                ws_root,
+                registry,
+                cache,
+                force_floor,
+                floor_started,
+                update_last_detect,
+                work,
+                None,
+                pause,
+            )? {
+                Locked::Done {
+                    told: now,
+                    anchored,
+                    left,
+                } => {
+                    *told |= now;
+                    if pause() {
+                        return Ok((anchored, false));
+                    }
+                    *told |= self.drain_counted(ws_root, left, false, Some(waited));
+                    return Ok((anchored, false));
+                }
+                Locked::Raced(left) => {
+                    if pause() {
+                        return Ok((false, false));
+                    }
+                    *told |= self.drain_counted(ws_root, Some(left), false, Some(waited));
+                }
+                Locked::StalePair | Locked::PrimeRaced => {
+                    if update_last_detect {
+                        self.state().last_detect = Some(Instant::now());
+                    }
+                    let replaced = !registry.is_live_prime_ring(&ws_root.0, self);
+                    return Ok((false, replaced));
+                }
+            }
+        }
+        if update_last_detect {
+            self.state().last_detect = Some(Instant::now());
+        }
+        Ok((false, false))
+    }
+
+    fn try_quiet_memo_advance(
+        &self,
+        ws_root: &fs::WorkspaceRoot,
+        registry: &crate::Registry,
+        cache: &Arc<Mutex<fs::DomainCache>>,
+        ctx: &QuietAdvanceCtx,
+    ) -> bool {
+        let quiet_memo = {
+            if let Ok(mut guard) = registry.lock_published_memo(&ws_root.0, cache, None) {
+                let pair = guard
+                    .overlay_root()
+                    .and_then(|root| Ok((root, guard.overlay_scope()?.clone())))
+                    .ok();
+                let checked = guard.into_checked();
+                pair.map(|(root, scope)| (root, scope, checked))
+            } else {
+                None
+            }
+        };
+        if let Some((memo_root, memo_scope, checked)) = quiet_memo {
+            #[cfg(test)]
+            park(&self.pause_before_quiet_root_id_stamp);
+            let mut state = self.state();
+            if state.watch.stands_at(&memo_root.0, &memo_scope) {
+                #[cfg(unix)]
+                let root_matches =
+                    state.watch.root().is_none() || checked.matches_ring_root(state.root_id);
+                #[cfg(not(unix))]
+                let root_matches = true;
+                let can_adopt_quiet = !root_matches
+                    && checked.still_matches(&ws_root.0)
+                    && state.holes.is_empty()
+                    && !state.watch.has_debt();
+                if root_matches || can_adopt_quiet {
+                    #[cfg(unix)]
+                    if can_adopt_quiet {
+                        state.root_id = checked.root_id();
+                    }
+                    if ctx.update_last_detect {
+                        state.last_detect = Some(Instant::now());
+                    }
+                    if ctx.unlocked_vouched {
+                        state.watch.all_read(ctx.rescopes);
+                    }
+                    if ctx.force_floor {
+                        // A true floor pass found nothing — monotonically
+                        // anchor the §6.6 fallback clock.
+                        anchor_last_floor(&mut state, ctx.floor_started);
+                    }
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Establish baseline and return the settled `(root, tip seq)` — at
@@ -3132,6 +3738,7 @@ impl WorkspaceRing {
                 &cache,
                 force_floor,
                 floor_started,
+                true,
                 work,
                 Some(&mut wait_remaining),
                 pause,
@@ -3243,134 +3850,19 @@ impl WorkspaceRing {
         // adopt `checked.root_id()` atomically when holes/debt are empty, or
         // fall through to `cycle_locked(Work::Tell)` under `.meridian/write.lock`
         // when dead old-root holes/debt must be abandoned first.
-        let quiet_memo = {
-            if let Ok(mut guard) = registry.lock_published_memo(&ws_root.0, &cache, None) {
-                let pair = guard
-                    .overlay_root()
-                    .and_then(|root| Ok((root, guard.overlay_scope()?.clone())))
-                    .ok();
-                let checked = guard.into_checked();
-                pair.map(|(root, scope)| (root, scope, checked))
-            } else {
-                None
-            }
-        };
-        if let Some((memo_root, memo_scope, checked)) = quiet_memo {
-            #[cfg(test)]
-            park(&self.pause_before_quiet_root_id_stamp);
-            let mut state = self.state();
-            if state.watch.stands_at(&memo_root.0, &memo_scope) {
-                #[cfg(unix)]
-                let root_matches =
-                    state.watch.root().is_none() || checked.matches_ring_root(state.root_id);
-                #[cfg(not(unix))]
-                let root_matches = true;
-                let can_adopt_quiet = !root_matches
-                    && checked.still_matches(&ws_root.0)
-                    && state.holes.is_empty()
-                    && !state.watch.has_debt();
-                if root_matches || can_adopt_quiet {
-                    #[cfg(unix)]
-                    if can_adopt_quiet {
-                        state.root_id = checked.root_id();
-                    }
-                    let now = Instant::now();
-                    state.last_detect = Some(now);
-                    if unlocked_vouched {
-                        state.watch.all_read(rescopes);
-                    }
-                    if force_floor {
-                        // A true floor pass found nothing — anchor the §6.6
-                        // fallback clock.
-                        state.last_floor = Some(floor_started);
-                    }
-                    return Ok(told);
-                }
-            }
-        }
-
-        // Steady state: mint the frame COMPLETELY UNLOCKED (disk reads,
-        // retention, classification, armed hooks) before the flock, which then
-        // covers the publication alone. When the corpus moved on meanwhile,
-        // once more; the second time what the memo holds is numbered as it is,
-        // so edits that keep coming delay a frame by one round, not for good.
-        for last in [false, true] {
-            if pause() {
-                return Ok(told);
-            }
-            if last {
-                if force_floor {
-                    registry
-                        .door_observation(&ws_root.0, &cache, crate::registry::DOOR_COOKIE_TIMEOUT)
-                        .map_err(|e| io_error_body(&e))?;
-                } else if matches!(
-                    registry.door_observation_probe(
-                        &ws_root.0,
-                        &cache,
-                        crate::registry::DOOR_COOKIE_TIMEOUT,
-                    ),
-                    crate::registry::VouchedProbe::Unproven
-                ) {
-                    break;
-                }
-                if self.baseline_at_memo(&cache)? {
-                    if force_floor {
-                        self.state().last_floor = Some(floor_started);
-                    }
-                    break;
-                }
-            }
-            let seen = memo_observation(&cache)?;
-            let step = self.state().watch.step(&seen);
-            let staged = match step {
-                None => None,
-                Some(step) => match wire_serve::watch::stage(ws_root, &step)? {
-                    Some(minted) => Some(Box::new((step, minted))),
-                    // Row B / R1 row 5: hold the baseline for one round when a
-                    // mover is mid-write; on the second round go on to the flock
-                    // with nothing staged so `settle_on` numbers what the memo
-                    // holds.
-                    None if !last => continue,
-                    None => None,
-                },
-            };
-            #[cfg(test)]
-            park(&self.pause_after_stage);
-            if pause() {
-                return Ok(told);
-            }
-            let work = Work::Tell { staged, last };
-            match self.cycle_locked(
-                ws_root,
-                registry,
-                &cache,
-                force_floor,
-                floor_started,
-                work,
-                None,
-                pause,
-            )? {
-                Locked::Done { told: now, left } => {
-                    told |= now;
-                    if pause() {
-                        return Ok(told);
-                    }
-                    told |= self.drain_counted(ws_root, left, false, Some(&mut waited));
-                    return Ok(told);
-                }
-                Locked::Raced(left) => {
-                    if pause() {
-                        return Ok(told);
-                    }
-                    told |= self.drain_counted(ws_root, Some(left), false, Some(&mut waited));
-                }
-                Locked::StalePair | Locked::PrimeRaced => {
-                    self.state().last_detect = Some(Instant::now());
-                    return Ok(told);
-                }
-            }
-        }
-        self.state().last_detect = Some(Instant::now());
+        let _ = self.reconcile_steady_state(
+            ws_root,
+            registry,
+            &cache,
+            None,
+            force_floor,
+            floor_started,
+            rescopes,
+            unlocked_vouched,
+            &mut waited,
+            &mut told,
+            pause,
+        )?;
         Ok(told)
     }
 
@@ -3819,18 +4311,6 @@ impl WorkspaceRing {
         }
     }
 
-    /// Does the baseline stand on the memo's root and scope as they are now?
-    /// The memo is read and released before the state lock.
-    fn baseline_at_memo(&self, cache: &Mutex<fs::DomainCache>) -> Result<bool, Box<ErrorBody>> {
-        let (root, scope) = {
-            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            let root = memo.overlay_root().map_err(|e| io_error_body(&e))?;
-            let scope = memo.overlay_scope().map_err(|e| io_error_body(&e))?;
-            (root, scope.clone())
-        };
-        Ok(self.state().watch.stands_at(&root.0, &scope))
-    }
-
     fn baseline_at_memo_within(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -3883,6 +4363,7 @@ impl WorkspaceRing {
         cache: &Arc<Mutex<fs::DomainCache>>,
         force_floor: bool,
         floor_started: Instant,
+        update_last_detect: bool,
         work: Work,
         prime_wait_remaining: Option<&mut Duration>,
         pause: &impl Fn() -> bool,
@@ -3907,6 +4388,7 @@ impl WorkspaceRing {
         // that numbers the same change.
         let unpublished = |work: Work| Locked::Done {
             told: false,
+            anchored: false,
             left: match work {
                 Work::Tell { staged, .. } => staged,
                 Work::Prime { .. } => None,
@@ -3946,7 +4428,7 @@ impl WorkspaceRing {
                 if priming {
                     let _ = registry.retire_if_published_root_invalid(&ws_root.0);
                 }
-                if full {
+                if full && update_last_detect {
                     self.state().last_detect = Some(Instant::now());
                 }
                 return Ok(unpublished(work));
@@ -3975,15 +4457,19 @@ impl WorkspaceRing {
         let vouched = matches!(probe, crate::registry::VouchedProbe::Vouched(_));
         let publishable = vouched || matches!(probe, crate::registry::VouchedProbe::LookTimedOut);
         if !full && !publishable {
-            self.state().last_detect = Some(Instant::now());
+            if update_last_detect {
+                self.state().last_detect = Some(Instant::now());
+            }
             drop(write_lock);
             return Ok(unpublished(work));
         }
         #[cfg(test)]
         park(&self.pause_after_detect_observation);
 
-        let converged = |state: &mut RingState, root: &Root, scope: &fs::domain::Scope| {
-            state.last_detect = Some(Instant::now());
+        let converged = |state: &mut RingState, root: &Root, scope: &fs::domain::Scope| -> bool {
+            if update_last_detect {
+                state.last_detect = Some(Instant::now());
+            }
             // Only clear `watch.unread` when disk currency was actually vouched
             // under the flock, and only anchor `last_floor` when the baseline
             // stands on the observation (never when a race held it behind).
@@ -3993,9 +4479,11 @@ impl WorkspaceRing {
                     state.watch.all_read(rescopes);
                 }
                 if full {
-                    state.last_floor = Some(floor_started);
+                    anchor_last_floor(state, floor_started);
+                    return true;
                 }
             }
+            false
         };
 
         let (staged, last, tell_checked) = match work {
@@ -4053,8 +4541,12 @@ impl WorkspaceRing {
                     return Ok(Locked::PrimeRaced);
                 }
                 let told = !primed && self.reconcile_seen(ws_root, &seen, &checked)?;
-                converged(&mut self.state(), &seen.root, &seen.scope);
-                return Ok(Locked::Done { told, left: None });
+                let anchored = converged(&mut self.state(), &seen.root, &seen.scope);
+                return Ok(Locked::Done {
+                    told,
+                    anchored,
+                    left: None,
+                });
             }
             Work::Tell { staged, last } => {
                 if !registry.is_published_prime_pair(&ws_root.0, self, cache) {
@@ -4122,19 +4614,20 @@ impl WorkspaceRing {
                         {
                             state.root_id = staged_checked.root_id();
                         }
-                        converged(&mut state, step.root_after(), step.scope());
-                        Ok(retired)
+                        let anchored = converged(&mut state, step.root_after(), step.scope());
+                        Ok((retired, anchored))
                     } else {
                         Err(staged)
                     }
                 };
                 match published {
-                    Ok(retired) => {
+                    Ok((retired, anchored)) => {
                         // Bodies are released with no lock held.
                         drop(write_lock);
                         drop(retired);
                         return Ok(Locked::Done {
                             told: true,
+                            anchored,
                             left: None,
                         });
                     }
@@ -4181,10 +4674,14 @@ impl WorkspaceRing {
             drop(write_lock);
             return Ok(Locked::StalePair);
         };
-        converged(&mut self.state(), &seen.root, &seen.scope);
+        let anchored = converged(&mut self.state(), &seen.root, &seen.scope);
         drop(write_lock);
         drop(released);
-        Ok(Locked::Done { told, left })
+        Ok(Locked::Done {
+            told,
+            anchored,
+            left,
+        })
     }
 
     /// Test seam: arm the one-shot pause after the next write door's
@@ -6026,6 +6523,7 @@ enum DrainOutcome {
 enum Locked {
     Done {
         told: bool,
+        anchored: bool,
         left: Option<Staged>,
     },
     /// The corpus or the watch root moved past what was staged.
@@ -7494,6 +7992,148 @@ mod tests {
         );
         assert_eq!(det_busy, 0, "spurious det WorkspaceBusy in lock_current");
         assert_eq!(live_busy, 0, "spurious live WorkspaceBusy in lock_current");
+    }
+
+    /// PR #790 R1 P1 #3: `run_floor_pass_unless` publishes outside edits on an
+    /// unvouched/unordered feed (where `detect_ordinary_unless` bails on
+    /// `Unproven`) through the shared `reconcile_steady_state` helper and
+    /// anchors `last_floor` without clobbering `last_detect`.
+    #[test]
+    fn run_floor_pass_publishes_on_unvouched_feed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n\nv0\n")]);
+        let reg = registry_in(tmp.path());
+        // Force unordered/unvouched feed so ordinary detection bails on `Unproven`.
+        reg.stream_ordered.store(false, Ordering::Relaxed);
+        let ring = reg.ring(&ws.0);
+        let _sub = ring.subscribe();
+        let (_, seq0) = ring.prime(&ws, &reg).expect("prime succeeds");
+
+        write(&ws.0, "b.md", "# B\n\nunvouched floor edit\n");
+        ring.expire_detect_clocks_for_test();
+
+        // Ordinary non-floor detection must bail on an unvouched feed.
+        let ordinary_told = ring
+            .detect_ordinary_unless(&ws, &reg, || false)
+            .expect("ordinary detect returns Ok(false) on unvouched feed");
+        assert!(
+            !ordinary_told,
+            "ordinary detect must not publish on unvouched feed"
+        );
+        assert_eq!(ring.seq(), seq0);
+
+        let detect_before = ring.state().last_detect;
+        let outcome = ring
+            .run_floor_pass_unless(&ws, &reg, || false)
+            .expect("floor pass succeeds on unvouched feed");
+        assert_eq!(
+            outcome,
+            FloorPassOutcome::Ran {
+                told: true,
+                anchored: true
+            }
+        );
+        assert!(!ring.floor_due(), "floor pass must anchor last_floor");
+        assert_eq!(
+            ring.state().last_detect,
+            detect_before,
+            "mrd-backstop must not clobber last_detect"
+        );
+        let frames = ring.frames_after(seq0);
+        assert_eq!(frames.len(), 1, "expected 1 frame: {frames:?}");
+        assert!(
+            frames[0]
+                .delta
+                .files
+                .iter()
+                .any(|f| f.path.0.as_str() == "b.md"),
+            "expected b.md in unvouched floor frame: {:?}",
+            frames[0]
+        );
+    }
+
+    /// PR #790 R1 P1 #3: when round 1 of `run_floor_pass_unless` races a
+    /// concurrent edit at `pause_after_stage` (`Locked::Raced`), round 2 drops
+    /// `cycle_gate`, re-runs `door_observation`, re-acquires `cycle_gate`,
+    /// drains open places, publishes cleanly, and anchors `last_floor`.
+    #[test]
+    fn run_floor_pass_retries_raced_stage_and_drains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n\nv0\n")]);
+        let reg = Arc::new(registry_in(tmp.path()));
+        reg.stream_ordered.store(false, Ordering::Relaxed);
+        let ring = reg.ring(&ws.0);
+        let _sub = ring.subscribe();
+        let (_, seq0) = ring.prime(&ws, &reg).expect("prime succeeds");
+
+        write(&ws.0, "first.md", "# First\n\nv1\n");
+        ring.expire_detect_clocks_for_test();
+
+        let (staged_tx, staged_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        *ring.pause_after_stage.lock().unwrap() = Some((staged_tx, resume_rx));
+
+        let ws_bg = ws.clone();
+        let reg_bg = Arc::clone(&reg);
+        let ring_bg = Arc::clone(&ring);
+        let runner =
+            std::thread::spawn(move || ring_bg.run_floor_pass_unless(&ws_bg, &reg_bg, || false));
+
+        staged_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("round 1 must park at pause_after_stage");
+
+        // Mutate disk and observe into memo while round 1 is parked so round 1
+        // returns `Locked::Raced` and enters round 2 (`last == true`).
+        write(&ws.0, "second.md", "# Second\n\nraced\n");
+        let cache = reg.domain_cache(&ws.0);
+        reg.door_observation(&ws.0, &cache, Duration::from_secs(2))
+            .expect("door_observation records raced edit into memo");
+
+        let _ = resume_tx.send(());
+        let outcome = runner
+            .join()
+            .unwrap()
+            .expect("round 2 must recover from Locked::Raced");
+        assert_eq!(
+            outcome,
+            FloorPassOutcome::Ran {
+                told: true,
+                anchored: true
+            }
+        );
+        assert!(!ring.floor_due(), "round 2 must anchor last_floor");
+        let frames = ring.frames_after(seq0);
+        let paths: Vec<&str> = frames
+            .iter()
+            .flat_map(|f| f.delta.files.iter().map(|d| d.path.0.as_str()))
+            .collect();
+        assert!(
+            paths.contains(&"first.md") && paths.contains(&"second.md"),
+            "both first.md and raced second.md must publish: {paths:?}"
+        );
+    }
+
+    /// PR #790 R1 P3 / Astra #8: `anchor_last_floor` is monotonic — an older
+    /// background floor pass never moves a newer `last_floor` stamp backwards.
+    #[test]
+    fn anchor_last_floor_never_regresses_newer_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n")]);
+        let ring = WorkspaceRing::new(&ws);
+        let older = Instant::now();
+        let newer = older + Duration::from_secs(10);
+        {
+            let mut state = ring.state();
+            anchor_last_floor(&mut state, newer);
+            assert_eq!(state.last_floor, Some(newer));
+            anchor_last_floor(&mut state, older);
+            assert_eq!(
+                state.last_floor,
+                Some(newer),
+                "older floor_started must not regress a newer last_floor stamp"
+            );
+        }
     }
 }
 
