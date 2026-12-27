@@ -2685,6 +2685,7 @@ impl Drop for TicketGuard<'_> {
 /// Required settings are checked at append entry without excluding queries.
 #[derive(Default)]
 struct InstancePolicy {
+    file: PathBuf,
     retired: AtomicBool,
     reaper_spawned: AtomicBool,
     retirement: Mutex<Option<RetirementInfo>>,
@@ -2729,6 +2730,32 @@ fn required_writer_setting(name: &str) -> bool {
 }
 
 impl InstancePolicy {
+    fn new(file: PathBuf) -> Self {
+        Self {
+            file,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn read_peer_pid(&self, id: u64) -> Option<u32> {
+        self.reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .and_then(|r| r.peer_pid)
+    }
+
+    pub(super) fn log_failed_sql(&self, read_id: u64, qhash: &str, error: &str) {
+        let peer_pid = self
+            .read_peer_pid(read_id)
+            .map_or_else(|| "none".to_owned(), |p| p.to_string());
+        let first_line = error.lines().next().unwrap_or("").trim();
+        timing::say!(
+            "sql-cache: query failed file={} query_hash={qhash} peer_pid={peer_pid} error={first_line:?}",
+            self.file.display(),
+        );
+    }
+
     fn is_retired(&self) -> bool {
         self.retired.load(Ordering::Acquire)
     }
@@ -4097,7 +4124,7 @@ impl SqlStore {
         max_threads: Option<u64>,
         dirty: bool,
     ) -> Result<SqlStore, ViewError> {
-        let policy = Arc::default();
+        let policy = Arc::new(InstancePolicy::new(file.to_path_buf()));
         let fencer = SqlFencer::new(&policy);
         let store = SqlStore {
             conn,
@@ -6094,7 +6121,8 @@ impl SqlRead {
         gone: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<Result<(Vec<ColMeta>, Vec<Vec<Json>>), String>, ViewError> {
         self.policy.check()?;
-        self.policy.set_read_query(self.read_id, query_hash(sql));
+        let qhash = query_hash(sql);
+        self.policy.set_read_query(self.read_id, qhash.clone());
         let conn = self
             .conn
             .as_ref()
@@ -6141,6 +6169,9 @@ impl SqlRead {
                         .check()
                         .expect_err("retired policy always refuses"));
                 }
+                if let Err(ref msg) = out {
+                    self.policy.log_failed_sql(self.read_id, &qhash, msg);
+                }
                 let restored = InstancePolicy::restore_read(&self.policy, conn);
                 rolled_back?;
                 restored?;
@@ -6157,6 +6188,9 @@ impl SqlRead {
                 .policy
                 .check()
                 .expect_err("retired policy always refuses"));
+        }
+        if let Err(ref msg) = result {
+            self.policy.log_failed_sql(self.read_id, &qhash, msg);
         }
         let restored = InstancePolicy::restore_read(&self.policy, conn);
         rolled_back?;

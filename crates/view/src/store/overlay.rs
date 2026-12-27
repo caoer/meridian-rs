@@ -615,7 +615,9 @@ impl SqlRead {
     fn overlay_over(&self, conn: Connection) -> Result<SqlOverlay, ViewError> {
         let settings = settings_snapshot(&conn)?;
         let interrupt = conn.interrupt_handle();
-        let read_id = self.policy.register_read(&interrupt, None);
+        let read_id = self
+            .policy
+            .register_read(&interrupt, self.policy.read_peer_pid(self.read_id));
         let overlay = SqlOverlay {
             conn: Some(conn),
             read_id,
@@ -683,7 +685,8 @@ impl SqlOverlay {
         run: impl FnOnce(&Connection, &str) -> Result<T, String>,
     ) -> Result<Result<T, String>, ViewError> {
         self.policy.check()?;
-        self.policy.set_read_query(self.read_id, query_hash(sql));
+        let qhash = query_hash(sql);
+        self.policy.set_read_query(self.read_id, qhash.clone());
         let stop = || self.policy.is_retired() || gone();
         let Some(conn) = self.conn.as_ref() else {
             return Err(policy_error("sql overlay connection already closed"));
@@ -736,7 +739,9 @@ impl SqlOverlay {
                 ));
             }
             Err(ReadGateAbort::Interrupted) => {
-                return Ok(Err("Interrupt Error: Interrupted!".to_owned()));
+                let err = "Interrupt Error: Interrupted!".to_owned();
+                self.policy.log_failed_sql(self.read_id, &qhash, &err);
+                return Ok(Err(err));
             }
         };
 
@@ -752,6 +757,9 @@ impl SqlOverlay {
                 .policy
                 .check()
                 .expect_err("retired policy always refuses"));
+        }
+        if let Err(ref msg) = out {
+            self.policy.log_failed_sql(self.read_id, &qhash, msg);
         }
         InstancePolicy::restore_read(&self.policy, conn)?;
         let unmoved = settings_snapshot(conn).is_ok_and(|now| now == self.settings);
