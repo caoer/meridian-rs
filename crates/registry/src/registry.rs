@@ -9654,6 +9654,7 @@ impl Registry {
         {
             let drift = audit_leaves.leaf_delta(&engine.leaves);
             if !drift.is_empty() {
+                fs::caller::check()?;
                 self.leaf_delta_audit_mismatches
                     .fetch_add(1, Ordering::Relaxed);
                 timing::say!(
@@ -9679,12 +9680,15 @@ impl Registry {
         };
         #[cfg(test)]
         park_at(&self.pause_in_backstop, workspace);
+        fs::caller::check()?;
         if !fs::domain::Scope::load(&root).is_ok_and(|scope| scope == *snapshot.scope()) {
+            fs::caller::check()?;
             feed.rescan(feed::RescanCause::VouchFailure);
             return Ok(0);
         }
         let movers = fs::backstop_movers(&root, &snapshot)?;
         if !movers.is_empty() {
+            fs::caller::check()?;
             feed.note_dirty(movers.iter().map(PathBuf::as_path));
         }
         Ok(movers.len())
@@ -10137,6 +10141,9 @@ impl Registry {
         doubt_on_timeout: bool,
     ) -> (io::Result<model::MerkleRoot>, Duration) {
         let mut queueing_wait = Duration::ZERO;
+        if let Err(e) = fs::caller::check() {
+            return (Err(e), queueing_wait);
+        }
         // Timed from entry, exactly one stopped, the floor's name refined at
         // the branch that decides — see `currency_refresh`.
         let vouched_span = timing::phase("door.vouched");
@@ -10208,6 +10215,11 @@ impl Registry {
                 queueing_wait = queueing_wait.saturating_add(cookie_started.elapsed());
                 res
             };
+            if let Err(e) = fs::caller::check() {
+                let (_, refused) = FloorTrigger::Collapse.door();
+                floor_span.stop_as(refused);
+                return (Err(e), queueing_wait);
+            }
             // The door's SECOND bounded wait (card
             // `engine-splice-timeout-hits-rotation-seals`). It gets its own full
             // `timeout` rather than the cookie's remainder: a barrier that spent

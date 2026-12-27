@@ -448,6 +448,11 @@ impl Succession {
             .wait_timeout_while(live, bound, |live| live.pushing > 0);
     }
 
+    /// Is a handover currently preparing or draining this daemon?
+    pub(crate) fn granting(&self) -> bool {
+        self.granting.load(Ordering::SeqCst)
+    }
+
     /// Is a handover draining this daemon?
     pub(crate) fn quiescing(&self) -> bool {
         self.quiesce.load(Ordering::SeqCst)

@@ -2462,9 +2462,14 @@ member's bytes per external batch — measured ~1/s under foreign writes.
   second round it goes on to the flock and numbers what the memo holds, as a
   write door does (even with nothing staged if a mover is still mid-write), so
   outside edits that keep coming delay a frame by one round, never for good.
-  During a floor pass, `WorkspaceRing::cycle` also drains open places between
-  the unlocked `backstop` and `door_observation` passes and after
-  `door_observation`, counting at most one off-disk wait per cycle per hole.
+  During a synchronous `WorkspaceRing::cycle` floor pass, `cycle` drains open
+  places between the unlocked `backstop` and `door_observation` passes and after
+  `door_observation`, counting at most one off-disk wait per cycle per hole. On
+  the daemon path, `mrd-backstop` runs `backstop` and `door_observation` off
+  `cycle_gate` so `mrd-detect` can drain open places and publish ordinary edits
+  independently while the walk is in flight, and `mrd-backstop` drains open
+  places upon acquiring `cycle_gate` (and again after re-acquiring on a round-2
+  retry).
 - A write door's settle step (`WorkspaceRing::settle`) brings the watch root onto
   the memo before the commit's bytes land. It classifies movers in `O(moved)`
   via `DomainCache::root_moves_plan` (`WatchState::step_moved`) without cloning
@@ -2674,20 +2679,37 @@ member's bytes per external batch — measured ~1/s under foreign writes.
 - Priming waits for the flock, holding its snapshot, for at most
   `PRIME_FLOCK_BUDGET` (3 s: with the 2 s door cookie budget it leaves half of
   a client's 10 s deadline for the snapshot and the observation). Ordinary and
-  backstop cycles keep the non-blocking try: a subscriber thread never blocks
-  on an unrelated writer in steady state, nor does it run `WorkspaceRing::detect`
-  synchronously on its socket delivery loop. One per-ring background detect
-  worker drives `detect_unless` while the ring has live subscribers, leaving
-  each `push_loop` dedicated to draining `frames_for`, checking peer liveness
-  and idle deadlines, and flushing frames to the socket so committed `put`
-  deltas deliver without waiting for a `DETECT_FLOOR_CADENCE` backstop pass.
-  The detect worker installs a per-pass `fs::caller::watch` around each
-  `detect_unless` invocation against daemon shutdown, handover quiesce, and
-  `!has_subscribers()` (so an abandoned handover never latches `Gone::Stopping`
-  across `resume_all`, unlocked `backstop_movers` walks abort promptly, and an
-  unsubscribed worker exits without acquiring `.meridian/write.lock`), exits
-  when `has_subscribers()` drops to zero, and is drained boundedly by daemon
-  teardown. A flock still held at the budget
+  backstop cycles keep the non-blocking publication try on `.meridian/write.lock`
+  (aside from the bounded late-hole wait during `drain_counted` when an unfed
+  hole awaits a concurrent writer): a subscriber thread never blocks on an
+  unrelated writer in steady state, nor does it run `WorkspaceRing::detect`
+  synchronously on its socket delivery loop. Two per-ring background workers
+  run while the ring has live subscribers, leaving each `push_loop` dedicated
+  to draining `frames_for`, checking peer liveness and idle deadlines, and
+  flushing frames to the socket:
+  - `mrd-detect` drives ordinary non-floor detection (`detect_ordinary_unless`,
+    every `DETECT_CADENCE`), so on an ordered, vouched feed outside edits
+    applied to the resident memo are staged and published without waiting for a
+    `DETECT_FLOOR_CADENCE` backstop walk or unlocked floor sweep (while an
+    unvouched or unordered feed falls through to `mrd-backstop`'s floor pass).
+  - `mrd-backstop` drives the `DETECT_FLOOR_CADENCE` (30 s) floor pass
+    (`run_floor_pass_unless`, paced by `WalkPace` / `next_walk_at` at <= 50%
+    duty cycle and independent of `last_detect`), holding `Succession::background_pass()` for the
+    pass so handover preparation drains active walks before `flush_detect` and
+    `grant: true`. It runs `Registry::backstop` (`fs::backstop_movers`) and
+    `Registry::door_observation` off `cycle_gate`, then joins `cycle_gate`'s
+    fair FIFO queue for the post-observation reconcile (shared with
+    `cycle_inner`) and monotonic floor-clock anchoring. Unanchored or errored
+    retries back off exponentially with jitter up to `DETECT_FLOOR_CADENCE`,
+    and a `RingReplaced` outcome exits `mrd-backstop` immediately.
+  Both workers install a per-pass `fs::caller::watch_flag` around each pass
+  against daemon shutdown, handover `quiescing()`/`handed()` (and `granting()`
+  on `mrd-backstop`), and `!has_subscribers()` (so an abandoned handover never
+  latches `Gone::Stopping` across `resume_all`, unlocked `backstop_movers`
+  walks abort promptly between directories/files without touching `feed` or
+  `.meridian/cookies`, and unsubscribed workers exit without acquiring
+  `.meridian/write.lock`), exit when `has_subscribers()` drops to zero, and are
+  drained boundedly by daemon teardown. A flock still held at the budget
   refuses the `sub` `workspace_busy` and leaves the watch unprimed; the
   engine never acks a root it did not observe under the flock, and folds no
   corpus under the ring's state lock, which every writer's ring advance takes.

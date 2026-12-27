@@ -2159,6 +2159,9 @@ impl WorkspaceFeed {
         serial: u64,
         rearm_budget: Duration,
     ) -> Result<(), BarrierAttempt> {
+        if fs::caller::check().is_err() {
+            return Err(BarrierAttempt::Unproven);
+        }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = rearm_budget;
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2183,6 +2186,9 @@ impl WorkspaceFeed {
         let _ = created;
         #[cfg(test)]
         run_before_sentinel_write(serial);
+        if fs::caller::check().is_err() {
+            return Err(BarrierAttempt::Unproven);
+        }
         std::fs::write(sentinel, serial.to_string()).map_err(|_| BarrierAttempt::Unproven)
     }
 

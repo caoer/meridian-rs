@@ -2492,7 +2492,11 @@ impl RunningServer {
         // before closing their sockets and ending this process.
         if handed {
             self.succession.drain_pushing(Duration::from_secs(2));
-            let _ = self.detect_workers.drain(Duration::from_secs(2));
+            if !self.detect_workers.drain(Duration::from_secs(2)) {
+                timing::say!(
+                    "registry: post-handover shutdown while a detect worker is still in flight"
+                );
+            }
             return;
         }
         if !self.detect_workers.drain(self.drain_cold_builds) {
@@ -2794,8 +2798,8 @@ impl DetectWorkers {
     }
 }
 
-/// Ensures the per-ring background detect worker slot and active count are
-/// released on normal exit or panic.
+/// Ensures the per-ring background ordinary-detect worker slot and active
+/// count are released on normal exit or panic.
 struct DetectWorkerGuard {
     ring: Arc<crate::ring::WorkspaceRing>,
     workers: Arc<DetectWorkers>,
@@ -2808,10 +2812,26 @@ impl Drop for DetectWorkerGuard {
     }
 }
 
-/// Ensure one background detect worker is running for `ring` while it has live
-/// subscribers. Keeps `DETECT_FLOOR_CADENCE` backstop passes and external-edit
-/// detection off `push_loop`'s delivery thread so committed frames flush without
-/// waiting on a floor walk.
+/// Ensures the per-ring background floor/backstop worker slot and active count
+/// are released on normal exit or panic.
+struct BackstopWorkerGuard {
+    ring: Arc<crate::ring::WorkspaceRing>,
+    workers: Arc<DetectWorkers>,
+}
+
+impl Drop for BackstopWorkerGuard {
+    fn drop(&mut self) {
+        self.ring.release_backstop_worker();
+        self.workers.leave();
+    }
+}
+
+/// Ensure both per-ring background workers (`mrd-detect` for ordinary 250 ms
+/// external-edit detection and `mrd-backstop` for the 30 s
+/// `DETECT_FLOOR_CADENCE` backstop walk) are running while `ring` has live
+/// subscribers. Keeps committed-frame delivery on `push_loop` and ordinary
+/// external-edit detection on `mrd-detect` free of `fs::backstop_movers`
+/// stalls.
 fn ensure_detect_worker(
     ws_root: &fs::WorkspaceRoot,
     ring: &Arc<crate::ring::WorkspaceRing>,
@@ -2820,7 +2840,39 @@ fn ensure_detect_worker(
     succession: &Arc<Succession>,
     detect_workers: &Arc<DetectWorkers>,
 ) {
-    if ring.is_detect_worker_running() || shutdown.load(Ordering::SeqCst) || succession.handed() {
+    if shutdown.load(Ordering::SeqCst) || succession.handed() {
+        return;
+    }
+    ensure_ordinary_detect_worker(
+        ws_root,
+        ring,
+        registry,
+        shutdown,
+        succession,
+        detect_workers,
+    );
+    ensure_backstop_worker(
+        ws_root,
+        ring,
+        registry,
+        shutdown,
+        succession,
+        detect_workers,
+    );
+}
+
+fn ensure_ordinary_detect_worker(
+    ws_root: &fs::WorkspaceRoot,
+    ring: &Arc<crate::ring::WorkspaceRing>,
+    registry: &Arc<Registry>,
+    shutdown: &Arc<AtomicBool>,
+    succession: &Arc<Succession>,
+    detect_workers: &Arc<DetectWorkers>,
+) {
+    if ring.is_ordinary_detect_worker_running()
+        || shutdown.load(Ordering::SeqCst)
+        || succession.handed()
+    {
         return;
     }
     if !ring.try_claim_detect_worker() {
@@ -2851,26 +2903,31 @@ fn ensure_detect_worker(
                     break;
                 }
                 if !worker_succession.quiescing() {
-                    // Per-pass `caller::watch` so an abandoned handover's
+                    // Per-pass `caller::watch_flag` so an abandoned handover's
                     // `quiescing()` never latches `Gone::Stopping` across
                     // `resume_all` (PR #715 R1 P1 #1), and disconnecting the
-                    // last subscriber aborts an in-flight floor pass promptly
+                    // last subscriber aborts an in-flight pass promptly
                     // without acquiring `.meridian/write.lock` (P1 #2).
                     let stopping = Arc::clone(&worker_shutdown);
                     let quiescing = Arc::clone(&worker_succession);
                     let ring_watch = Arc::clone(&worker_ring);
-                    let _watch = fs::caller::watch(move || {
+                    let _watch = fs::caller::watch_flag(move || {
                         (stopping.load(Ordering::SeqCst)
                             || quiescing.quiescing()
+                            || quiescing.handed()
                             || !ring_watch.has_subscribers())
                         .then_some(fs::caller::Gone::Stopping)
                     });
-                    if let Err(e) = worker_ring.detect_unless(&worker_ws, &worker_reg, || {
-                        worker_shutdown.load(Ordering::SeqCst)
-                            || worker_succession.quiescing()
-                            || !worker_ring.has_subscribers()
-                    }) && !worker_shutdown.load(Ordering::SeqCst)
+                    if let Err(e) =
+                        worker_ring.detect_ordinary_unless(&worker_ws, &worker_reg, || {
+                            worker_shutdown.load(Ordering::SeqCst)
+                                || worker_succession.quiescing()
+                                || worker_succession.handed()
+                                || !worker_ring.has_subscribers()
+                        })
+                        && !worker_shutdown.load(Ordering::SeqCst)
                         && !worker_succession.quiescing()
+                        && !worker_succession.handed()
                         && worker_ring.has_subscribers()
                     {
                         timing::say!(
@@ -2898,6 +2955,165 @@ fn ensure_detect_worker(
             ws_root.0.display()
         );
         ring.release_detect_worker();
+        detect_workers.leave();
+    }
+}
+
+/// Bounded exponential backoff with lightweight jitter for unanchored or
+/// errored `mrd-backstop` retries: 250 ms, 500 ms, 1 s, 2 s, 4 s, 8 s, 16 s,
+/// capped at `DETECT_FLOOR_CADENCE` (30 s), plus up to +25% jitter.
+fn backstop_retry_backoff(streak: u32, jitter_seed: u64) -> Duration {
+    let base_ms = u64::try_from(crate::ring::DETECT_CADENCE.as_millis()).unwrap_or(250);
+    let cap_ms = u64::try_from(crate::ring::DETECT_FLOOR_CADENCE.as_millis()).unwrap_or(30_000);
+    let exp_ms = base_ms.saturating_mul(1u64 << streak.min(7)).min(cap_ms);
+    let jitter_span = (exp_ms / 4).max(1);
+    let mut z = jitter_seed.wrapping_add(u64::from(streak).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let jitter_ms = z % jitter_span;
+    Duration::from_millis(exp_ms.saturating_add(jitter_ms).min(cap_ms))
+}
+
+fn next_backstop_retry_sleep(streak: &mut u32) -> Duration {
+    let seed = u64::from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos()),
+    );
+    let delay = backstop_retry_backoff(*streak, seed);
+    *streak = streak.saturating_add(1);
+    delay
+}
+
+fn run_backstop_worker_loop(
+    worker_ws: &fs::WorkspaceRoot,
+    worker_ring: &Arc<crate::ring::WorkspaceRing>,
+    worker_reg: &Arc<Registry>,
+    worker_shutdown: &Arc<AtomicBool>,
+    worker_succession: &Arc<Succession>,
+    worker_pool: &Arc<DetectWorkers>,
+) {
+    let mut retry_streak: u32 = 0;
+    loop {
+        let stop_worker = || {
+            worker_shutdown.load(Ordering::SeqCst)
+                || worker_succession.handed()
+                || !worker_ring.has_subscribers()
+        };
+        if stop_worker() {
+            break;
+        }
+        let mut sleep_for = PUSH_TICK;
+        if worker_ring.floor_due()
+            && !worker_succession.granting()
+            && !worker_succession.quiescing()
+        {
+            // Take `Succession::background_pass()` for the floor pass so
+            // handover `prepare_unquiesced` drains active backstop walks before
+            // `flush_detect` / `grant: true`, and a committed handover
+            // permanently keeps new passes out.
+            if let Some(_bg) = worker_succession.background_pass() {
+                let stopping = Arc::clone(worker_shutdown);
+                let succ = Arc::clone(worker_succession);
+                let ring_watch = Arc::clone(worker_ring);
+                let _watch = fs::caller::watch_flag(move || {
+                    (stopping.load(Ordering::SeqCst)
+                        || succ.granting()
+                        || succ.quiescing()
+                        || succ.handed()
+                        || !ring_watch.has_subscribers())
+                    .then_some(fs::caller::Gone::Stopping)
+                });
+                let paused = || {
+                    stop_worker() || worker_succession.granting() || worker_succession.quiescing()
+                };
+                match worker_ring.run_floor_pass_unless(worker_ws, worker_reg, paused) {
+                    Ok(crate::ring::FloorPassOutcome::RingReplaced) => break,
+                    Ok(crate::ring::FloorPassOutcome::Ran { anchored: true, .. }) => {
+                        retry_streak = 0;
+                    }
+                    Ok(crate::ring::FloorPassOutcome::Skipped) => {
+                        if !paused() && worker_ring.floor_due() {
+                            sleep_for = next_backstop_retry_sleep(&mut retry_streak);
+                        } else if !worker_ring.floor_due() {
+                            retry_streak = 0;
+                        }
+                    }
+                    Ok(crate::ring::FloorPassOutcome::Ran {
+                        anchored: false, ..
+                    }) => {
+                        if !paused() {
+                            sleep_for = next_backstop_retry_sleep(&mut retry_streak);
+                        }
+                    }
+                    Err(e) => {
+                        if !paused() {
+                            timing::say!(
+                                "registry: watch backstop ({}): {e:?}",
+                                worker_ws.0.display()
+                            );
+                            sleep_for = next_backstop_retry_sleep(&mut retry_streak);
+                        }
+                    }
+                }
+            }
+        } else if !worker_ring.floor_due() {
+            retry_streak = 0;
+        }
+        if stop_worker() {
+            break;
+        }
+        worker_pool.sleep_unless(sleep_for, stop_worker);
+    }
+}
+
+fn ensure_backstop_worker(
+    ws_root: &fs::WorkspaceRoot,
+    ring: &Arc<crate::ring::WorkspaceRing>,
+    registry: &Arc<Registry>,
+    shutdown: &Arc<AtomicBool>,
+    succession: &Arc<Succession>,
+    detect_workers: &Arc<DetectWorkers>,
+) {
+    if ring.is_backstop_worker_running() || shutdown.load(Ordering::SeqCst) || succession.handed() {
+        return;
+    }
+    if !ring.try_claim_backstop_worker() {
+        return;
+    }
+    if !detect_workers.try_enter() {
+        ring.release_backstop_worker();
+        return;
+    }
+    let worker_ws = ws_root.clone();
+    let worker_ring = Arc::clone(ring);
+    let worker_reg = Arc::clone(registry);
+    let worker_shutdown = Arc::clone(shutdown);
+    let worker_succession = Arc::clone(succession);
+    let worker_pool = Arc::clone(detect_workers);
+    let spawn = thread::Builder::new()
+        .name("mrd-backstop".to_owned())
+        .spawn(move || {
+            let _guard = BackstopWorkerGuard {
+                ring: Arc::clone(&worker_ring),
+                workers: Arc::clone(&worker_pool),
+            };
+            run_backstop_worker_loop(
+                &worker_ws,
+                &worker_ring,
+                &worker_reg,
+                &worker_shutdown,
+                &worker_succession,
+                &worker_pool,
+            );
+        });
+    if let Err(e) = spawn {
+        timing::say!(
+            "registry: cannot spawn backstop worker for {} ({e}); will retry",
+            ws_root.0.display()
+        );
+        ring.release_backstop_worker();
         detect_workers.leave();
     }
 }
@@ -11503,10 +11719,13 @@ mod push_loop_floor_tests {
         server.shutdown();
     }
 
-    /// Regression for `sub-blocked-by-long-walk` (`next_walk_at` RAII pacing):
-    /// (b) When a backstop walk runs longer than `floor_cadence` and a `sub` is
-    /// waiting on `cycle_gate`, the waiting `sub` is answered promptly between
-    /// walks with NO second walk starting within the first walk's length;
+    /// Regression for `sub-blocked-by-long-walk` (`next_walk_at` RAII pacing)
+    /// combined with off-`cycle_gate` `mrd-backstop`:
+    /// (a) A `sub` arriving while walk 1 is parked in `Registry::backstop` is
+    /// answered immediately without waiting for walk 1 to finish;
+    /// (b) when walk 1 runs longer than `floor_cadence`, `WalkPace` paces walk
+    /// 2 by at least walk 1's duration (no second walk within 450 ms of a
+    /// 600 ms walk);
     /// (c) after a warm handover (`RunningServer::succeed`), zero frames are
     /// lost and the successor runs one post-handover backstop walk and then
     /// paces the next walk by at least that walk's duration.
@@ -11521,6 +11740,8 @@ mod push_loop_floor_tests {
 
         let server = RunningServer::start(test_config(&tmp)).unwrap();
         let reg = server.registry();
+        reg.stream_ordered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let sock = server.socket_path().to_path_buf();
 
         let mut sub1 = Conn::open(&sock);
@@ -11535,7 +11756,7 @@ mod push_loop_floor_tests {
         let ring = reg.ring(&ws);
         ring.set_floor_cadence_for_test(Duration::from_millis(60));
 
-        // Park `mrd-detect` inside walk #1 (`Registry::backstop`).
+        // Park `mrd-backstop` inside walk #1 (`Registry::backstop`).
         let (entered1_tx, entered1_rx) = mpsc::channel();
         let (release1_tx, release1_rx) = mpsc::channel();
         *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered1_tx, release1_rx));
@@ -11543,8 +11764,10 @@ mod push_loop_floor_tests {
         entered1_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("walk 1 must enter Registry::backstop");
+        let walk1_entered = Instant::now();
 
-        // Start a waiting `op sub` while walk 1 holds `cycle_gate`.
+        // (a) Start `op sub` while walk 1 is parked off `cycle_gate`: `sub2`
+        // must answer immediately WITHOUT waiting for walk 1 to finish.
         let sock_sub2 = sock.clone();
         let ws_sub2 = ws.clone();
         let (sub2_tx, sub2_rx) = mpsc::channel();
@@ -11555,18 +11778,29 @@ mod push_loop_floor_tests {
                 "op": "hello", "proto": 1, "workspace": ws_sub2.to_str().unwrap(),
             }));
             let ack = sub2.call(&json!({"op": "sub"}));
-            let answered_at = Instant::now();
-            let _ = sub2_tx.send((hi, ack, answered_at, sub2));
+            let _ = sub2_tx.send((hi, ack, sub2));
         });
 
-        // Hold walk 1 for 600 ms (> 60 ms floor cadence and > 250 ms detect cadence).
-        std::thread::sleep(Duration::from_millis(600));
-        assert!(
-            sub2_rx.try_recv().is_err(),
-            "waiting sub must not ack ahead of the in-flight walk"
-        );
+        let sub2_res = sub2_rx.recv_timeout(Duration::from_secs(2));
+        if sub2_res.is_err() {
+            let _ = release1_tx.send(());
+            let _ = sub2_thread.join();
+            server.shutdown();
+            panic!("op sub blocked while mrd-backstop was parked off cycle_gate");
+        }
+        let (hi2, ack2, mut sub2) = sub2_res.unwrap();
+        sub2_thread.join().unwrap();
+        assert_eq!(hi2["ok"], json!(true), "{hi2}");
+        assert_eq!(ack2["ok"], json!(true), "{ack2}");
+        assert_eq!(ack2["body"]["root"], json!(start_root), "{ack2}");
 
+        // Hold walk 1 for at least 600 ms (> 60 ms floor cadence and > 250 ms
+        // detect cadence), writing an external edit during the walk.
         std::fs::write(ws.join("during_walk.md"), "# During\n\nwalk 1 edit\n").unwrap();
+        if let Some(rem) = Duration::from_millis(600).checked_sub(walk1_entered.elapsed()) {
+            std::thread::sleep(rem);
+        }
+
         let (entered2_tx, entered2_rx) = mpsc::channel();
         let (release2_tx, release2_rx) = mpsc::channel();
         *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered2_tx, release2_rx));
@@ -11574,14 +11808,12 @@ mod push_loop_floor_tests {
         let released_at = Instant::now();
         let _ = release1_tx.send(());
 
-        // (b) Waiting `sub2` must answer promptly between walk 1 and walk 2,
-        // and NO second walk may start within `released_at + 450 ms`.
-        let sub2_res = sub2_rx.recv_timeout(Duration::from_secs(3));
+        // (b) `WalkPace` must hold off walk 2 for at least 450 ms after a
+        // 600 ms walk 1 completes.
         let no_walk2_until = released_at + Duration::from_millis(450);
         let remaining = no_walk2_until.saturating_duration_since(Instant::now());
         if entered2_rx.recv_timeout(remaining).is_ok() {
             let _ = release2_tx.send(());
-            let _ = sub2_thread.join();
             server.shutdown();
             panic!(
                 "walk 2 started within 450 ms of a 600 ms walk ending (after {:?})",
@@ -11590,24 +11822,14 @@ mod push_loop_floor_tests {
         }
         let _ = reg.pause_in_backstop.lock().unwrap().take();
 
-        let (hi2, ack2, answered_at, mut sub2) =
-            sub2_res.expect("waiting sub2 must answer between walks");
-        sub2_thread.join().unwrap();
-        assert!(
-            answered_at.saturating_duration_since(released_at) < Duration::from_secs(2),
-            "waiting sub2 answered too slowly after walk 1 ended: {:?}",
-            answered_at.saturating_duration_since(released_at)
-        );
-        assert_eq!(hi2["ok"], json!(true), "{hi2}");
-        assert_eq!(ack2["ok"], json!(true), "{ack2}");
-
         sub1.set_read_timeout(Duration::from_secs(5));
-        let f1 = sub1
-            .read_frame()
-            .expect("sub1 must receive during_walk.md from walk 1");
+        sub2.set_read_timeout(Duration::from_secs(5));
+        let f1 = sub1.read_frame().expect("sub1 must receive during_walk.md");
+        let f2 = sub2.read_frame().expect("sub2 must receive during_walk.md");
         assert_eq!(f1["delta"]["root_before"], json!(start_root), "{f1}");
+        assert_eq!(f2["delta"]["root_before"], json!(start_root), "{f2}");
         let after_walk1 = f1["delta"]["root_after"].as_str().unwrap().to_owned();
-        assert_eq!(ack2["body"]["root"], json!(after_walk1), "{ack2}");
+        assert_eq!(f2["delta"]["root_after"], json!(after_walk1), "{f2}");
 
         // (c) Warm handover: zero frames lost, then on the successor ONE
         // backstop walk runs and the next walk is paced by its duration.
@@ -11632,6 +11854,9 @@ mod push_loop_floor_tests {
 
         // Arm successor's first post-handover backstop walk before redialing.
         let succ_reg = successor.registry();
+        succ_reg
+            .stream_ordered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let succ_ring = succ_reg.ring(&ws);
         succ_ring.set_floor_cadence_for_test(Duration::from_millis(60));
         let (se1_tx, se1_rx) = mpsc::channel();
@@ -11699,6 +11924,198 @@ mod push_loop_floor_tests {
 
         server.shutdown();
         successor.shutdown();
+    }
+
+    /// An outside atomic rename (both fresh in the live feed and already
+    /// applied to the resident memo by a concurrent read/prewarm) must be
+    /// detected and delivered on the `sub` stream while a
+    /// `DETECT_FLOOR_CADENCE` backstop pass (`Registry::backstop`) is running,
+    /// without waiting for the backstop walk to finish.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn outside_rename_delivers_while_floor_pass_runs() {
+        fn delta_paths(frame: &Value) -> Vec<&str> {
+            assert!(frame["delta"].is_object(), "{frame}");
+            frame["delta"]["files"]
+                .as_array()
+                .expect("delta.files")
+                .iter()
+                .filter_map(|f| f["path"].as_str())
+                .collect()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("probe.md"), "# Probe\n\nv0\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        // Exercise the ordered-feed fast path deterministically across Linux
+        // and default macOS (unordered fallback is covered separately).
+        reg.stream_ordered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let sock = server.socket_path().to_path_buf();
+
+        // Subscribe and prime the workspace ring.
+        let mut sub = Conn::open(&sock);
+        let hi = sub.call(&json!({
+            "op": "hello", "proto": 1, "workspace": ws.to_str().unwrap(),
+        }));
+        assert_eq!(hi["ok"], json!(true), "{hi}");
+        let ack = sub.call(&json!({"op": "sub"}));
+        assert_eq!(ack["ok"], json!(true), "{ack}");
+        let ack_root = ack["body"]["root"].as_str().expect("ack root").to_owned();
+        let ack_seq = ack["body"]["seq"].as_u64().expect("ack seq");
+
+        // Arm the backstop pause gate and expire both detect clocks so the
+        // floor pass enters `Registry::backstop` and parks there.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered_tx, release_rx));
+        let ring = reg.ring(&ws);
+        ring.expire_detect_clocks_for_test();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("floor pass must enter Registry::backstop");
+
+        // 1) Outside atomic rename ALREADY APPLIED to the resident memo while
+        // `Registry::backstop` is parked. Hold `cycle_gate` briefly so
+        // `mrd-detect` cannot race ahead before the feed is applied into the
+        // memo, apply the feed via `door_observation`, assert the memo moved
+        // past `ack_root` while the ring watch root is still at `ack_root`,
+        // then release `cycle_gate` so only `mrd-detect` publishes `v1`.
+        let gate_hold = ring.lock_cycle_gate_for_test();
+        let tmp_file = ws.join("probe.md.tmp");
+        std::fs::write(&tmp_file, "# Probe\n\nv1\n").unwrap();
+        std::fs::rename(&tmp_file, ws.join("probe.md")).unwrap();
+
+        let cache = reg.domain_cache(&ws);
+        let memo_root_v1 = reg
+            .door_observation(&ws, &cache, Duration::from_secs(2))
+            .expect("door_observation applies v1 into resident memo");
+        assert_ne!(
+            memo_root_v1.0, ack_root,
+            "memo must already hold v1 before mrd-detect runs"
+        );
+        assert_eq!(
+            ring.watch_root().map(|r| r.0),
+            Some(ack_root.clone()),
+            "ring must still sit at ack_root before mrd-detect runs"
+        );
+        drop(gate_hold);
+
+        sub.set_read_timeout(Duration::from_secs(2));
+        let started = Instant::now();
+        let frame1 = sub.read_frame();
+        let elapsed1 = started.elapsed();
+
+        // 2) Second outside atomic rename while `Registry::backstop` is STILL
+        // parked, with no concurrent reader triggering `feed::apply`.
+        let frame2 = if frame1.is_ok() {
+            let tmp_file2 = ws.join("probe.md.tmp");
+            std::fs::write(&tmp_file2, "# Probe\n\nv2\n").unwrap();
+            std::fs::rename(&tmp_file2, ws.join("probe.md")).unwrap();
+            Some(sub.read_frame())
+        } else {
+            None
+        };
+
+        // Always release the parked floor pass before asserting so Drop/shutdown
+        // cannot hang when the test fails on RED.
+        let _ = release_tx.send(());
+
+        let frame1 = frame1.unwrap_or_else(|e| {
+            panic!(
+                "outside atomic rename (applied to memo) was not delivered while floor pass was running ({elapsed1:?}): {e}"
+            )
+        });
+        assert!(
+            delta_paths(&frame1).contains(&"probe.md"),
+            "expected probe.md in first outside-rename delta while floor pass ran: {frame1}"
+        );
+        assert_eq!(
+            frame1["delta"]["seq"],
+            json!(ack_seq + 1),
+            "first frame must advance seq by 1: {frame1}"
+        );
+        assert_eq!(
+            frame1["delta"]["root_before"],
+            json!(ack_root),
+            "first frame must chain from ack_root: {frame1}"
+        );
+        let root1 = frame1["delta"]["root_after"]
+            .as_str()
+            .expect("frame1 root_after")
+            .to_owned();
+        assert_eq!(
+            root1, memo_root_v1.0,
+            "first frame must publish the already-applied v1 memo root: {frame1}"
+        );
+
+        let frame2 = frame2.unwrap().unwrap_or_else(|e| {
+            panic!(
+                "second outside atomic rename was not delivered while floor pass was running: {e}"
+            )
+        });
+        assert!(
+            delta_paths(&frame2).contains(&"probe.md"),
+            "expected probe.md in second outside-rename delta while floor pass ran: {frame2}"
+        );
+        assert_eq!(
+            frame2["delta"]["seq"],
+            json!(ack_seq + 2),
+            "second frame must advance seq by 2: {frame2}"
+        );
+        assert_eq!(
+            frame2["delta"]["root_before"],
+            json!(root1),
+            "second frame must chain from frame1 root_after: {frame2}"
+        );
+        let root2 = frame2["delta"]["root_after"]
+            .as_str()
+            .expect("frame2 root_after")
+            .to_owned();
+        assert_ne!(
+            root2, root1,
+            "second frame must publish a distinct v2 root: {frame2}"
+        );
+
+        // Wait for the released floor pass to finish and anchor `last_floor`.
+        let floor_deadline = Instant::now() + Duration::from_secs(5);
+        while ring.floor_due() && Instant::now() < floor_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !ring.floor_due(),
+            "floor pass must anchor last_floor after completing"
+        );
+
+        // After the floor pass finishes, another outside rename still delivers
+        // cleanly chained onto `root2` with no duplicate frames.
+        std::fs::write(ws.join("after_floor.md"), "# After\n\nv3\n").unwrap();
+        sub.set_read_timeout(Duration::from_secs(5));
+        let frame3 = sub
+            .read_frame()
+            .expect("outside edit after floor pass finishes must still deliver");
+        assert!(
+            delta_paths(&frame3).contains(&"after_floor.md"),
+            "expected after_floor.md after floor pass completed: {frame3}"
+        );
+        assert_eq!(
+            frame3["delta"]["seq"],
+            json!(ack_seq + 3),
+            "third frame must advance seq by 3: {frame3}"
+        );
+        assert_eq!(
+            frame3["delta"]["root_before"],
+            json!(root2),
+            "third frame must chain from frame2 root_after: {frame3}"
+        );
+
+        server.shutdown();
     }
 
     /// The per-ring detect worker exits once the last subscriber leaves (does
@@ -11836,6 +12253,7 @@ mod push_loop_floor_tests {
     /// `Gone::Stopping` — a subsequent outside edit must still be detected and
     /// delivered to the live subscriber.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn abandoned_handover_still_delivers_subsequent_outside_edit() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
@@ -11876,7 +12294,13 @@ mod push_loop_floor_tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("floor pass must enter Registry::backstop");
 
-        // Start a real handover from a successor that drops without sending `adopted`.
+        // Start a real handover from a dying successor while `mrd-backstop`
+        // holds `Succession::background_pass()`. Handover MUST wait on `_bg`
+        // (raising `granting` first) before granting; once we release
+        // `pause_in_backstop`, `mrd-backstop` aborts immediately via
+        // `watch_flag` (`granting() == true`), drops `_bg`, and handover grants.
+        let (granted_tx, granted_rx) = mpsc::channel();
+        let (drop_dying_tx, drop_dying_rx) = mpsc::channel();
         let sock_for_ho = sock.clone();
         let handover = std::thread::spawn(move || {
             let mut dying = Conn::open(&sock_for_ho);
@@ -11886,35 +12310,75 @@ mod push_loop_floor_tests {
                 "primed": primed,
             }));
             assert_eq!(granted["grant"], json!(true), "{granted}");
+            let _ = granted_tx.send(());
+            let _ = drop_dying_rx.recv();
             drop(dying);
         });
 
-        // Wait until the handover has raised `quiesce`, then wait past
-        // `fs::caller::LOOK_EVERY` (50 ms) before releasing `backstop` so
-        // `backstop_movers`'s `caller::check()` polls `quiescing() == true`.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !server.succession.quiescing() && Instant::now() < deadline {
+        let grant_wait = Instant::now() + Duration::from_secs(5);
+        while !server.succession.granting() && Instant::now() < grant_wait {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
-            server.succession.quiescing(),
-            "handover must raise quiesce while backstop holds cycle_gate"
+            server.succession.granting(),
+            "handover must raise granting while draining mrd-backstop"
         );
-        std::thread::sleep(Duration::from_millis(80));
-        let _ = release_tx.send(());
+        assert!(
+            granted_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "handover must NOT grant while mrd-backstop still holds background_pass()"
+        );
 
+        // Release the parked backstop pass: `watch_flag` sees `granting() == true`
+        // immediately, aborts the walk, drops `_bg`, and unblocks handover grant.
+        let _ = release_tx.send(());
+        granted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("handover must grant promptly once mrd-backstop aborts and drops _bg");
+        assert!(
+            server.succession.quiescing(),
+            "granted handover must hold quiesce until adopted or dropped"
+        );
+
+        // Arm a second `pause_in_backstop` BEFORE abandoning handover so we
+        // prove `mrd-backstop` re-enters a fresh floor pass after `resume_all`
+        // (never latched at `Gone::Stopping`) and anchors `!floor_due()`.
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered2_tx, release2_rx));
+
+        let _ = drop_dying_tx.send(());
         handover.join().unwrap();
 
-        // Wait for `resume_all` to clear `quiesce`.
+        // Wait for `resume_all` to clear both `quiesce` and `granting`.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while server.succession.quiescing() && Instant::now() < deadline {
+        while (server.succession.quiescing() || server.succession.granting())
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            !server.succession.quiescing(),
-            "abandoned handover must clear quiesce via resume_all"
+            !server.succession.quiescing() && !server.succession.granting(),
+            "abandoned handover must clear quiesce and granting via resume_all"
         );
         assert!(!server.handed_over(), "abandoned handover must not commit");
+
+        let ring = reg.ring(&ws);
+        assert!(
+            ring.is_backstop_worker_running(),
+            "mrd-backstop must remain running after abandoned handover"
+        );
+        entered2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mrd-backstop must enter a second floor pass after resume_all");
+        let _ = release2_tx.send(());
+        let anchor_deadline = Instant::now() + Duration::from_secs(5);
+        while ring.floor_due() && Instant::now() < anchor_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !ring.floor_due(),
+            "second floor pass after abandoned handover must complete and anchor last_floor"
+        );
 
         // Write an outside edit after `resume_all`; the live subscriber must be told.
         std::fs::write(ws.join("after_abandon.md"), "# After\n\noutside edit\n").unwrap();
@@ -11938,7 +12402,7 @@ mod push_loop_floor_tests {
     }
 
     /// Regression for PR #715 R1 P1 #2: when the last subscriber disconnects
-    /// while `mrd-detect` is mid-floor-pass, the orphaned worker aborts cleanly
+    /// while `mrd-backstop` is mid-floor-pass, the orphaned worker aborts cleanly
     /// without advancing the ring or touching `.meridian/write.lock`.
     #[test]
     fn detect_worker_aborts_cleanly_when_last_subscriber_disconnects_mid_floor() {
@@ -11998,6 +12462,344 @@ mod push_loop_floor_tests {
             "orphaned detect worker must not reconcile or advance ring after unsubscribe"
         );
 
+        server.shutdown();
+    }
+
+    /// PR #790 R1 P1 #1: a handover requested mid-walk drains `mrd-backstop`
+    /// via `Succession::background_pass()` and `granting()` within
+    /// `DRAIN_BOUND`, prevents any post-grant feed/cache/cookie writes by the
+    /// departing resident, and loses zero frames across the handover.
+    #[test]
+    fn handover_mid_backstop_walk_drains_and_loses_zero_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        for i in 0..8 {
+            let sub = ws.join(format!("dir-{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("note.md"), format!("# Note {i}\n\nv0\n")).unwrap();
+        }
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        reg.stream_ordered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let sock = server.socket_path().to_path_buf();
+
+        let mut sub = Conn::open(&sock);
+        assert_eq!(
+            sub.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
+            json!(true)
+        );
+        let ack = sub.call(&json!({"op": "sub"}));
+        assert_eq!(ack["ok"], json!(true), "{ack}");
+        let start_root = ack["body"]["root"].as_str().expect("start root").to_owned();
+
+        // Park `mrd-backstop` mid-walk inside `Registry::backstop`.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.clone(), entered_tx, release_rx));
+        let ring = reg.ring(&ws);
+        ring.expire_detect_clocks_for_test();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("floor pass must enter Registry::backstop");
+
+        // Write an outside edit while the walk is parked; handover must flush
+        // and deliver it with zero loss.
+        std::fs::write(ws.join("pre_handover_mid_walk.md"), "# MidWalk\n\nkept\n").unwrap();
+
+        // Start a real warm handover in another thread while `mrd-backstop`
+        // holds `Succession::background_pass()`.
+        let succ_cfg = test_config(&tmp);
+        let (ho_tx, ho_rx) = mpsc::channel();
+        let ho_thread = std::thread::spawn(move || {
+            let res = RunningServer::succeed(succ_cfg);
+            let _ = ho_tx.send(res);
+        });
+
+        let grant_deadline = Instant::now() + Duration::from_secs(5);
+        while !server.succession.granting() && Instant::now() < grant_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            server.succession.granting(),
+            "warm handover must raise granting while draining mrd-backstop"
+        );
+        assert!(
+            ho_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "handover must NOT grant while mrd-backstop still holds background_pass()"
+        );
+
+        // Release the parked walk: `fs::caller::check()` sees `granting()` and
+        // aborts before `backstop_movers`/`feed.note_dirty`/`write_cookie_sentinel`,
+        // dropping `_bg` so handover grants well within `DRAIN_BOUND`.
+        let release_at = Instant::now();
+        let _ = release_tx.send(());
+        let successor = ho_rx
+            .recv_timeout(crate::succession::DRAIN_BOUND)
+            .expect("handover must finish within DRAIN_BOUND after mrd-backstop aborts")
+            .expect("warm handover succeeds");
+        let ho_elapsed = release_at.elapsed();
+        assert!(
+            ho_elapsed < crate::succession::DRAIN_BOUND,
+            "handover took {ho_elapsed:?} >= DRAIN_BOUND"
+        );
+        ho_thread.join().unwrap();
+        assert!(server.handed_over(), "predecessor must commit handover");
+
+        // Predecessor's `mrd-backstop` must exit cleanly without touching the
+        // workspace again after handover commit.
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        while ring.is_backstop_worker_running() && Instant::now() < exit_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !ring.is_backstop_worker_running(),
+            "predecessor mrd-backstop must exit after handover commit"
+        );
+        assert!(
+            server.succession.background_pass().is_none(),
+            "committed predecessor must permanently refuse new background_pass() holds"
+        );
+
+        // Drain `sub` until EOF: `pre_handover_mid_walk.md` must arrive chained
+        // from `start_root` with zero lost frames.
+        sub.set_read_timeout(Duration::from_secs(5));
+        let mut drained = Vec::new();
+        while let Ok(frame) = sub.read_frame() {
+            drained.push(frame);
+        }
+        assert!(
+            !drained.is_empty(),
+            "pre_handover_mid_walk.md must be flushed before handover EOF"
+        );
+        assert_eq!(
+            drained[0]["delta"]["root_before"],
+            json!(start_root),
+            "first pre-handover frame must chain from start_root: {drained:?}"
+        );
+        let paths: Vec<&str> = drained
+            .iter()
+            .flat_map(|f| f["delta"]["files"].as_array().into_iter().flatten())
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"pre_handover_mid_walk.md"),
+            "expected pre_handover_mid_walk.md before handover EOF: {drained:?}"
+        );
+
+        server.shutdown();
+        successor.shutdown();
+    }
+
+    /// PR #790 R1 P1 #2: when a workspace ring is unregistered/replaced while a
+    /// subscriber still holds the detached ring, `mrd-backstop` receives
+    /// `FloorPassOutcome::RingReplaced` and exits immediately instead of
+    /// retrying every 250 ms.
+    #[test]
+    fn backstop_worker_exits_on_ring_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv0\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let mut sub = Conn::open(&sock);
+        assert_eq!(
+            sub.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
+            json!(true)
+        );
+        assert_eq!(sub.call(&json!({"op": "sub"}))["ok"], json!(true));
+        let detached_ring = reg.ring(&ws);
+
+        let wait_start = Instant::now() + Duration::from_secs(5);
+        while !detached_ring.is_backstop_worker_running() && Instant::now() < wait_start {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            detached_ring.is_backstop_worker_running(),
+            "mrd-backstop must be running for the subscribed ring"
+        );
+
+        // Unregister the workspace while `sub` stays open, detaching the ring,
+        // then expire clocks so the next tick sees `RingReplaced` and exits.
+        reg.unregister(&ws);
+        detached_ring.expire_detect_clocks_for_test();
+
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        while detached_ring.is_backstop_worker_running() && Instant::now() < exit_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !detached_ring.is_backstop_worker_running(),
+            "mrd-backstop must exit immediately on RingReplaced instead of spinning"
+        );
+
+        drop(sub);
+        server.shutdown();
+    }
+
+    /// PR #790 R1 P1 #2: retry backoff is bounded exponential with jitter in
+    /// `[exp_ms, min(cap_ms, exp_ms + exp_ms / 4)]`.
+    #[test]
+    fn backstop_retry_backoff_is_bounded_exponential_with_jitter() {
+        let cap_ms = u64::try_from(crate::ring::DETECT_FLOOR_CADENCE.as_millis()).unwrap();
+        let expected_bases_ms = [
+            250u64, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000,
+        ];
+        for (streak, &base_ms) in expected_bases_ms.iter().enumerate() {
+            let streak_u32 = u32::try_from(streak).unwrap();
+            let mut saw_distinct = std::collections::BTreeSet::new();
+            for seed in 0u64..16 {
+                let d = super::backstop_retry_backoff(streak_u32, seed);
+                let max_ms = (base_ms + (base_ms / 4).max(1)).min(cap_ms);
+                assert!(
+                    d >= Duration::from_millis(base_ms) && d <= Duration::from_millis(max_ms),
+                    "streak={streak} seed={seed}: {d:?} outside [{base_ms}ms, {max_ms}ms]"
+                );
+                saw_distinct.insert(d);
+            }
+            if base_ms < cap_ms {
+                assert!(
+                    saw_distinct.len() > 1,
+                    "streak={streak} must include jitter across seeds"
+                );
+            }
+        }
+    }
+
+    /// PR #790 R1 P1 #5 (elevated from P2 #5): `CycleGate` FIFO queueing keeps
+    /// `mrd-backstop`'s `lock_unless` ahead of subsequent overlapping `op sub`
+    /// (`prime`) callers (no starvation), and `pause()` aborts promptly without
+    /// deadlocking queued waiters behind it.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cycle_gate_fifo_prevents_backstop_starvation_under_overlapping_sub() {
+        use std::sync::{Arc, Mutex};
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.md"), "# A\n\nv0\n").unwrap();
+        let ws = workspace::canonicalize(&ws).unwrap();
+
+        let server = RunningServer::start(test_config(&tmp)).unwrap();
+        let reg = server.registry();
+        let sock = server.socket_path().to_path_buf();
+
+        let mut sub0 = Conn::open(&sock);
+        assert_eq!(
+            sub0.call(&json!({"op": "hello", "proto": 1, "workspace": ws.to_str().unwrap()}))["ok"],
+            json!(true)
+        );
+        assert_eq!(sub0.call(&json!({"op": "sub"}))["ok"], json!(true));
+        let ring = reg.ring(&ws);
+
+        // 1) Hold `cycle_gate`, enqueue a `lock_unless` waiter (simulating
+        // `mrd-backstop`), then enqueue overlapping `op sub` (`prime`) callers
+        // behind it. Releasing the initial holder MUST hand the gate to the
+        // `lock_unless` waiter FIRST.
+        let initial = ring.lock_cycle_gate_for_test();
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let ring_bs = Arc::clone(&ring);
+        let order_bs = Arc::clone(&order);
+        let bs_thread = std::thread::spawn(move || {
+            let _guard = ring_bs
+                .lock_cycle_gate_unless_for_test(|| false)
+                .expect("backstop waiter must acquire gate");
+            order_bs.lock().unwrap().push("backstop");
+        });
+        let q_deadline = Instant::now() + Duration::from_secs(2);
+        while ring.cycle_gate_queue_len_for_test() < 1 && Instant::now() < q_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ring.cycle_gate_queue_len_for_test(), 1);
+
+        let mut sub_threads = Vec::new();
+        for _ in 0..3 {
+            let sock_i = sock.clone();
+            let ws_i = ws.clone();
+            let order_i = Arc::clone(&order);
+            sub_threads.push(std::thread::spawn(move || {
+                let mut c = Conn::open(&sock_i);
+                assert_eq!(
+                    c.call(
+                        &json!({"op": "hello", "proto": 1, "workspace": ws_i.to_str().unwrap()})
+                    )["ok"],
+                    json!(true)
+                );
+                assert_eq!(c.call(&json!({"op": "sub"}))["ok"], json!(true));
+                order_i.lock().unwrap().push("sub");
+            }));
+        }
+        let q_deadline = Instant::now() + Duration::from_secs(2);
+        while ring.cycle_gate_queue_len_for_test() < 4 && Instant::now() < q_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            ring.cycle_gate_queue_len_for_test(),
+            4,
+            "3 overlapping op sub callers must queue behind the backstop waiter"
+        );
+
+        drop(initial);
+        bs_thread.join().unwrap();
+        for h in sub_threads {
+            h.join().unwrap();
+        }
+        let acquired = order.lock().unwrap().clone();
+        assert_eq!(
+            acquired.first().copied(),
+            Some("backstop"),
+            "FIFO CycleGate must serve backstop ahead of later overlapping op sub callers: {acquired:?}"
+        );
+
+        // 2) Aborting a queued `lock_unless` via `pause()` returns `None`
+        // promptly and unblocks the waiter queued behind it.
+        let hold2 = ring.lock_cycle_gate_for_test();
+        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ring_cancel = Arc::clone(&ring);
+        let paused_cancel = Arc::clone(&paused);
+        let (cancel_tx, cancel_rx) = mpsc::channel();
+        let cancel_thread = std::thread::spawn(move || {
+            let res = ring_cancel.lock_cycle_gate_unless_for_test(|| {
+                paused_cancel.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            let _ = cancel_tx.send(res.is_some());
+        });
+        let q_deadline = Instant::now() + Duration::from_secs(2);
+        while ring.cycle_gate_queue_len_for_test() < 1 && Instant::now() < q_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let ring_behind = Arc::clone(&ring);
+        let (behind_tx, behind_rx) = mpsc::channel();
+        let behind_thread = std::thread::spawn(move || {
+            let _g = ring_behind.lock_cycle_gate_for_test();
+            let _ = behind_tx.send(());
+        });
+        let q_deadline = Instant::now() + Duration::from_secs(2);
+        while ring.cycle_gate_queue_len_for_test() < 2 && Instant::now() < q_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        paused.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !cancel_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("paused lock_unless must return promptly")
+        );
+        cancel_thread.join().unwrap();
+        drop(hold2);
+        behind_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("waiter behind cancelled lock_unless must acquire gate immediately");
+        behind_thread.join().unwrap();
+
+        drop(sub0);
         server.shutdown();
     }
 
