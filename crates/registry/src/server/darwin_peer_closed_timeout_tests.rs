@@ -62,9 +62,6 @@ fn counting_einval_setter(
 }
 
 fn read_all_lines(stream: UnixStream) -> Vec<String> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
     let mut reader = BufReader::new(stream);
     let mut lines = Vec::new();
     loop {
@@ -96,6 +93,11 @@ fn darwin_peer_closed_timeout_einval_preserves_queued_pipelined_requests() {
     // `serve_conn_with` must ignore the peer-closed EINVAL and drain/answer both.
     {
         let (mut client, server) = UnixStream::pair().unwrap();
+        // Set before server closes its end: Darwin XNU rejects `SO_RCVTIMEO`
+        // with `EINVAL` once the peer endpoint has closed.
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         client
             .write_all(b"{\"op\":\"ping\"}\n{\"op\":\"ping\"}\n")
             .unwrap();
@@ -134,6 +136,9 @@ fn darwin_peer_closed_timeout_einval_preserves_queued_pipelined_requests() {
     // `serve_conn_with`): MUST NOT drop the socket on EINVAL+POLLHUP.
     {
         let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         client.write_all(b"{\"op\":\"ping\"}\n").unwrap();
         client.flush().unwrap();
         client.shutdown(Shutdown::Write).unwrap();
@@ -280,6 +285,7 @@ fn darwin_peer_closed_timeout_einval_in_push_loop() {
     {
         let (client, mut server) = UnixStream::pair().unwrap();
         drop(client);
+        let hits = Arc::new(AtomicUsize::new(0));
         let guard = ctx.registry.subscribe(&canonical);
         let pushing = ctx.succession.enter_push(Arc::clone(guard.ring()), 0);
         let res = push_loop_with(
@@ -294,19 +300,27 @@ fn darwin_peer_closed_timeout_einval_in_push_loop() {
             &ctx.detect_workers,
             pushing,
             ctx.deadlines,
-            |_s, _t| Err(einval_err()),
-            UnixStream::set_read_timeout,
+            counting_einval_setter(&hits),
+            |_s, _t| Ok(()),
         );
         assert!(
             res.is_ok(),
             "push_loop_with must return Ok(()) on peer-closed write timeout EINVAL; got {res:?}"
         );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "write timeout EINVAL mock must be exercised"
+        );
     }
 
     // (2) `probe.set_read_timeout` EINVAL on closed peer returns `Ok(())`.
+    // Use a no-op `set_write_timeout` so Darwin does not short-circuit before
+    // `probe.set_read_timeout` runs after `drop(client)`.
     {
         let (client, mut server) = UnixStream::pair().unwrap();
         drop(client);
+        let hits = Arc::new(AtomicUsize::new(0));
         let guard = ctx.registry.subscribe(&canonical);
         let pushing = ctx.succession.enter_push(Arc::clone(guard.ring()), 0);
         let res = push_loop_with(
@@ -321,12 +335,17 @@ fn darwin_peer_closed_timeout_einval_in_push_loop() {
             &ctx.detect_workers,
             pushing,
             ctx.deadlines,
-            UnixStream::set_write_timeout,
-            |_s, _t| Err(einval_err()),
+            |_s, _t| Ok(()),
+            counting_einval_setter(&hits),
         );
         assert!(
             res.is_ok(),
             "push_loop_with must return Ok(()) on peer-closed read timeout EINVAL; got {res:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "read timeout EINVAL mock must be exercised"
         );
     }
 
