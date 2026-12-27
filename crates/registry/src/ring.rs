@@ -635,6 +635,13 @@ impl WorkspaceRing {
 
     /// Minimum gap between the end of one backstop floor pass and the start of
     /// the next (`DETECT_FLOOR_CADENCE` in production; test-overridable).
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "test builds read floor_cadence_override from self"
+        )
+    )]
     fn floor_cadence(&self) -> Duration {
         #[cfg(test)]
         if let Some(cadence) = *self
