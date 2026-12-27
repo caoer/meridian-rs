@@ -4752,10 +4752,10 @@ fn compose_props<'a>(
     if props.is_empty() {
         return Ok(body);
     }
-    // The frontmatter predicate is `syntax`'s own (`parse`: a metadata block
-    // counts only at offset 0 of a body opening `---\n`), cited rather than
-    // re-derived.
-    if body.starts_with("---\n") {
+    // The frontmatter predicate is `syntax`'s own (`opens_frontmatter`: a
+    // metadata block counts only at offset 0 of a body opening `---\n` or
+    // `---\r\n`), cited rather than re-derived.
+    if syntax::opens_frontmatter(&body) {
         return Err(bad_request(format!(
             "refused: {} was born with props= AND a body that already opens its own frontmatter \
              fence — two spellings of one block. Pass the keys as props= (the door quotes them) \
@@ -16304,5 +16304,21 @@ mod preverified_premise_tests {
         let err = super::take_in_live(&root, &mut cache, ["a.md"])
             .expect_err("removed take_in_live must refuse while defer_feed_absorb is active");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err:?}");
+    }
+
+    #[test]
+    fn compose_props_refuses_crlf_frontmatter_body() {
+        let mut props = BTreeMap::new();
+        props.insert(
+            "title".to_owned(),
+            super::PropValue::Scalar("FromProps".to_owned()),
+        );
+        let err = super::compose_props(
+            std::borrow::Cow::Borrowed("---\r\ntitle: FromBody\r\n---\r\nBody\r\n"),
+            &Path("note.md".to_owned()),
+            &props,
+        )
+        .expect_err("CRLF frontmatter body + non-empty props must refuse");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{err:?}");
     }
 }
