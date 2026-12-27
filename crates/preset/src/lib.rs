@@ -724,10 +724,7 @@ fn frontmatter_block_end(template: &str) -> Option<usize> {
     let mut offset = template.len() - syntax::strip_frontmatter_open(template)?.len();
     while offset < template.len() {
         let line = template[offset..].split_inclusive('\n').next()?;
-        if matches!(
-            line.trim_end_matches(['\r', '\n', ' ', '\t']),
-            "---" | "..."
-        ) {
+        if matches!(line.trim_end_matches(['\r', '\n', ' ']), "---" | "...") {
             return Some(offset + line.len());
         }
         offset += line.len();
@@ -1443,5 +1440,31 @@ mod crlf_tests {
         );
         let dotted = "---\r\ntitle: x\r\n...  \r\nAfter\r\n";
         assert_eq!(strip_frontmatter(dotted), "After\r\n");
+    }
+
+    #[test]
+    fn frontmatter_block_end_rejects_trailing_tab_closer() {
+        let lf_tab = "---\ntitle: x\n---\t\nAfter\n";
+        assert_eq!(
+            frontmatter_block_end(lf_tab),
+            None,
+            "pulldown-cmark allows trailing ASCII spaces only, never tab (LF)"
+        );
+        assert_eq!(strip_frontmatter(lf_tab), lf_tab);
+
+        let crlf_tab = "---\r\ntitle: x\r\n---\t\r\nAfter\r\n";
+        assert_eq!(
+            frontmatter_block_end(crlf_tab),
+            None,
+            "pulldown-cmark allows trailing ASCII spaces only, never tab (CRLF)"
+        );
+        assert_eq!(strip_frontmatter(crlf_tab), crlf_tab);
+
+        let dotted_tab = "---\ntitle: x\n...\t\nAfter\n";
+        assert_eq!(
+            frontmatter_block_end(dotted_tab),
+            None,
+            "dotted closer must also reject trailing tab"
+        );
     }
 }
