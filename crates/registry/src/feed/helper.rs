@@ -119,8 +119,11 @@ impl HelperLink {
     /// record that arrives once every event raised before now is ahead of it
     /// in this feed's stream. `false` when no subscription is open or the
     /// request could not be written whole; any failed or partial write shuts
-    /// down and clears the stream so the 8-byte framing cannot desync.
-    pub(super) fn ask(&self, serial: u64) -> bool {
+    /// down and clears the stream, drops the stream guard, and synchronously
+    /// calls `sync.leave_helper()` before returning `false` so 8-byte framing
+    /// cannot desync and `FeedState::helper` never remains `true` while the
+    /// reader drains.
+    pub(super) fn ask(&self, sync: &FeedSync, workspace: &Path, serial: u64) -> bool {
         let mut guard = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(mut stream) = guard.as_ref() else {
             return false;
@@ -140,11 +143,20 @@ impl HelperLink {
             return true;
         }
         // Any failed or partial write may have desynchronized the 8-byte
-        // serial framing on SOCK_STREAM. Shut down and drop the clone so the
-        // reader exits `subscription()` -> `leave_helper()` and reconnects on
-        // a fresh stream.
-        if let Some(stream) = guard.take() {
+        // serial framing on SOCK_STREAM. Shut down and drop the clone, drop
+        // the stream guard to preserve lock order, then synchronously leave
+        // the helper so no caller sees `helper == true` with `doubt == None`.
+        let torn_down = guard.take();
+        drop(guard);
+        if let Some(stream) = torn_down {
             let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        if sync.leave_helper() {
+            timing::say!(
+                "feed: {} is back on its own event stream (failed to write barrier serial); \
+                 write doors take the floor until the helper answers again",
+                workspace.display(),
+            );
         }
         false
     }
@@ -346,8 +358,15 @@ fn admit_record(
             return Err("a malformed fence record from the helper");
         };
         let serial = u64::from_le_bytes(bytes);
+        if serial == 0 {
+            timing::say!(
+                "feed: {} refused fence serial 0 (invalid); dropping subscription",
+                workspace.display(),
+            );
+            return Err("an invalid fence serial (0) from the helper");
+        }
         let issued = sync.cookie_serial.load(Ordering::Acquire);
-        if serial == 0 || serial > issued {
+        if serial > issued {
             timing::say!(
                 "feed: {} refused fence serial {serial} above issued {issued}; dropping subscription",
                 workspace.display(),
@@ -552,13 +571,13 @@ pub(crate) mod fake {
 
         /// Queue a raw `fse::FENCE` record carrying `serial` (8-byte LE).
         pub(crate) fn send_fence(&self, serial: u64) {
+            self.send_raw_fence(&serial.to_le_bytes());
+        }
+
+        /// Queue a raw `fse::FENCE` record carrying arbitrary payload bytes.
+        pub(crate) fn send_raw_fence(&self, payload: &[u8]) {
             let mut out = Vec::new();
-            wire::encode(
-                fse::FENCE,
-                wire::Node::Unknown,
-                &serial.to_le_bytes(),
-                &mut out,
-            );
+            wire::encode(fse::FENCE, wire::Node::Unknown, payload, &mut out);
             self.queue.send(out).unwrap();
         }
     }
@@ -716,10 +735,12 @@ mod tests {
         feed.inject_next_helper_ask_partial_bytes(3);
         assert_eq!(feed.cookie_barrier(&root, WAIT), CookieOutcome::Unproven);
 
-        // The failed/partial write must tear down the subscription promptly.
-        until("partial ask write to drop helper subscription", || {
-            !feed.on_helper()
-        });
+        // The failed/partial write must synchronously leave the helper before
+        // returning (no window with `helper == true` and `doubt == None`).
+        assert!(
+            !feed.on_helper(),
+            "partial ask write must leave helper synchronously before returning"
+        );
         assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
         assert_eq!(
             feed.sync.state.lock().unwrap().cookie_seen,
@@ -789,5 +810,43 @@ mod tests {
             CookieOutcome::Unproven,
             "future fence must not permanently vouch subsequent barriers"
         );
+    }
+
+    /// A `FENCE` record with `serial == 0` or a payload length != 8 must be
+    /// refused without advancing `cookie_seen` and must end the subscription.
+    #[test]
+    fn a_zero_or_malformed_fence_is_refused_and_drops_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let helper = FakeHelper::start(dir.path());
+        let feed = feed_on_helper(&root, &helper);
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+        assert_eq!(feed.cookie_barrier(&root, WAIT), CookieOutcome::Seen);
+        let seen_before = feed.sync.state.lock().unwrap().cookie_seen;
+        assert_eq!(seen_before, 1);
+
+        // (a) serial == 0 is refused and ends the subscription.
+        helper.send_fence(0);
+        until("zero fence serial to drop helper subscription", || {
+            !feed.on_helper()
+        });
+        assert_eq!(feed.sync.state.lock().unwrap().cookie_seen, seen_before);
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+
+        // Reconnect and test (b) malformed payload length (!= 8 bytes).
+        feed.set_helper_retry_after(Duration::ZERO);
+        until("retry to reconnect after zero fence refusal", || {
+            feed.retry_helper();
+            feed.on_helper()
+        });
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
+
+        helper.send_raw_fence(&[1, 2, 3, 4]);
+        until("malformed 4-byte fence to drop helper subscription", || {
+            !feed.on_helper()
+        });
+        assert_eq!(feed.sync.state.lock().unwrap().cookie_seen, seen_before);
+        assert_eq!(feed.take(), Pending::All(RescanCause::MissedEvent));
     }
 }

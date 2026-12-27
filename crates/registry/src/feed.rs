@@ -2086,7 +2086,7 @@ impl WorkspaceFeed {
         // sentinel is written (`docs/fsevents-helper.md` §4). A source that
         // changes under the wait is a collapse, which answers `Unproven`.
         if let Some(link) = self.helper.get().filter(|_| self.on_helper()) {
-            if !link.ask(serial) {
+            if !link.ask(&self.sync, workspace, serial) {
                 return BarrierAttempt::Unproven;
             }
             let target = *progress.vouch_serial.get_or_insert(serial);
