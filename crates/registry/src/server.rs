@@ -11625,8 +11625,7 @@ mod push_loop_floor_tests {
         // Stage another external edit and run a real warm handover: zero frames
         // may be lost across the handover.
         std::fs::write(ws.join("before_handover.md"), "# Handover\n\npre-ho\n").unwrap();
-        let successor =
-            RunningServer::succeed(test_config(&tmp)).expect("warm handover succeeds");
+        let successor = RunningServer::succeed(test_config(&tmp)).expect("warm handover succeeds");
         assert!(server.handed_over(), "predecessor handed over");
 
         // Drain `sub2` until EOF: `before_handover.md` must arrive chained from
