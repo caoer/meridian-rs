@@ -224,9 +224,7 @@ fn project(
     base: Option<&BaseWalk<'_>>,
 ) -> duckdb::Result<()> {
     let mut index = corpus_index(docs);
-    if let Some(domain) = corpus.hash_domain()
-        && !domain.secondary_prefixes().is_empty()
-    {
+    if let Some(domain) = corpus.hash_domain() {
         index.set_secondary_prefixes(domain.secondary_prefixes());
     }
     let mut rows = Rows::default();
