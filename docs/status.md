@@ -1283,7 +1283,13 @@ worst-of across both intervals: the worse answer decides. Every refusal names
 its interval. The interval line states the case: `coincides` (the index adds
 nothing, so the one pass IS a commit's interval), `diverges` (N paths differ,
 assessed separately), `no-repository`, or — asked but unreadable —
-`grey(cannot-assess)`, which fails closed on exit 1.
+`grey(cannot-assess)`, which fails closed on exit 1. Under `--commit-gate`, if
+the commit's staged paths (index against `HEAD`) include `meridian/domain.md`
+or `mdfs_config.yaml` (`wire-contract.md` §12.1), the gate exits 0 before
+loading the worktree domain or taking the check slot, printing `this commit
+changes the hash domain: staged check not run, run mrd check after it` on
+stderr (and the minimal `--json` object below); bare `mrd check --staged` runs
+normally.
 
 **The exit triad stays closed** (0 green / 1 finding / 2 bad invocation): grey
 rides leg 1 — a grey pin or an unaskable object store refuses
@@ -1363,8 +1369,14 @@ intervals, and the `interval` block carries the `state`, `spans_the_commit`, the
 ONLY when the scoped question was asked — `{gated_interval, permits, verdict,
 detail, gated_planes: ["pins"], write_history, pin_coverage, require_pins}` — an
 absent field reads as "not checked", where a `null` would assert a read that
-never happened. A top-level `fence` block reports the checkout's commit-fence
-coverage — the git hooks of § `mrd skill hook` — on every run.
+never happened. When `--commit-gate` skips a domain-changing commit (§12.1),
+`--json` emits `{"domain_changed": true, "checked": false, "notice": "this
+commit changes the hash domain: staged check not run, run mrd check after it"}`
+and omits every unchecked field. When that pre-check cannot ask git (for
+example, a corrupt or unreadable `HEAD` ref), `--json` emits `{"checked":
+false, "reason": "..."}` and exits 1. A top-level `fence` block reports the
+checkout's commit-fence coverage — the git hooks of § `mrd skill hook` — on
+every checked run.
 
 **The `fence:` line** is a proposition about the local checkout's configuration,
 not the corpus, and never touches the exit code: `$GIT_DIR/hooks` is never a
