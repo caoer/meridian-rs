@@ -168,6 +168,10 @@ impl CycleGate {
     }
 
     fn lock(&self) -> CycleGateGuard<'_> {
+        let mut cancel = CycleGateTicketGuard {
+            gate: self,
+            ticket: None,
+        };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.held && state.queue.is_empty() {
             state.held = true;
@@ -176,10 +180,7 @@ impl CycleGate {
         let ticket = state.next_ticket;
         state.next_ticket = state.next_ticket.wrapping_add(1);
         state.queue.push_back(ticket);
-        let mut cancel = CycleGateTicketGuard {
-            gate: self,
-            ticket: Some(ticket),
-        };
+        cancel.ticket = Some(ticket);
         while state.held || state.queue.front() != Some(&ticket) {
             state = self
                 .changed
@@ -196,6 +197,10 @@ impl CycleGate {
         if pause() {
             return None;
         }
+        let mut cancel = CycleGateTicketGuard {
+            gate: self,
+            ticket: None,
+        };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.held && state.queue.is_empty() {
             state.held = true;
@@ -204,15 +209,10 @@ impl CycleGate {
         let ticket = state.next_ticket;
         state.next_ticket = state.next_ticket.wrapping_add(1);
         state.queue.push_back(ticket);
-        let mut cancel = CycleGateTicketGuard {
-            gate: self,
-            ticket: Some(ticket),
-        };
+        cancel.ticket = Some(ticket);
         loop {
             if !state.held && state.queue.front() == Some(&ticket) {
                 if pause() {
-                    drop(state);
-                    drop(cancel);
                     return None;
                 }
                 state.queue.pop_front();
@@ -221,8 +221,6 @@ impl CycleGate {
                 return Some(CycleGateGuard { gate: self });
             }
             if pause() {
-                drop(state);
-                drop(cancel);
                 return None;
             }
             let (next, _) = self
@@ -234,6 +232,10 @@ impl CycleGate {
     }
 
     fn lock_until(&self, deadline: Instant) -> Option<CycleGateGuard<'_>> {
+        let mut cancel = CycleGateTicketGuard {
+            gate: self,
+            ticket: None,
+        };
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.held && state.queue.is_empty() {
             state.held = true;
@@ -242,22 +244,17 @@ impl CycleGate {
         let ticket = state.next_ticket;
         state.next_ticket = state.next_ticket.wrapping_add(1);
         state.queue.push_back(ticket);
-        let mut cancel = CycleGateTicketGuard {
-            gate: self,
-            ticket: Some(ticket),
-        };
+        cancel.ticket = Some(ticket);
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
             if !state.held && state.queue.front() == Some(&ticket) {
                 state.queue.pop_front();
                 cancel.ticket = None;
                 state.held = true;
                 return Some(CycleGateGuard { gate: self });
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                drop(state);
-                drop(cancel);
-                return None;
             }
             let (next, _) = self
                 .changed
@@ -340,6 +337,9 @@ pub struct WorkspaceRing {
     /// thread (`mrd-backstop`) so the 30 s `DETECT_FLOOR_CADENCE` stat walk
     /// runs off `cycle_gate` without holding up `mrd-detect`.
     backstop_worker_running: AtomicBool,
+    /// Latched once this ring is observed detached/replaced (`RingReplaced`) so
+    /// live push loops stop respawning `mrd-backstop` on every `PUSH_TICK`.
+    detached: AtomicBool,
     /// Active published write doors / run commits holding an eviction pin
     /// acquired under `Registry::rings` lock.
     active_doors: AtomicUsize,
@@ -360,6 +360,12 @@ pub struct WorkspaceRing {
     /// run deterministically in milliseconds without sleeping 30 s.
     #[cfg(test)]
     floor_cadence_override: Mutex<Option<Duration>>,
+    /// Test-only counter of `mrd-backstop` thread spawns on this ring.
+    #[cfg(test)]
+    backstop_spawns: AtomicUsize,
+    /// Test-only flag true while `mrd-backstop` holds `Succession::background_pass()`.
+    #[cfg(test)]
+    backstop_holding_bg: AtomicBool,
     /// Test-only pause gate for priming's unlocked window: when armed, the
     /// next priming cycle announces itself on the first channel after its
     /// unlocked byte snapshot, then parks on the second — before it takes
@@ -818,6 +824,7 @@ impl WorkspaceRing {
             subscribers: AtomicUsize::new(0),
             detect_worker_running: AtomicBool::new(false),
             backstop_worker_running: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
             active_doors: AtomicUsize::new(0),
             served: Mutex::new(BTreeMap::new()),
             next_sub: AtomicU64::new(0),
@@ -826,6 +833,10 @@ impl WorkspaceRing {
             probe_budget: DETECT_CADENCE,
             #[cfg(test)]
             floor_cadence_override: Mutex::new(None),
+            #[cfg(test)]
+            backstop_spawns: AtomicUsize::new(0),
+            #[cfg(test)]
+            backstop_holding_bg: AtomicBool::new(false),
             #[cfg(test)]
             pause_after_prime_snapshot: Mutex::new(None),
             #[cfg(test)]
@@ -941,6 +952,26 @@ impl WorkspaceRing {
     #[cfg(test)]
     pub(crate) fn has_last_detect_for_test(&self) -> bool {
         self.state().last_detect.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_backstop_spawn_for_test(&self) {
+        self.backstop_spawns.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backstop_spawn_count_for_test(&self) -> usize {
+        self.backstop_spawns.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_backstop_holding_bg_for_test(&self, held: bool) {
+        self.backstop_holding_bg.store(held, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_backstop_holding_bg_for_test(&self) -> bool {
+        self.backstop_holding_bg.load(Ordering::Acquire)
     }
 
     /// Requested heap this ring's state owns: its frames
@@ -1069,6 +1100,30 @@ impl WorkspaceRing {
     /// thread exits.
     pub(crate) fn release_backstop_worker(&self) {
         self.backstop_worker_running.store(false, Ordering::Release);
+    }
+
+    /// Whether this ring has been observed detached/replaced (`RingReplaced`).
+    #[must_use]
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    /// Latch that this ring is detached/replaced so `ensure_backstop_worker`
+    /// stops respawning `mrd-backstop` for detached subscribers.
+    pub(crate) fn mark_detached(&self) {
+        self.detached.store(true, Ordering::Release);
+    }
+
+    /// Whether `last_floor` itself has elapsed past `floor_cadence()` (ignoring
+    /// `WalkPace`'s `next_walk_at` cooldown). Used by `mrd-backstop` to reset
+    /// `retry_streak` only when a floor actually anchored.
+    #[must_use]
+    pub(crate) fn floor_cadence_due(&self) -> bool {
+        let state = self.state();
+        state.watch.root().is_some()
+            && state
+                .last_floor
+                .is_none_or(|at| at.elapsed() >= self.floor_cadence())
     }
 
     /// Whether this primed ring's [`DETECT_FLOOR_CADENCE`] backstop pass is due
@@ -3021,11 +3076,20 @@ impl WorkspaceRing {
             return Ok(FloorPassOutcome::Skipped);
         }
         let floor_started = Instant::now();
-        let cache = match registry.domain_cache_for_ring(&ws_root.0, self) {
+        let cache = match registry.domain_cache_for_ring_cancellable(
+            &ws_root.0,
+            self,
+            crate::registry::DOOR_COOKIE_TIMEOUT,
+        ) {
             crate::registry::RingMemo::Live(cache) => cache,
             crate::registry::RingMemo::IoError(err) => return Err(io_error_body(&err)),
-            crate::registry::RingMemo::RingReplaced => return Ok(FloorPassOutcome::RingReplaced),
-            crate::registry::RingMemo::RootReplacedBusy => return Ok(FloorPassOutcome::Skipped),
+            crate::registry::RingMemo::RingReplaced => {
+                self.mark_detached();
+                return Ok(FloorPassOutcome::RingReplaced);
+            }
+            crate::registry::RingMemo::RootReplacedBusy | crate::registry::RingMemo::Cancelled => {
+                return Ok(FloorPassOutcome::Skipped);
+            }
         };
         // RAII duty-cycle guard (PR #791 `WalkPace`): declared before any walk
         // I/O so every exit (`WouldBlock`, `StalePair`, `!stands_at`, `Err`,
@@ -3063,6 +3127,7 @@ impl WorkspaceRing {
             return Ok(if registry.is_live_prime_ring(&ws_root.0, self) {
                 FloorPassOutcome::Skipped
             } else {
+                self.mark_detached();
                 FloorPassOutcome::RingReplaced
             });
         }
@@ -3088,6 +3153,7 @@ impl WorkspaceRing {
             &pause,
         )?;
         if ring_replaced {
+            self.mark_detached();
             return Ok(FloorPassOutcome::RingReplaced);
         }
         Ok(FloorPassOutcome::Ran { told, anchored })
@@ -3573,7 +3639,8 @@ impl WorkspaceRing {
                          no baseline was observed and nothing was acked; transient, retry",
                     ));
                 }
-                crate::registry::RingMemo::RootReplacedBusy => {
+                crate::registry::RingMemo::RootReplacedBusy
+                | crate::registry::RingMemo::Cancelled => {
                     return Err(Self::busy_err(
                         "workspace root was replaced repeatedly before priming — \
                          no baseline was observed and nothing was acked; transient, retry",
@@ -3792,7 +3859,8 @@ impl WorkspaceRing {
                 return Err(io_error_body(&err));
             }
             crate::registry::RingMemo::RingReplaced
-            | crate::registry::RingMemo::RootReplacedBusy => {
+            | crate::registry::RingMemo::RootReplacedBusy
+            | crate::registry::RingMemo::Cancelled => {
                 self.state().last_detect = Some(Instant::now());
                 return Ok(told);
             }
