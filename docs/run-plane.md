@@ -2174,7 +2174,9 @@ registry: slow op run duration_us=10310944 started_unix_ms=1792405850330 on /ws 
 | `sql.store.wait` | `registry::sql_op` | waiting for the workspace's `SqlStore` mutex (`SQL_STORE_WAIT`, one shared service horizon across `Superseded` retries of a call); recorded as `sql.store.wait.timeout` when the wait expires |
 | `sql.sync` | `registry::sql_op` | the `SqlStore` mutex hold: retired-cache recovery, `sync_catalog` append, and `begin_held_read_for`; recorded as `sql.sync.err` on failure |
 | `sql.query` | `registry::sql_op` | executing the caller's SQL statement on its held read connection outside the `SqlStore` mutex; recorded as `sql.query.err` on cache error |
-| `sql.read_gate.wait` | `view::store::InstancePolicy::acquire_read_permit` | waiting in FIFO order for the bloated-cache `hist.body_text` execution gate (`max_body_rg_bytes > 32 MiB`) when another body-text statement holds the permit; nested inside `sql.query`, absent when uncontended or bypassed by non-body metadata queries; an inner `";"` is gated, write `\x3b` in a literal |
+| `sql.read_gate.wait` | `view::store::InstancePolicy::acquire_read_permit` | waiting in FIFO order for the bloated-cache `hist.body_text` execution gate (`max_body_rg_bytes > 32 MiB`) when another body-text statement holds the permit, or waiting behind an active/queued exclusive OOM retry; nested inside `sql.query`, absent when uncontended or bypassed by non-body metadata queries; an inner `";"` is gated, write `\x3b` in a literal |
+| `sql.oom_retry.wait` | `view::store::InstancePolicy::acquire_exclusive_read_permit` | waiting in FIFO order after a caller SQL OOM refusal for all active reads on the store to finish so the failed statement can run once alone; nested inside `sql.query`, absent when no OOM occurred |
+| `sql.oom_retry` | `view::store::SqlRead::finish` / `view::store::SqlOverlay::query_until` | single serialized solo retry of an OOM-failed caller SQL statement under an exclusive `ReadGate` permit (without raising `memory_limit`); recorded as `sql.oom_retry.err` if the retry also fails |
 | `remove.referrers` | `registry::remove_op` | unlocked resident-index inbound-referrer scan (`LinkBloom` candidate filtering across wikilinks/embeds, keyed frontmatter wikilinks, and ambient `meridian-lock` pins) ahead of `.meridian/write.lock` |
 | `remove.verify` | `registry::remove_op` | flock-held verification that domain config and `root_before` match the checked generation (or bounded incremental verification of a small non-resolution-affecting drift) |
 
@@ -2217,6 +2219,20 @@ prints one line on the daemon log via `timing::say!`, regardless of
 ```text
 registry: refused write splice code=workspace_busy path=notes/doc.md on /ws duration_us=184 started_unix_ms=1792405850330 peer_pid=4417 actor=fc12bd14 lock_holder=door lock_held_us=842100
 ```
+
+**The failed-SQL line.** Every caller SQL statement that fails on a `SqlStore`
+prints one line on the daemon log via `timing::say!`, regardless of
+`MRD_TIMING` or op duration, so SQL OOMs and query errors are visible directly
+in `daemon.log` without scraping callers:
+
+```text
+sql-cache: query failed file=/cache/.../sql.duckdb query_hash=4f518741e05e peer_pid=1237887 error_kind=oom active_reads=4 memory_limit=1024MiB oom_retried=true error="Out of Memory Error: ..."
+```
+
+When an OOM-failed statement succeeds on its single serialized solo retry
+(`node-rev-merkle-spec.md` §6.4), the engine logs the absorbed contention in
+the same shape (`sql-cache: query oom retry succeeded ...`), keeping the
+failure visible even when the caller receives a clean answer.
 
 - `code` uses the wire vocabulary negotiated on the connection (v3 spells
   `fingerprint_mismatch` / `fingerprint_unknown`).

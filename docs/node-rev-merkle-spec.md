@@ -1412,7 +1412,26 @@ whose rows outgrow B/2 by themselves (the long-heading shape below
 outgrows L past about 128 KiB of page) is refused on every `sql`
 call on that workspace until it shrinks or leaves: a caller's `SET` cannot
 raise the limit for an append that runs before its statement. A caller's
-own statement keeps L: its refusal is its own result, in `DuckDB`'s words.
+own statement keeps L: its steady `memory_limit` is never raised globally, and
+a statement that still fails after retry answers in `DuckDB`'s own words. When
+a caller statement fails with a `DuckDB` memory-limit refusal
+(`is_memory_limit_message`), however, concurrent statements sharing the same
+`DatabaseInstance` pool can push a statement that fits `L` alone past `L` (for
+example, multiple non-body metadata queries running side by side outside the
+bloated-cache `hist.body_text` permit). Before returning that OOM error to the
+caller, the lane rolls back the failed attempt, releases its read permit,
+restores global configuration, acquires an exclusive solo permit on `ReadGate`
+(waiting in FIFO order for every active read to finish while holding new
+arrivals, and still honoring retirement, `caller_left`, and `ReadDrainGuard` so
+compaction swap and handover drain never wait behind queued retries), re-opens
+and re-pins the snapshot transaction, and runs the statement **once alone**. If
+that solo retry succeeds, the caller receives the rows (with the re-pinned
+generation's `as_of_fingerprint` and `sampled_utc_ms`) and the engine logs the
+absorbed OOM retry; if it fails again — or if any SQL statement fails for any
+reason — the engine logs a single diagnostic line naming the cache file,
+`query_hash`, `peer_pid`, error kind, active concurrency, `memory_limit`,
+whether an OOM retry ran, and the truncated error text (`docs/run-plane.md`
+§ The failed-SQL line).
 A `SET memory_limit` before it in the same call lifts L for that call only;
 a face that takes one statement per call has no such lift, so L itself has
 to serve the statements callers run. L grows with B because the stores

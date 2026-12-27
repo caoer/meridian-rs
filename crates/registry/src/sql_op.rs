@@ -441,13 +441,15 @@ fn answer(
         base_complete,
     }: HeldRead,
 ) -> Result<ResponseBody, Box<ErrorBody>> {
-    let as_of = read.fingerprint().to_owned();
-    let read_sampled_utc_ms = read.sampled_utc_ms();
     let query_span = timing::op::phase("sql.query");
-    let result = match read.run_until(query, caller_left) {
-        Ok(result) => {
+    let view::store::SqlRunOutcome {
+        fingerprint: as_of,
+        sampled_utc_ms: read_sampled_utc_ms,
+        result,
+    } = match read.run_until_with_pin(query, caller_left) {
+        Ok(outcome) => {
             query_span.stop();
-            result
+            outcome
         }
         Err(error) => {
             query_span.stop_as("sql.query.err");
@@ -2805,5 +2807,79 @@ mod tests {
         assert_warm_read_waiter_aborts_on_stop(&reg, &ws, "store_lock", || {
             drop(held_guard);
         });
+    }
+
+    /// End-to-end wire-door check: concurrent non-body `sql_op::serve` calls
+    /// that exceed the steady `memory_limit` when overlapping must succeed via
+    /// the single serialized OOM retry and stamp an honest `as_of_fingerprint`.
+    #[test]
+    fn serve_concurrent_non_body_oom_retries_once_alone_and_preserves_pin() {
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::write(ws_dir.path().join("a.md"), "# A\n\nhello\n").unwrap();
+        let ws = workspace::canonicalize(ws_dir.path()).unwrap();
+
+        let reg = Arc::new(
+            Registry::new(
+                crate::state::StateStore::new(home.path().join("state.json")),
+                cache,
+                Vec::new(),
+            )
+            .with_sql_budget(32 << 20, 64 << 20),
+        );
+        reg.register(&ws);
+        reg.warm_or_build(&ws).unwrap();
+
+        let sql = "SELECT count(*), sum(length(s)) FROM ( \
+                       SELECT i % 2 AS g, string_agg(repeat('x', 4096) || md5(i::VARCHAR), '') AS s \
+                       FROM range(1800) t(i) CROSS JOIN (SELECT path FROM doc LIMIT 1) \
+                       GROUP BY g \
+                   )";
+
+        // Prime cache and verify solo answer.
+        let solo = super::serve_warm(&reg, &ws, sql).expect("solo serve");
+        let ResponseBody::Sql {
+            as_of_fingerprint: solo_fp,
+            rows: solo_rows,
+            error: None,
+            ..
+        } = solo
+        else {
+            panic!("expected solo Sql success, got {solo:?}");
+        };
+
+        let n = 6usize;
+        let barrier = Arc::new(std::sync::Barrier::new(n));
+        let handles: Vec<_> = (0..n)
+            .map(|_| {
+                let r = Arc::clone(&reg);
+                let w = ws.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    super::serve_warm(&r, &w, sql)
+                })
+            })
+            .collect();
+
+        for (i, h) in handles.into_iter().enumerate() {
+            let resp = h.join().expect("worker").unwrap_or_else(|e| {
+                panic!("worker {i} wire error: {e:?}");
+            });
+            match resp {
+                ResponseBody::Sql {
+                    as_of_fingerprint,
+                    rows,
+                    error: None,
+                    ..
+                } => {
+                    assert_eq!(as_of_fingerprint, solo_fp);
+                    assert_eq!(rows, solo_rows);
+                }
+                other => panic!("worker {i} expected Sql success after OOM retry, got {other:?}"),
+            }
+        }
     }
 }

@@ -649,7 +649,7 @@ impl SqlOverlay {
     pub fn query_with<T>(
         &mut self,
         sql: &str,
-        run: impl FnOnce(&Connection, &str) -> Result<T, String>,
+        run: impl FnMut(&Connection, &str) -> Result<T, String>,
     ) -> Result<Result<T, String>, ViewError> {
         self.query_until(sql, &|| false, run)
     }
@@ -676,14 +676,16 @@ impl SqlOverlay {
         self.fail_preplan_rollback = true;
     }
 
+    #[allow(clippy::too_many_lines)]
     fn query_until<T>(
         &mut self,
         sql: &str,
         gone: &(dyn Fn() -> bool + Sync),
-        run: impl FnOnce(&Connection, &str) -> Result<T, String>,
+        mut run: impl FnMut(&Connection, &str) -> Result<T, String>,
     ) -> Result<Result<T, String>, ViewError> {
         self.policy.check()?;
-        self.policy.set_read_query(self.read_id, query_hash(sql));
+        let qhash = query_hash(sql);
+        self.policy.set_read_query(self.read_id, qhash.clone());
         let stop = || self.policy.is_retired() || gone();
         let Some(conn) = self.conn.as_ref() else {
             return Err(policy_error("sql overlay connection already closed"));
@@ -736,13 +738,22 @@ impl SqlOverlay {
                 ));
             }
             Err(ReadGateAbort::Interrupted) => {
-                return Ok(Err("Interrupt Error: Interrupted!".to_owned()));
+                let err = "Interrupt Error: Interrupted!".to_owned();
+                self.policy.log_failed_sql(
+                    self.read_id,
+                    &qhash,
+                    self.policy.active_reads(),
+                    false,
+                    &err,
+                );
+                return Ok(Err(err));
             }
         };
 
         conn.execute_batch(&format!("USE {SQL_CACHE_CATALOG}; BEGIN"))?;
         let opened = txid(conn);
         let out = run(conn, sql);
+        let first_concurrency = permit.concurrency_at_start.max(self.policy.active_reads());
         let held = opened.is_some() && txid(conn) == opened;
         let rolled_back = conn.execute_batch("ROLLBACK").is_ok();
         drop(permit);
@@ -753,10 +764,110 @@ impl SqlOverlay {
                 .check()
                 .expect_err("retired policy always refuses"));
         }
-        InstancePolicy::restore_read(&self.policy, conn)?;
+
+        if let Err(first_err) = &out
+            && super::is_memory_limit_message(first_err)
+            && !stop()
+            && held
+            && rolled_back
+        {
+            let exclusive_permit =
+                match InstancePolicy::acquire_exclusive_read_permit(&self.policy, &stop) {
+                    Ok(p) => p,
+                    Err(ReadGateAbort::Retired) => {
+                        return Err(self
+                            .policy
+                            .check()
+                            .expect_err("retired policy always refuses"));
+                    }
+                    Err(ReadGateAbort::Draining) => {
+                        return Err(policy_error(
+                            "sql cache is draining for compaction or close; retry",
+                        ));
+                    }
+                    Err(ReadGateAbort::Interrupted) => {
+                        InstancePolicy::restore_read_with_stop(&self.policy, conn, &stop, false)?;
+                        let err = "Interrupt Error: Interrupted!".to_owned();
+                        self.policy.log_failed_sql(
+                            self.read_id,
+                            &qhash,
+                            first_concurrency,
+                            false,
+                            &err,
+                        );
+                        return Ok(Err(err));
+                    }
+                };
+            InstancePolicy::restore_read_with_stop(&self.policy, conn, &stop, true)?;
+            let unmoved = settings_snapshot(conn).is_ok_and(|now| now == self.settings);
+            if !unmoved {
+                drop(exclusive_permit);
+                self.spent = true;
+                self.policy.log_failed_sql(
+                    self.read_id,
+                    &qhash,
+                    first_concurrency,
+                    false,
+                    first_err,
+                );
+                return Ok(out);
+            }
+            let retry_span = timing::op::phase("sql.oom_retry");
+            conn.execute_batch(&format!("USE {SQL_CACHE_CATALOG}; BEGIN"))?;
+            let retry_opened = txid(conn);
+            let retry_out = run(conn, sql);
+            let retry_held = retry_opened.is_some() && txid(conn) == retry_opened;
+            let retry_rb = conn.execute_batch("ROLLBACK").is_ok();
+            if self.policy.is_retired() {
+                drop(exclusive_permit);
+                retry_span.stop_as("sql.oom_retry.err");
+                return Err(self
+                    .policy
+                    .check()
+                    .expect_err("retired policy always refuses"));
+            }
+            let retry_restored =
+                InstancePolicy::restore_read_with_stop(&self.policy, conn, &stop, true);
+            let retry_unmoved = settings_snapshot(conn).is_ok_and(|now| now == self.settings);
+            drop(exclusive_permit);
+            retry_restored?;
+            if !(retry_held && retry_rb && retry_unmoved) {
+                self.spent = true;
+            }
+            self.policy.check()?;
+            match retry_out {
+                Ok(val) => {
+                    retry_span.stop();
+                    self.policy.log_oom_retry_succeeded(
+                        self.read_id,
+                        &qhash,
+                        first_concurrency,
+                        first_err,
+                    );
+                    return Ok(Ok(val));
+                }
+                Err(retry_err) => {
+                    retry_span.stop_as("sql.oom_retry.err");
+                    self.policy.log_failed_sql(
+                        self.read_id,
+                        &qhash,
+                        first_concurrency,
+                        true,
+                        &retry_err,
+                    );
+                    return Ok(Err(retry_err));
+                }
+            }
+        }
+
+        InstancePolicy::restore_read_with_stop(&self.policy, conn, &stop, false)?;
         let unmoved = settings_snapshot(conn).is_ok_and(|now| now == self.settings);
         if !(held && rolled_back && unmoved) {
             self.spent = true;
+        }
+        if let Err(ref msg) = out {
+            self.policy
+                .log_failed_sql(self.read_id, &qhash, first_concurrency, false, msg);
         }
         self.policy.check()?;
         Ok(out)

@@ -1136,13 +1136,29 @@ const RESTORE_PASSES: usize = 2;
 /// The resident store must act on failures of its writer policy (flush count,
 /// allocator maintenance and configuration lock), or an unreadable snapshot. Other settings remain
 /// best effort: some reported sizes are rounded and do not round-trip exactly.
-pub fn restore_global_config(conn: &Connection, before: &[(String, String)]) -> Vec<String> {
+enum RestoreGlobalOutcome {
+    Restored(Vec<String>),
+    SnapshotOom,
+}
+
+fn restore_global_config_checked(
+    conn: &Connection,
+    before: &[(String, String)],
+) -> RestoreGlobalOutcome {
     let mut drifted: Vec<(String, String)> = Vec::new();
     for pass in 0..=RESTORE_PASSES {
-        let Ok(now) = global_config_snapshot(conn) else {
-            // The snapshot itself failed (a locked or dying instance): say so
-            // by name rather than reporting a clean restore we never made.
-            return vec!["<config snapshot unavailable>".to_owned()];
+        let now = match global_config_snapshot(conn) {
+            Ok(now) => now,
+            Err(err) if is_memory_limit_error(&err) => {
+                return RestoreGlobalOutcome::SnapshotOom;
+            }
+            Err(_) => {
+                // The snapshot itself failed (a locked or dying instance): say so
+                // by name rather than reporting a clean restore we never made.
+                return RestoreGlobalOutcome::Restored(vec![
+                    "<config snapshot unavailable>".to_owned(),
+                ]);
+            }
         };
         drifted = before
             .iter()
@@ -1170,7 +1186,14 @@ pub fn restore_global_config(conn: &Connection, before: &[(String, String)]) -> 
             let _ = conn.execute_batch(&format!("SET \"{name}\"='{value}';"));
         }
     }
-    drifted.into_iter().map(|(name, _)| name).collect()
+    RestoreGlobalOutcome::Restored(drifted.into_iter().map(|(name, _)| name).collect())
+}
+
+pub fn restore_global_config(conn: &Connection, before: &[(String, String)]) -> Vec<String> {
+    match restore_global_config_checked(conn, before) {
+        RestoreGlobalOutcome::Restored(unrestored) => unrestored,
+        RestoreGlobalOutcome::SnapshotOom => vec!["<config snapshot unavailable>".to_owned()],
+    }
 }
 
 #[cfg(test)]
@@ -2236,14 +2259,27 @@ struct ReadGateState {
     /// `L / 2`, while metadata queries whose plans do not scan `hist.body_text`
     /// bypass the concurrency cap. `None` on clean or unlimited stores.
     limit: Option<usize>,
+    /// Active `hist.body_text` statements counted against `limit`.
     active: usize,
+    /// Total currently executing SQL statements on this instance (both
+    /// body-text and non-body) so an exclusive OOM retry can wait until it
+    /// truly runs alone (`active_reads == 0`).
+    active_reads: usize,
+    /// True while one OOM-failed statement is executing its solo serialized
+    /// retry.
+    exclusive_active: bool,
+    /// FIFO queue of OOM-failed statements waiting to run once alone. While
+    /// non-empty or `exclusive_active`, newly arriving reads wait rather than
+    /// starving the retry.
+    exclusive_waiters: std::collections::VecDeque<u64>,
     next_ticket: u64,
     waiters: std::collections::VecDeque<u64>,
     /// Number of active drain scopes (compaction swap or handover drain).
     /// While `> 0` on a gated store (`limit.is_some()`), ALL arriving reads
     /// (both body-text and metadata) exit immediately with
     /// [`ReadGateAbort::Draining`] instead of stacking behind or racing drain,
-    /// while already executing reads finish cleanly.
+    /// while already executing reads finish cleanly. Queued exclusive retries
+    /// and reads waiting behind them also abort immediately on drain.
     draining: usize,
 }
 
@@ -2322,12 +2358,15 @@ enum ReadGateAbort {
 
 struct ReadPermit<'a> {
     policy: &'a InstancePolicy,
-    counted: bool,
+    counted_body: bool,
+    counted_read: bool,
+    exclusive: bool,
+    concurrency_at_start: usize,
 }
 
 impl Drop for ReadPermit<'_> {
     fn drop(&mut self) {
-        if !self.counted {
+        if !self.counted_body && !self.counted_read && !self.exclusive {
             return;
         }
         let mut guard = self
@@ -2336,7 +2375,15 @@ impl Drop for ReadPermit<'_> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.active = guard.active.saturating_sub(1);
+        if self.counted_body {
+            guard.active = guard.active.saturating_sub(1);
+        }
+        if self.counted_read {
+            guard.active_reads = guard.active_reads.saturating_sub(1);
+        }
+        if self.exclusive {
+            guard.exclusive_active = false;
+        }
         self.policy.read_gate.cv.notify_all();
     }
 }
@@ -2646,12 +2693,13 @@ fn plan_reads_body_text_via_clone(
 }
 
 /// RAII guard for a FIFO waiter ticket on [`ReadGate`]: ensures any exit
-/// (including a panic inside `stop()`) stops the `sql.read_gate.wait` timing
-/// phase, removes the waiter's ticket from `waiters`, and wakes the next waiter
-/// so no subsequent body-text reader can deadlock behind an orphaned ticket.
+/// (including a panic inside `stop()`) stops the wait timing phase, removes
+/// the waiter's ticket from its queue, and wakes the next waiter so no
+/// subsequent reader can deadlock behind an orphaned ticket.
 struct TicketGuard<'a> {
     gate: &'a ReadGate,
     ticket: u64,
+    exclusive: bool,
     wait_span: Option<timing::Phase>,
     armed: bool,
 }
@@ -2673,8 +2721,13 @@ impl Drop for TicketGuard<'_> {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(pos) = state.waiters.iter().position(|&t| t == self.ticket) {
-                state.waiters.remove(pos);
+            let queue = if self.exclusive {
+                &mut state.exclusive_waiters
+            } else {
+                &mut state.waiters
+            };
+            if let Some(pos) = queue.iter().position(|&t| t == self.ticket) {
+                queue.remove(pos);
             }
             self.gate.cv.notify_all();
         }
@@ -2685,14 +2738,16 @@ impl Drop for TicketGuard<'_> {
 /// Required settings are checked at append entry without excluding queries.
 #[derive(Default)]
 struct InstancePolicy {
+    file: PathBuf,
+    memory_limit: Option<u64>,
     retired: AtomicBool,
     reaper_spawned: AtomicBool,
     retirement: Mutex<Option<RetirementInfo>>,
     next_read_id: AtomicU64,
     reads: Mutex<BTreeMap<u64, ActiveRead>>,
-    /// Execution-concurrency gate for bloated caches (merkle-spec §6.4).
-    /// Wrapped in `Arc` so [`ReadDrainGuard`] can hold it without bumping
-    /// `InstancePolicy`'s own reference count.
+    /// Execution-concurrency gate for bloated caches and serialized OOM
+    /// retries (merkle-spec §6.4). Wrapped in `Arc` so [`ReadDrainGuard`] can
+    /// hold it without bumping `InstancePolicy`'s own reference count.
     read_gate: Arc<ReadGate>,
     /// The engine's steady GLOBAL-scope baseline, shared with every open read
     /// so tightening `threads` after a bloated append takes effect for reads
@@ -2712,6 +2767,10 @@ struct InstancePolicy {
     /// and waits 200 ms before restoring (`escalation_tests`).
     #[cfg(test)]
     pause_in_restore: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// Test-only sink capturing failed-SQL and OOM-retry engine log lines for
+    /// this store instance without interfering with parallel tests.
+    #[cfg(test)]
+    sql_log_sink: Mutex<Option<Arc<Mutex<Vec<String>>>>>,
 }
 
 fn policy_error(message: impl Into<String>) -> ViewError {
@@ -2728,7 +2787,145 @@ fn required_writer_setting(name: &str) -> bool {
     )
 }
 
+fn classify_sql_error_kind(message: &str) -> String {
+    if is_memory_limit_message(message) {
+        return "oom".to_owned();
+    }
+    if message.starts_with("Interrupt Error") {
+        return "interrupt".to_owned();
+    }
+    if let Some((prefix, _)) = message.split_once(':') {
+        let trimmed = prefix.trim();
+        if let Some(stem) = trimmed.strip_suffix(" Error") {
+            let normalized: String = stem
+                .trim()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let normalized = normalized.trim_matches('_');
+            if !normalized.is_empty() {
+                return normalized.to_owned();
+            }
+        }
+    }
+    "sql_error".to_owned()
+}
+
+fn sanitize_log_error(message: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in collapsed.chars().enumerate() {
+        if idx >= MAX_CHARS {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_memory_limit(limit: Option<u64>) -> String {
+    match limit {
+        None => "default".to_owned(),
+        Some(bytes) if bytes >= (1 << 20) && bytes.is_multiple_of(1 << 20) => {
+            format!("{}MiB", bytes >> 20)
+        }
+        Some(bytes) if bytes >= 1024 => format!("{}KiB", bytes.div_ceil(1024)),
+        Some(bytes) => format!("{bytes}B"),
+    }
+}
+
 impl InstancePolicy {
+    fn new(file: PathBuf, memory_limit: Option<u64>) -> Self {
+        Self {
+            file,
+            memory_limit,
+            ..Self::default()
+        }
+    }
+
+    fn active_reads(&self) -> usize {
+        self.read_gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_reads
+    }
+
+    fn read_peer_pid(&self, id: u64) -> Option<u32> {
+        self.reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .and_then(|r| r.peer_pid)
+    }
+
+    #[allow(clippy::unused_self)]
+    fn emit_sql_query_log(&self, line: &str) {
+        timing::say!("{line}");
+        #[cfg(test)]
+        if let Some(sink) = self
+            .sql_log_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            sink.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line.to_owned());
+        }
+    }
+
+    fn log_failed_sql(
+        &self,
+        read_id: u64,
+        qhash: &str,
+        active_reads: usize,
+        oom_retried: bool,
+        error: &str,
+    ) {
+        let peer_pid = self
+            .read_peer_pid(read_id)
+            .map_or_else(|| "none".to_owned(), |p| p.to_string());
+        let kind = classify_sql_error_kind(error);
+        let limit = format_memory_limit(self.memory_limit);
+        let summary = sanitize_log_error(error);
+        let line = format!(
+            "sql-cache: query failed file={} query_hash={qhash} peer_pid={peer_pid} \
+             error_kind={kind} active_reads={active_reads} memory_limit={limit} \
+             oom_retried={oom_retried} error={summary:?}",
+            self.file.display(),
+        );
+        self.emit_sql_query_log(&line);
+    }
+
+    fn log_oom_retry_succeeded(
+        &self,
+        read_id: u64,
+        qhash: &str,
+        first_active_reads: usize,
+        first_error: &str,
+    ) {
+        let peer_pid = self
+            .read_peer_pid(read_id)
+            .map_or_else(|| "none".to_owned(), |p| p.to_string());
+        let limit = format_memory_limit(self.memory_limit);
+        let summary = sanitize_log_error(first_error);
+        let line = format!(
+            "sql-cache: query oom retry succeeded file={} query_hash={qhash} peer_pid={peer_pid} \
+             active_reads={first_active_reads} memory_limit={limit} first_error={summary:?}",
+            self.file.display(),
+        );
+        self.emit_sql_query_log(&line);
+    }
+
     fn is_retired(&self) -> bool {
         self.retired.load(Ordering::Acquire)
     }
@@ -2801,6 +2998,64 @@ impl InstancePolicy {
             == Some(1)
     }
 
+    fn wait_for_exclusive_clear<'a>(
+        this: &'a Self,
+        stop: &(dyn Fn() -> bool + Sync),
+        mut guard: std::sync::MutexGuard<'_, ReadGateState>,
+    ) -> Result<ReadPermit<'a>, ReadGateAbort> {
+        if !guard.exclusive_active && guard.exclusive_waiters.is_empty() {
+            guard.active_reads = guard.active_reads.saturating_add(1);
+            let concurrency = guard.active_reads;
+            return Ok(ReadPermit {
+                policy: this,
+                counted_body: false,
+                counted_read: true,
+                exclusive: false,
+                concurrency_at_start: concurrency,
+            });
+        }
+        if guard.draining > 0 {
+            return Err(ReadGateAbort::Draining);
+        }
+        drop(guard);
+        let wait_span = timing::op::phase("sql.read_gate.wait");
+        let res = loop {
+            if this.is_retired() {
+                break Err(ReadGateAbort::Retired);
+            }
+            if stop() {
+                break Err(ReadGateAbort::Interrupted);
+            }
+            let mut guard = this
+                .read_gate
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.draining > 0 {
+                break Err(ReadGateAbort::Draining);
+            }
+            if !guard.exclusive_active && guard.exclusive_waiters.is_empty() {
+                guard.active_reads = guard.active_reads.saturating_add(1);
+                let concurrency = guard.active_reads;
+                break Ok(ReadPermit {
+                    policy: this,
+                    counted_body: false,
+                    counted_read: true,
+                    exclusive: false,
+                    concurrency_at_start: concurrency,
+                });
+            }
+            let _ = this
+                .read_gate
+                .cv
+                .wait_timeout(guard, LEAVE_TICK)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        };
+        wait_span.stop();
+        res
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn acquire_read_permit<'a>(
         this: &'a Self,
         stop: &(dyn Fn() -> bool + Sync),
@@ -2818,10 +3073,7 @@ impl InstancePolicy {
             return Err(ReadGateAbort::Interrupted);
         }
         let Some(_) = guard.limit else {
-            return Ok(ReadPermit {
-                policy: this,
-                counted: false,
-            });
+            return Self::wait_for_exclusive_clear(this, stop, guard);
         };
         if guard.draining > 0 {
             return Err(ReadGateAbort::Draining);
@@ -2846,16 +3098,22 @@ impl InstancePolicy {
             return Err(ReadGateAbort::Draining);
         }
         if !needs_body_gate {
-            return Ok(ReadPermit {
-                policy: this,
-                counted: false,
-            });
+            return Self::wait_for_exclusive_clear(this, stop, guard);
         }
-        if guard.waiters.is_empty() && guard.limit.is_none_or(|cap| guard.active < cap) {
+        if guard.waiters.is_empty()
+            && !guard.exclusive_active
+            && guard.exclusive_waiters.is_empty()
+            && guard.limit.is_none_or(|cap| guard.active < cap)
+        {
             guard.active = guard.active.saturating_add(1);
+            guard.active_reads = guard.active_reads.saturating_add(1);
+            let concurrency = guard.active_reads;
             return Ok(ReadPermit {
                 policy: this,
-                counted: true,
+                counted_body: true,
+                counted_read: true,
+                exclusive: false,
+                concurrency_at_start: concurrency,
             });
         }
 
@@ -2870,6 +3128,7 @@ impl InstancePolicy {
         let mut ticket_guard = TicketGuard {
             gate: &this.read_gate,
             ticket,
+            exclusive: false,
             wait_span: Some(timing::op::phase("sql.read_gate.wait")),
             armed: true,
         };
@@ -2888,21 +3147,118 @@ impl InstancePolicy {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.limit.is_some() && guard.draining > 0 {
+            if guard.draining > 0
+                && (guard.limit.is_some()
+                    || guard.exclusive_active
+                    || !guard.exclusive_waiters.is_empty())
+            {
                 return Err(ReadGateAbort::Draining);
             }
             if guard.waiters.front() == Some(&ticket)
+                && !guard.exclusive_active
+                && guard.exclusive_waiters.is_empty()
                 && guard.limit.is_none_or(|cap| guard.active < cap)
             {
                 guard.waiters.pop_front();
                 guard.active = guard.active.saturating_add(1);
+                guard.active_reads = guard.active_reads.saturating_add(1);
+                let concurrency = guard.active_reads;
                 ticket_guard.disarm();
                 if guard.limit.is_none_or(|cap| guard.active < cap) {
                     this.read_gate.cv.notify_all();
                 }
                 return Ok(ReadPermit {
                     policy: this,
-                    counted: true,
+                    counted_body: true,
+                    counted_read: true,
+                    exclusive: false,
+                    concurrency_at_start: concurrency,
+                });
+            }
+            let _ = this
+                .read_gate
+                .cv
+                .wait_timeout(guard, LEAVE_TICK)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Acquire an exclusive solo read permit in FIFO order so an OOM-failed
+    /// statement can run once alone with zero concurrent reads sharing the
+    /// `DatabaseInstance` memory pool (merkle-spec §6.4). Honors retirement,
+    /// `stop()`, and `ReadDrainGuard` (`draining > 0`).
+    fn acquire_exclusive_read_permit<'a>(
+        this: &'a Self,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<ReadPermit<'a>, ReadGateAbort> {
+        let mut guard = this
+            .read_gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if this.is_retired() {
+            return Err(ReadGateAbort::Retired);
+        }
+        if stop() {
+            return Err(ReadGateAbort::Interrupted);
+        }
+        if guard.draining > 0 {
+            return Err(ReadGateAbort::Draining);
+        }
+        if guard.exclusive_waiters.is_empty() && !guard.exclusive_active && guard.active_reads == 0
+        {
+            guard.exclusive_active = true;
+            guard.active_reads = 1;
+            return Ok(ReadPermit {
+                policy: this,
+                counted_body: false,
+                counted_read: true,
+                exclusive: true,
+                concurrency_at_start: 1,
+            });
+        }
+        let ticket = guard.next_ticket;
+        guard.next_ticket = guard.next_ticket.wrapping_add(1);
+        guard.exclusive_waiters.push_back(ticket);
+        drop(guard);
+
+        let mut ticket_guard = TicketGuard {
+            gate: &this.read_gate,
+            ticket,
+            exclusive: true,
+            wait_span: Some(timing::op::phase("sql.oom_retry.wait")),
+            armed: true,
+        };
+
+        loop {
+            if this.is_retired() {
+                return Err(ReadGateAbort::Retired);
+            }
+            if stop() {
+                return Err(ReadGateAbort::Interrupted);
+            }
+            let mut guard = this
+                .read_gate
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.draining > 0 {
+                return Err(ReadGateAbort::Draining);
+            }
+            if guard.exclusive_waiters.front() == Some(&ticket)
+                && !guard.exclusive_active
+                && guard.active_reads == 0
+            {
+                guard.exclusive_waiters.pop_front();
+                guard.exclusive_active = true;
+                guard.active_reads = 1;
+                ticket_guard.disarm();
+                return Ok(ReadPermit {
+                    policy: this,
+                    counted_body: false,
+                    counted_read: true,
+                    exclusive: true,
+                    concurrency_at_start: 1,
                 });
             }
             let _ = this
@@ -3094,27 +3450,82 @@ impl InstancePolicy {
 
     /// A read's end-of-call restore: toward the raised configuration while an
     /// escalation runs, else toward the instance's current steady baseline.
-    fn restore_read(this: &Arc<Self>, conn: &Connection) -> Result<(), ViewError> {
-        let raised = this
-            .raised
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let target = match raised.as_ref() {
-            Some(raised) => Arc::clone(raised),
-            None => Arc::clone(
-                &this
-                    .baseline
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ),
+    ///
+    /// When `holding_exclusive` is `false` and `global_config_snapshot` itself
+    /// fails with a transient `DuckDB` memory-limit refusal because concurrent
+    /// reads currently fill the pool, acquires an exclusive solo permit once so
+    /// concurrent reads release memory before retrying the config snapshot —
+    /// avoiding a false instance retirement under concurrent OOM bursts.
+    fn restore_read_with_stop(
+        this: &Arc<Self>,
+        conn: &Connection,
+        stop: &(dyn Fn() -> bool + Sync),
+        holding_exclusive: bool,
+    ) -> Result<(), ViewError> {
+        let attempt = |allow_oom_retry: bool| -> Result<bool, ViewError> {
+            let raised = this
+                .raised
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let target = match raised.as_ref() {
+                Some(raised) => Arc::clone(raised),
+                None => Arc::clone(
+                    &this
+                        .baseline
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+            };
+            #[cfg(test)]
+            this.maybe_pause_in_restore();
+            let outcome = restore_global_config_checked(conn, &target);
+            drop(raised);
+            match outcome {
+                RestoreGlobalOutcome::SnapshotOom if allow_oom_retry => Ok(true),
+                RestoreGlobalOutcome::SnapshotOom => {
+                    Self::retire(
+                        this,
+                        "configuration restoration failed: <config snapshot unavailable>",
+                    );
+                    Err(policy_error(
+                        "sql cache configuration restoration failed: <config snapshot unavailable>; instance retired",
+                    ))
+                }
+                RestoreGlobalOutcome::Restored(unrestored) => {
+                    let bad: Vec<_> = unrestored
+                        .into_iter()
+                        .filter(|name| required_writer_setting(name))
+                        .collect();
+                    if !bad.is_empty() {
+                        let names = bad.join(", ");
+                        Self::retire(this, format!("configuration restoration failed: {names}"));
+                        return Err(policy_error(format!(
+                            "sql cache configuration restoration failed: {names}; instance retired",
+                        )));
+                    }
+                    Ok(false)
+                }
+            }
         };
-        #[cfg(test)]
-        this.maybe_pause_in_restore();
-        let result = Self::restore_inner(conn, &target);
-        drop(raised);
-        if let Err((names, err)) = result {
-            Self::retire(this, format!("configuration restoration failed: {names}"));
-            return Err(err);
+
+        if attempt(!holding_exclusive)? {
+            match Self::acquire_exclusive_read_permit(this, stop) {
+                Ok(_exclusive) => {
+                    let _ = attempt(false)?;
+                }
+                Err(ReadGateAbort::Retired) => {
+                    return Err(this.check().expect_err("retired policy always refuses"));
+                }
+                Err(ReadGateAbort::Draining) => {
+                    return Err(policy_error(
+                        "sql cache is draining for compaction or close; retry",
+                    ));
+                }
+                Err(ReadGateAbort::Interrupted) => {
+                    // Caller left before we could verify config restoration; fail closed.
+                    let _ = attempt(false)?;
+                }
+            }
         }
         Ok(())
     }
@@ -4097,7 +4508,7 @@ impl SqlStore {
         max_threads: Option<u64>,
         dirty: bool,
     ) -> Result<SqlStore, ViewError> {
-        let policy = Arc::default();
+        let policy = Arc::new(InstancePolicy::new(file.to_path_buf(), memory_limit));
         let fencer = SqlFencer::new(&policy);
         let store = SqlStore {
             conn,
@@ -5705,6 +6116,15 @@ impl SqlStore {
         self.body_text_rg_state == BodyTextRgState::Persisted
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_sql_log_sink(&self, sink: Arc<Mutex<Vec<String>>>) {
+        *self
+            .policy
+            .sql_log_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
     fn retire_invalidated(&mut self, reason: &str) {
         let _ = self.prepare_close_without_checkpoint();
         InstancePolicy::retire(&self.policy, reason);
@@ -6012,6 +6432,20 @@ impl fmt::Debug for SqlRead {
     }
 }
 
+/// Outcome of [`SqlRead::run_until_with_pin`], carrying the generation pin that
+/// actually answered (which may advance if an OOM-failed statement re-pinned
+/// for its single serialized solo retry) alongside the SQL result.
+#[derive(Debug)]
+pub struct SqlRunOutcome {
+    /// The ambient fingerprint of the generation that answered.
+    pub fingerprint: String,
+    /// UTC epoch milliseconds at which that generation was sampled, if recorded.
+    pub sampled_utc_ms: Option<i64>,
+    /// The caller's SQL rows/columns or verbatim `DuckDB` error string.
+    #[allow(clippy::type_complexity)]
+    pub result: Result<(Vec<ColMeta>, Vec<Vec<Json>>), String>,
+}
+
 impl SqlRead {
     /// The ambient fingerprint visible inside this transaction.
     #[must_use]
@@ -6061,7 +6495,7 @@ impl SqlRead {
     /// restoration of the writer policy is a `ViewError` and retires the instance.
     #[allow(clippy::type_complexity)]
     pub fn run(
-        self,
+        mut self,
         sql: &str,
     ) -> Result<Result<(Vec<ColMeta>, Vec<Vec<Json>>), String>, ViewError> {
         self.finish(sql, None)
@@ -6080,36 +6514,96 @@ impl SqlRead {
     /// As [`SqlRead::run`].
     #[allow(clippy::type_complexity)]
     pub fn run_until(
-        self,
+        mut self,
         sql: &str,
         gone: &(dyn Fn() -> bool + Sync),
     ) -> Result<Result<(Vec<ColMeta>, Vec<Vec<Json>>), String>, ViewError> {
         self.finish(sql, Some(gone))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn finish(
-        self,
+    /// As [`SqlRead::run_until`], returning the final pinned generation's
+    /// `fingerprint` and `sampled_utc_ms` beside the SQL result so callers
+    /// always stamp honest-tense freshness even when a serialized OOM retry
+    /// re-pinned a newer committed generation.
+    ///
+    /// # Errors
+    /// As [`SqlRead::run`].
+    pub fn run_until_with_pin(
+        mut self,
         sql: &str,
-        gone: Option<&(dyn Fn() -> bool + Sync)>,
-    ) -> Result<Result<(Vec<ColMeta>, Vec<Vec<Json>>), String>, ViewError> {
-        self.policy.check()?;
-        self.policy.set_read_query(self.read_id, query_hash(sql));
+        gone: &(dyn Fn() -> bool + Sync),
+    ) -> Result<SqlRunOutcome, ViewError> {
+        let result = self.finish(sql, Some(gone))?;
+        Ok(SqlRunOutcome {
+            fingerprint: self.fingerprint.clone(),
+            sampled_utc_ms: self.sampled_utc_ms,
+            result,
+        })
+    }
+
+    fn repin_transaction(&mut self) -> Result<(), ViewError> {
         let conn = self
             .conn
             .as_ref()
             .expect("SqlRead connection stays open until drop");
-        let stop = || self.policy.is_retired() || gone.is_some_and(|g| g());
-        let permit = match InstancePolicy::acquire_read_permit(&self.policy, &stop, || {
-            plan_reads_body_text_via_clone(&self.policy, conn, sql, &stop)
+        conn.execute_batch(&format!("USE {SQL_CACHE_CATALOG}; BEGIN"))?;
+        let res = (|| -> Result<(i64, String, Option<i64>), duckdb::Error> {
+            let (pinned_gen, fingerprint): (i64, String) = conn.query_row(
+                "SELECT gen, fingerprint FROM hist.pin ORDER BY gen DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let sampled_utc_ms = if pinned_gen > 0 {
+                match conn.query_row(
+                    "SELECT sampled_utc_ms FROM hist.pin_meta WHERE gen = ?",
+                    [pinned_gen],
+                    |row| row.get::<_, i64>(0),
+                ) {
+                    Ok(ms) => Some(ms),
+                    Err(duckdb::Error::QueryReturnedNoRows) => None,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                None
+            };
+            Ok((pinned_gen, fingerprint, sampled_utc_ms))
+        })();
+        match res {
+            Ok((pinned_gen, fingerprint, sampled_utc_ms)) => {
+                self.pinned_gen = pinned_gen;
+                self.fingerprint = fingerprint;
+                self.sampled_utc_ms = sampled_utc_ms;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err.into())
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_lines)]
+    fn finish(
+        &mut self,
+        sql: &str,
+        gone: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Result<(Vec<ColMeta>, Vec<Vec<Json>>), String>, ViewError> {
+        self.policy.check()?;
+        let policy = Arc::clone(&self.policy);
+        let qhash = query_hash(sql);
+        policy.set_read_query(self.read_id, qhash.clone());
+        let conn = self
+            .conn
+            .as_ref()
+            .expect("SqlRead connection stays open until drop");
+        let stop = || policy.is_retired() || gone.is_some_and(|g| g());
+        let permit = match InstancePolicy::acquire_read_permit(&policy, &stop, || {
+            plan_reads_body_text_via_clone(&policy, conn, sql, &stop)
         }) {
             Ok(permit) => Some(permit),
             Err(ReadGateAbort::Retired) => {
                 let _ = conn.execute_batch("ROLLBACK");
-                return Err(self
-                    .policy
-                    .check()
-                    .expect_err("retired policy always refuses"));
+                return Err(policy.check().expect_err("retired policy always refuses"));
             }
             Err(ReadGateAbort::Draining) => {
                 let _ = conn.execute_batch("ROLLBACK");
@@ -6119,50 +6613,136 @@ impl SqlRead {
             }
             Err(ReadGateAbort::Interrupted) => None,
         };
-        let result = match permit {
-            None => Err("Interrupt Error: Interrupted!".to_owned()),
-            Some(permit) => {
-                let out = match gone {
-                    // `SqlRead::run` spawns no watcher thread on the normal path;
-                    // `InstancePolicy::retire` interrupts registered handles directly
-                    // and runs one weak-held ticker per retired instance.
-                    None => run_query_checked(conn, sql, &stop),
-                    Some(_) => run_query_until(conn, sql, &stop),
-                };
-                // Always roll back before releasing the permit so DuckDB drops
-                // any query-local decompression buffers before the next queued
-                // read starts.
-                let rolled_back = conn.execute_batch("ROLLBACK");
-                drop(permit);
-                if self.policy.is_retired() {
-                    let _ = rolled_back;
-                    return Err(self
-                        .policy
-                        .check()
-                        .expect_err("retired policy always refuses"));
-                }
-                let restored = InstancePolicy::restore_read(&self.policy, conn);
-                rolled_back?;
-                restored?;
-                self.policy.check()?;
-                return Ok(out);
+        let Some(permit) = permit else {
+            // Caller left while queued on the read gate: close the pinned
+            // transaction cleanly, log the failed SQL, and return interrupt.
+            let rolled_back = conn.execute_batch("ROLLBACK");
+            if policy.is_retired() {
+                let _ = rolled_back;
+                return Err(policy.check().expect_err("retired policy always refuses"));
             }
+            let restored = InstancePolicy::restore_read_with_stop(&policy, conn, &stop, false);
+            rolled_back?;
+            restored?;
+            policy.check()?;
+            let err = "Interrupt Error: Interrupted!".to_owned();
+            policy.log_failed_sql(self.read_id, &qhash, policy.active_reads(), false, &err);
+            return Ok(Err(err));
         };
-        // Caller left while queued on the bloated-cache read gate: close the
-        // pinned transaction cleanly and return the interrupt string.
+
+        let out = match gone {
+            // `SqlRead::run` spawns no watcher thread on the normal path;
+            // `InstancePolicy::retire` interrupts registered handles directly
+            // and runs one weak-held ticker per retired instance.
+            None => run_query_checked(conn, sql, &stop),
+            Some(_) => run_query_until(conn, sql, &stop),
+        };
+        let first_concurrency = permit.concurrency_at_start.max(policy.active_reads());
+        // Always roll back before releasing the permit so DuckDB drops
+        // any query-local decompression buffers before the next queued
+        // read starts.
         let rolled_back = conn.execute_batch("ROLLBACK");
-        if self.policy.is_retired() {
+        drop(permit);
+        if policy.is_retired() {
             let _ = rolled_back;
-            return Err(self
-                .policy
-                .check()
-                .expect_err("retired policy always refuses"));
+            return Err(policy.check().expect_err("retired policy always refuses"));
         }
-        let restored = InstancePolicy::restore_read(&self.policy, conn);
+
+        // Single serialized solo retry on DuckDB OOM: acquire exclusive access
+        // BEFORE running `restore_read` so concurrent readers release memory
+        // first (avoiding a transient OOM inside `global_config_snapshot`).
+        if let Err(first_err) = &out
+            && is_memory_limit_message(first_err)
+            && !stop()
+        {
+            rolled_back?;
+            let exclusive_permit =
+                match InstancePolicy::acquire_exclusive_read_permit(&policy, &stop) {
+                    Ok(p) => p,
+                    Err(ReadGateAbort::Retired) => {
+                        return Err(policy.check().expect_err("retired policy always refuses"));
+                    }
+                    Err(ReadGateAbort::Draining) => {
+                        return Err(policy_error(
+                            "sql cache is draining for compaction or close; retry",
+                        ));
+                    }
+                    Err(ReadGateAbort::Interrupted) => {
+                        InstancePolicy::restore_read_with_stop(&policy, conn, &stop, false)?;
+                        policy.check()?;
+                        let err = "Interrupt Error: Interrupted!".to_owned();
+                        policy.log_failed_sql(self.read_id, &qhash, first_concurrency, false, &err);
+                        return Ok(Err(err));
+                    }
+                };
+            // Restore global config while holding exclusive solo access.
+            if let Err(err) = InstancePolicy::restore_read_with_stop(&policy, conn, &stop, true) {
+                drop(exclusive_permit);
+                return Err(err);
+            }
+            if let Err(err) = policy.check() {
+                drop(exclusive_permit);
+                return Err(err);
+            }
+            let retry_span = timing::op::phase("sql.oom_retry");
+            if let Err(err) = self.repin_transaction() {
+                drop(exclusive_permit);
+                retry_span.stop_as("sql.oom_retry.err");
+                return Err(err);
+            }
+            let conn = self
+                .conn
+                .as_ref()
+                .expect("SqlRead connection stays open until drop");
+            let retry_out = match gone {
+                None => run_query_checked(conn, sql, &stop),
+                Some(_) => run_query_until(conn, sql, &stop),
+            };
+            let retry_rb = conn.execute_batch("ROLLBACK");
+            if policy.is_retired() {
+                let _ = retry_rb;
+                drop(exclusive_permit);
+                retry_span.stop_as("sql.oom_retry.err");
+                return Err(policy.check().expect_err("retired policy always refuses"));
+            }
+            let retry_restored = InstancePolicy::restore_read_with_stop(&policy, conn, &stop, true);
+            drop(exclusive_permit);
+            retry_rb?;
+            retry_restored?;
+            policy.check()?;
+            match retry_out {
+                Ok(rows) => {
+                    retry_span.stop();
+                    policy.log_oom_retry_succeeded(
+                        self.read_id,
+                        &qhash,
+                        first_concurrency,
+                        first_err,
+                    );
+                    return Ok(Ok(rows));
+                }
+                Err(retry_err) => {
+                    retry_span.stop_as("sql.oom_retry.err");
+                    policy.log_failed_sql(
+                        self.read_id,
+                        &qhash,
+                        first_concurrency,
+                        true,
+                        &retry_err,
+                    );
+                    return Ok(Err(retry_err));
+                }
+            }
+        }
+
+        let restored = InstancePolicy::restore_read_with_stop(&policy, conn, &stop, false);
         rolled_back?;
         restored?;
-        self.policy.check()?;
-        Ok(result)
+        policy.check()?;
+        if let Err(ref msg) = out {
+            policy.log_failed_sql(self.read_id, &qhash, first_concurrency, false, msg);
+        }
+        Ok(out)
     }
 }
 
@@ -10072,6 +10652,206 @@ mod config_scope_tests {
         for h in handles {
             h.join().expect("join metadata worker");
         }
+    }
+
+    /// RED-FIRST (sql-oom-concurrent-nonbody-retry): concurrent non-body
+    /// queries running outside the bloated-cache `hist.body_text` `ReadGate`
+    /// share one finite `memory_limit`. A query that fits alone must not fail
+    /// with OOM under concurrent bursts — after an OOM refusal, the lane must
+    /// retry it once alone (serialized) and return the rows without raising
+    /// the global `memory_limit`.
+    #[test]
+    fn concurrent_non_body_oom_retries_once_alone_and_succeeds() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(32 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+        store.body_text_rg.max_rg_bytes = 72 << 20;
+        store.tighten_threads_if_needed(0).expect("tighten");
+        assert!(store.serializes_reads());
+
+        let log_sink = Arc::new(Mutex::new(Vec::new()));
+        store.set_sql_log_sink(Arc::clone(&log_sink));
+
+        let sql = "SELECT count(*), sum(length(s)) FROM ( \
+                       SELECT i % 2 AS g, string_agg(repeat('x', 4096) || md5(i::VARCHAR), '') AS s \
+                       FROM range(1800) t(i) CROSS JOIN (SELECT path FROM doc LIMIT 1) \
+                       GROUP BY g \
+                   )";
+        let qhash = query_hash(sql);
+        assert!(
+            !explain_reads_body_text(&store.conn, sql),
+            "test query must be non-body so it bypasses the bloated-cache body ReadGate"
+        );
+
+        // Baseline: fits alone under 32 MiB.
+        let (_, solo_rows) = store
+            .query(sql)
+            .expect("solo lane")
+            .expect("solo query must fit under 32 MiB");
+        assert_eq!(solo_rows.len(), 1);
+
+        // Concurrent burst: 6 non-body reads exceed 32 MiB when overlapping.
+        let n = 6usize;
+        let barrier = Arc::new(std::sync::Barrier::new(n));
+        let handles: Vec<_> = (0..n)
+            .map(|_| {
+                let read = store.begin_read().expect("begin read");
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let ledger = timing::op::begin();
+                    b.wait();
+                    let res = read.run(sql);
+                    (res, ledger.render())
+                })
+            })
+            .collect();
+
+        let mut errors = Vec::new();
+        let mut saw_retry_phase = false;
+        for (i, h) in handles.into_iter().enumerate() {
+            let (res, rendered) = h.join().expect("worker panicked");
+            if rendered.contains("sql.oom_retry=") {
+                saw_retry_phase = true;
+            }
+            match res.expect("lane ok") {
+                Ok((_, rows)) => assert_eq!(rows, solo_rows),
+                Err(msg) => errors.push((i, msg)),
+            }
+        }
+        assert!(
+            errors.is_empty(),
+            "concurrent non-body queries must succeed via single serialized OOM retry; got {errors:?}"
+        );
+        assert_eq!(
+            store.memory_limit(),
+            Some(32 << 20),
+            "steady memory_limit must not be raised globally"
+        );
+        assert!(!store.is_retired(), "store must stay live after OOM retry");
+        let logs = log_sink.lock().unwrap().clone();
+        assert!(
+            saw_retry_phase
+                && logs
+                    .iter()
+                    .any(|l| l.contains("sql-cache: query oom retry succeeded")
+                        && l.contains(&format!("query_hash={qhash}"))
+                        && l.contains("memory_limit=32MiB")),
+            "expected at least one absorbed OOM retry log line & phase for {qhash}; logs={logs:#?}"
+        );
+    }
+
+    /// Failed SQL statements (both unrecoverable OOM after 1 serialized retry
+    /// and ordinary binder/catalog errors with no retry) must emit a diagnostic
+    /// engine log line carrying `query_hash`, `error_kind`, concurrency, and
+    /// `memory_limit` context.
+    #[test]
+    fn failed_sql_statements_emit_engine_log_and_oom_retries_at_most_once() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(32 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+
+        let log_sink = Arc::new(Mutex::new(Vec::new()));
+        store.set_sql_log_sink(Arc::clone(&log_sink));
+
+        // 1. Always-OOM query: exceeds 32 MiB even alone -> retries ONCE, then fails & logs.
+        let oom_sql = "SELECT length(string_agg(repeat('x', 4096) || md5(i::VARCHAR), '')) \
+                       FROM range(4500) t(i) CROSS JOIN (SELECT path FROM doc LIMIT 1)";
+        let oom_hash = query_hash(oom_sql);
+        let ledger = timing::op::begin();
+        let err = store
+            .query(oom_sql)
+            .expect("lane ok")
+            .expect_err("query exceeding 32 MiB alone must return OOM error");
+        let rendered = ledger.render();
+        assert!(
+            is_memory_limit_message(&err),
+            "expected DuckDB OOM message, got: {err}"
+        );
+        assert!(
+            rendered.contains("sql.oom_retry.err="),
+            "expected exactly one recorded failed retry phase; phases={rendered}"
+        );
+        assert!(
+            !rendered.contains("sql.oom_retry.err=x2") && !rendered.contains("x2"),
+            "OOM retry must run at most once; phases={rendered}"
+        );
+        assert!(
+            !store.is_retired(),
+            "unrecoverable query OOM must not retire store"
+        );
+        drop(ledger);
+
+        // 2. Non-OOM SQL error (catalog/binder): must NOT retry, must emit failed-SQL log.
+        let bad_sql = "SELECT * FROM no_such_table_for_log_test";
+        let bad_hash = query_hash(bad_sql);
+        let bad_ledger = timing::op::begin();
+        let bad_err = store
+            .query(bad_sql)
+            .expect("lane ok")
+            .expect_err("missing table must return SQL error");
+        let bad_rendered = bad_ledger.render();
+        assert!(
+            !bad_rendered.contains("sql.oom_retry"),
+            "non-OOM error must not trigger OOM retry; phases={bad_rendered}"
+        );
+        assert!(bad_err.contains("no_such_table_for_log_test"), "{bad_err}");
+
+        let logs = log_sink.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|l| l.contains("sql-cache: query failed")
+                && l.contains(&format!("query_hash={oom_hash}"))
+                && l.contains("error_kind=oom")
+                && l.contains("memory_limit=32MiB")
+                && l.contains("oom_retried=true")),
+            "expected failed-SQL OOM log line for {oom_hash}; logs={logs:#?}"
+        );
+        assert!(
+            logs.iter().any(|l| l.contains("sql-cache: query failed")
+                && l.contains(&format!("query_hash={bad_hash}"))
+                && l.contains("oom_retried=false")
+                && l.contains("no_such_table_for_log_test")),
+            "expected failed-SQL non-OOM log line for {bad_hash}; logs={logs:#?}"
+        );
+    }
+
+    /// Compaction swap / handover drain (`ReadDrainGuard` / `wait_for_reads`)
+    /// must immediately abort a queued exclusive OOM retry with `Draining`
+    /// rather than deadlocking or waiting behind queued retries.
+    #[test]
+    fn wait_for_reads_wakes_queued_exclusive_oom_retry_on_drain() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(64 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+
+        let active_read = store.begin_read().expect("active read");
+        let permit = InstancePolicy::acquire_read_permit(&store.policy, &|| false, || false)
+            .expect("active non-body permit");
+
+        let policy_for_waiter = Arc::clone(&store.policy);
+        let waiter = std::thread::spawn(move || {
+            InstancePolicy::acquire_exclusive_read_permit(&policy_for_waiter, &|| false).map(|_| ())
+        });
+        std::thread::sleep(Duration::from_millis(60));
+
+        let drained = std::thread::scope(|scope| {
+            let releaser = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                drop(permit);
+                drop(active_read);
+            });
+            let ok = store.wait_for_reads(Duration::from_secs(2));
+            releaser.join().expect("releaser");
+            ok
+        });
+        assert!(drained, "drain must finish once active read drops");
+        let abort = waiter
+            .join()
+            .expect("waiter")
+            .expect_err("queued exclusive retry must abort");
+        assert!(
+            matches!(abort, ReadGateAbort::Draining),
+            "expected ReadGateAbort::Draining, got {abort:?}"
+        );
     }
 
     /// RED-FIRST (nyc1-sql-query-slow-burst): contending body-text queries
