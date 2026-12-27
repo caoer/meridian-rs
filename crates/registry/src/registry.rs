@@ -9711,6 +9711,7 @@ impl Registry {
     /// `apply_pending_and_lock_inner` so a held memo never parks the fast path
     /// past the door's remaining budget and no concurrent `Barrier` can slip
     /// into a drop/re-lock gap.
+    #[cfg(test)]
     pub(crate) fn vouched_quiet_within(
         &self,
         workspace: &Path,
@@ -9718,6 +9719,22 @@ impl Registry {
         budget: Option<Duration>,
     ) -> io::Result<bool> {
         self.vouched_where_within(workspace, budget, |memo| memo.served_cached() == Some(at))
+    }
+
+    /// Bounded [`Self::vouched_quiet_within`] that also verifies the memo's
+    /// observed [`fs::domain::Scope`] equals `scope`, catching same-fingerprint
+    /// domain config edits (e.g. `.base` `ignore:` rules in a self-ignored
+    /// `meridian/domain.md` or `mdfs_config.yaml`).
+    pub(crate) fn vouched_quiet_under_within(
+        &self,
+        workspace: &Path,
+        at: &model::MerkleRoot,
+        scope: &fs::domain::Scope,
+        budget: Option<Duration>,
+    ) -> io::Result<bool> {
+        self.vouched_where_within(workspace, budget, |memo| {
+            memo.served_cached() == Some(at) && memo.overlay_scope().is_ok_and(|seen| seen == scope)
+        })
     }
 
     /// [`Self::vouched_quiet`] for the detect pre-check: a config can move
