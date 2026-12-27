@@ -2341,8 +2341,66 @@ impl Drop for ReadPermit<'_> {
     }
 }
 
-/// Strips leading ASCII whitespace and SQL comments (`-- …\n` and nested
-/// `/* … */`), returning `None` on an unclosed block comment.
+/// Advances past a quoted SQL literal or identifier (`'…'` with `''` or `"…"`
+/// with `""`) starting at `start` (pointing at the opening quote). Returns the
+/// index immediately after the closing quote, or `None` if unclosed.
+fn skip_sql_quoted(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == quote {
+            if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                i += 2;
+            } else {
+                return Some(i + 1);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Advances past a nested SQL block comment (`/* … */`) starting at `start`
+/// (pointing at `/`). Returns the index after the matching `*/`, or `None` if
+/// unclosed.
+fn skip_sql_block_comment(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    (depth == 0).then_some(i)
+}
+
+/// Returns `true` if `bytes[start..]` begins a PostgreSQL/`DuckDB` dollar-quote
+/// opener (`$$` or `$tag$`).
+fn is_dollar_quote_start(bytes: &[u8], start: usize) -> bool {
+    let mut j = start + 1;
+    if j < bytes.len() && bytes[j] == b'$' {
+        return true;
+    }
+    if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' || bytes[j] >= 0x80) {
+        j += 1;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] >= 0x80)
+        {
+            j += 1;
+        }
+        return j < bytes.len() && bytes[j] == b'$';
+    }
+    false
+}
+
+/// Strips leading ASCII whitespace and SQL comments (`-- …` to `\n`/`\r` and
+/// nested `/* … */`), returning `None` on an unclosed block comment.
 fn skip_leading_ws_and_comments(sql: &str) -> Option<&str> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -2355,28 +2413,13 @@ fn skip_leading_ws_and_comments(sql: &str) -> Option<&str> {
         }
         if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if depth != 0 {
-                return None;
-            }
+            i = skip_sql_block_comment(bytes, i)?;
             continue;
         }
         break;
@@ -2387,40 +2430,90 @@ fn skip_leading_ws_and_comments(sql: &str) -> Option<&str> {
 /// Narrow gate-closing prefilter (never opens the gate — only rejects
 /// statements that must stay gated without calling `EXPLAIN`).
 ///
-/// Admits a statement for `EXPLAIN (FORMAT JSON)` planning ONLY when, after
-/// leading whitespace/comments, it:
-/// 1. is non-empty and contains no `;` after stripping at most one trailing `;`
-///    (so `duckdb-rs`'s `prepare()` / `duckdb_extract_statements` can never
-///    execute a preceding statement during planning),
-/// 2. starts with a whole `SELECT`, `WITH`, `FROM`, or `VALUES` keyword
+/// Lexically scans one SQL statement after leading whitespace/comments and
+/// admits it for `EXPLAIN (FORMAT JSON)` planning ONLY when:
+/// 1. it starts with a whole `SELECT`, `WITH`, `FROM`, or `VALUES` keyword
 ///    (gating `SET`, `RESET`, `PRAGMA`, `CALL`, `CHECKPOINT`, `DESCRIBE`,
-///    `EXPLAIN`, DDL, DML, etc. immediately), and
-/// 3. does not contain `pivot` in any ASCII case (dynamic `PIVOT` executes a
-///    `SELECT DISTINCT` during `EXPLAIN` binding before `ReadGate`).
+///    `EXPLAIN`, DDL, DML, etc. immediately),
+/// 2. every single-quoted literal (`'…'`), double-quoted identifier (`"…"`),
+///    and nested block comment (`/* … */`) is closed, with no standalone
+///    `E'…'`/`e'…'` C-escape string or dollar-quoted string (`$$…$$` /
+///    `$tag$…$tag$`) that could desync quote boundaries,
+/// 3. it contains no `;` outside quotes/comments other than an optional
+///    trailing `;` followed solely by whitespace and/or SQL comments (so
+///    `duckdb-rs`'s `prepare()` / `duckdb_extract_statements` can never
+///    execute a preceding statement during planning, while literals like
+///    `'card:([^;]+)=[^=;]+'` are not falsely rejected), and
+/// 4. it contains no unquoted whole `PIVOT` or `UNPIVOT` keyword token outside
+///    quotes/comments (dynamic `PIVOT` executes a `SELECT DISTINCT` during
+///    `EXPLAIN` binding before `ReadGate`).
 pub(crate) fn single_explainable_query(sql: &str) -> Option<&str> {
     let after_lead = skip_leading_ws_and_comments(sql)?;
-    let trimmed = after_lead.trim_end();
-    let body = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
-    if body.is_empty() || body.contains(';') {
+    if after_lead.is_empty() {
         return None;
     }
-    let bytes = body.as_bytes();
-    let kw_end = bytes
-        .iter()
-        .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
-        .unwrap_or(bytes.len());
-    let kw = &body[..kw_end];
-    let allowed_start = kw.eq_ignore_ascii_case("select")
+    let bytes = after_lead.as_bytes();
+    let len = bytes.len();
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+
+    let kw_end = bytes.iter().position(|&b| !is_ident_cont(b)).unwrap_or(len);
+    let kw = &after_lead[..kw_end];
+    if !(kw.eq_ignore_ascii_case("select")
         || kw.eq_ignore_ascii_case("with")
         || kw.eq_ignore_ascii_case("from")
-        || kw.eq_ignore_ascii_case("values");
-    if !allowed_start {
+        || kw.eq_ignore_ascii_case("values"))
+    {
         return None;
     }
-    if body.to_ascii_lowercase().contains("pivot") {
-        return None;
+
+    let mut i = 0usize;
+    let mut stmt_end = len;
+    while i < len {
+        match bytes[i] {
+            b'\'' | b'"' => i = skip_sql_quoted(bytes, i, bytes[i])?,
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i = skip_sql_block_comment(bytes, i)?;
+            }
+            b'$' => {
+                if is_dollar_quote_start(bytes, i) {
+                    return None;
+                }
+                i += 1;
+            }
+            b';' => {
+                let rest = skip_leading_ws_and_comments(&after_lead[i + 1..])?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                stmt_end = i;
+                break;
+            }
+            c if is_ident_start(c) => {
+                let start = i;
+                while i < len && is_ident_cont(bytes[i]) {
+                    i += 1;
+                }
+                let tok = &after_lead[start..i];
+                if (tok == "e" || tok == "E") && i < len && bytes[i] == b'\'' {
+                    return None;
+                }
+                if tok.eq_ignore_ascii_case("pivot") || tok.eq_ignore_ascii_case("unpivot") {
+                    return None;
+                }
+            }
+            _ => i += 1,
+        }
     }
-    Some(body)
+
+    let body = after_lead[..stmt_end].trim_end();
+    (!body.is_empty()).then_some(body)
 }
 
 /// Returns `true` when a `DuckDB` plan `Table` attribute references
@@ -10245,8 +10338,8 @@ mod config_scope_tests {
         drop(drain);
 
         // 3. Direct unit checks on explain_reads_body_text: single trailing ';'
-        // is allowed; any remaining ';' (including inside strings or comments)
-        // fails closed WITHOUT executing any statement during planning.
+        // and ';' inside string literals are allowed; any statement-separating
+        // ';' fails closed WITHOUT executing any statement during planning.
         assert!(!explain_reads_body_text(
             store.connection(),
             "SELECT count(*) FROM doc;"
@@ -10255,7 +10348,7 @@ mod config_scope_tests {
             store.connection(),
             "SELECT path FROM frontmatter WHERE value = 'body_text'"
         ));
-        assert!(explain_reads_body_text(
+        assert!(!explain_reads_body_text(
             store.connection(),
             "SELECT path FROM frontmatter WHERE value = 'a;b'"
         ));
@@ -10279,6 +10372,78 @@ mod config_scope_tests {
             table_exists, 0,
             "explain_reads_body_text must never execute multi-statement SQL"
         );
+    }
+
+    /// RED-FIRST (readgate-false-positive-audit): plain non-body queries with
+    /// ';' or 'pivot' inside SQL string literals, quoted identifiers, or
+    /// comments (e.g. hibernate-watcher 5c01f3b1085b regex
+    /// `'card:([^;]+)=[^=;]+'`) must bypass `ReadGate` while multi-statement SQL,
+    /// unclosed tokens, C-escape / dollar-quoted strings, and PIVOT/UNPIVOT
+    /// keywords still fail closed.
+    #[test]
+    fn readgate_prefilter_lexical_literals_comments_and_fail_closed() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = SqlStore::open_limited(&tmp_store(&dir), Some(256 << 20)).expect("open");
+        sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("sync");
+        let conn = store.connection();
+
+        // Plain non-body queries that MUST bypass ReadGate.
+        for sql in [
+            // Exact regex shape from live hibernate-watcher (5c01f3b1085b).
+            "WITH s AS (SELECT path, value AS wakes_on FROM frontmatter WHERE key = 'wakes_on') \
+             SELECT path, regexp_extract(wakes_on, 'card:([^;]+)=[^=;]+', 1) AS card_target FROM s",
+            // Escaped single quote before ';' inside string literal.
+            "SELECT path FROM frontmatter WHERE value = 'a'';b'",
+            // Semicolon inside double-quoted identifier.
+            "SELECT path AS \"a;b\" FROM doc",
+            // Semicolon and 'pivot' inside line and block comments, plus trailing comment after ';'.
+            "SELECT path /* pivot; note */ FROM doc -- ; pivot\n; -- trailing note",
+            // 'pivot' inside string literal or identifier (not whole PIVOT keyword).
+            "SELECT path AS fm_pivot FROM frontmatter WHERE value = 'pivot'",
+            // 'e' at end of keyword right before single-quoted string is NOT E'...'.
+            "SELECT path FROM frontmatter WHERE value LIKE'%;%'",
+            // Positional parameter '$1' is not dollar-quoting; '$' inside quotes is literal.
+            "SELECT path FROM frontmatter WHERE value = '$tag$;$tag$'",
+        ] {
+            assert!(
+                !explain_reads_body_text(conn, sql),
+                "plain non-body query falsely gated by ReadGate: {sql}"
+            );
+        }
+
+        // Statements that MUST still fail closed (gated) WITHOUT executing.
+        for sql in [
+            // Body-text scan with ';' inside a string literal still gates via EXPLAIN.
+            "SELECT path FROM main.body WHERE text = 'a;b'",
+            "SELECT 'a'; SELECT 2",
+            "SELECT 'a'; CREATE TEMP TABLE should_not_exist_lex (x INT)",
+            "SELECT 1; -- comment\rSELECT 2",
+            "SELECT E'foo\\'; SELECT 2'",
+            "SELECT e'a;b'",
+            "SELECT $$a;b$$",
+            "SELECT $tag$a;b$tag$",
+            "SELECT 1$tag$a;b$tag$",
+            "SELECT 'unclosed;string",
+            "SELECT \"unclosed;ident",
+            "SELECT /* unclosed;comment",
+            "SELECT * FROM (PIVOT doc ON path USING count(*))",
+            "SELECT * FROM (UNPIVOT doc ON path)",
+            "   ;   ",
+        ] {
+            assert!(
+                explain_reads_body_text(conn, sql),
+                "unsafe/multi-statement/PIVOT SQL must fail closed: {sql}"
+            );
+        }
+
+        let leaked: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'should_not_exist_lex'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check temp table absence");
+        assert_eq!(leaked, 0, "prefilter must never execute second statement");
     }
 
     /// RED-FIRST (PR #780 R1 P1-A): narrow gate-open prefilter (only SELECT /
