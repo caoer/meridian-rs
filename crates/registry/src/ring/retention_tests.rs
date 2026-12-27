@@ -108,11 +108,7 @@ fn a_retired_version_unwind_cannot_disable_future_detection() {
     let ring = WorkspaceRing::with_retention(&root, backing.clone());
     ring.prime(&root, &registry).unwrap();
     std::fs::write(root.0.join("a.md"), b"# Changed once\n").unwrap();
-    {
-        let mut state = ring.state();
-        state.last_detect = None;
-        state.last_floor = None;
-    }
+    ring.expire_detect_clocks_for_test();
     backing.1.store(true, Ordering::SeqCst);
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -122,11 +118,7 @@ fn a_retired_version_unwind_cannot_disable_future_detection() {
     );
     assert_eq!(ring.seq(), 1);
     std::fs::write(root.0.join("a.md"), b"# Changed a second time\n").unwrap();
-    {
-        let mut state = ring.state();
-        state.last_detect = None;
-        state.last_floor = None;
-    }
+    ring.expire_detect_clocks_for_test();
     assert!(ring.detect(&root, &registry).unwrap());
     let frames = ring.frames_after(0);
     assert_eq!(frames.len(), 2);

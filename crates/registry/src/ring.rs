@@ -49,11 +49,14 @@ use wire_serve::watch::{Bodies, Late, Minted, Observation, PrimeSnapshot, Step, 
 pub const DETECT_CADENCE: Duration = Duration::from_millis(250);
 
 /// §6.6's surviving poll — the fallback clock. Even under a continuously
-/// quiet vouch the detector still runs its floor pass this often: the push
-/// plane has no guard to touch a silently-lost event's scope (merkle-spec
-/// §6.4 accepts that loss class on the memo plane BECAUSE guards catch it;
-/// no guard reads a subscriber's frames), so the poll is its bounded
-/// backstop — the staleness bound a silent capture loss can put on frames.
+/// quiet vouch the detector runs its floor pass once per `DETECT_FLOOR_CADENCE`
+/// and never sooner than the previous walk took from its end (`next_walk_at`,
+/// capping walks at a 50% duty cycle): the push plane has no guard to touch a
+/// silently-lost event's scope (merkle-spec §6.4 accepts that loss class on
+/// the memo plane BECAUSE guards catch it; no guard reads a subscriber's
+/// frames), so the poll is its bounded backstop — the staleness bound a silent
+/// capture loss can put on frames on an idle desk, while freeing `cycle_gate`
+/// between slow walks on a loaded host.
 pub const DETECT_FLOOR_CADENCE: Duration = Duration::from_secs(30);
 
 /// How long priming waits for the flock: [`PRIME_FLOCK_BUDGET`]; tests
@@ -138,6 +141,10 @@ pub struct WorkspaceRing {
     /// How long a cycle that holds the flock may take to prove it has read the
     /// disk: [`DETECT_CADENCE`]; tests lengthen it.
     probe_budget: Duration,
+    /// Test-only override for [`DETECT_FLOOR_CADENCE`] so walk-pacing tests
+    /// run deterministically in milliseconds without sleeping 30 s.
+    #[cfg(test)]
+    floor_cadence_override: Mutex<Option<Duration>>,
     /// Test-only pause gate for priming's unlocked window: when armed, the
     /// next priming cycle announces itself on the first channel after its
     /// unlocked byte snapshot, then parks on the second — before it takes
@@ -244,6 +251,10 @@ struct RingState {
     /// the [`DETECT_FLOOR_CADENCE`] fallback clock's anchor. `None` until
     /// the first cycle, so the backstop never pre-empts priming.
     last_floor: Option<Instant>,
+    /// Earliest instant the next whole-tree walk may start (`now + elapsed`
+    /// set on drop of [`WalkPace`]), capping forced walks at a 50% duty cycle
+    /// across every exit path without altering `last_floor`.
+    next_walk_at: Option<Instant>,
     /// The outside changes numbered on the ring and not told yet, in `seq`
     /// order. Bounded by the ring's own history.
     holes: VecDeque<Hole>,
@@ -429,6 +440,33 @@ impl Drop for StateGuard<'_> {
     }
 }
 
+/// RAII duty-cycle guard for whole-tree floor walks (`cycle_inner` forced pass
+/// and `cycle_prime` walk): declared FIRST so it drops LAST (after any local
+/// `state` guard, before the caller's `cycle_gate`), advancing
+/// `next_walk_at = existing.max(now + elapsed)` on every exit (`WouldBlock`,
+/// `StalePair`, `!stands_at`, `Err`, `pause()`, quiet, converged).
+struct WalkPace<'a> {
+    ring: &'a WorkspaceRing,
+    started: Instant,
+    armed: bool,
+}
+
+impl Drop for WalkPace<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(self.started);
+            let candidate = now + elapsed;
+            let mut state = self.ring.state();
+            state.next_walk_at = Some(
+                state
+                    .next_walk_at
+                    .map_or(candidate, |existing| existing.max(candidate)),
+            );
+        }
+    }
+}
+
 /// Outcome of [`WorkspaceRing::sync_baseline_silent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SyncOutcome {
@@ -552,6 +590,7 @@ impl WorkspaceRing {
                 root_id: None,
                 last_detect: None,
                 last_floor: None,
+                next_walk_at: None,
                 holes: VecDeque::new(),
             }),
             instance,
@@ -569,6 +608,8 @@ impl WorkspaceRing {
             max_delivered_seq: AtomicU64::new(0),
             prime_budget: PRIME_FLOCK_BUDGET,
             probe_budget: DETECT_CADENCE,
+            #[cfg(test)]
+            floor_cadence_override: Mutex::new(None),
             #[cfg(test)]
             pause_after_prime_snapshot: Mutex::new(None),
             #[cfg(test)]
@@ -625,13 +666,53 @@ impl WorkspaceRing {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Test seam: clear `last_detect` and `last_floor` so the next `detect`
-    /// runs an immediate backstop (`force_floor = true`) cycle without sleeping.
+    /// Minimum gap for the fallback clock (`DETECT_FLOOR_CADENCE` in
+    /// production; test-overridable).
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "test builds read floor_cadence_override from self"
+        )
+    )]
+    fn floor_cadence(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(cadence) = *self
+            .floor_cadence_override
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return cadence;
+        }
+        DETECT_FLOOR_CADENCE
+    }
+
+    fn floor_due(&self, state: &RingState) -> bool {
+        state
+            .last_floor
+            .is_none_or(|at| at.elapsed() >= self.floor_cadence())
+            && state.next_walk_at.is_none_or(|at| Instant::now() >= at)
+    }
+
+    /// Test seam: override [`DETECT_FLOOR_CADENCE`] for this ring so pacing
+    /// tests run deterministically in milliseconds.
+    #[cfg(test)]
+    pub(crate) fn set_floor_cadence_for_test(&self, cadence: Duration) {
+        *self
+            .floor_cadence_override
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cadence);
+    }
+
+    /// Test seam: clear `last_detect`, `last_floor`, and `next_walk_at` so the
+    /// next `detect` runs an immediate backstop (`force_floor = true`) cycle
+    /// without sleeping.
     #[cfg(test)]
     pub(crate) fn expire_detect_clocks_for_test(&self) {
         let mut state = self.state();
         state.last_detect = None;
         state.last_floor = None;
+        state.next_walk_at = None;
     }
 
     /// Test seam: clear `last_detect` only so the next `detect` runs without
@@ -858,6 +939,17 @@ impl WorkspaceRing {
         self.state().watch.root().cloned()
     }
 
+    fn lock_cycle_gate(&self) -> MutexGuard<'_, ()> {
+        // The wait is the slow-op ledger's `ring.cycle_gate.wait` phase.
+        let wait = timing::op::phase("ring.cycle_gate.wait");
+        let guard = self
+            .cycle_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        wait.stop();
+        guard
+    }
+
     #[cfg(test)]
     pub(crate) fn lock_cycle_gate_for_test(&self) -> MutexGuard<'_, ()> {
         self.cycle_gate
@@ -866,12 +958,20 @@ impl WorkspaceRing {
     }
 
     fn acquire_flush_gate(&self, deadline: Instant) -> Result<MutexGuard<'_, ()>, Box<ErrorBody>> {
+        let wait = timing::op::phase("ring.cycle_gate.wait");
         loop {
             match self.cycle_gate.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Ok(guard) => {
+                    wait.stop();
+                    return Ok(guard);
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    wait.stop();
+                    return Ok(e.into_inner());
+                }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
+                        wait.stop();
                         let mut busy = ErrorBody::new(ErrorCode::WorkspaceBusy);
                         busy.message = Some(
                             "watch detect cycle stayed in flight past pre-handover flush deadline"
@@ -1589,10 +1689,7 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
     ) -> Result<UnquiescedPrep, Box<ErrorBody>> {
-        let _flight = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _flight = self.lock_cycle_gate();
         if self.state().watch.root().is_none() {
             return Ok(UnquiescedPrep::Unprimed);
         }
@@ -2195,10 +2292,7 @@ impl WorkspaceRing {
         ws_root: &fs::WorkspaceRoot,
         registry: &crate::Registry,
     ) -> Result<Root, Box<ErrorBody>> {
-        let _flight = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _flight = self.lock_cycle_gate();
         if let Some(root) = self.state().watch.root().cloned() {
             return Ok(root);
         }
@@ -2285,10 +2379,7 @@ impl WorkspaceRing {
         expected: Option<&Root>,
         budget: Duration,
     ) -> Result<SyncOutcome, Box<ErrorBody>> {
-        let _flight = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _flight = self.lock_cycle_gate();
         if let Some(exp) = expected
             && self.state().watch.root() == Some(exp)
         {
@@ -2594,9 +2685,7 @@ impl WorkspaceRing {
             {
                 return Ok(false);
             }
-            let due = state
-                .last_floor
-                .is_none_or(|at| at.elapsed() >= DETECT_FLOOR_CADENCE);
+            let due = self.floor_due(&state);
             // Backstop due (or never primed): the floor cycle answers.
             (
                 due,
@@ -2636,6 +2725,21 @@ impl WorkspaceRing {
         if pause() {
             return Ok(false);
         }
+        // Re-check floor eligibility under `cycle_gate` so a concurrent cycle
+        // or handover prep that completed after our unlocked pre-check cannot
+        // launch a back-to-back walk.
+        let floor_due = if floor_due {
+            let state = self.state();
+            if state
+                .last_detect
+                .is_some_and(|at| at.elapsed() < DETECT_CADENCE)
+            {
+                return Ok(false);
+            }
+            self.floor_due(&state)
+        } else {
+            false
+        };
         self.cycle_unless(ws_root, registry, floor_due, &pause)
     }
 
@@ -2673,10 +2777,7 @@ impl WorkspaceRing {
         // Blocking, not try: a subscribe must observe a baseline. Bounded by
         // one in-flight cycle; before single-flight it would have run its own
         // concurrent fold instead.
-        let _flight = self
-            .cycle_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _flight = self.lock_cycle_gate();
         let was_unprimed = self.state().watch.root().is_none();
         self.cycle(ws_root, registry, false)?;
         let state = self.state();
@@ -2715,11 +2816,13 @@ impl WorkspaceRing {
     /// else the byte snapshot.
     /// Then [`Self::cycle_locked`] under the workspace write flock: reconcile
     /// must never observe a mid-batch state. `force_floor` is the §6.6
-    /// fallback clock: once per [`DETECT_FLOOR_CADENCE`] the backstop
-    /// ([`crate::Registry::backstop`]) compares disk to the memo unlocked and
-    /// hints what the stream lost, and the flock-held observation may floor,
-    /// so neither a silent capture loss nor a feed that cannot vouch delays a
-    /// frame past that cadence.
+    /// fallback clock: once per [`DETECT_FLOOR_CADENCE`] (and never sooner
+    /// than the previous walk took from its end via `next_walk_at`, capping
+    /// walks at a 50% duty cycle) the backstop ([`crate::Registry::backstop`])
+    /// compares disk to the memo unlocked and hints what the stream lost, and
+    /// the flock-held observation may floor, so neither a silent capture loss
+    /// nor a feed that cannot vouch delays a frame past that cadence on an
+    /// idle desk while slow walks never loop back-to-back on a loaded host.
     fn cycle(
         &self,
         ws_root: &fs::WorkspaceRoot,
@@ -2807,6 +2910,11 @@ impl WorkspaceRing {
         pause: &impl Fn() -> bool,
     ) -> Result<bool, Box<ErrorBody>> {
         const MAX_PRIME_ATTEMPTS: usize = 3;
+        let mut walk_pace = WalkPace {
+            ring: self,
+            started: floor_started,
+            armed: false,
+        };
         // Cumulative queueing-wait / retry budget shared across all attempts:
         // debits both `door_observation`'s sequential queueing waits and
         // `WriteLock::acquire_within` wait time. Off-lock O(corpus) walks and
@@ -2893,6 +3001,7 @@ impl WorkspaceRing {
                 ));
             };
 
+            walk_pace.armed = true;
             if force_floor
                 && attempt == 0
                 && let Err(e) = registry.backstop(&ws_root.0, &cache)
@@ -3061,6 +3170,11 @@ impl WorkspaceRing {
         if was_unprimed {
             return self.cycle_prime(ws_root, registry, force_floor, floor_started, pause);
         }
+        let mut walk_pace = WalkPace {
+            ring: self,
+            started: floor_started,
+            armed: false,
+        };
         // First what the write doors numbered: it needs no observation.
         let mut waited = None;
         let mut told = self.drain_counted(ws_root, None, false, Some(&mut waited));
@@ -3087,6 +3201,7 @@ impl WorkspaceRing {
         // across the corpus walk (merkle-spec §6.7, detect row).
         let mut unlocked_vouched = true;
         if force_floor {
+            walk_pace.armed = true;
             registry
                 .backstop(&ws_root.0, &cache)
                 .map_err(|e| io_error_body(&e))?;
@@ -6455,6 +6570,143 @@ mod tests {
             wait_us >= 15_000,
             "ring.state.wait={wait_us} us did not capture the 30 ms hold: {rendered}"
         );
+    }
+
+    /// Any served op that blocks on `cycle_gate` charges `ring.cycle_gate.wait`
+    /// onto its slow-op ledger so long waits never render as near-0 phases.
+    #[test]
+    fn ring_cycle_gate_wait_is_charged_to_the_slow_op_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n")]);
+        let reg = registry_in(tmp.path());
+        let ring = Arc::new(WorkspaceRing::new(&ws));
+
+        let (held_tx, held_rx) = mpsc::channel();
+        let holder_ring = Arc::clone(&ring);
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_ring.lock_cycle_gate_for_test();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let ledger = timing::op::begin();
+        let _ = ring.prime(&ws, &reg).unwrap();
+        let rendered = ledger.render();
+        holder.join().unwrap();
+
+        let wait_us: u64 = rendered
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("ring.cycle_gate.wait="))
+            .and_then(|v| v.split('x').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("expected ring.cycle_gate.wait in ledger: {rendered}"));
+        assert!(
+            wait_us >= 15_000,
+            "ring.cycle_gate.wait={wait_us} us did not capture the 50 ms hold: {rendered}"
+        );
+    }
+
+    /// Walk pacing (`next_walk_at` RAII guard): a slow forced pass — whether it
+    /// converges OR exits non-converging via `WouldBlock` on `.meridian/write.lock`
+    /// — must NOT launch a second walk within its own duration (<=50% duty cycle),
+    /// and DOES run once that duration has elapsed.
+    #[test]
+    fn slow_walk_paces_next_walk_even_on_would_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = workspace(tmp.path(), &[("a.md", "# A\n\nv1\n")]);
+        let reg = Arc::new(registry_in(tmp.path()));
+        let ring = Arc::new(WorkspaceRing::new(&ws));
+        let _ = ring.prime(&ws, &reg).unwrap();
+        ring.set_floor_cadence_for_test(Duration::from_millis(50));
+
+        // Part A: slow walk (400 ms > 50 ms cadence) ending in `WouldBlock`
+        // (dirty tree while `.meridian/write.lock` is held) must still pace
+        // `next_walk_at` for at least its own duration.
+        ring.expire_detect_clocks_for_test();
+        let (e1_tx, e1_rx) = mpsc::channel();
+        let (r1_tx, r1_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.0.clone(), e1_tx, r1_rx));
+        let ring_bg = Arc::clone(&ring);
+        let reg_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let walk1 = std::thread::spawn(move || ring_bg.detect(&ws_bg, &reg_bg).unwrap());
+        e1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("walk 1 must enter backstop");
+        std::thread::sleep(Duration::from_millis(400));
+        write(&ws.0, "a.md", "# A\n\ndirty under flock\n");
+        let flock = fs::WriteLock::acquire(&ws).expect("acquire write.lock");
+        let _ = r1_tx.send(());
+        walk1.join().unwrap();
+        drop(flock);
+        let walk1_next = ring
+            .state()
+            .next_walk_at
+            .expect("WalkPace must stamp next_walk_at on WouldBlock exit");
+
+        // Sleep 100 ms (past 50 ms floor cadence, well inside 400 ms walk-1
+        // duration) and probe `detect()`: ordinary cycle may run, but walk 2
+        // MUST NOT enter `backstop`.
+        std::thread::sleep(Duration::from_millis(100));
+        let (e2_tx, e2_rx) = mpsc::channel();
+        let (r2_tx, r2_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.0.clone(), e2_tx, r2_rx));
+        ring.expire_detect_cadence_for_test();
+        let ring_bg = Arc::clone(&ring);
+        let reg_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let probe = std::thread::spawn(move || ring_bg.detect(&ws_bg, &reg_bg).unwrap());
+        let early = e2_rx.recv_timeout(Duration::from_millis(40));
+        let entered_late = early.is_err() && reg.pause_in_backstop.lock().unwrap().take().is_none();
+        if early.is_ok() || entered_late {
+            let _ = r2_tx.send(());
+            probe.join().unwrap();
+            panic!("walk 2 started inside the walk-1 duration cooldown after a WouldBlock exit");
+        }
+        probe.join().unwrap();
+
+        // Wait until `walk1_next` has actually passed (no hardcoded sleep
+        // race), then confirm walk 2 runs.
+        let wait_until_due = walk1_next
+            .saturating_duration_since(Instant::now())
+            .saturating_add(Duration::from_millis(20));
+        std::thread::sleep(wait_until_due);
+        let (e2_tx, e2_rx) = mpsc::channel();
+        let (r2_tx, r2_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.0.clone(), e2_tx, r2_rx));
+        ring.expire_detect_cadence_for_test();
+        let ring_bg = Arc::clone(&ring);
+        let reg_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let walk2 = std::thread::spawn(move || ring_bg.detect(&ws_bg, &reg_bg).unwrap());
+        e2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("walk 2 must run once the walk-1 duration cooldown elapses");
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = r2_tx.send(());
+        walk2.join().unwrap();
+
+        // Part B: converged slow walk (400 ms > 50 ms cadence) is also paced
+        // for at least 400 ms (no walk 3 at 100 ms).
+        std::thread::sleep(Duration::from_millis(100));
+        let (e3_tx, e3_rx) = mpsc::channel();
+        let (r3_tx, r3_rx) = mpsc::channel();
+        *reg.pause_in_backstop.lock().unwrap() = Some((ws.0.clone(), e3_tx, r3_rx));
+        ring.expire_detect_cadence_for_test();
+        let ring_bg = Arc::clone(&ring);
+        let reg_bg = Arc::clone(&reg);
+        let ws_bg = ws.clone();
+        let probe2 = std::thread::spawn(move || ring_bg.detect(&ws_bg, &reg_bg).unwrap());
+        let early2 = e3_rx.recv_timeout(Duration::from_millis(40));
+        let entered_late2 =
+            early2.is_err() && reg.pause_in_backstop.lock().unwrap().take().is_none();
+        if early2.is_ok() || entered_late2 {
+            let _ = r3_tx.send(());
+            probe2.join().unwrap();
+            panic!("walk 3 started inside the walk-2 duration cooldown after a converged walk");
+        }
+        probe2.join().unwrap();
     }
 
     #[test]
