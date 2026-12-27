@@ -2233,6 +2233,18 @@ registry: refused write splice code=workspace_busy path=notes/doc.md on /ws dura
   and one `timing::say!` write, reusing the `WriteLock::holder` snapshot
   recorded on `WouldBlock` without a second mutex lookup.
 
+**The failed-SQL line.** Every caller SQL statement that fails on a `SqlStore`
+prints one line on the daemon log via `timing::say!`, regardless of
+`MRD_TIMING` or op duration:
+
+```text
+sql-cache: query failed file=/cache/.../sql.duckdb query_hash=4f518741e05e peer_pid=1237887 error="Out of Memory Error: ..."
+```
+
+`peer_pid` is the read's Unix peer PID (forwarded to `SqlOverlay`) or `none`,
+and `error` is the first line of `DuckDB`'s error text. Cost is zero on
+succeeding statements.
+
 ## Seam map (for reviewers)
 
 | Seam | Owner |

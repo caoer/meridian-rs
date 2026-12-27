@@ -54,6 +54,7 @@
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use view::store::{ColMeta, SqlStore};
@@ -461,8 +462,33 @@ fn daemon_route(workspace: &Path, args: &SqlArgs) -> Option<Frame> {
     daemon_route_at(client.socket_path(), workspace, args)
 }
 
+const OOM_RETRY_DELAY: Duration = Duration::from_secs(2);
+
 /// [`daemon_route`] against the daemon at `socket`.
 fn daemon_route_at(socket: &Path, workspace: &Path, args: &SqlArgs) -> Option<Frame> {
+    daemon_route_at_with_retry_delay(socket, workspace, args, OOM_RETRY_DELAY)
+}
+
+fn daemon_route_at_with_retry_delay(
+    socket: &Path,
+    workspace: &Path,
+    args: &SqlArgs,
+    retry_delay: Duration,
+) -> Option<Frame> {
+    let frame = daemon_route_once(socket, workspace, args)?;
+    let is_oom = frame.state == QueryState::Unverified
+        && frame
+            .error
+            .as_deref()
+            .is_some_and(|e| e.trim_start().starts_with("Out of Memory Error:"));
+    if !is_oom {
+        return Some(frame);
+    }
+    std::thread::sleep(retry_delay);
+    Some(daemon_route_once(socket, workspace, args).unwrap_or(frame))
+}
+
+fn daemon_route_once(socket: &Path, workspace: &Path, args: &SqlArgs) -> Option<Frame> {
     let query = args.query.as_deref()?;
     let workspace = workspace.to_str()?;
     let stream = match UnixStream::connect(socket) {
@@ -1459,5 +1485,89 @@ mod tests {
             conn.execute_batch("SET memory_limit='2GB'").is_ok(),
             "the containment locks nothing — a caller SET succeeds"
         );
+    }
+
+    #[test]
+    fn daemon_route_oom_retry_once_bounded_and_skips_other_errors() {
+        use std::io::{BufRead as _, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let serve = |socket: &Path, responses: Vec<Value>| {
+            let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_bg = Arc::clone(&calls);
+            let bg = std::thread::spawn(move || {
+                for resp in responses {
+                    let (stream, _) = listener.accept().expect("accept");
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut writer = stream;
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("hello");
+                    writer
+                        .write_all(b"{\"ok\":true,\"body\":{\"caps\":[\"sql\"]}}\n")
+                        .expect("hello answer");
+                    line.clear();
+                    reader.read_line(&mut line).expect("sql");
+                    calls_bg.fetch_add(1, Ordering::SeqCst);
+                    writer
+                        .write_all(format!("{resp}\n").as_bytes())
+                        .expect("sql answer");
+                }
+            });
+            (calls, bg)
+        };
+        let err_resp = |msg: &str| {
+            json!({
+                "ok": true,
+                "body": {
+                    "as_of_fingerprint": "b3c:abc", "live": null, "state": "UNVERIFIED",
+                    "columns": [], "rows": [], "row_count": 0, "error": msg
+                }
+            })
+        };
+        let oom = err_resp("Out of Memory Error: failed to allocate data of size 4.0 KiB");
+        let ok = json!({
+            "ok": true,
+            "body": {
+                "as_of_fingerprint": "b3c:abc", "live": "b3c:abc", "state": "FRESH_AT_SAMPLE",
+                "columns": [{"name": "n", "type": "INTEGER"}], "rows": [[1]], "row_count": 1, "error": null
+            }
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args = SqlArgs::parse(&["SELECT 1".to_owned()]).expect("parse");
+
+        // (a) OOM retried once and then answers.
+        let s1 = dir.path().join("a.sock");
+        let (c1, bg1) = serve(&s1, vec![oom.clone(), ok]);
+        let f1 =
+            daemon_route_at_with_retry_delay(&s1, dir.path(), &args, Duration::from_millis(10))
+                .expect("frame");
+        bg1.join().expect("server");
+        assert_eq!(c1.load(Ordering::SeqCst), 2);
+        assert!(f1.error.is_none() && f1.state == QueryState::FreshAtSample);
+
+        // (b) Twice refused stops at 2 calls.
+        let s2 = dir.path().join("b.sock");
+        let (c2, bg2) = serve(&s2, vec![oom.clone(), oom]);
+        let f2 = daemon_route_at_with_retry_delay(&s2, dir.path(), &args, Duration::from_millis(5))
+            .expect("frame");
+        bg2.join().expect("server");
+        assert_eq!(c2.load(Ordering::SeqCst), 2);
+        assert!(f2.state == QueryState::Unverified);
+
+        // (c) Another error (even quoting "Out of Memory") is not retried.
+        let s3 = dir.path().join("c.sock");
+        let (c3, bg3) = serve(
+            &s3,
+            vec![err_resp(
+                "Catalog Error: Table with name \"Out of Memory\" does not exist!",
+            )],
+        );
+        let f3 = daemon_route_at_with_retry_delay(&s3, dir.path(), &args, Duration::from_millis(5))
+            .expect("frame");
+        bg3.join().expect("server");
+        assert_eq!(c3.load(Ordering::SeqCst), 1);
+        assert!(f3.state == QueryState::Unverified);
     }
 }
