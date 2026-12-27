@@ -1093,22 +1093,6 @@ impl Difference {
             .into_iter()
             .filter(|(path, _)| out.changed.contains(path))
             .collect();
-        let base_secondary = engine.index.secondary_prefixes();
-        let live_secondary = reading.domain.secondary_prefixes();
-        if base_secondary != live_secondary {
-            out.names.extend(
-                out.index
-                    .secondary_toggle_affected_keys(base_secondary, live_secondary),
-            );
-            out.names.extend(
-                engine
-                    .index
-                    .secondary_toggle_affected_keys(base_secondary, live_secondary),
-            );
-        }
-        if out.index.secondary_prefixes() != live_secondary {
-            out.index.set_secondary_prefixes(live_secondary);
-        }
         Ok(out)
     }
 

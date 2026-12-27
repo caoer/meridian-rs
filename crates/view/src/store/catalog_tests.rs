@@ -69,9 +69,6 @@ impl DocumentCatalog for Source<'_> {
         );
         self.eager.index()
     }
-    fn secondary_prefixes(&self) -> std::borrow::Cow<'_, [String]> {
-        self.eager.secondary_prefixes()
-    }
     fn pin(&self, path: &str) -> io::Result<Option<Box<dyn DocumentLease + '_>>> {
         self.pins.set(self.pins.get() + 1);
         let mut source_path = path;

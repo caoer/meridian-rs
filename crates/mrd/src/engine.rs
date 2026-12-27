@@ -1232,13 +1232,10 @@ fn in_process_links(
         ))
     })?;
     let root = fs::WorkspaceRoot(canonical);
-    let domain = fs::domain::Domain::load(&root)
-        .map_err(|e| Fail::tool(format!("cannot read the hash domain: {e}")))?;
     crate::build_gate::enter();
     let (files, fingerprint) = fs::domain_snapshot(&root)
         .map_err(|e| Fail::tool(format!("cannot read the corpus: {e}")))?;
-    let (mut index, docs, unserved) = fs::build_corpus(files);
-    index.set_secondary_prefixes(domain.secondary_prefixes());
+    let (index, docs, unserved) = fs::build_corpus(files);
     crate::voice_unserved(&unserved);
 
     let as_of = Root(fingerprint.0);
@@ -1247,8 +1244,7 @@ fn in_process_links(
     // world does not move, so it equals `as_of` (a legal §10.1 frame).
     let live = as_of.clone();
     let reading = timing::phase("links.read");
-    let catalog = model::catalog::EagerCatalog::new(&docs)
-        .with_secondary_prefixes(domain.secondary_prefixes());
+    let catalog = model::catalog::EagerCatalog::new(&docs);
     let body = wire_serve::read::links(
         &root,
         &index,

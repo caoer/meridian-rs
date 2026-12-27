@@ -4752,10 +4752,10 @@ fn compose_props<'a>(
     if props.is_empty() {
         return Ok(body);
     }
-    // The frontmatter predicate is `syntax`'s own (`opens_frontmatter`: a
-    // metadata block counts only at offset 0 of a body opening `---\n` or
-    // `---\r\n`), cited rather than re-derived.
-    if syntax::opens_frontmatter(&body) {
+    // The frontmatter predicate is `syntax`'s own (`parse`: a metadata block
+    // counts only at offset 0 of a body opening `---\n`), cited rather than
+    // re-derived.
+    if body.starts_with("---\n") {
         return Err(bad_request(format!(
             "refused: {} was born with props= AND a body that already opens its own frontmatter \
              fence — two spellings of one block. Pass the keys as props= (the door quotes them) \
@@ -5448,7 +5448,7 @@ pub fn remove_with_guard_until(
             ReferrerCheck::Ready(referrers) => referrers,
             ReferrerCheck::DriftRetry => return Ok(RemoveGuardOutcome::DriftRetry),
         },
-        None => inbound_referrers_in_root(&args.path.0, root)?,
+        None => inbound_referrers(&args.path.0, referential_files(root)?),
     };
     if !referrers.is_empty() {
         return Err(remove_refused(&args.path, referrers));
@@ -5511,7 +5511,7 @@ pub fn remove_with_guard_until(
             return Ok(RemoveGuardOutcome::DriftRetry);
         }
         drop(memo);
-        let fresh_referrers = inbound_referrers_in_root(&args.path.0, root)?;
+        let fresh_referrers = inbound_referrers(&args.path.0, referential_files(root)?);
         if !fresh_referrers.is_empty() {
             return Err(remove_refused(&args.path, fresh_referrers));
         }
@@ -5611,19 +5611,13 @@ pub(crate) fn referential_files(
 /// stated limit, § A.3), and wikilinks inside frontmatter values via
 /// [`query::frontmatter_referrers`] (the move door's scanner and call, one row
 /// per key). Self-edges are excluded: a record cannot hold itself alive.
-fn inbound_referrers_in_root(
-    target: &str,
-    root: &fs::WorkspaceRoot,
-) -> Result<Vec<Referrer>, Box<ErrorBody>> {
-    let domain = fs::domain::Domain::load(root).map_err(|e| io_refusal(e.to_string()))?;
-    let files = referential_files(root)?;
-    let (mut index, docs, _unserved) = fs::build_corpus(files);
-    index.set_secondary_prefixes(domain.secondary_prefixes());
+fn inbound_referrers(target: &str, files: fs::DomainFiles) -> Vec<Referrer> {
+    let (index, docs, _unserved) = fs::build_corpus(files);
     let mut counts = ReferrerCounts::new();
     for (src, doc) in &docs {
         add_doc_referrers(&index, src, doc, target, &mut counts);
     }
-    Ok(into_referrers(counts))
+    into_referrers(counts)
 }
 
 /// The `remove_refused` refusal (§ A.3): the record still has inbound
@@ -16310,24 +16304,5 @@ mod preverified_premise_tests {
         let err = super::take_in_live(&root, &mut cache, ["a.md"])
             .expect_err("removed take_in_live must refuse while defer_feed_absorb is active");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err:?}");
-    }
-
-    /// PR #767 R1 P1 #5 (`write.rs:4758`): `compose_props` must refuse a body
-    /// that opens a CRLF frontmatter fence (`---\r\n`) when `props` is non-empty,
-    /// matching `syntax::parse`.
-    #[test]
-    fn pr767_r1_p1_5_compose_props_refuses_crlf_frontmatter_body() {
-        let mut props = BTreeMap::new();
-        props.insert(
-            "title".to_owned(),
-            super::PropValue::Scalar("FromProps".to_owned()),
-        );
-        let err = super::compose_props(
-            std::borrow::Cow::Borrowed("---\r\ntitle: FromBody\r\n---\r\nBody\r\n"),
-            &Path("note.md".to_owned()),
-            &props,
-        )
-        .expect_err("CRLF frontmatter body + non-empty props must refuse");
-        assert_eq!(err.code, ErrorCode::BadRequest, "{err:?}");
     }
 }

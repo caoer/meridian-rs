@@ -367,10 +367,6 @@ CREATE TABLE IF NOT EXISTS hist.pin_meta (
     gen BIGINT PRIMARY KEY,
     sampled_utc_ms BIGINT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS hist.secondary_prefixes (
-    gen BIGINT NOT NULL,
-    prefixes TEXT NOT NULL
-);
 ";
 
 /// Append-only superseded ledgers shared verbatim between fresh v18 creation
@@ -547,102 +543,6 @@ fn is_missing_body_text_rg_table(err: &duckdb::Error) -> bool {
     msg.contains("body_text_rg") && msg.contains("does not exist")
 }
 
-const CREATE_SECONDARY_PREFIXES_SQL: &str = "\
-CREATE TABLE IF NOT EXISTS hist.secondary_prefixes (\
-    gen BIGINT NOT NULL, \
-    prefixes TEXT NOT NULL\
-)";
-
-fn append_secondary_prefixes(
-    conn: &Connection,
-    generation: i64,
-    prefixes: &[String],
-) -> Result<(), duckdb::Error> {
-    let has_gen: i64 = conn.query_row(
-        "SELECT count(*) FROM duckdb_columns() \
-         WHERE database_name = current_database() \
-           AND schema_name = 'hist' AND table_name = 'secondary_prefixes' AND column_name = 'gen'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_gen == 0 {
-        conn.execute_batch("DROP TABLE IF EXISTS hist.secondary_prefixes")?;
-        conn.execute_batch(CREATE_SECONDARY_PREFIXES_SQL)?;
-    }
-    let encoded = serde_json::to_string(prefixes).unwrap_or_else(|_| "[]".to_owned());
-    conn.execute(
-        "INSERT INTO hist.secondary_prefixes (gen, prefixes) VALUES (?, ?)",
-        duckdb::params![generation, &encoded],
-    )?;
-    Ok(())
-}
-
-#[cfg(test)]
-static DUCKDB_COLUMNS_SECONDARY_SCANS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-fn is_secondary_prefixes_schema_miss(err: &duckdb::Error) -> bool {
-    match err {
-        duckdb::Error::DuckDBFailure(_, Some(msg)) => {
-            msg.contains("Catalog Error") || msg.contains("Binder Error")
-        }
-        _ => false,
-    }
-}
-
-fn read_secondary_prefixes_row(
-    stmt: &mut duckdb::Statement<'_>,
-) -> Result<Option<Vec<String>>, ViewError> {
-    let mut rows = stmt.query([])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
-    };
-    let encoded: String = row.get(0)?;
-    let prefixes: Vec<String> = serde_json::from_str(&encoded)
-        .map_err(|e| ViewError::Io(std::io::Error::other(e.to_string())))?;
-    Ok(Some(prefixes))
-}
-
-pub(super) fn read_secondary_prefixes(conn: &Connection) -> Result<Option<Vec<String>>, ViewError> {
-    const TWO_COL_SQL: &str =
-        "SELECT prefixes FROM hist.secondary_prefixes ORDER BY gen DESC LIMIT 1";
-    match conn.prepare(TWO_COL_SQL) {
-        Ok(mut stmt) => return read_secondary_prefixes_row(&mut stmt),
-        Err(err) if is_secondary_prefixes_schema_miss(&err) => {}
-        Err(err) => return Err(err.into()),
-    }
-    #[cfg(test)]
-    DUCKDB_COLUMNS_SECONDARY_SCANS.fetch_add(1, Ordering::SeqCst);
-    let mut has_prefixes = false;
-    let mut has_gen = false;
-    {
-        let mut stmt = conn.prepare(
-            "SELECT column_name FROM duckdb_columns() \
-             WHERE database_name = current_database() \
-               AND schema_name = 'hist' AND table_name = 'secondary_prefixes'",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(0)?;
-            match name.as_str() {
-                "prefixes" => has_prefixes = true,
-                "gen" => has_gen = true,
-                _ => {}
-            }
-        }
-    }
-    if !has_prefixes {
-        return Ok(None);
-    }
-    let sql = if has_gen {
-        TWO_COL_SQL
-    } else {
-        "SELECT prefixes FROM hist.secondary_prefixes LIMIT 1"
-    };
-    let mut stmt = conn.prepare(sql)?;
-    read_secondary_prefixes_row(&mut stmt)
-}
-
 fn body_tables_present(conn: &Connection) -> Result<bool, ViewError> {
     let count: i64 = conn.query_row(
         "SELECT count(*) FROM duckdb_tables() \
@@ -783,7 +683,6 @@ fn migrate_v17_to_v18(
         if let Some(rg) = body_text_rg {
             write_body_text_rg(conn, pin.generation + 1, rg)?;
         }
-        conn.execute_batch(CREATE_SECONDARY_PREFIXES_SQL)?;
         Ok(())
     })();
     match res {
@@ -995,7 +894,6 @@ struct AppendPlan<'a> {
     fingerprint: &'a str,
     base_fold: Option<&'a str>,
     sampled_utc_ms: Option<i64>,
-    secondary_changed: bool,
 }
 
 /// Membership is decided before BEGIN; a load fault never removes a row.
@@ -2105,12 +2003,6 @@ pub struct SqlStore {
     /// `COMMIT` succeeds in [`Self::append_batched`] so callers can check
     /// committed state without executing a fallible `DuckDB` query.
     committed_gen: i64,
-    /// Committed `secondary:` prefixes at `committed_gen` (`[]` on an empty
-    /// or pre-U27 cache), populated once at `finalize_open` and updated in
-    /// memory right after `COMMIT` in [`Self::append_batched`] so steady hot
-    /// paths (`committed_secondary_prefixes`, `begin_held_read`) execute zero
-    /// SQL queries even when `self.manifest` is `None`.
-    committed_secondary_prefixes: Vec<String>,
     /// Monotonic counter incremented immediately after `COMMIT` succeeds in
     /// [`Self::append_batched`] and preserved across [`Self::replace_instance`],
     /// so callers can detect that an append committed a new generation even if
@@ -3203,7 +3095,7 @@ impl SnapshotReader {
             policy.check()?;
             (source.conn.try_clone()?, policy)
         };
-        let mut read = SqlStore::pin_read(conn, &policy, peer_pid, None)?;
+        let mut read = SqlStore::pin_read(conn, &policy, peer_pid)?;
         if read.pinned_gen == 0 {
             return Ok(None);
         }
@@ -3795,7 +3687,6 @@ impl SqlStore {
             uncheckpointed: dirty || wal_nonempty(file),
             synced_seq: 0,
             committed_gen: 0,
-            committed_secondary_prefixes: Vec::new(),
             commit_epoch: 0,
             checkpoint_failed: false,
             opened_file_id: SqlFileIdentity::new(sql_file_identity(file)),
@@ -3872,11 +3763,6 @@ impl SqlStore {
         store.threads = threads;
         store.body_text_rg = body_text_rg;
         store.committed_gen = committed_gen;
-        store.committed_secondary_prefixes = if committed_gen > 0 {
-            read_secondary_prefixes(&store.conn)?.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         Ok(store)
     }
 
@@ -3968,18 +3854,6 @@ impl SqlStore {
         }
     }
 
-    /// The latest committed `secondary:` prefixes stored in this cache (`[]` if
-    /// no generation has been committed yet or the file predates
-    /// `hist.secondary_prefixes`). Served directly from the in-memory field
-    /// maintained at `finalize_open` and `COMMIT`, avoiding any SQL query on
-    /// steady hot paths even when `self.manifest` is `None`.
-    ///
-    /// # Errors
-    /// Infallible on steady stores (kept `Result` for API stability).
-    pub fn committed_secondary_prefixes(&self) -> Result<Vec<String>, ViewError> {
-        Ok(self.committed_secondary_prefixes.clone())
-    }
-
     /// The file's current committed pin (`gen > 0`), `None` for a fresh
     /// (never-appended) file carrying only the `gen = 0` schema sentinel.
     ///
@@ -4043,11 +3917,14 @@ impl SqlStore {
         fingerprint: &str,
         base: Option<&BaseWalk<'_>>,
     ) -> Result<Option<AppendCounts>, ViewError> {
-        let mut catalog = model::catalog::EagerCatalog::new(docs);
-        if let Some(domain) = corpus.hash_domain() {
-            catalog = catalog.with_secondary_prefixes(domain.secondary_prefixes());
-        }
-        self.sync_catalog(&catalog, corpus, mounts, exclusion, fingerprint, base)
+        self.sync_catalog(
+            &model::catalog::EagerCatalog::new(docs),
+            corpus,
+            mounts,
+            exclusion,
+            fingerprint,
+            base,
+        )
     }
 
     /// Project one complete immutable generation with at most one body lease
@@ -4155,17 +4032,14 @@ impl SqlStore {
         } else {
             (BTreeSet::new(), Vec::new())
         };
-        let live_secondary = docs.secondary_prefixes();
-        let secondary_changed = manifest.secondary_prefixes.as_slice() != live_secondary.as_ref();
         if let Some(p) = &pin {
-            // FOUR witnesses, one no-op check: base motion (`base-projection.md`
-            // §7), rooted-row motion, and `secondary:` prefix changes append
-            // even when the fingerprint did not move, so a pinned fingerprint
-            // alone does not prove the file is current.
+            // THREE witnesses, one no-op check: base motion (`base-projection.md`
+            // §7) and rooted-row motion append even when the fingerprint did
+            // not move, so a pinned fingerprint alone does not prove the file
+            // is current.
             if p.fingerprint == fingerprint
                 && p.base_fold.as_deref() == base_fold
                 && rooted.is_empty()
-                && !secondary_changed
             {
                 manifest.rooted.record_witnesses(checked_witnesses);
                 self.manifest = Some(manifest);
@@ -4234,7 +4108,6 @@ impl SqlStore {
                 fingerprint,
                 base_fold,
                 sampled_utc_ms,
-                secondary_changed,
             },
             &mut manifest,
         )?;
@@ -4258,7 +4131,6 @@ impl SqlStore {
         );
         manifest.remove_docs(&removed);
         manifest.rooted.refresh_all_witnesses(corpus, mounts);
-        manifest.secondary_prefixes = live_secondary.into_owned();
         manifest.generation = counts.generation;
         self.manifest = Some(manifest);
         self.tighten_threads_if_needed(prev_max_rg_bytes)?;
@@ -4523,9 +4395,6 @@ impl SqlStore {
                 }
                 self.committed_gen = self.committed_gen.max(plan.counts.generation);
                 self.commit_epoch = self.commit_epoch.wrapping_add(1);
-                if plan.counts.generation == 1 || plan.secondary_changed {
-                    self.committed_secondary_prefixes = plan.index.secondary_prefixes().to_vec();
-                }
                 rg
             }
             Err(e) => {
@@ -4758,18 +4627,6 @@ impl SqlStore {
                 }
             }
         }
-        // When `secondary:` prefixes change — whether via `meridian/domain.md`,
-        // a self-ignored config, `mdfs_config.yaml`, or opening a pre-U27 v18
-        // cache that lacked `hist.secondary_prefixes` — reproject only unchanged
-        // docs naming colliding keys whose stage-1 candidate set moved.
-        let old_secondary = manifest.secondary_prefixes.as_slice();
-        let new_secondary = docs.index().secondary_prefixes();
-        if old_secondary != new_secondary {
-            names.extend(
-                docs.index()
-                    .secondary_toggle_affected_keys(old_secondary, new_secondary),
-            );
-        }
         if names.is_empty() {
             return Ok(BTreeSet::new());
         }
@@ -4998,13 +4855,6 @@ impl SqlStore {
         if self.body_text_rg_state != BodyTextRgState::TransientFallback {
             write_body_text_rg(&self.conn, plan.counts.generation, body_text_rg)?;
         }
-        if plan.counts.generation == 1 || plan.secondary_changed {
-            append_secondary_prefixes(
-                &self.conn,
-                plan.counts.generation,
-                plan.index.secondary_prefixes(),
-            )?;
-        }
         Ok(())
     }
 
@@ -5150,19 +5000,13 @@ impl SqlStore {
 
     fn begin_read_for(&self, peer_pid: Option<u32>) -> Result<SqlRead, ViewError> {
         self.policy.check()?;
-        Self::pin_read(
-            self.conn.try_clone()?,
-            &self.policy,
-            peer_pid,
-            Some(self.committed_secondary_prefixes.as_slice()),
-        )
+        Self::pin_read(self.conn.try_clone()?, &self.policy, peer_pid)
     }
 
     fn pin_read(
         conn: Connection,
         policy: &Arc<InstancePolicy>,
         peer_pid: Option<u32>,
-        known_secondary: Option<&[String]>,
     ) -> Result<SqlRead, ViewError> {
         // `try_clone` shares the attached database instance but does not
         // inherit this connection's current catalog.
@@ -5188,14 +5032,6 @@ impl SqlStore {
         } else {
             None
         };
-        let secondary_prefixes = if pinned_gen > 0 {
-            match known_secondary {
-                Some(sec) => sec.to_vec(),
-                None => read_secondary_prefixes(&conn)?.unwrap_or_default(),
-            }
-        } else {
-            Vec::new()
-        };
         let interrupt = conn.interrupt_handle();
         let read_id = policy.register_read(&interrupt, peer_pid);
         let read = SqlRead {
@@ -5204,7 +5040,6 @@ impl SqlStore {
             pinned_gen,
             fingerprint,
             sampled_utc_ms,
-            secondary_prefixes,
             policy: Arc::clone(policy),
             hold: None,
         };
@@ -5726,7 +5561,6 @@ pub struct SqlRead {
     pinned_gen: i64,
     fingerprint: String,
     sampled_utc_ms: Option<i64>,
-    secondary_prefixes: Vec<String>,
     policy: Arc<InstancePolicy>,
     /// The shared store this read was opened on
     /// ([`SqlStore::begin_held_read`]); declared after `conn`, so the read's
@@ -5762,13 +5596,6 @@ impl SqlRead {
     #[must_use]
     pub fn sampled_utc_ms(&self) -> Option<i64> {
         self.sampled_utc_ms
-    }
-
-    /// Committed `secondary:` prefixes visible inside this pinned read
-    /// transaction.
-    #[must_use]
-    pub fn secondary_prefixes(&self) -> &[String] {
-        &self.secondary_prefixes
     }
 
     /// Finish the rollback lane: `statement → collect → ROLLBACK → restore
@@ -11392,61 +11219,6 @@ mod column_miss_tests {
         assert!(
             msg.contains("checkpoint_on_shutdown") || msg.contains("locked"),
             "unexpected PRAGMA error: {msg}"
-        );
-    }
-
-    /// PR #766 R1 P1 (`store.rs:579`, `mw_sql.rs:215-220`): steady hot-path
-    /// reads (`committed_secondary_prefixes`, `begin_held_read`, and lock-free
-    /// `SnapshotReader::begin`) on a reopened post-swap/post-adopt store
-    /// (`manifest == None`) must execute ZERO catalog-wide `duckdb_columns()`
-    /// scans, even when `secondary: []`.
-    #[test]
-    fn hot_path_reads_do_not_scan_duckdb_columns_for_secondary_prefixes() {
-        let dir = tempfile::tempdir().expect("tmpdir");
-        let file = tmp_store(&dir);
-        {
-            let mut store = SqlStore::open(&file).expect("open");
-            sync_ambient(&mut store, &fixture_v1(), "b3b:v1").expect("cold");
-        }
-        // Reopen fresh (as after `swap_in` / `adopt_base`): `manifest` is `None`.
-        let reopened = SqlStore::open(&file).expect("reopen");
-        assert!(
-            reopened.manifest.is_none(),
-            "reopened store starts with manifest == None"
-        );
-        let shared = Arc::new(Mutex::new(reopened));
-        let snapshots = shared
-            .lock()
-            .unwrap()
-            .snapshot_reader()
-            .expect("snapshot_reader");
-
-        let before = DUCKDB_COLUMNS_SECONDARY_SCANS.load(Ordering::SeqCst);
-        let started = Instant::now();
-        let iters = 20;
-        for _ in 0..iters {
-            {
-                let guard = shared.lock().unwrap();
-                let sec = guard.committed_secondary_prefixes().expect("committed sec");
-                assert_eq!(sec, Vec::<String>::new());
-                let held = guard.begin_held_read(&shared).expect("begin_held_read");
-                assert_eq!(held.secondary_prefixes(), &[] as &[String]);
-            }
-            let snap = snapshots
-                .begin(&shared, None)
-                .expect("snapshot begin")
-                .expect("pinned snapshot");
-            assert_eq!(snap.secondary_prefixes(), &[] as &[String]);
-        }
-        let elapsed = started.elapsed();
-        let scans = DUCKDB_COLUMNS_SECONDARY_SCANS.load(Ordering::SeqCst) - before;
-        eprintln!(
-            "hot_path_secondary_prefixes: {iters} iters took {elapsed:?} ({:.2}ms/iter), duckdb_columns scans={scans}",
-            elapsed.as_secs_f64() * 1000.0 / f64::from(iters)
-        );
-        assert_eq!(
-            scans, 0,
-            "steady hot-path committed_secondary_prefixes + begin_held_read + SnapshotReader::begin must execute 0 duckdb_columns() scans, got {scans} across {iters} iterations ({elapsed:?})"
         );
     }
 }

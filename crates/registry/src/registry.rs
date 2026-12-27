@@ -953,13 +953,13 @@ struct ColdBuilds {
     failed: HashMap<PathBuf, String>,
 }
 
-/// The rebuilds in flight, by `(workspace, fingerprint, secondary_prefixes)`.
+/// The rebuilds in flight, by `(workspace, fingerprint)`.
 #[derive(Debug, Default)]
 struct WarmFlights {
     /// Each flight's id. A waiter parks while its key still maps to the id
     /// it found, so it waits for that one rebuild and never for a later one
     /// under the same key.
-    live: HashMap<(PathBuf, String, Vec<String>), u64>,
+    live: HashMap<(PathBuf, String), u64>,
     /// The id the newest flight took.
     last: u64,
 }
@@ -1000,7 +1000,7 @@ enum WarmFlight<'a> {
 /// on an error return, on unwind — removes the key and wakes the waiters.
 struct WarmFlightGuard<'a> {
     registry: &'a Registry,
-    key: (PathBuf, String, Vec<String>),
+    key: (PathBuf, String),
 }
 
 impl Drop for WarmFlightGuard<'_> {
@@ -5510,7 +5510,7 @@ impl Registry {
         let mut parsed: Option<usize> = None;
         // The folds at which this call waited on another caller's rebuild
         // and was left without a generation.
-        let mut waited_at: Vec<(model::MerkleRoot, Vec<String>)> = Vec::new();
+        let mut waited_at: Vec<model::MerkleRoot> = Vec::new();
 
         // Arm first: on a workspace with no published memo this borrow runs
         // the cold entry — the checkpoint restore and the feed — so the
@@ -5565,16 +5565,10 @@ impl Registry {
             });
             let CurrencyPass {
                 root: fingerprint,
-                answer: live_secondary,
                 cache,
                 observation,
                 ..
-            } = self.currency_pass_until(&canonical, cookie_timeout, deadline, |memo| {
-                memo.overlay_scope()
-                    .ok()
-                    .map(|s| s.domain.secondary_prefixes().to_vec())
-                    .unwrap_or_default()
-            })?;
+            } = self.currency_pass_until(&canonical, cookie_timeout, deadline, |_| ())?;
             #[cfg(unix)]
             let root_id = self.memo_root_id_of(&canonical, &cache);
 
@@ -5589,7 +5583,6 @@ impl Registry {
                 let engines = self.engines.read().unwrap_or_else(PoisonError::into_inner);
                 if let Some(engine) = engines.get(&canonical)
                     && engine.at_fingerprint == fingerprint
-                    && engine.index.secondary_prefixes() == live_secondary.as_slice()
                     && {
                         #[cfg(unix)]
                         {
@@ -5610,22 +5603,18 @@ impl Registry {
                 }
             }
 
-            // One rebuild per `(workspace, fingerprint, secondary_prefixes)`:
-            // the first caller to miss at this fold runs the pass below, the
-            // rest wait here and serve its generation. A caller back at a fold
-            // whose rebuild it waited on and got nothing from runs the pass
-            // outside the flight: a call waits at one fold once, so the callers
-            // behind a failing pass fail side by side, never one after another.
-            let flight = if waited_at
-                .iter()
-                .any(|(fp, sec)| fp == &fingerprint && sec == &live_secondary)
-            {
+            // One rebuild per `(workspace, fingerprint)`: the first caller to
+            // miss at this fold runs the pass below, the rest wait here and
+            // serve its generation. A caller back at a fold whose rebuild it
+            // waited on and got nothing from runs the pass outside the
+            // flight: a call waits at one fold once, so the callers behind a
+            // failing pass fail side by side, never one after another.
+            let flight = if waited_at.contains(&fingerprint) {
                 None
             } else {
                 match self.enter_warm_flight_until(
                     &canonical,
                     &fingerprint,
-                    &live_secondary,
                     #[cfg(unix)]
                     root_id,
                     allow_snapshot,
@@ -5641,7 +5630,7 @@ impl Registry {
                         return Ok(Some((outcome, engine)));
                     }
                     WarmFlight::Retry => {
-                        waited_at.push((fingerprint, live_secondary));
+                        waited_at.push(fingerprint);
                         continue;
                     }
                 }
@@ -5653,24 +5642,22 @@ impl Registry {
             let _finish = fs::caller::hold();
 
             // Only the caller running the rebuild pins the resident engine as
-            // its incremental prior and records its fingerprint + secondary
-            // prefixes as the WITNESS checked at the guarded insert below.
+            // its incremental prior and records its fingerprint as the WITNESS
+            // checked at the guarded insert below.
             let (witness, prior) = {
                 let engines = self.engines.read().unwrap_or_else(PoisonError::into_inner);
                 match engines.get(&canonical) {
                     Some(engine)
-                        if engine.at_fingerprint == fingerprint
-                            && engine.index.secondary_prefixes() == live_secondary.as_slice()
-                            && {
-                                #[cfg(unix)]
-                                {
-                                    engine.root_id_matches(root_id)
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    true
-                                }
-                            } =>
+                        if engine.at_fingerprint == fingerprint && {
+                            #[cfg(unix)]
+                            {
+                                engine.root_id_matches(root_id)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                true
+                            }
+                        } =>
                     {
                         self.validate(&canonical, observation);
                         let outcome = match parsed {
@@ -5680,10 +5667,7 @@ impl Registry {
                         return Ok(Some((outcome, Arc::clone(engine))));
                     }
                     Some(engine) => (
-                        Some((
-                            engine.at_fingerprint.clone(),
-                            engine.index.secondary_prefixes().to_vec(),
-                        )),
+                        Some(engine.at_fingerprint.clone()),
                         Some(Arc::clone(engine)),
                     ),
                     None => (None, None),
@@ -5741,12 +5725,8 @@ impl Registry {
                     ),
                 }
             } else {
-                let domain = fs::domain::Domain::load(&root)?;
                 let (files, leaves, fingerprint) = fs::domain_snapshot_with_leaves(&root)?;
-                let (mut index, docs, unserved) = fs::build_corpus(files);
-                if index.secondary_prefixes() != domain.secondary_prefixes() {
-                    index.set_secondary_prefixes(domain.secondary_prefixes());
-                }
+                let (index, docs, unserved) = fs::build_corpus(files);
                 parsed = Some(docs.len());
                 WorkspaceEngine::eager(Arc::new(index), docs, unserved, fingerprint, leaves)
             };
@@ -5774,15 +5754,9 @@ impl Registry {
             let engine = engine.with_root_id(root_id);
             {
                 let mut engines = self.engines.write().unwrap_or_else(PoisonError::into_inner);
-                let resident = engines.get(&canonical).map(|e| {
-                    (
-                        e.at_fingerprint.clone(),
-                        e.index.secondary_prefixes().to_vec(),
-                    )
-                });
+                let resident = engines.get(&canonical).map(|e| e.at_fingerprint.clone());
                 if let Some(same) = engines.get(&canonical)
                     && same.at_fingerprint == engine.at_fingerprint
-                    && same.index.secondary_prefixes() == engine.index.secondary_prefixes()
                     && {
                         #[cfg(unix)]
                         {
@@ -6080,21 +6054,16 @@ impl Registry {
         &self,
         canonical: &Path,
         fingerprint: &model::MerkleRoot,
-        secondary_prefixes: &[String],
         #[cfg(unix)] root_id: Option<(u64, u64)>,
         allow_snapshot: bool,
         deadline: Option<Instant>,
     ) -> WarmFlight<'_> {
-        let key = (
-            canonical.to_path_buf(),
-            fingerprint.0.clone(),
-            secondary_prefixes.to_vec(),
-        );
+        let key = (canonical.to_path_buf(), fingerprint.0.clone());
         let mut flights = self
             .warm_flights
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if allow_snapshot && flights.live.keys().any(|(ws, _, _)| ws == canonical) {
+        if allow_snapshot && flights.live.keys().any(|(ws, _)| ws == canonical) {
             return WarmFlight::Busy;
         }
         let held = flights.live.get(&key).copied();
@@ -6147,18 +6116,16 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner)
             .get(canonical)
             .filter(|engine| {
-                engine.at_fingerprint == *fingerprint
-                    && engine.index.secondary_prefixes() == secondary_prefixes
-                    && {
-                        #[cfg(unix)]
-                        {
-                            engine.root_id_matches(root_id)
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            true
-                        }
+                engine.at_fingerprint == *fingerprint && {
+                    #[cfg(unix)]
+                    {
+                        engine.root_id_matches(root_id)
                     }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                }
             })
             .map(Arc::clone);
         match (resident, lead) {
@@ -6228,7 +6195,7 @@ impl Registry {
                     .warm_flights
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                flights.live.keys().any(|(ws, _, _)| ws == canonical)
+                flights.live.keys().any(|(ws, _)| ws == canonical)
             };
             if !rebuild_in_flight {
                 let _ = self.kick_batch_warm(canonical);
@@ -9744,7 +9711,6 @@ impl Registry {
     /// `apply_pending_and_lock_inner` so a held memo never parks the fast path
     /// past the door's remaining budget and no concurrent `Barrier` can slip
     /// into a drop/re-lock gap.
-    #[cfg(test)]
     pub(crate) fn vouched_quiet_within(
         &self,
         workspace: &Path,
@@ -9752,22 +9718,6 @@ impl Registry {
         budget: Option<Duration>,
     ) -> io::Result<bool> {
         self.vouched_where_within(workspace, budget, |memo| memo.served_cached() == Some(at))
-    }
-
-    /// Bounded [`Self::vouched_quiet_within`] that also verifies the memo's
-    /// observed [`fs::domain::Scope`] equals `scope` (catching same-fingerprint
-    /// domain config edits such as `secondary:` toggles on a self-ignored
-    /// `meridian/domain.md` or `mdfs_config.yaml`).
-    pub(crate) fn vouched_quiet_under_within(
-        &self,
-        workspace: &Path,
-        at: &model::MerkleRoot,
-        scope: &fs::domain::Scope,
-        budget: Option<Duration>,
-    ) -> io::Result<bool> {
-        self.vouched_where_within(workspace, budget, |memo| {
-            memo.served_cached() == Some(at) && memo.overlay_scope().is_ok_and(|seen| seen == scope)
-        })
     }
 
     /// [`Self::vouched_quiet`] for the detect pre-check: a config can move

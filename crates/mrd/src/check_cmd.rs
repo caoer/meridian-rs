@@ -1422,7 +1422,7 @@ fn assess_scoped(
     crate::voice_excluded_note(&declined_holders);
     crate::voice_unserved(&unserved);
 
-    let mut mounted_docs: BTreeMap<addr::MountName, (model::Docs, Vec<String>)> = BTreeMap::new();
+    let mut mounted_docs: BTreeMap<addr::MountName, model::Docs> = BTreeMap::new();
     let mut mounted_stores: BTreeMap<addr::MountName, PathBuf> = BTreeMap::new();
     for (name, targets) in &mounted_targets {
         let mount_root = &bound_roots[name];
@@ -1430,16 +1430,15 @@ fn assess_scoped(
         let mut mount_unserved = BTreeMap::new();
         // What this lane cannot read of a mounted root is the whole check's to
         // report, as a pin it cannot see.
-        let docs_and_sec = match mounted_target_docs(name, mount_root, targets, &mut mount_unserved)
-        {
-            Ok(docs_and_sec) => docs_and_sec,
+        let docs = match mounted_target_docs(name, mount_root, targets, &mut mount_unserved) {
+            Ok(docs) => docs,
             Err(reason) => {
                 scoped_phase.stop();
                 return Ok(ScopedOutcome::Fallback(reason));
             }
         };
         crate::voice_unserved(&mount_unserved);
-        mounted_docs.insert(name.clone(), docs_and_sec);
+        mounted_docs.insert(name.clone(), docs);
     }
 
     let rows_for = |docs: &model::Docs,
@@ -1449,8 +1448,8 @@ fn assess_scoped(
         let mut corpus = model::RootedCorpus::ambient(docs)
             .with_hash_domain(domain)
             .with_ambient_disk(disk);
-        for (name, (mdocs, secondary)) in &mounted_docs {
-            corpus = corpus.with_root_secondary(name.clone(), mdocs, secondary);
+        for (name, mdocs) in &mounted_docs {
+            corpus = corpus.with_root(name.clone(), mdocs);
         }
         let colouring = timing::phase("check.pins");
         let colors = view::walk::lock_pin_colors_for_holders(
@@ -1536,7 +1535,7 @@ fn mounted_target_docs(
     root: &Path,
     targets: &BTreeSet<String>,
     unserved: &mut BTreeMap<String, String>,
-) -> Result<(model::Docs, Vec<String>), String> {
+) -> Result<model::Docs, String> {
     let root = fs::WorkspaceRoot(root.to_path_buf());
     let Ok(domain) = fs::domain::Domain::load(&root) else {
         return Err(format!("cannot read domain for mounted root `{name}`"));
@@ -1557,7 +1556,7 @@ fn mounted_target_docs(
                 .map_err(|reason| format!("{label} {reason}"))?;
         load_targets(&root, &domain, &label, &candidates, &mut docs, unserved).map_err(in_root)?;
     }
-    Ok((docs, domain.secondary_prefixes().to_vec()))
+    Ok(docs)
 }
 
 /// Most pages one unresolved spelling may name before the bounded lane gives way.
@@ -2189,18 +2188,15 @@ fn assess_in_process(
     // table, under the same domain its snapshot was taken under.
     let rows_of = |docs: &model::Docs,
                    extra_holders: &model::Docs,
-                   disk: &dyn model::AmbientDisk,
-                   interval_domain: &fs::domain::Domain| {
-        let corpus = mounts
-            .rooted(docs, interval_domain, root)
-            .with_ambient_disk(disk);
+                   disk: &dyn model::AmbientDisk| {
+        let corpus = mounts.rooted(docs, domain, root).with_ambient_disk(disk);
         let colouring = timing::phase("check.pins");
         let colors =
             view::walk::lock_pin_colors_rooted_with_sources(&corpus, mounts.set(), extra_holders);
         colouring.stop();
         crate::pins_lane::rows(colors)
     };
-    let worktree_rows = rows_of(&worktree_docs, &excluded, root, domain);
+    let worktree_rows = rows_of(&worktree_docs, &excluded, root);
     let mut foreign_cache = check::ForeignAnchoringCache::default();
     let worktree = assess_rows(
         root,
@@ -2213,10 +2209,9 @@ fn assess_in_process(
     )?;
     let staged = match (&mut interval, &mut staged_docs) {
         (Interval::Diverges(bytes), Some(docs)) => {
-            let staged_domain = staged_domain_for(root, domain, docs, bytes);
             match filter_staged_corpus_against_index(
                 root,
-                staged_domain.as_ref(),
+                domain,
                 &mounts,
                 docs,
                 &staged_excluded_base,
@@ -2238,8 +2233,8 @@ fn assess_in_process(
                         paths: bytes.paths.clone(),
                         report: assess_rows(
                             root,
-                            staged_domain.as_ref(),
-                            &rows_of(docs, &staged_excluded, &staged_disk, staged_domain.as_ref()),
+                            domain,
+                            &rows_of(docs, &staged_excluded, &staged_disk),
                             &mounted,
                             paths,
                             check::LiveSource::Index,
@@ -2281,44 +2276,6 @@ fn assess_in_process(
     })
 }
 
-/// The [`fs::domain::Domain`] governing the staged interval: if
-/// `meridian/domain.md` is present in `staged_docs` or staged-excluded bytes,
-/// parse it from those staged bytes so unstaged worktree edits to `secondary:`
-/// (or `ignore:`) never clobber the staged assessment; if `meridian/domain.md`
-/// is staged-deleted, fall back to `mdfs_config.yaml` (if present) or the
-/// default domain; otherwise reuse the worktree `domain`.
-fn staged_domain_for<'a>(
-    root: &fs::WorkspaceRoot,
-    worktree_domain: &'a fs::domain::Domain,
-    staged_docs: &model::Docs,
-    bytes: &StagedBytes,
-) -> std::borrow::Cow<'a, fs::domain::Domain> {
-    if let Some(doc) = staged_docs.get(model::DOMAIN_CONFIG_PATH) {
-        return std::borrow::Cow::Owned(fs::domain::Domain::from_markdown(&doc.raw));
-    }
-    if let Some((_, opt_raw)) = bytes
-        .excluded_divergence
-        .iter()
-        .find(|(p, _)| p == model::DOMAIN_CONFIG_PATH)
-    {
-        return match opt_raw {
-            Some(raw) => match std::str::from_utf8(raw) {
-                Ok(text) => std::borrow::Cow::Owned(fs::domain::Domain::from_markdown(text)),
-                Err(_) => std::borrow::Cow::Owned(fs::domain::Domain::new()),
-            },
-            None => std::borrow::Cow::Owned(fs::domain::Domain::new()),
-        };
-    }
-    if bytes.removed.contains(model::DOMAIN_CONFIG_PATH) {
-        let legacy = root.0.join(fs::domain::CONFIG_FILE_NAME);
-        if let Ok(text) = std::fs::read_to_string(&legacy) {
-            return std::borrow::Cow::Owned(fs::domain::Domain::from_config(&text));
-        }
-        return std::borrow::Cow::Owned(fs::domain::Domain::new());
-    }
-    std::borrow::Cow::Borrowed(worktree_domain)
-}
-
 /// Resolved in-domain ambient targets currently present in `staged_docs` for
 /// `holders`. Builds only an ambient `CorpusIndex` (never re-indexing mounted
 /// roots).
@@ -2330,8 +2287,7 @@ fn resolved_staged_targets(
     holders: &[String],
 ) -> BTreeSet<String> {
     let corpus = model::RootedCorpus::ambient(staged_docs).with_hash_domain(domain);
-    let mut index = view::read_face::corpus_index(staged_docs);
-    index.set_secondary_prefixes(domain.secondary_prefixes());
+    let index = view::read_face::corpus_index(staged_docs);
     let mut targets = BTreeSet::new();
     for holder in holders {
         let Some(doc) = staged_docs

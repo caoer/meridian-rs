@@ -108,14 +108,6 @@ pub fn walk(
     )
 }
 
-fn corpus_index_for(corpus: &model::RootedCorpus<'_>) -> model::CorpusIndex {
-    let mut index = corpus_index(corpus.ambient_docs());
-    if let Some(domain) = corpus.hash_domain() {
-        index.set_secondary_prefixes(domain.secondary_prefixes());
-    }
-    index
-}
-
 /// [`walk`] against root-keyed corpus + mount table. Root is ambient; edges
 /// are root-aware (mounted root coloured against that root; unmounted → grey).
 ///
@@ -130,7 +122,7 @@ pub fn walk_rooted(
 ) -> Result<WalkReport, WalkError> {
     let world = Eager {
         corpus,
-        index: corpus_index_for(corpus),
+        index: corpus_index(corpus.ambient_docs()),
     };
     match walk_world(&world, mounts, root, direction, depth_bound) {
         Ok(report) => Ok(report),
@@ -244,19 +236,6 @@ pub fn reachable_up_lock_roots(
 /// `root` and its reachable ambient [`Direction::Up`] ancestors.
 #[must_use]
 pub fn reachable_up_lock_roots_eager(docs: &model::Docs, root: &str) -> BTreeSet<addr::MountName> {
-    reachable_up_lock_roots_eager_with_domain(docs, None, root)
-}
-
-/// [`reachable_up_lock_roots_eager`] carrying the workspace's loaded
-/// [`model::HashDomain`] so `secondary:` prefixes declared outside `docs`
-/// (self-ignored `meridian/domain.md` or `mdfs_config.yaml`) govern ambient
-/// lock-target traversal.
-#[must_use]
-pub fn reachable_up_lock_roots_eager_with_domain(
-    docs: &model::Docs,
-    domain: Option<&dyn model::HashDomain>,
-    root: &str,
-) -> BTreeSet<addr::MountName> {
     #[derive(Debug)]
     struct EagerLocks<'a>(&'a model::Docs);
 
@@ -277,10 +256,7 @@ pub fn reachable_up_lock_roots_eager_with_domain(
         }
     }
 
-    let mut catalog = model::catalog::EagerCatalog::new(docs);
-    if let Some(domain) = domain {
-        catalog = catalog.with_secondary_prefixes(domain.secondary_prefixes());
-    }
+    let catalog = model::catalog::EagerCatalog::new(docs);
     let locks = EagerLocks(docs);
     reachable_up_lock_roots(&catalog, &locks, root).unwrap_or_else(|_| lock_addressed_roots(docs))
 }
@@ -716,7 +692,7 @@ pub fn lock_pin_colors_rooted_with_sources(
     let docs = corpus.ambient_docs();
     let world = Eager {
         corpus,
-        index: corpus_index_for(corpus),
+        index: corpus_index(docs),
     };
     let mut out = Vec::new();
     for (path, doc) in docs.iter().chain(extra_sources.iter()) {
@@ -743,7 +719,7 @@ pub fn lock_pin_colors_for_holders<'a>(
 ) -> Vec<PinColor> {
     let world = Eager {
         corpus,
-        index: corpus_index_for(corpus),
+        index: corpus_index(corpus.ambient_docs()),
     };
     let mut out = Vec::new();
     for (path, doc) in holders {

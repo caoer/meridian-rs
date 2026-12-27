@@ -991,7 +991,6 @@ fn still_served(registry: &Registry, ws: &Path) -> Result<Arc<WorkspaceEngine>, 
 
 struct BuiltCompact {
     synced_seq: u64,
-    secondary_prefixes: Vec<String>,
     sample: Option<(String, crate::engine::SampleStamp)>,
 }
 
@@ -1008,14 +1007,11 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<BuiltCompact, St
     if let Some(hook) = ON_COMPACT_STORE_OPEN.take() {
         hook(&built);
     }
-    let mut at: Option<(String, Vec<String>, crate::engine::SampleStamp)> = None;
+    let mut at: Option<(String, crate::engine::SampleStamp)> = None;
     let mut synced_seq = 0u64;
     for _ in 0..=CATCH_UP {
         let engine = still_served(registry, ws)?;
-        if at.as_ref().is_some_and(|(fp, sec, _)| {
-            fp.as_str() == engine.at_fingerprint.0.as_str()
-                && sec.as_slice() == engine.index.secondary_prefixes()
-        }) {
+        if at.as_ref().map(|(fp, _)| fp.as_str()) == Some(engine.at_fingerprint.0.as_str()) {
             break;
         }
         crate::sql_op::with_appender_for_compact(registry, ws, &engine, |append, _| {
@@ -1023,11 +1019,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<BuiltCompact, St
         })
         .map_err(|e| Stopped::Failed(format!("the rebuild's append failed: {}", describe(&e))))?;
         synced_seq = synced_seq.max(engine.generation_seq());
-        at = Some((
-            engine.at_fingerprint.0.clone(),
-            engine.index.secondary_prefixes().to_vec(),
-            engine.sample_stamp(),
-        ));
+        at = Some((engine.at_fingerprint.0.clone(), engine.sample_stamp()));
         #[cfg(test)]
         if let Some(hook) = AFTER_COLD_BUILD.take() {
             hook().map_err(Stopped::Failed)?;
@@ -1051,14 +1043,7 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<BuiltCompact, St
     let pinned = built
         .pin()
         .map_err(|e| Stopped::Failed(format!("cannot verify the rebuild's pin: {e}")))?;
-    let committed_sec = built
-        .committed_secondary_prefixes()
-        .map_err(|e| Stopped::Failed(format!("cannot verify the rebuild's secondary set: {e}")))?;
-    if pinned.as_ref().map(|p| p.fingerprint.as_str()) != at.as_ref().map(|(fp, _, _)| fp.as_str())
-        || at
-            .as_ref()
-            .is_some_and(|(_, sec, _)| sec.as_slice() != committed_sec.as_slice())
-    {
+    if pinned.as_ref().map(|p| p.fingerprint.as_str()) != at.as_ref().map(|(fp, _)| fp.as_str()) {
         return Err(Stopped::Failed(
             "the rebuild file lost its pin before swap".to_owned(),
         ));
@@ -1069,14 +1054,9 @@ fn build(registry: &Registry, ws: &Path, file: &Path) -> Result<BuiltCompact, St
             "the rebuild file did not close cleanly".to_owned(),
         ));
     }
-    let (secondary_prefixes, sample) = match at {
-        Some((fp, sec, stamp)) => (sec, Some((fp, stamp))),
-        None => (Vec::new(), None),
-    };
     Ok(BuiltCompact {
         synced_seq,
-        secondary_prefixes,
-        sample,
+        sample: at,
     })
 }
 
@@ -1095,26 +1075,12 @@ fn swap(
 ) -> Result<Duration, Stopped> {
     let give_up = Instant::now() + SWAP_GIVE_UP;
     loop {
-        let _ = still_served(registry, ws)?;
+        still_served(registry, ws)?;
         let live = registry
             .sql_store(ws)
             .map_err(|e| Stopped::Failed(format!("cannot open the sql cache: {e}")))?;
         let mut store = live.lock().unwrap_or_else(PoisonError::into_inner);
         if store.wait_for_reads(SWAP_WAIT) {
-            // Re-sample AFTER acquiring `live.lock()` and draining reads so a
-            // concurrent `secondary:` toggle during lock/drain wait is never
-            // overwritten by a pre-toggle compaction file.
-            let engine = still_served(registry, ws)?;
-            let live_secondary_moved = engine.index.secondary_prefixes()
-                != built.secondary_prefixes.as_slice()
-                || (store.pin().ok().flatten().is_some()
-                    && store.committed_secondary_prefixes().ok().as_deref()
-                        != Some(built.secondary_prefixes.as_slice()));
-            if live_secondary_moved {
-                return Err(Stopped::Failed(
-                    "secondary_prefixes moved past the compaction rebuild before swap".to_owned(),
-                ));
-            }
             let started = Instant::now();
             return match registry.while_open_sql_store(ws, &live, || {
                 store.swap_in(file)?;
@@ -2234,107 +2200,6 @@ mod tests {
         assert!(
             cause.contains("background compaction") && cause.contains("512 MiB"),
             "unexpected compaction refusal message: {cause}"
-        );
-    }
-
-    #[test]
-    fn compaction_swap_rejects_secondary_prefix_toggle_after_build_or_during_drain_wait() {
-        let home = tempfile::tempdir().unwrap();
-        let reg = registry_in(home.path());
-        let ws_dir = home.path().join("ws_sec");
-        fs::create_dir_all(ws_dir.join("live/a1b2c3d4")).unwrap();
-        fs::create_dir_all(ws_dir.join("past/a1/a1b2c3d4")).unwrap();
-        fs::create_dir_all(ws_dir.join("meridian")).unwrap();
-        fs::write(ws_dir.join("live/a1b2c3d4/a1b2c3d4.md"), "# Live\n").unwrap();
-        fs::write(ws_dir.join("past/a1/a1b2c3d4/a1b2c3d4.md"), "# Older\n").unwrap();
-        fs::write(
-            ws_dir.join("past/a1/a1b2c3d4/note.md"),
-            "See [[a1b2c3d4]].\n",
-        )
-        .unwrap();
-        fs::write(
-            ws_dir.join("meridian/domain.md"),
-            "---\nversion: 2\nignore:\n  - \"meridian/**\"\n---\n# Domain\n",
-        )
-        .unwrap();
-
-        let ws = workspace::canonicalize(&ws_dir).unwrap();
-        reg.register(&ws);
-        reg.warm_or_build(&ws).unwrap();
-        rows(&reg, &ws, "SELECT 1");
-
-        // Build compaction file while `secondary:` is empty.
-        let compact_dir = home.path().join("compact_tmp");
-        fs::create_dir_all(&compact_dir).unwrap();
-        let built_file = compact_dir.join("sql.duckdb");
-        let built = build(&reg, &ws, &built_file).expect("build succeeds");
-        assert_eq!(built.secondary_prefixes, Vec::<String>::new());
-
-        // Case 1 (TOCTOU during wait_for_reads + `||` vs `&&`):
-        // Hold a read so `swap` samples any pre-lock `still_served` while
-        // `secondary:` is still empty, then blocks inside `wait_for_reads`.
-        // While `swap` is draining, toggle self-ignored `meridian/domain.md` to
-        // `secondary: ["past/"]` and warm `engine` (store stays at `[]`), then
-        // release the read. `swap` MUST re-sample `still_served` after
-        // `wait_for_reads` and reject the stale compaction file.
-        let store = store_of(&reg, &ws);
-        let held_read = store.lock().unwrap().begin_held_read(&store).unwrap();
-
-        let reg_t = Arc::clone(&reg);
-        let ws_t = ws.clone();
-        let file_t = built_file.clone();
-        let built_sample = built.sample.clone();
-        let built_seq = built.synced_seq;
-        let built_prefixes = built.secondary_prefixes.clone();
-        let handle = thread::spawn(move || {
-            let b = BuiltCompact {
-                synced_seq: built_seq,
-                secondary_prefixes: built_prefixes,
-                sample: built_sample,
-            };
-            swap(&reg_t, &ws_t, &file_t, &b)
-        });
-
-        // Wait until `swap` holds `store` lock and is waiting on `held_read`.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while store.try_lock().is_ok() {
-            assert!(
-                Instant::now() < deadline,
-                "swap thread did not acquire live store lock"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        // Toggle `secondary: ["past/"]` and advance `engine` while `swap` waits.
-        fs::write(
-            ws.join("meridian/domain.md"),
-            "---\nversion: 2\nignore:\n  - \"meridian/**\"\nsecondary:\n  - \"past/\"\n---\n# Domain\n",
-        )
-        .unwrap();
-        let (_, new_engine) = reg.warm_generation(&ws).unwrap();
-        assert_eq!(new_engine.index.secondary_prefixes(), &["past/".to_owned()]);
-
-        drop(held_read);
-        let res = handle.join().unwrap();
-        assert!(
-            matches!(res, Err(Stopped::Failed(_))),
-            "swap must reject when engine secondary_prefixes moved during wait_for_reads: {res:?}"
-        );
-
-        // Case 2: sync live store to `["past/"]`; swapping a `[]` built file
-        // must still reject even if `engine` were reverted or matched.
-        assert_eq!(
-            rows(
-                &reg,
-                &ws,
-                "SELECT dest_path FROM link WHERE src_path='past/a1/a1b2c3d4/note.md'"
-            ),
-            vec![vec![serde_json::json!("live/a1b2c3d4/a1b2c3d4.md")]]
-        );
-        let res2 = swap(&reg, &ws, &built_file, &built);
-        assert!(
-            matches!(res2, Err(Stopped::Failed(_))),
-            "swap must reject stale compaction file when live store committed new secondary_prefixes: {res2:?}"
         );
     }
 }

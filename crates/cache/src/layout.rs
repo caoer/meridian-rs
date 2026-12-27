@@ -239,16 +239,14 @@ mod tests {
         assert_eq!(crate::probe(&current), crate::Probe::Miss);
     }
 
-    /// A drawer built under `RESOLVE_REV = 1` (`-r1`) stays warm under U27
-    /// (`RESOLVE_REV == 1`): workspaces declaring no `secondary:` keep their
-    /// existing `sql.duckdb` without a cold rebuild, while workspaces with
-    /// `secondary:` reproject incrementally via `hist.secondary_prefixes`.
+    /// A drawer built under `RESOLVE_REV = 1` (`-s17-r1`) stays warm with no
+    /// cold rebuild across `55160e946` and `bf22f2bba` caches.
     #[test]
     fn a_drawer_under_r1_segment_stays_warm() {
         assert_eq!(
             model::RESOLVE_REV,
             1,
-            "U27 must keep model::RESOLVE_REV at 1 so -r1 drawers stay warm"
+            "model::RESOLVE_REV must stay 1 so -r1 drawers stay warm"
         );
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
